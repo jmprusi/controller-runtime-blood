@@ -153,7 +153,7 @@ classifies HTTP 400 as terminal and treats other errors as retryable.
 ```sh
 make requests
 .build/requests 8001 v1 Pod dev --watch '--selector=app in (web,worker)'
-.build/mirror requests 8001 v1 Node - --watch --workers=2
+.build/controller-lab requests 8001 v1 Node - --watch --workers=2
 ```
 
 A keyed controller can subscribe to a dependency after confirming that a

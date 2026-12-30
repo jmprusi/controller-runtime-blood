@@ -17,7 +17,7 @@ import (
 // watch-list, then drive the same lifecycle as the standard manager.
 func TestKubernetesManagerStreaming(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			c := provisionScopedOperator(t, cfg, "stream-manager-"+binary, []rbac.PolicyRule{
 				{APIGroups: []string{"lab.example"}, Resources: []string{"greetings"}, Verbs: []string{"get", "watch", "patch"}},

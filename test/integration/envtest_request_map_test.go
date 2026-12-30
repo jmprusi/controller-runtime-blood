@@ -96,7 +96,7 @@ func TestKubernetesWatchFilter(t *testing.T) {
 func exerciseRequestMap(t *testing.T, filtered bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "requests"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "requests"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()

@@ -56,7 +56,7 @@ func upstreamLimitedList(t *testing.T, ctx context.Context, cfg *rest.Config, ns
 
 func TestKubernetesAPIRateLimit(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

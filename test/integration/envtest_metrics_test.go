@@ -271,7 +271,7 @@ func compareControllerMetrics(t *testing.T, poll bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
 	want := runControllerMetrics(t, cfg, "upstream", poll)
-	for _, binary := range []string{"reference", "mirror", "requests"} {
+	for _, binary := range []string{"reference", controllerLab, "requests"} {
 		t.Run(binary, func(t *testing.T) {
 			if got := runControllerMetrics(t, cfg, binary, poll); !reflect.DeepEqual(got, want) {
 				t.Errorf("controller metrics differ from upstream\n got %+v\nwant %+v", got, want)

@@ -153,7 +153,7 @@ func awaitMissingMarkerReplies(t *testing.T, run *operatorRun, trace *apiTrace, 
 
 func TestKubernetesRequestHandlers(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "requests"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "requests"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()

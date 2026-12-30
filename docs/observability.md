@@ -82,7 +82,7 @@ one JSON record per line on stderr. Use `--log-field=KEY=VALUE` repeatedly
 for public tags. For example, on a local fixture run
 
 ```sh
-.build/mirror operator 8001 dev --watch --workers=4 \
+.build/controller-lab operator 8001 dev --watch --workers=4 \
   --log-reconciles --log-field=region=test
 ```
 
@@ -164,7 +164,7 @@ uses the local test API on port 8001 and shares one listener for
 `/metrics`, `/healthz` and `/readyz`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --workers=4 \
+.build/controller-lab manager 8001 --watch --cache --workers=4 \
   --controller=messages,v1,ConfigMap,dev,message \
   --health-probe-bind-address=127.0.0.1:8081 \
   --metrics-bind-address=127.0.0.1:8081 --record-events

@@ -20,7 +20,7 @@
 - [Transport and credentials](#transport-and-credentials)
 - [Calling the Blood API](#calling-the-blood-api)
 
-Build with `make mirror reference`. Both binaries accept
+Build with `make controller-lab reference`. Both binaries accept
 `client ENDPOINT VERB API_VERSION KIND [options]`. Use the exact kind, such
 as `Pod` or `Deployment`. The client reads `/api/v1` or `/apis/GROUP/VERSION`
 to discover the resource name, scope and status endpoint. The same code
@@ -30,16 +30,16 @@ These examples assume a disposable API fixture on loopback port 8001.
 The last two commands write data.
 
 ```sh
-.build/mirror client 8001 list v1 Pod --namespace=dev --label-selector=app=demo --limit=50
-.build/mirror client 8001 get apps/v1 Deployment --namespace=dev --name=web
+.build/controller-lab client 8001 list v1 Pod --namespace=dev --label-selector=app=demo --limit=50
+.build/controller-lab client 8001 get apps/v1 Deployment --namespace=dev --name=web
 .build/reference client 8001 get rbac.authorization.k8s.io/v1 ClusterRole --name=system:controller:job-controller
-.build/mirror client 8001 watch lab.example/v1 Person --namespace=dev --resource-version=73
+.build/controller-lab client 8001 watch lab.example/v1 Person --namespace=dev --resource-version=73
 
 printf '%s\n' '{"status":{"ready":true}}' | \
-  .build/mirror client 8001 patch lab.example/v1 Person --namespace=dev --name=kai --subresource=status
+  .build/controller-lab client 8001 patch lab.example/v1 Person --namespace=dev --name=kai --subresource=status
 
 printf '%s\n' '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev"},"data":{"greeting":"hello"}}' | \
-  .build/mirror client 8001 apply v1 ConfigMap --namespace=dev --name=demo --field-manager=example
+  .build/controller-lab client 8001 apply v1 ConfigMap --namespace=dev --name=demo --field-manager=example
 ```
 
 | Verb | Inputs |
@@ -306,10 +306,10 @@ Use the `logs` verb to receive raw bytes. These examples read the
 previous container and follow only new output from the current one.
 
 ```sh
-.build/mirror client 8001 logs v1 Pod --namespace=dev --name=api-1 \
+.build/controller-lab client 8001 logs v1 Pod --namespace=dev --name=api-1 \
   --container=app --previous --timestamps --since-seconds=60 \
   --tail-lines=50 --limit-bytes=1048576
-.build/mirror client 8001 logs v1 Pod --namespace=dev --name=api-1 \
+.build/controller-lab client 8001 logs v1 Pod --namespace=dev --name=api-1 \
   --container=app --tail-lines=0 --follow
 ```
 
@@ -341,9 +341,9 @@ Use `resolve GROUP KIND` for a REST mapping. Pass `-` for the core group.
 Pin a group/version when a particular schema is required.
 
 ```sh
-.build/mirror client 8001 resolve - Node
-.build/mirror client 8001 resolve apps Deployment
-.build/mirror client 8001 resolve lab.example Greeting --api-version=lab.example/v1
+.build/controller-lab client 8001 resolve - Node
+.build/controller-lab client 8001 resolve apps Deployment
+.build/controller-lab client 8001 resolve lab.example Greeting --api-version=lab.example/v1
 ```
 
 The result contains `apiVersion`, `kind`, `group`, `version`, `resource`
@@ -479,7 +479,7 @@ dependents, use `api.ensure_controlled` to enforce the parent UID.
 
 ```sh
 printf '%s\n' '{"data":{"mode":"active"},"metadata":{"labels":{"tier":"local"}}}' | \
-  .build/mirror client 8001 create-or-patch v1 ConfigMap --namespace=dev --name=settings
+  .build/controller-lab client 8001 create-or-patch v1 ConfigMap --namespace=dev --name=settings
 ```
 
 The call makes a live GET. Confirmed absence permits creation. An existing
@@ -502,7 +502,7 @@ For a CRD with a status subresource, opt in with `--with-status`.
 
 ```sh
 printf '%s\n' '{"spec":{"message":"hello"},"status":{"reason":"Configured"}}' | \
-  .build/mirror client 8001 create-or-patch lab.example/v1 Greeting \
+  .build/controller-lab client 8001 create-or-patch lab.example/v1 Greeting \
     --namespace=dev --name=welcome --with-status
 ```
 
@@ -542,7 +542,7 @@ decisions with upstream `controllerutil`.
 
 ```sh
 printf '%s\n' '{"data":{"mode":"active"}}' | \
-  .build/mirror client 8001 create-or-update v1 ConfigMap --namespace=dev --name=settings
+  .build/controller-lab client 8001 create-or-update v1 ConfigMap --namespace=dev --name=settings
 ```
 
 In Blood use `api.create_or_update(resource, name, desired_json)?`.
@@ -616,9 +616,9 @@ the owner's finalizers for a blocking reference. Passing `true` to removal
 restricts it to the matching controller. A missing link is a no-op.
 
 ```sh
-.build/mirror client 8001 set-owner v1 ConfigMap --namespace=dev --name=site \
+.build/controller-lab client 8001 set-owner v1 ConfigMap --namespace=dev --name=site \
   --owner=lab.example/v1,Greeting,dev,hello --controller --block-owner-deletion=false
-.build/mirror client 8001 remove-owner v1 ConfigMap --namespace=dev --name=site \
+.build/controller-lab client 8001 remove-owner v1 ConfigMap --namespace=dev --name=site \
   --owner=lab.example/v1,Greeting,dev,hello --controller
 ```
 
@@ -691,9 +691,9 @@ A continuation token already identifies its snapshot, so omit the match
 option on subsequent pages. `--all-pages` takes care of this automatically.
 
 ```sh
-.build/mirror client 8001 list v1 ConfigMap --namespace=dev \
+.build/controller-lab client 8001 list v1 ConfigMap --namespace=dev \
   --resource-version=73 --resource-version-match=Exact --limit=250 --all-pages
-.build/mirror client 8001 watch v1 ConfigMap --namespace=dev \
+.build/controller-lab client 8001 watch v1 ConfigMap --namespace=dev \
   --send-initial-events --metadata-only --timeout-seconds=300
 ```
 
@@ -716,8 +716,8 @@ for a historical read followed by a live metadata stream.
 ## Read just object metadata
 
 ```sh
-.build/mirror client 8001 list v1 ConfigMap --namespace=dev --metadata-only --all-pages --limit=100
-.build/mirror client 8001 watch v1 ConfigMap --namespace=dev --metadata-only
+.build/controller-lab client 8001 list v1 ConfigMap --namespace=dev --metadata-only --all-pages --limit=100
+.build/controller-lab client 8001 watch v1 ConfigMap --namespace=dev --metadata-only
 ```
 
 `--metadata-only` is available on resource `get`, `list` and `watch`.
@@ -740,7 +740,7 @@ A plain `list` returns one page. To follow continuation tokens automatically
 and get a single consistent collection, run
 
 ```sh
-.build/mirror client 8001 list v1 ConfigMap --namespace=dev --all-pages --limit=250
+.build/controller-lab client 8001 list v1 ConfigMap --namespace=dev --all-pages --limit=250
 ```
 
 The limit is per page. The first request can specify a resourceVersion.
@@ -773,7 +773,7 @@ flags. For a test API with TLS 1.3, use an HTTPS origin and an explicit
 PEM CA bundle. A bearer token file is optional.
 
 ```sh
-.build/mirror client https://127.0.0.1:6443 list v1 Namespace \
+.build/controller-lab client https://127.0.0.1:6443 list v1 Namespace \
   --ca-file=./test-ca.pem --token-file=./test-token
 ```
 
@@ -877,9 +877,9 @@ profile. The Blood client performs both TLS exchanges natively.
 Use just one credential mode. Both examples select isolated test files.
 
 ```sh
-.build/mirror client kubeconfig list v1 ConfigMap --namespace=dev \
+.build/controller-lab client kubeconfig list v1 ConfigMap --namespace=dev \
   --kubeconfig=./fixture.yaml --context=lab
-.build/mirror client kubeconfig list v1 ConfigMap --namespace=dev \
+.build/controller-lab client kubeconfig list v1 ConfigMap --namespace=dev \
   --kubeconfig-list=./contexts.yaml:./cluster/config:./user/config
 ```
 
@@ -889,7 +889,7 @@ For a test API configured for [Kubernetes client certificates](https://kubernete
 use only a disposable identity with the permissions required by the operator.
 
 ```sh
-.build/mirror client https://127.0.0.1:6443 list v1 ConfigMap --namespace=dev \
+.build/controller-lab client https://127.0.0.1:6443 list v1 ConfigMap --namespace=dev \
   --ca-file=./ca.crt --client-cert-file=./user.crt --client-key-file=./user.key
 ```
 
@@ -957,7 +957,7 @@ The default is HTTP/1.1. Add `--http2` to an HTTPS, `in-cluster` or
 isolated test credentials and a Pod that has one container, run
 
 ```sh
-.build/mirror client kubeconfig logs v1 Pod --namespace=dev --name=api-1 \
+.build/controller-lab client kubeconfig logs v1 Pod --namespace=dev --name=api-1 \
   --follow --kubeconfig=./fixture.yaml --http2
 .build/greeting kubeconfig dev --watch --workers=4 --conditions \
   --kubeconfig=./fixture.yaml --http2
@@ -983,7 +983,7 @@ production use.
 
 The [client](../pkg/client/client.blood) takes an `Operation` and a JSON body
 or an empty string. This example runs inside a function with the same
-providers and error handling as [main](../cmd/mirror/src/main.blood).
+providers and error handling as [main](../cmd/controller-lab/src/main.blood).
 
 ```blood
 let api = mirror.runtime.ApiClient.open("8001", "", "")?

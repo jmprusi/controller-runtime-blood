@@ -18,7 +18,7 @@ import (
 // Delay one root GET across a watch event. Its first reconciliation must see
 // the new index even though the work was scheduled from the initial list.
 func TestManagerCacheReaderSharedIndexes(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()

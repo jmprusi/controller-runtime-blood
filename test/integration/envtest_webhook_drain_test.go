@@ -91,9 +91,9 @@ func TestKubernetesGracefulTimeout(t *testing.T) {
 func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration, expire, ordered bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
-	hosts := []string{"upstream", "reference", "mirror", "greeting"}
+	hosts := []string{"upstream", "reference", controllerLab, "greeting"}
 	if ordered {
-		hosts = []string{"upstream", "reference", "mirror"}
+		hosts = []string{"upstream", "reference", controllerLab}
 	}
 	for _, binary := range hosts {
 		t.Run(binary, func(t *testing.T) {

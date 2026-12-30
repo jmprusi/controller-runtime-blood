@@ -48,7 +48,7 @@ func (w *delayedWatch) Read(buf []byte) (int, error) {
 
 func TestKubernetesReadYourWrites(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		for _, mode := range []string{"get", "list", "disabled", "metadata-get", "metadata-list", "transform-get", "transform-list", "dynamic-get", "dynamic-list"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				c := provisionOperator(t, cfg, "rv-"+binary+"-"+mode)

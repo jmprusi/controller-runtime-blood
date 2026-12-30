@@ -199,7 +199,7 @@ func TestKubernetesKubeconfigProxy(t *testing.T) {
 func exerciseKubernetesProxy(t *testing.T, newTunnel func(*testing.T, string, string, bool) *fixedTunnel) {
 	t.Helper()
 	cfg, env := startDisposableAPI(t, nil)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		for _, mode := range []string{"token", "certificate", "token-auth", "certificate-auth"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 28*time.Second)

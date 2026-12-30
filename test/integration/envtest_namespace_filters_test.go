@@ -81,7 +81,7 @@ func upstreamNamespaceFilters(ctx context.Context, cfg *rest.Config, blue, gold 
 
 func TestKubernetesNamespaceFilters(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			left, right := pairedNamespaces(t, cfg, "-filters-"+binary)
 			exerciseNamespaceFilters(t, binary, left, right, false)
@@ -92,7 +92,7 @@ func TestKubernetesNamespaceFilters(t *testing.T) {
 // One namespaced cache overrides the settings of the global fallback.
 // An additional selector on the global feed makes the two sets disjoint.
 func TestKubernetesWildcardNamespaceFilters(t *testing.T) {
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			// A global list also returns previously created test rows.
 			// Isolate each run so every implementation sees the same keys.

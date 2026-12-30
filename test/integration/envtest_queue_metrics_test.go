@@ -102,7 +102,7 @@ func TestKubernetesWorkqueueMetrics(t *testing.T) {
 	cfg, _ := startControlPlane(t)
 	// Run the oracle even when -run selects only one executable.
 	want := exerciseQueueMetrics(t, cfg, "upstream")
-	for _, binary := range []string{"reference", "mirror", "requests"} {
+	for _, binary := range []string{"reference", controllerLab, "requests"} {
 		t.Run(binary, func(t *testing.T) {
 			got := exerciseQueueMetrics(t, cfg, binary)
 			if !reflect.DeepEqual(got, want) {

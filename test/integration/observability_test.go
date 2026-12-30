@@ -22,7 +22,7 @@ import (
 // Hold a single Event request while the manager repairs more objects than
 // the recorder can buffer. Neither workers nor a sibling recorder may stall.
 func TestManagerObservabilityBackpressure(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -166,7 +166,7 @@ func TestManagerObservabilityBackpressure(t *testing.T) {
 // Scrape the maximum registration count during discovery, before any worker
 // starts. The response is larger than a typical single socket read.
 func TestManagerObservabilityAllRegistrations(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			probe, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {

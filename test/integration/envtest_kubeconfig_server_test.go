@@ -171,7 +171,7 @@ func TestKubernetesHTTP2(t *testing.T) {
 func exerciseKubeconfigGateway(t *testing.T, http2 bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			c := provisionOperator(t, cfg, "front-"+binary)
 			trace, front := proxyKubeconfigProtocol(t, c, http2)

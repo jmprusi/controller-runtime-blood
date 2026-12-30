@@ -206,7 +206,7 @@ func processMeasurement(state *os.ProcessState, elapsed time.Duration) measureme
 
 func TestResources(t *testing.T) {
 	const trials = 11
-	binaries := []string{"../../.build/reference", "../../.build/mirror"}
+	binaries := []string{"../../.build/reference", controllerLabPath}
 	for _, binary := range binaries {
 		info, err := os.Stat(binary)
 		if err != nil {

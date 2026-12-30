@@ -71,7 +71,7 @@ rules:
 	})
 	const webhook = "context.lab.example"
 	configured := false
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

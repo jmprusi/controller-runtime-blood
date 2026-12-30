@@ -252,7 +252,7 @@ func TestKubernetesWebhookService(t *testing.T) {
 		container.VolumeMounts[0].Name != spec.Volumes[0].Name || container.Image != "localhost/greeting-operator:lab" || container.ImagePullPolicy != core.PullNever {
 		t.Fatal("invalid webhook container configuration")
 	}
-	for i, binary := range []string{"reference", "mirror", "greeting"} {
+	for i, binary := range []string{"reference", controllerLab, "greeting"} {
 		ok := t.Run(binary, func(t *testing.T) {
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
 			checkAPI(t, err)

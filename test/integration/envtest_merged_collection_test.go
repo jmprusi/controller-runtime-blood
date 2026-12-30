@@ -56,7 +56,7 @@ users:
 
 func TestKubernetesMergedCollection(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			left, right := pairedNamespaces(t, cfg, "-list-"+binary)
 			grantNodeWatch(t, left)

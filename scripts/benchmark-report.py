@@ -10,7 +10,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "BENCHMARKS.md"
 BUILD = ROOT / ".build"
-BINS = ("reference", "mirror")
+GO_HOST, BLOOD_HOST = "reference", "controller-lab"
+BINS = (GO_HOST, BLOOD_HOST)
+BINARY_PATTERN = re.compile(
+    r"/\.build/(" + "|".join(map(re.escape, BINS)) +
+    r") (stream=(?:true|false) strip=(?:true|false) )?n=11 "
+)
 SECTIONS = {
     "One-shot runs": ["empty", "live-100", "cache-100", "cache-100-all-stale",
                       "live-1000", "cache-10000-converged"],
@@ -39,7 +44,7 @@ def measurements(log):
     for line in log.splitlines():
         if line.startswith("=== RUN   TestResources/"):
             workload = line.split("/", 1)[1]
-        run = re.search(r"/\.build/(reference|mirror) (stream=(?:true|false) strip=(?:true|false) )?n=11 ", line)
+        run = BINARY_PATTERN.search(line)
         if not run:
             continue
         name, mode = run.groups()
@@ -84,7 +89,7 @@ def replace_once(text, pattern, result):
 def refresh(log):
     sizes, rows = measurements(log.read_text())
     text = REPORT.read_text()
-    table = [[f"{sizes[key]:,}", f"{sizes[key] / 2**20:.2f}"] for key in ("reference", "reference-stripped", "mirror")]
+    table = [[f"{sizes[key]:,}", f"{sizes[key] / 2**20:.2f}"] for key in (GO_HOST, "reference-stripped", BLOOD_HOST)]
     text = replace_rows(text, "Binary sizes", table)
     for section, cases in SECTIONS.items():
         text = replace_rows(text, section, [[f"{x:.2f}" for x in rows[case]] for case in cases])

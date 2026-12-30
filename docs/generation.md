@@ -77,10 +77,10 @@ kubeconfig you trust. Both the client and the generator limit each
 uncompressed document to 8 MiB.
 
 ```sh
-make mirror crdgen
+make controller-lab crdgen
 config=/path/to/operator.yaml
-.build/mirror client kubeconfig openapi apps/v1 --kubeconfig="$config" > apps-v1.json
-.build/mirror client kubeconfig openapi v1 --kubeconfig="$config" > core-v1.json
+.build/controller-lab client kubeconfig openapi apps/v1 --kubeconfig="$config" > apps-v1.json
+.build/controller-lab client kubeconfig openapi v1 --kubeconfig="$config" > core-v1.json
 .build/crdgen apps-v1.json --package=workloads --openapi=apps/v1,Deployment \
   --apply-configurations > workload.blood
 .build/crdgen core-v1.json --package=workloads --openapi=v1,ConfigMap \
@@ -125,7 +125,7 @@ For a create-only route, omit `--apply-configurations`. The same generator
 reads the POST contract and emits separate request and response types.
 
 ```sh
-.build/mirror client kubeconfig openapi authorization.k8s.io/v1 \
+.build/controller-lab client kubeconfig openapi authorization.k8s.io/v1 \
   --kubeconfig="$config" > access-v1.json
 .build/crdgen access-v1.json --package=workloads \
   --openapi=authorization.k8s.io/v1,SelfSubjectAccessReview > permission.blood

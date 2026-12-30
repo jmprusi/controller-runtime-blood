@@ -18,7 +18,7 @@ server certificate for the loopback address and its matching key.
 .build/greeting webhook 127.0.0.1:9443 --tls-cert-file=server.crt --tls-key-file=server.key
 ```
 
-The same `webhook` subcommand exists in `.build/mirror` and
+The same `webhook` subcommand exists in `.build/controller-lab` and
 `.build/reference`. The TLS 1.3 listener defaults to loopback. It exposes
 `GET /healthz` and accepts JSON review POSTs up to 3 MiB.
 

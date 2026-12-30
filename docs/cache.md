@@ -15,7 +15,7 @@ sources within one manager. For example, both policies below watch the
 same ConfigMaps and the same Person resources in `dev`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --controller=owners,lab.example/v1,Person,dev,owner \
   --map=messages,v1,ConfigMap,metadata.name,spec.configName \
@@ -43,7 +43,7 @@ Select a root or secondary by registration name, API version and kind.
 Each source can have one extra label selector and one field selector.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --map=messages,v1,ConfigMap,metadata.name,spec.configName \
   '--watch-label-selector=messages,v1,ConfigMap,team in (api,web)' \
@@ -70,7 +70,7 @@ the sample controller's enabled label. Development selects team blue and
 staging selects team gold. Only staging excludes the name `hold`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,v1,ConfigMap,dev+staging,message \
   --watch-label-selector=messages,v1,ConfigMap,team=blue \
   --namespace-label-selector=messages,v1,ConfigMap,staging,team=gold \
@@ -91,7 +91,7 @@ such namespace with a `metadata.namespace!=...` field selector. Use `*`
 in the namespace override position to change just the global fallback.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   '--controller=messages,v1,ConfigMap,*,message' \
   '--namespace-label-selector=messages,v1,ConfigMap,*,team=blue' \
   --namespace-label-selector=messages,v1,ConfigMap,staging,team=gold
@@ -186,7 +186,7 @@ This applies to mapped, owned, cached and dynamically requested resources.
 For example, the following controller only needs the ConfigMap name.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --map=messages,v1,ConfigMap,metadata.name,spec.configName \
   --metadata-only=messages,v1,ConfigMap
@@ -240,7 +240,7 @@ For an explicit secondary scope use
 change to a cluster-scoped Node wakes matching Pods in any namespace.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   '--controller=pods,v1,Pod,*,message' \
   --map-from=pods,v1,Node,-,metadata.name,spec.nodeName
 ```
@@ -308,13 +308,13 @@ Register the precise resource scope, including any selection such as
 transforms. Use the alias in `CacheQuery.fields`. A shared physical cache
 keeps derived values private to the registration that defined them.
 
-The [sample](../cmd/mirror/src/cache_policy.blood) counts dependents through
+The [sample](../cmd/controller-lab/src/cache_policy.blood) counts dependents through
 a single, complete controlling reference. It indexes by UID, so it can
 count an older API version of the same parent. This lookup alone does
 not authorize changes to the child. Use `api.controlled_by` for that.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --index-controller-uid=messages,apps/v1,Deployment \
   --metadata-only=messages,apps/v1,Deployment
@@ -331,7 +331,7 @@ controller. Here two controllers read the same ConfigMap feed. One copies
 a message by name. The other counts matching ConfigMaps by team.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --controller=counts,lab.example/v1,Person,dev,owner \
   --cache-value=messages,v1,ConfigMap,spec.configName,data.message \
@@ -412,7 +412,7 @@ first nonempty string from the root field as the object name.
 This example starts with just the Person list and watch.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --watch-value=messages,v1,ConfigMap,spec.configName,data.message
 ```
@@ -637,7 +637,7 @@ The cluster variants use the same fields, filters and slots. This example
 writes a Node's zone to each enabled ConfigMap that names it in `data.node`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,v1,ConfigMap,dev+staging,message \
   --watch-cluster-value=messages,v1,Node,data.node,metadata.labels.zone \
   --metadata-only=messages,v1,Node
@@ -669,7 +669,7 @@ whole kind in the root's namespace. For a cluster-scoped dependency, use
 is loading.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=messages,lab.example/v1,Person,dev,message \
   --watch-collection-count=messages,v1,ConfigMap \
   --cache-selector=messages,mode=active
@@ -700,7 +700,7 @@ filters. This example counts active production ConfigMaps whose
 to the Person's message annotation.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=counts,lab.example/v1,Person,dev,message \
   --watch-count=counts,v1,ConfigMap,data.team,spec.teams,active=yes,field:data.stage=prod
 ```
@@ -756,7 +756,7 @@ belong to any of the Person’s teams, appear by name in `spec.configs`,
 or serve a region in `spec.regions`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=counts,lab.example/v1,Person,dev,message \
   --watch-count=counts,v1,ConfigMap,data.team,spec.teams,name:spec.configs,match:data.region=spec.regions,active=yes
 ```
@@ -837,7 +837,7 @@ controller's immediate child. This example watches a Deployment, its
 ReplicaSets and their Pods in `dev` on a disposable test API.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --workers=2 \
+.build/controller-lab manager 8001 --watch --cache --workers=2 \
   --controller=apps,apps/v1,Deployment,dev,message \
   --owns=apps,apps/v1,ReplicaSet \
   --owns=apps,v1,Pod
@@ -867,7 +867,7 @@ looks up each parent in the child's namespace or at cluster scope as
 appropriate. Discovery verifies the declared scopes.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=nodes,v1,Node,-,message \
   --event-filter=nodes,labels --metadata-only=nodes,v1,ConfigMap \
   --owns-from=nodes,v1,ConfigMap,dev+qa

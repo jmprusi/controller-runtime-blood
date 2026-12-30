@@ -33,7 +33,7 @@ func TestKubernetesClientCertificateRollout(t *testing.T) { testKubernetesRollou
 func testKubernetesRollout(t *testing.T, streaming, certificate bool) {
 	t.Helper()
 	cfg, env := startDisposableAPI(t, nil)
-	for _, binary := range []string{"upstream", "reference", "mirror", "rollout"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "rollout"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 			defer cancel()

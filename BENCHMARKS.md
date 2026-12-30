@@ -1,17 +1,17 @@
 # Go and Blood controller benchmarks
 
-Blood provisioned **100 Greetings in 12.31 ms**. Go took **23.76 ms** for the
-same 300 writes. The Go to Blood ratios were **1.93× for elapsed time**,
-**3.19× for CPU time** and **4.39× for peak memory**.
-At 10,000 cached ConfigMaps, Blood peaked at **9.55 MiB** and Go at
-**46.75 MiB**, a ratio of **4.90×**.
+Blood provisioned **100 Greetings in 14.48 ms**. Go took **28.30 ms** for the
+same 300 writes. The Go to Blood ratios were **1.95× for elapsed time**,
+**3.26× for CPU time** and **4.40× for peak memory**.
+At 10,000 cached ConfigMaps, Blood peaked at **9.48 MiB** and Go at
+**46.67 MiB**, a ratio of **4.92×**.
 
 Each multiplier divides Go’s measurement by Blood’s. Binary size ratios
 use exact byte counts. These results were measured on December 30, 2026.
 
 ![Go and Blood controller benchmarks showing ratios for binary sizes, elapsed time, CPU time and peak RSS for all sixteen workloads](benchmarks/controller.svg)
 
-The timed binaries are the project’s Go reference and native Blood mirror.
+The timed binaries are the project’s Go reference and native Blood `controller-lab` executable.
 Both include resource discovery, the manager, operator example and webhooks.
 Go links Kubernetes client libraries and uses typed Kubernetes objects.
 Blood uses native HTTP/1.1 and gzip. Both talk to a local HTTP fixture.
@@ -28,7 +28,7 @@ They include the API server, TLS, discovery, RBAC and persistent storage.
 | --- | ---: | ---: |
 | Go reference | 43,348,210 | 41.34 |
 | Go reference with `-ldflags="-s -w"` | 29,521,042 | 28.15 |
-| Blood mirror | 6,403,347 | 6.11 |
+| Blood `controller-lab` | 6,403,387 | 6.11 |
 
 The default Makefile builds were timed. The stripped Go build is a separate
 size comparison. Sizes exclude installed tools and shared system libraries.
@@ -45,12 +45,12 @@ does not apply to a watch or shared cache.
 
 | Objects and mode | Repairs | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Empty LIST | 0 | 8.30 | 2.66 | 8.00 | 1.89 | 23.69 | 4.48 |
-| 100 live | 10 | 12.68 | 5.35 | 20.14 | 5.05 | 27.27 | 5.23 |
-| 100 cached | 10 | 9.32 | 3.46 | 11.17 | 2.59 | 26.19 | 5.31 |
-| 100 cached | 100 | 12.65 | 5.30 | 20.73 | 5.09 | 28.17 | 5.67 |
-| 1,000 live | 100 | 43.68 | 22.70 | 117.13 | 34.40 | 30.84 | 5.58 |
-| 10,000 cached | 0 | 36.49 | 26.44 | 44.79 | 24.32 | 46.75 | 9.55 |
+| Empty LIST | 0 | 7.91 | 2.56 | 7.67 | 1.79 | 23.62 | 4.42 |
+| 100 live | 10 | 12.56 | 5.48 | 18.56 | 5.14 | 27.25 | 5.31 |
+| 100 cached | 10 | 9.61 | 3.73 | 11.51 | 2.79 | 26.25 | 5.39 |
+| 100 cached | 100 | 13.10 | 5.45 | 21.25 | 5.30 | 28.08 | 5.75 |
+| 1,000 live | 100 | 50.04 | 26.29 | 134.88 | 38.93 | 31.09 | 5.64 |
+| 10,000 cached | 0 | 40.08 | 29.42 | 50.21 | 27.11 | 46.67 | 9.48 |
 
 ## Open watch
 
@@ -64,8 +64,8 @@ reconnect.
 
 | Events | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 8.79 | 4.46 | 63.44 | 17.34 | 29.00 | 5.84 |
-| 1,000 | 41.62 | 24.34 | 162.27 | 48.71 | 33.77 | 7.86 |
+| 100 | 8.29 | 3.68 | 55.55 | 11.61 | 28.95 | 5.92 |
+| 1,000 | 37.52 | 21.99 | 137.99 | 41.42 | 33.34 | 7.91 |
 
 ## Manager subscriptions
 
@@ -79,7 +79,7 @@ per-object ConfigMap GETs.
 
 | Roots | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 31.75 | 19.69 | 132.83 | 43.86 | 40.62 | 16.86 |
+| 1,000 | 31.32 | 19.74 | 132.77 | 43.67 | 40.72 | 16.86 |
 
 Burst time ends when the final PATCH is validated. CPU and peak RSS include
 startup, discovery, index construction, the seed repair and shutdown.
@@ -94,11 +94,11 @@ connections to 32. The CPU and peak RSS columns cover both phases.
 
 | Roots | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 47.25 | 30.70 | 274.40 | 92.00 | 43.95 | 17.58 |
-| 10,000 | 477.08 | 317.05 | 2613.58 | 924.10 | 157.20 | 101.56 |
+| 1,000 | 49.09 | 31.42 | 281.33 | 93.90 | 43.91 | 17.50 |
+| 10,000 | 571.50 | 358.84 | 3074.68 | 1068.70 | 157.27 | 103.12 |
 
-At 10,000 roots, the Go to Blood ratios were **1.50×** for the burst,
-**2.83×** for CPU and **1.55×** for peak memory. For a quick, single-run
+At 10,000 roots, the Go to Blood ratios were **1.59×** for the burst,
+**2.88×** for CPU and **1.53×** for peak memory. For a quick, single-run
 10,000-root stress check, run `make bench-scale`.
 
 ## Operator provisioning
@@ -112,7 +112,7 @@ status fields with optional conditions and Event recording disabled.
 
 | Roots | Writes | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 300 | 23.76 | 12.31 | 43.66 | 13.69 | 29.31 | 6.67 |
+| 100 | 300 | 28.30 | 14.48 | 54.14 | 16.62 | 29.47 | 6.70 |
 
 ## Cache field ownership
 
@@ -131,12 +131,12 @@ startup, discovery, loading the cache, the live update and shutdown.
 
 | Cache mode | Writes | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Paged, keep | 1 | 177.22 | 143.37 | 209.22 | 135.93 | 116.25 | 81.39 |
-| Paged, strip | 1 | 193.12 | 141.72 | 220.67 | 135.09 | 60.95 | 42.20 |
-| Stream, keep | 1 | 187.11 | 96.09 | 216.49 | 93.71 | 110.42 | 80.62 |
-| Stream, strip | 1 | 201.66 | 86.32 | 234.15 | 84.40 | 60.69 | 41.47 |
+| Paged, keep | 1 | 177.90 | 144.55 | 208.69 | 137.21 | 114.67 | 81.36 |
+| Paged, strip | 1 | 196.37 | 141.89 | 222.73 | 135.43 | 60.80 | 42.23 |
+| Stream, keep | 1 | 188.00 | 96.74 | 218.09 | 94.66 | 112.05 | 80.66 |
+| Stream, strip | 1 | 208.11 | 86.99 | 243.13 | 84.99 | 61.28 | 41.50 |
 
-Stripping field ownership reduced peak RSS by **48% in Blood** and **48% in Go**
+Stripping field ownership reduced peak RSS by **48% in Blood** and **47% in Go**
 with paged lists. With streaming lists the reductions were **49%** and **45%**, respectively. Only enable it for reconcilers that can do without ownership
 history in the cache. A direct GET still returns the full object.
 
@@ -155,7 +155,7 @@ mkdir -p .build
 go build -C test -o ../.build/reference ./reference
 go build -C test -ldflags="-s -w" -o ../.build/reference-stripped ./reference
 wc -c .build/reference-stripped
-make mirror
+make controller-lab
 go test -C test -tags=resources -run '^(TestResources|TestTransformResources)$' -count=1 -v ./integration
 ```
 

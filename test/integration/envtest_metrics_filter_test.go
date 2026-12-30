@@ -100,7 +100,7 @@ func TestKubernetesMetricsAuthorization(t *testing.T) {
 	)
 	const authenticate = "POST /apis/authentication.k8s.io/v1/tokenreviews"
 	const authorize = "POST /apis/authorization.k8s.io/v1/subjectaccessreviews"
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()

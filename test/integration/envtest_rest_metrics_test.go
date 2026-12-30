@@ -84,7 +84,7 @@ func TestKubernetesRESTClientMetrics(t *testing.T) {
 func exerciseRESTMetrics(t *testing.T, details, retries bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 28*time.Second)
 			defer cancel()

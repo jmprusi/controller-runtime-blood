@@ -20,13 +20,13 @@ the first controller's endpoint and credentials. Go exposes
   Use cancellable waits and API calls. The manager joins its tasks on
   shutdown and on leadership loss.
 
-The [monitor example](../cmd/mirror/src/monitors.blood) checks a required
+The [monitor example](../cmd/controller-lab/src/monitors.blood) checks a required
 object with a live GET. A missing object or failed GET stops the manager.
 Use `0` to run once or a period of 1–86,400,000 ms between reads. No
 object data is printed. This example checks one ConfigMap every minute.
 
 ```sh
-.build/mirror manager 8001 --watch --cache \
+.build/controller-lab manager 8001 --watch --cache \
   --controller=messages,v1,ConfigMap,dev,message \
   --monitor-object=settings,all,v1,ConfigMap,dev,required,60000
 ```
@@ -112,7 +112,7 @@ Parent and child declarations may appear in any order. Unknown names,
 cycles and duplicates fail before discovery.
 
 ```sh
-.build/mirror manager 8001 --watch --cache \
+.build/controller-lab manager 8001 --watch --cache \
   --controller=messages,v1,ConfigMap,dev,message \
   --monitor-object=setup,all,v1,ConfigMap,dev,required,0 \
   --monitor-after=setup,reload,leader,v1,ConfigMap,dev,settings,60000
@@ -131,7 +131,7 @@ subdomain for the lock name. Set a different probe port for each replica
 on the same host.
 
 ```sh
-.build/mirror manager 8001 --watch --cache \
+.build/controller-lab manager 8001 --watch --cache \
   --controller=messages,v1,ConfigMap,dev,message \
   --leader-elect --leader-election-namespace=locks \
   --leader-election-id=mirror --leader-election-identity=replica-a \
@@ -240,7 +240,7 @@ controller, including those gated on leadership. A cold controller's
 cache-sync deadline starts at takeover.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --leader-elect --leader-election-namespace=locks \
   --leader-election-id=mirror --leader-election-identity=replica-a \
   --controller=observer,v1,ConfigMap,dev,requests \

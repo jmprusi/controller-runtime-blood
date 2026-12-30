@@ -129,7 +129,7 @@ func TestKubernetesClientCertificate(t *testing.T) {
 		rbac.PolicyRule{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create", "get", "patch", "update"}},
 		rbac.PolicyRule{APIGroups: []string{"", "events.k8s.io"}, Resources: []string{"events"}, Verbs: []string{"create", "patch", "update"}},
 	)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			c := certificateOperator(t, cfg, env, "x509-"+binary, rules)
 			endpoint, disconnect := interruptibleAPI(t, c.cfg.Host)

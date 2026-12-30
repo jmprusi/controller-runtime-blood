@@ -66,7 +66,7 @@ func runElectionControllers(ctx context.Context, cfg *rest.Config, ns, lock stri
 // Both must see the latest live objects without restarting the watch.
 func TestKubernetesControllerElection(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 28*time.Second)
 			defer cancel()

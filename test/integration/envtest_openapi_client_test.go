@@ -37,7 +37,7 @@ func TestKubernetesOpenAPIClient(t *testing.T) {
 		}
 		want, err := gv.Schema("application/json")
 		checkAPI(t, err)
-		for _, binary := range []string{"reference", "mirror"} {
+		for _, binary := range []string{"reference", controllerLab} {
 			t.Run(model.kind+"/"+binary, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()

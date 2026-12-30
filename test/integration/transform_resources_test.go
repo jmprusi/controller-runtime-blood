@@ -232,7 +232,7 @@ func measureTransform(t *testing.T, binary string, steps []transformStep, strip 
 // shutdown. Rotate cache modes and alternate which binary runs first.
 func TestTransformResources(t *testing.T) {
 	const trials = 11
-	binaries := []string{"../../.build/reference", "../../.build/mirror"}
+	binaries := []string{"../../.build/reference", controllerLabPath}
 	if selected := os.Getenv("CONTROLLER"); selected != "" {
 		binaries = []string{selected}
 	}

@@ -1,4 +1,4 @@
-namespace mirrorcli
+namespace controllerlab
 
 priv const ENABLED: str = "mirror.blood.dev/enabled"
 priv const MESSAGE: str = "mirror.blood.dev/message"
@@ -189,7 +189,7 @@ priv fn configure_watch(mut manager: mirror.runtime.Manager<Mirror>, watches: Ve
 priv fn manage(args: Vec<str>, logs: Option<view mirror.runtime.ManagerLogs>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { mirror.runtime.Error, std.sys.IoError } {
-    let usage = "usage: mirror manager ENDPOINT --controller=NAME,API_VERSION,KIND,NAMESPACE,POLICY ..."
+    let usage = "usage: controller-lab manager ENDPOINT --controller=NAME,API_VERSION,KIND,NAMESPACE,POLICY ..."
     if args.len() < 3 { fail mirror.runtime.Error { message: usage } }
     let specs = Vec.new<str>()
     let ownership = Vec.new<str>()
@@ -514,15 +514,15 @@ pub fn main() -> u8 {
                 else if status_json && http_code != 0 {
                     let err = mirror.runtime.Error { message, code, http_code, reason, status_message, details }
                     std.sys.Stdio.eprintln(err.status_json())
-                } else { std.sys.Stdio.eprintln("mirror: $message") }
+                } else { std.sys.Stdio.eprintln("controller-lab: $message") }
                 1
             },
             std.sys.IoError { path, kind } => {
                 if logging { mirror.runtime.log_failure() }
-                else { std.sys.Stdio.eprintln("mirror: $path: $kind") }
+                else { std.sys.Stdio.eprintln("controller-lab: $path: $kind") }
                 1
             },
-            std.json.Bad { .. } => { std.sys.Stdio.eprintln("mirror: invalid JSON"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("controller-lab: invalid JSON"); 1 },
         }
     }
 }

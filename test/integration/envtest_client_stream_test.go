@@ -20,7 +20,7 @@ import (
 // from synthetic initial events to live events on the same response.
 func TestKubernetesClientStreaming(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			c := provisionOperator(t, cfg, "stream-client-"+binary)
 			c.testStreamingClient(t, binary)

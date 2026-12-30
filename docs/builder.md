@@ -37,7 +37,7 @@ manager or API discovery still run at startup.
 
 The [Blood manager](../pkg/manager/manager.blood) takes one concrete reconciler
 type per manager. Each instance can carry a different policy. The sample
-[`Mirror`](../cmd/mirror/src/main.blood) implements `Reconciler` for writes and
+[`Mirror`](../cmd/controller-lab/src/main.blood) implements `Reconciler` for writes and
 `Managed` to build its event predicate. With a registration and registry
 for each controller, the sample can start both like this.
 
@@ -68,6 +68,6 @@ timing fields explicitly populated in seconds.
 
 For signal handling in Blood, replace the last line of the example with
 `mirror.runtime.Manager.serve(move manager, "127.0.0.1:8081")?`.
-The [CLI](../cmd/mirror/src/main.blood) supplies `std.sys.Signals.Live` and
+The [CLI](../cmd/controller-lab/src/main.blood) supplies `std.sys.Signals.Live` and
 `std.sys.SystemProcess`. Blood 0.0.25 groups OS signal handling under the
 `.Process` capability. Neither manager launches a helper process.

@@ -289,7 +289,7 @@ func TestKubernetes(t *testing.T) {
 		c := provisionOperator(t, cfg, "test-upstream")
 		c.testOperator(t, "upstream", c.runUpstream)
 	})
-	for _, binary := range []string{"reference", "mirror", "greeting"} {
+	for _, binary := range []string{"reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			c := provisionOperator(t, cfg, "test-"+binary)
 			if binary != "greeting" {

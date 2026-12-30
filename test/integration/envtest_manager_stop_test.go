@@ -28,7 +28,7 @@ func TestKubernetesManagerStop(t *testing.T) {
 	cfg, _ := startControlPlane(t)
 	const lock = "stop-worker"
 	const budget = 1800 * time.Millisecond
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

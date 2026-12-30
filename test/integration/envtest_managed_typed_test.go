@@ -102,7 +102,7 @@ func TestKubernetesManagedTypedController(t *testing.T) {
 	dyn, err := dynamic.NewForConfig(cfg)
 	checkAPI(t, err)
 	gvr := assignmentGVK.GroupVersion().WithResource("shardassignments")
-	for _, binary := range []string{"upstream", "reference", "mirror", "stream"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "stream"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 28*time.Second)
 			defer cancel()

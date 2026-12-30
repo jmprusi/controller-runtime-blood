@@ -5,7 +5,7 @@ Run `make` at the repository root to build the commands and
 
 | Command | Purpose |
 | --- | --- |
-| [mirror](mirror/) | Sample host for [controller and manager configurations](../docs/manager.md) |
+| [controller-lab](controller-lab/) | Run sample controllers and exercise the runtime in the shared conformance tests |
 | [crdgen](crdgen/) | Generate [typed Blood bindings](../docs/generation.md) from CRDs and OpenAPI schemas |
 | [webhookcert](webhookcert/) | Issue [short-lived lab credentials](../examples/greeting/README.md) for a webhook |
 | [blood-envtest](blood-envtest/) | Start a [disposable control plane](../docs/envtest.md) and run a test executable |

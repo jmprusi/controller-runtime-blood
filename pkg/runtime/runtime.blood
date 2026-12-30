@@ -435,7 +435,7 @@ priv fn seed(mut client: Client, binding: Binding, selector: str, watching: bool
 
 /// CLI adapter. Programmatic callers can construct a Registration directly.
 pub fn registration(args: Vec<str>, selector: str) -> Registration fails { Error } {
-    let usage = "usage: mirror PORT NAMESPACE [options] or mirror reconcile ENDPOINT API_VERSION KIND [options]"
+    let usage = "usage: controller-lab PORT NAMESPACE [options] or controller-lab reconcile ENDPOINT API_VERSION KIND [options]"
     let generic = !args.is_empty() && args[0] == "reconcile"
     let flags: u64 = if generic { 4 } else { 2 }
     if args.len() < flags { fail Error { message: usage } }

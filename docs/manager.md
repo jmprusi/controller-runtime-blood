@@ -2,13 +2,13 @@
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
-Build with `make mirror reference`. The two binaries accept the same
+Build with `make controller-lab reference`. The two binaries accept the same
 `manager` command. This example watches ConfigMaps in `dev` and custom
 Person resources in `staff` on a disposable API fixture. It can write
 annotations on objects labeled `mirror.blood.dev/enabled=true`.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --workers=2 \
+.build/controller-lab manager 8001 --watch --cache --workers=2 \
   --health-probe-bind-address=127.0.0.1:8081 \
   --controller=messages,v1,ConfigMap,dev,message \
   --controller=owners,lab.example/v1,Person,staff,owner
@@ -125,7 +125,7 @@ RoleBindings in `dev` and `staging`. It never needs a cluster-wide LIST
 or WATCH for either kind.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers --workers=4 \
+.build/controller-lab manager 8001 --watch --cache --share-informers --workers=4 \
   --controller=writer,lab.example/v1,Greeting,dev+staging,greeting \
   --map=writer,v1,ConfigMap,metadata.name,metadata.name
 ```
@@ -162,7 +162,7 @@ This example runs the Greeting writer and a read-only callback for each
 ConfigMap key. Both consume one metadata-only ConfigMap stream.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers \
+.build/controller-lab manager 8001 --watch --cache --share-informers \
   --controller=writer,lab.example/v1,Greeting,dev,greeting \
   --controller=reader,v1,ConfigMap,dev,requests \
   --map=writer,v1,ConfigMap,metadata.name,metadata.name \

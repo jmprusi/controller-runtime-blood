@@ -138,7 +138,7 @@ func (in applyIntent) execute(t *testing.T, ctx context.Context, c *testCluster,
 
 func TestKubernetesApply(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "bloodclient"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "bloodclient"} {
 		t.Run(binary, func(t *testing.T) {
 			c := provisionOperator(t, cfg, "apply-"+binary, rbac.PolicyRule{APIGroups: []string{"lab.example"}, Resources: []string{"greetings"}, Verbs: []string{"create"}})
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)

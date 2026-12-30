@@ -37,7 +37,7 @@ func TestKubernetesOwnerVersions(t *testing.T) {
 	dyn, err := dynamic.NewForConfig(cfg)
 	checkAPI(t, err)
 	old := dyn.Resource(schema.GroupVersionResource{Group: crd.Spec.Group, Version: beta.Name, Resource: "greetings"})
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 			defer cancel()

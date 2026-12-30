@@ -22,7 +22,7 @@ import (
 // read or adopt them. All assertions use the fixture's separate admin client.
 func TestKubernetesEventSeries(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"reference", "mirror", "greeting"} {
+	for _, binary := range []string{"reference", controllerLab, "greeting"} {
 		for _, mode := range []string{"immediate", "batch"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				c := provisionOperator(t, cfg, "series-"+binary+"-"+mode, rbac.PolicyRule{

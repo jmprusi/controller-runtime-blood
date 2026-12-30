@@ -26,7 +26,7 @@ from the project root and report which checks ran.
 go build -C test -o ../.build/reference ./reference
 go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/reference" ./conformance
 make test-unit
-make mirror
-go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/mirror" ./conformance
+make controller-lab
+go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/controller-lab" ./conformance
 go test -C test -count=1 -tags=parity ./integration
 ```

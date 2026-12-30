@@ -70,7 +70,7 @@ func upstreamClusterOwner(ctx context.Context, left, right *testCluster, every b
 
 func TestKubernetesClusterOwner(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		for _, mode := range []string{"controller", "every"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				every := mode == "every"

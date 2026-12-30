@@ -27,11 +27,11 @@ make verify-live
 ```
 
 To exercise one exact contract against both executables, first run
-`make reference mirror` and then select the same test for each host.
+`make reference controller-lab` and then select the same test for each host.
 
 ```sh
 go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/reference" -run '^TestMirror$/queue' ./conformance
-go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/mirror" -run '^TestMirror$/queue' ./conformance
+go test -C test -count=1 -exec "env CONTROLLER=$PWD/.build/controller-lab" -run '^TestMirror$/queue' ./conformance
 ```
 
 See the [verification results](../docs/testing.md#verification-snapshot),

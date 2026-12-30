@@ -37,7 +37,7 @@ func testMaintainObject(t *testing.T, verb string) {
 		mutate = controllerutil.CreateOrUpdate
 	}
 	const name = "settings"
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

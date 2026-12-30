@@ -73,7 +73,7 @@ func TestKubernetesRESTMapping(t *testing.T) {
 		checkAPI(t, err)
 		want := mapping{APIVersion: m.GroupVersionKind.GroupVersion().String(), Kind: m.GroupVersionKind.Kind,
 			Group: m.Resource.Group, Version: m.Resource.Version, Resource: m.Resource.Resource, Namespaced: m.Scope.Name() == meta.RESTScopeNameNamespace}
-		for _, bin := range []string{"reference", "mirror"} {
+		for _, bin := range []string{"reference", controllerLab} {
 			t.Run(bin+"-"+tc.kind+"-"+tc.version, func(t *testing.T) {
 				out, err := c.command(ctx, bin, args...).CombinedOutput()
 				var got mapping
@@ -85,7 +85,7 @@ func TestKubernetesRESTMapping(t *testing.T) {
 	}
 	// Supplying a version is an explicit pin, even if the group has
 	// another version that contains this kind.
-	for _, bin := range []string{"reference", "mirror"} {
+	for _, bin := range []string{"reference", controllerLab} {
 		if out, err := c.command(ctx, bin, "client", "in-cluster", "resolve", "lab.example", "Person", "--api-version=lab.example/v1").CombinedOutput(); err == nil {
 			t.Fatalf("%s resolved a nonexistent version: %s", bin, out)
 		}

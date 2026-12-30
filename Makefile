@@ -3,7 +3,7 @@
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
 .PHONY: build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
-.PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference mirror podnode setup-blood
+.PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
 .PHONY: stream test-stream test-assignments test-leader-metrics test-typed-create test-typed-queue test-workqueue-metrics test-webhook-metrics test-snapshot test-webhook-client-auth test-requeue test-timeout test-typed-merge test-warmup
@@ -12,7 +12,7 @@
 .PHONY: test-field-paths test-metadata test-list test-checks test-transform test-mixed test-resync test-runnables test-streaming bench-transform bench-report
 
 # Build the native runtime, example applications and developer tools without Go.
-build: check mirror examples tools
+build: check controller-lab examples tools
 examples: minimal greeting podnode rollout requests stream
 tools: crdgen webhookcert blood-envtest
 
@@ -55,10 +55,10 @@ gaps:
 
 .PHONY: test-builtins test-typed-update test-consistency test-finalizers test-webhook-tools test-metrics-tls test-sources
 .PHONY: test-shutdown test-sources-live test-proxy-live
-test-shutdown: setup-envtest reference mirror greeting
+test-shutdown: setup-envtest reference controller-lab greeting
 	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(ShutdownOrder|GracefulShutdown|GracefulTimeout|WebhookDrain)$$' -v ./integration
 
-test-proxy-live: setup-envtest reference mirror greeting
+test-proxy-live: setup-envtest reference controller-lab greeting
 	go test -C test -tags=envtest -count=1 -run '^TestKubernetesKubeconfig(Proxy|HTTPSProxy|SOCKS5)$$' -v ./integration
 
 test-sources-live: setup-envtest bloodclient
@@ -73,7 +73,7 @@ test-sources: setup-blood
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed builder" -k "informer builder"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "manager context values"
 
-test-builtins: setup-envtest reference mirror crdgen
+test-builtins: setup-envtest reference controller-lab crdgen
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed actions"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed subresources"
 	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(GeneratedBuiltins|GeneratedActions|GeneratedSubresourceActions|GeneratedSubresourceObjects|GeneratedInventory|OpenAPIClient)$$' -v ./integration
@@ -150,7 +150,7 @@ test-field-paths test-metadata test-list test-checks test-mixed test-transform t
 setup-envtest:
 	./scripts/setup-envtest.sh
 
-test-envtest: setup-envtest reference mirror greeting rollout requests podnode bloodclient webhookcert stream crdgen
+test-envtest: setup-envtest reference controller-lab greeting rollout requests podnode bloodclient webhookcert stream crdgen
 	go test -C test -tags=envtest -count=1 -timeout=25m -v ./integration
 
 test-webhookcert: webhookcert
@@ -165,10 +165,10 @@ standalone: setup-blood
 test-podnode: podnode
 	go test -C test -tags=podnode -count=1 -v ./integration
 
-test-parity: reference mirror
+test-parity: reference controller-lab
 	go test -C test -tags=parity -count=1 -v ./integration
 
-bench: reference mirror
+bench: reference controller-lab
 	go test -C test -tags=resources -run '^TestResources$$' -count=1 -v ./integration
 
 upstream-greeting:
@@ -179,16 +179,16 @@ bench-live: setup-envtest upstream-greeting greeting
 	go test -C test -tags=envtest,resources -run '^TestLiveOperatorResources$$' -count=1 -v ./integration >.build/benchmark-live.txt || { cat .build/benchmark-live.txt; exit 1; }
 	python3 scripts/benchmark-live.py .build/benchmark-live.txt
 
-bench-report: reference mirror
+bench-report: reference controller-lab
 	go build -C test -ldflags="-s -w" -o ../.build/reference-stripped ./reference
 	go test -C test -tags=resources -run '^(TestResources|TestTransformResources)$$' -count=1 -v ./integration >.build/benchmark.txt || { cat .build/benchmark.txt; exit 1; }
 	python3 scripts/benchmark-report.py .build/benchmark.txt
 	python3 scripts/benchmark-charts.py
 
-bench-transform: reference mirror
+bench-transform: reference controller-lab
 	go test -C test -tags=resources -run '^TestTransformResources$$' -count=1 -v ./integration
 
-bench-scale: reference mirror
+bench-scale: reference controller-lab
 	go test -C test -tags=resources -run '^TestManagerFanoutScale$$' -count=1 -v ./integration
 
 test-controllers: TEST_FLAGS := -run TestMirror/controllers
@@ -259,8 +259,8 @@ test-go: reference
 	go test -C test -count=1 -v ./reference
 	CONTROLLER="$(CURDIR)/.build/reference" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
 
-test-blood: mirror
-	CONTROLLER="$(CURDIR)/.build/mirror" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
+test-blood: controller-lab
+	CONTROLLER="$(CURDIR)/.build/controller-lab" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
 
 reference:
 	mkdir -p .build
@@ -333,9 +333,9 @@ requests: setup-blood
 	mkdir -p .build
 	cd examples/requests && ../../.tools/blood/blood build -o ../../.build/requests
 
-mirror: setup-blood
+controller-lab: setup-blood
 	mkdir -p .build
-	cd cmd/mirror && ../../.tools/blood/blood build -o ../../.build/mirror
+	cd cmd/controller-lab && ../../.tools/blood/blood build -o ../../.build/controller-lab
 
 setup-blood:
 	./scripts/setup-blood.sh

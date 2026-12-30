@@ -46,7 +46,7 @@ kind: Policy
 omitStages: ["RequestReceived"]
 rules:
 - level: Metadata
-  users: ["renew-upstream", "renew-reference", "renew-mirror", "renew-greeting"]
+  users: ["renew-upstream", "renew-reference", "renew-`+controllerLab+`", "renew-greeting"]
   resources:
   - group: ""
     resources: ["configmaps"]
@@ -57,7 +57,7 @@ rules:
 	cfg, env := startDisposableAPI(t, map[string]string{
 		"audit-policy-file": policy, "audit-log-path": log, "audit-log-mode": "blocking", "audit-log-format": "json",
 	})
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			c := certificateOperator(t, cfg, env, "renew-"+binary, greetingPermissions())
 			renewed, err := env.AddUser(envtest.User{Name: c.ns, Groups: []string{"team-" + c.ns}}, nil)

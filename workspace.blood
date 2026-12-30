@@ -1,7 +1,7 @@
 Workspace {
     members: [
         "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest",
-        "cmd/mirror", "cmd/crdgen", "cmd/webhookcert", "cmd/blood-envtest",
+        "cmd/controller-lab", "cmd/crdgen", "cmd/webhookcert", "cmd/blood-envtest",
         "examples/minimal", "examples/greeting", "examples/podnode", "examples/rollout", "examples/requests", "examples/stream",
         "test/bloodclient", "test/nativeclient",
         ".tools/tls-client-0.0.25", ".tools/http-0.0.25", ".tools/yaml-0.0.25",

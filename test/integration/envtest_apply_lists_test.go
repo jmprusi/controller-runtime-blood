@@ -21,7 +21,7 @@ import (
 // The schema for the two nested lists is the same in both resources.
 func TestKubernetesApplyLists(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "bloodclient"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "bloodclient"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

@@ -19,7 +19,7 @@ import (
 // discovery/list/watch, including when both registrations race to start it.
 // The final relist stays blocked until the manager cancels it on SIGTERM.
 func TestManagerDynamicInformerSharing(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -206,7 +206,7 @@ func TestManagerDynamicInformerSharing(t *testing.T) {
 // Same GVK, root, UID and dependency name. The namespace alone separates
 // the two streams. One held LIST must not block synchronization of the other.
 func TestManagerDynamicInformerNamespaces(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()

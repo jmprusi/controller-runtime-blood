@@ -35,7 +35,7 @@ func TestKubernetesWebhookMux(t *testing.T) {
 	}
 	key, err := tls.X509KeyPair(cert.cert, cert.key)
 	checkAPI(t, err)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()

@@ -19,7 +19,7 @@ import (
 // relisting. Both the preceding snapshot and its replacement must be indexed.
 // No extra discovery, list, watch or individual secondary GET is needed.
 func TestManagerDynamicInformerFieldsShared(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()

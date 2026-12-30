@@ -1,6 +1,6 @@
 Package {
-    name: "mirrorcli",
-    entry: "mirrorcli.main",
+    name: "controllerlab",
+    entry: "controllerlab.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
     deps: [
         Dep { name: "mirror.workqueue", caps: [] },

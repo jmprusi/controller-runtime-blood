@@ -18,7 +18,7 @@ import (
 // the manager can hold at once. The server acknowledges each cancellation
 // through the request context, so there is no timing-based quiet period.
 func TestManagerDynamicInformerEviction(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()

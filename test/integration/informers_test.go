@@ -18,7 +18,7 @@ import (
 // root. Only the first two subscriptions can share. Hold the owner worker
 // open to prove the other controller can repair its own key independently.
 func TestManagerInformerSubscriptions(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()

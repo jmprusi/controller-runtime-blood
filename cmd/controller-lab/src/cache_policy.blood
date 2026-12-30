@@ -1,4 +1,4 @@
-namespace mirrorcli
+namespace controllerlab
 
 // The sample pairs a worker query with a secondary watch. A mapping wakes
 // affected roots even when the change only alters a label or value field.

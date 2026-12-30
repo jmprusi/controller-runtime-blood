@@ -23,7 +23,7 @@ import (
 // read open, then use a different key in the same stream as a barrier.
 // Once its read starts, every earlier Pod update has reached the queue.
 func TestManagerOwnsIsolation(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
@@ -210,7 +210,7 @@ func TestManagerInformerMultipleGroups(t *testing.T) {
 
 func testManagerDepth(t *testing.T, shared bool) {
 	t.Helper()
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()

@@ -27,9 +27,9 @@ disposable loopback API on port 8001 with the [CRD](../examples/greeting/greetin
 installed. Each command can create or change resources. Run one at a time.
 
 ```sh
-make greeting mirror reference
+make greeting controller-lab reference
 .build/greeting 8001 dev --watch --workers=4 --conditions --record-events
-.build/mirror operator 8001 dev --watch --workers=4 --conditions --record-events
+.build/controller-lab operator 8001 dev --watch --workers=4 --conditions --record-events
 .build/reference operator 8001 dev --watch --workers=4 --conditions --record-events
 ```
 

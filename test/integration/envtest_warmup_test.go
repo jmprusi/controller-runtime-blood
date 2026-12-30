@@ -28,7 +28,7 @@ import (
 // changes, without any domain traffic from reconcilers before acquisition.
 func TestKubernetesLeaderWarmup(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			exerciseLeaderWarmup(t, cfg, binary)
 		})

@@ -1,4 +1,4 @@
-namespace mirrorcli
+namespace controllerlab
 
 priv struct Monitor { resource: mirror.runtime.Resource, name: str, interval_ms: u64, parent: str, mode: str, shutdown: bool = false }
 

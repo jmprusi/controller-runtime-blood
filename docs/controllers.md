@@ -11,7 +11,7 @@
 - [List paging and recovery](#list-paging-and-recovery)
 - [Watch mode](#watch-mode)
 
-Build with `make mirror reference`. The two binaries accept the same command.
+Build with `make controller-lab reference`. The two binaries accept the same command.
 
 ```text
 reconcile ENDPOINT API_VERSION KIND [--namespace=NS] [--watch] [--cache]
@@ -26,8 +26,8 @@ The first command runs one pass over ConfigMaps. The second keeps watching
 a namespaced custom resource and reconciles two fields together.
 
 ```sh
-.build/mirror reconcile 8001 v1 ConfigMap --namespace=sample
-.build/mirror reconcile 8001 lab.example/v1 Person --namespace=dev --watch --cache --workers=4 \
+.build/controller-lab reconcile 8001 v1 ConfigMap --namespace=sample
+.build/controller-lab reconcile 8001 lab.example/v1 Person --namespace=dev --watch --cache --workers=4 \
   --controller=message --controller=owner
 ```
 
@@ -165,7 +165,7 @@ The default `message` controller mirrors `data.message` to
 listed. Unknown and duplicate names fail before any request.
 
 ```sh
-.build/mirror 8001 sample --cache --watch --workers=4 --controller=message --controller=owner
+.build/controller-lab 8001 sample --cache --watch --workers=4 --controller=message --controller=owner
 ```
 
 Both controllers share a single LIST, watch stream, queue and optional cache.
@@ -186,7 +186,7 @@ Use `--cache` for one pass or combine it with `--watch`. For example, against a
 disposable loopback API on port 8001, run the Blood controller with four workers.
 
 ```sh
-.build/mirror 8001 sample --cache --watch --workers=4
+.build/controller-lab 8001 sample --cache --watch --workers=4
 ```
 
 The initial list seeds one in-memory store for the selected namespace. All
@@ -232,7 +232,7 @@ uses a live GET.
 
 In Blood, [`ObjectStore`](../pkg/cache/cache.blood) validates keys and
 versions and handles updates and eviction. The sample supplies
-[`eligible` and `desired` callbacks](../cmd/mirror/src/main.blood). The registry
+[`eligible` and `desired` callbacks](../cmd/controller-lab/src/main.blood). The registry
 uses them to decide whether an observation needs work. The dispatcher
 checks eligibility again before assigning a worker. Even a filtered update
 can supply a newer version to a queued write.
@@ -434,7 +434,7 @@ check. Verification reads bypass the cache, release the worker while
 waiting and start with a fresh retry budget.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --workers=2 \
+.build/controller-lab manager 8001 --watch --cache --workers=2 \
   --controller=messages,v1,ConfigMap,dev,message \
   --verify-after-ms=500 --isolate-errors \
   --retry-base-ms=100 --retry-max-ms=2000 --max-attempts=6
@@ -546,7 +546,7 @@ Add `--watch-list` to a shared, cached manager in watch mode, or set
 automatically in watch mode.
 
 ```sh
-.build/mirror manager 8001 --watch --cache --share-informers --watch-list \
+.build/controller-lab manager 8001 --watch --cache --share-informers --watch-list \
   --controller=messages,v1,ConfigMap,dev,message --list-page-size=250
 ```
 
@@ -593,7 +593,7 @@ port 8001, run **one** of these commands after building the binaries.
 
 ```sh
 .build/reference 8001 sample --watch --workers=4
-.build/mirror 8001 sample --watch --workers=4
+.build/controller-lab 8001 sample --watch --workers=4
 ```
 
 The controller starts a [Kubernetes watch](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)

@@ -61,6 +61,7 @@ and verification steps also need Python 3.9 or newer.
 | Command | Result |
 | --- | --- |
 | `make` | Build the native tools, examples and sample controller in `.build/` |
+| `make controller-lab` | Build the [Blood conformance host](cmd/controller-lab/) in `.build/controller-lab` |
 | `make test-unit` | Run the Blood tests |
 | `make verify-blood` | Build, lint, test, check generated bindings and docs, then verify both archives |
 | `make test-package` | Reproduce the archive checksums and compile the extracted SDK offline |

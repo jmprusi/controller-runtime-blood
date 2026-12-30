@@ -61,7 +61,7 @@ func loggedUpstream(ctx context.Context, cfg *rest.Config, ns string, out *bytes
 func TestKubernetesReconcileLogs(t *testing.T) {
 	cfg, _ := startControlPlane(t)
 	const secret = "payload-must-not-appear-in-the-logs"
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()

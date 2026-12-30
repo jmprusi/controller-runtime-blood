@@ -21,7 +21,7 @@ import (
 // Give every controller the same object keys and hold all initial lists
 // until every namespace is active. Each policy must patch only its own field.
 func TestManagerIsolation(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			const controllers, keys = 8, 32
 			ready := make(chan struct{})

@@ -159,7 +159,7 @@ func (res resourceCase) compare(t *testing.T) {
 					flags = append(flags, "--cache")
 				}
 				want := res.capture(t, "../../.build/reference", items, flags)
-				got := res.capture(t, "../../.build/mirror", items, flags)
+				got := res.capture(t, controllerLabPath, items, flags)
 				// For one pair, 4 of 16 source/destination combinations
 				// agree. With two active pairs both must agree to skip work.
 				converged := len(items) / 4

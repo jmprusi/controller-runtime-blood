@@ -62,7 +62,7 @@ func testElectionHandoff(t *testing.T, separate, configMap bool) {
 	configs := c.admin.CoreV1().ConfigMaps(c.ns)
 	var transitions int32
 	var leaseUID, childUID types.UID
-	for _, binary := range []string{"upstream", "mirror", "reference", "greeting", "upstream"} {
+	for _, binary := range []string{"upstream", controllerLab, "reference", "greeting", "upstream"} {
 		ok := t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

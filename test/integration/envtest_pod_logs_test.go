@@ -122,7 +122,7 @@ func TestKubernetesPodLogs(t *testing.T) {
 		t.Fatal("missing pods/log GET")
 	}
 	t.Logf("pod log discovery kind=%s", resources.APIResources[idx].Kind)
-	for _, mode := range []string{"upstream", "reference", "mirror", "reference-h2", "mirror-h2"} {
+	for _, mode := range []string{"upstream", "reference", controllerLab, "reference-h2", controllerLab + "-h2"} {
 		if !t.Run(mode, func(t *testing.T) {
 			binary, http2 := strings.CutSuffix(mode, "-h2")
 			ctx, cancel := context.WithTimeout(ctx, 12*time.Second)

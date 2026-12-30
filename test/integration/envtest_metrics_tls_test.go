@@ -45,7 +45,7 @@ func TestKubernetesMetricsTLS(t *testing.T) {
 		return pair
 	}
 	good, foreign := cert(caller(t)), cert(other(t))
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()

@@ -197,7 +197,7 @@ From the project root, run each command separately.
 ```sh
 go test -C test -count=1 -race -tags=typedcreate,typedmerge,typedqueue ./reference
 go test -C test -count=1 -race -exec "env CONTROLLER=$PWD/.build/reference" ./conformance
-go test -C test -count=1 -race -exec "env CONTROLLER=$PWD/.build/mirror" ./conformance
+go test -C test -count=1 -race -exec "env CONTROLLER=$PWD/.build/controller-lab" ./conformance
 go test -C test -count=1 -race -tags=parity,podnode,greeting,webhookcert,offline,stream ./integration
 make test-unit test-crdgen test-package
 ```

@@ -173,9 +173,9 @@ func TestManagerElectionHandoff(t *testing.T) {
 		first, second string
 		stall         bool
 	}{
-		{"reference", "reference", false}, {"reference", "mirror", false},
-		{"mirror", "reference", false}, {"mirror", "mirror", false},
-		{"reference", "mirror", true}, {"mirror", "reference", true},
+		{"reference", "reference", false}, {"reference", controllerLab, false},
+		{controllerLab, "reference", false}, {controllerLab, controllerLab, false},
+		{"reference", controllerLab, true}, {controllerLab, "reference", true},
 	} {
 		name := pair.first + "-" + pair.second
 		if pair.stall {

@@ -71,7 +71,7 @@ func upstreamReadThrough(ctx context.Context, cfg *rest.Config, ns, kind string,
 // dependency are registered before the first root is seen.
 func TestKubernetesReadThrough(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "requests"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "requests"} {
 		for _, mode := range []string{"cached", "live", "list-cached", "list-live"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -177,7 +177,7 @@ func TestKubernetesReadThrough(t *testing.T) {
 // performs an additional live read and no second watch.
 func TestKubernetesStaticBypass(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "requests"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "requests"} {
 		for _, mode := range []string{"get", "list"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)

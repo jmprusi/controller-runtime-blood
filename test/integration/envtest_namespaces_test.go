@@ -101,7 +101,7 @@ func TestKubernetesAllNamespaces(t *testing.T) {
 // or an attempt to silently widen either the root or the child scope fails.
 func TestKubernetesSelectedNamespaces(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror", "greeting"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab, "greeting"} {
 		t.Run(binary, func(t *testing.T) {
 			left, right := pairedNamespaces(t, cfg, "-"+binary)
 			reader, err := kubernetes.NewForConfig(left.cfg)

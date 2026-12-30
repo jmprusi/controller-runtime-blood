@@ -20,7 +20,7 @@ import (
 // waiting for response headers. A second key fails permanently. The worker
 // must remain available throughout, including after a retryable failure.
 func TestReconcileResultsManager(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		for _, trigger := range []string{"timer", "child"} {
 			t.Run(binary+"/"+trigger, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

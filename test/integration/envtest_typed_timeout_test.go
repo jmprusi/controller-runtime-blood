@@ -31,7 +31,7 @@ func TestKubernetesTypedWorkerTimeout(t *testing.T) {
 	cli.run(t, "apply", "-f", "../../examples/stream/shardassignment.yaml")
 	cli.run(t, "wait", "--for=condition=Established", "crd/shardassignments.lab.example", "--timeout=8s")
 	want, wantQueue := exerciseTypedDeadline(t, cfg, "upstream")
-	for _, binary := range []string{"reference", "mirror", "stream"} {
+	for _, binary := range []string{"reference", controllerLab, "stream"} {
 		t.Run(binary, func(t *testing.T) {
 			got, q := exerciseTypedDeadline(t, cfg, binary)
 			if !reflect.DeepEqual(got, want) {

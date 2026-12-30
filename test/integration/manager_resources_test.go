@@ -280,7 +280,7 @@ func managerBurst(t *testing.T, binary string, n int, fanout bool) measurement {
 // TestManagerFanoutScale runs the largest fan-out case once per binary
 // for a quick check with connection counts between full comparisons.
 func TestManagerFanoutScale(t *testing.T) {
-	for _, binary := range []string{"reference", "mirror"} {
+	for _, binary := range []string{"reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			m := managerBurst(t, "../../.build/"+binary, 10000, true)
 			t.Logf("10000 roots: burst_ms=%.2f cpu_ms=%.2f peak_MiB=%.2f connections=%d", m.stream, m.cpu, m.rss, m.connections)

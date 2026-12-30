@@ -29,7 +29,7 @@ priv fn cli_connection(endpoint: str, auth: ClientCredentials) -> ConnectionConf
 // Translate CLI options into the same validated request an API caller uses.
 priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerCommand, PodLogOptions) fails { Error } {
     if args.len() < 4 || (args[2] != "openapi" && args.len() < 5) {
-        fail Error { message: "usage: mirror client ENDPOINT VERB API_VERSION [KIND] [options]" }
+        fail Error { message: "usage: controller-lab client ENDPOINT VERB API_VERSION [KIND] [options]" }
     }
     let schema = args[2] == "openapi"
     let first = if schema { 4u64 } else { 5u64 }

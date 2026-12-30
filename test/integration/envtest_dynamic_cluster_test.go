@@ -164,7 +164,7 @@ func grantNodeWatch(t *testing.T, left *testCluster, writeNames ...string) {
 
 func TestKubernetesDynamicCluster(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		t.Run(binary, func(t *testing.T) {
 			left, right := pairedNamespaces(t, cfg, "-nodes-"+binary)
 			grantNodeWatch(t, left)

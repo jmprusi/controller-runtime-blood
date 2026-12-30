@@ -169,7 +169,7 @@ type webhookMode struct {
 }
 
 var webhookModes = []webhookMode{
-	{"reference", false}, {"mirror", false}, {"reference", true}, {"mirror", true}, {"greeting", true},
+	{"reference", false}, {controllerLab, false}, {"reference", true}, {controllerLab, true}, {"greeting", true},
 }
 
 func (m webhookMode) label() string {

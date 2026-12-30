@@ -115,7 +115,7 @@ func upstreamNamespaceTransforms(ctx context.Context, cfg *rest.Config, left, ri
 
 func TestKubernetesNamespaceTransforms(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "reference", "mirror"} {
+	for _, binary := range []string{"upstream", "reference", controllerLab} {
 		for _, mode := range []string{"default", "kind"} {
 			t.Run(binary+"/"+mode, func(t *testing.T) {
 				left, right := pairedNamespaces(t, cfg, "-projection-"+mode+"-"+binary)
