@@ -12,6 +12,7 @@ import (
 // for this manager. The ordinary requests_total counter stays enabled.
 type RESTMetricOptions struct {
 	Duration     bool
+	DNS          bool
 	RequestSize  bool
 	ResponseSize bool
 	RateLimiter  bool
@@ -25,6 +26,8 @@ func (o *RESTMetricOptions) parse(text string) error {
 	var next RESTMetricOptions
 	for name := range strings.SplitSeq(text, ",") {
 		switch {
+		case name == "dns" && !next.DNS:
+			next.DNS = true
 		case name == "duration" && !next.Duration:
 			next.Duration = true
 		case name == "request-size" && !next.RequestSize:
@@ -36,7 +39,7 @@ func (o *RESTMetricOptions) parse(text string) error {
 		case name == "retries" && !next.Retries:
 			next.Retries = true
 		default:
-			return fmt.Errorf("expected unique REST metric names from duration,request-size,response-size,rate-limiter,retries")
+			return fmt.Errorf("expected unique REST metric names from duration,request-size,response-size,rate-limiter,retries,dns")
 		}
 	}
 	*o = next
@@ -48,6 +51,7 @@ const (
 	requestBytes
 	responseBytes
 	rateLimiterDuration
+	dnsDuration
 )
 
 // controller-runtime v0.25.3 pkg/metrics/client_go_adapter.go, with integer
@@ -59,6 +63,7 @@ var restFamilies = [...]struct{ name, help string }{
 	{"rest_client_request_size_bytes", "Request size in bytes. Broken down by verb and host."},
 	{"rest_client_response_size_bytes", "Response size in bytes. Broken down by verb and host."},
 	{"rest_client_rate_limiter_duration_seconds", "Client side rate limiter latency in seconds. Broken down by verb, and host."},
+	{"rest_client_dns_resolution_duration_seconds", "DNS resolver latency in seconds. Broken down by host."},
 }
 
 type restVerb struct{ host, verb string }
@@ -67,8 +72,12 @@ type restHistogram struct {
 	sum     float64
 }
 
+func restDuration(metric int) bool {
+	return metric == requestDuration || metric == rateLimiterDuration || metric == dnsDuration
+}
+
 func restBounds(metric int) []uint64 {
-	if metric == requestDuration || metric == rateLimiterDuration {
+	if restDuration(metric) {
 		return restLatencyBounds[:]
 	}
 	return restSizeBounds[:]
@@ -88,7 +97,7 @@ func (m *restClientMetrics) record(metric int, key restVerb, value uint64) {
 		bucket++
 	}
 	row.buckets[bucket]++
-	if metric == requestDuration || metric == rateLimiterDuration {
+	if restDuration(metric) {
 		row.sum += float64(value) / 1e9
 	} else {
 		row.sum += float64(value)
@@ -137,11 +146,14 @@ func writeRESTHistogram(w io.Writer, family func(string, string, string), metric
 	family(f.name, "histogram", f.help)
 	bounds := restBounds(metric)
 	for key, row := range series {
-		labels := fmt.Sprintf("host=%q,verb=%q", key.host, key.verb)
+		labels := fmt.Sprintf("host=%q", key.host)
+		if metric != dnsDuration {
+			labels += fmt.Sprintf(",verb=%q", key.verb)
+		}
 		var count uint64
 		for i, v := range bounds {
 			count += row.buckets[i]
-			if metric == requestDuration || metric == rateLimiterDuration {
+			if restDuration(metric) {
 				fmt.Fprintf(w, "%s_bucket{%s,le=\"%g\"} %d\n", f.name, labels, float64(v)/1e9, count)
 			} else {
 				fmt.Fprintf(w, "%s_bucket{%s,le=\"%d\"} %d\n", f.name, labels, v, count)

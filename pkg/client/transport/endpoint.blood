@@ -45,6 +45,11 @@ priv fn endpoint_roots(pem: [u8]) -> (tls.TrustStore, str) from {} fails { Error
 // needs a verified HTTPS connection and an explicit PEM trust bundle.
 priv fn configured_endpoint(settings: ConnectionConfig) -> Endpoint from {}
     needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
+    endpoint_with_metrics(settings, .None)?
+}
+
+priv fn endpoint_with_metrics(settings: ConnectionConfig, rest: Option<view std.sync.Mutex<RestCounters>>) -> Endpoint from {}
+    needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
     let secure_proxy = settings.proxy.starts_with("https://")
     if (!settings.proxy_basic.is_empty() && settings.proxy.is_empty()) || secure_proxy == settings.proxy_ca_file.is_empty() ||
        (!settings.proxy_server_name.is_empty() && !secure_proxy) { fail invalid_config() }
@@ -92,7 +97,7 @@ priv fn configured_endpoint(settings: ConnectionConfig) -> Endpoint from {}
     let addresses: Vec<std.sys.SocketAddr> = if (try std.sys.SocketAddr.parse_ip(dial_host, dial_port)) is .Ok(addr) {
         [addr]
     } else {
-        let ips = std.sys.Dns.resolve(dial_host) ?? fail Error { message: "DNS lookup failed" }
+        let ips = resolve_endpoint(dial_host, rest)?
         std.sys.SocketAddr.from_dns(ips, dial_port) ?? fail Error { message: "invalid DNS result" }
     }
     if addresses.is_empty() { fail Error { message: "host has no addresses" } }
@@ -102,4 +107,28 @@ priv fn configured_endpoint(settings: ConnectionConfig) -> Endpoint from {}
         proxy_basic: settings.proxy_basic.clone(), proxy_identity: proxy_key, proxy_config,
         http2: settings.http2, base_path: settings.base_path.clone(), server_name: peer, token_file: settings.token_file.clone(),
         ca_file: settings.ca_file.clone(), ca_identity, config: .Some(config) }
+}
+
+// Resolve the actual local dial host once per prepared endpoint. With
+// a proxy the origin and server-name override are never looked up here.
+// The resolver may block, so keep it outside the metrics critical section.
+priv fn resolve_endpoint(host: str, rest: Option<view std.sync.Mutex<RestCounters>>) -> Vec<str> from {}
+    needs { std.sys.Dns } fails { Error } {
+    let measured = rest is .Some(slot) && slot.with { mut metrics => metrics.options.dns }
+    let started = if measured { std.sync.wait_clock_ns() } else { 0u64 }
+    let result = try std.sys.Dns.resolve(host)
+    if measured && rest is .Some(slot) {
+        let elapsed = std.sync.wait_clock_ns() - started
+        if host.len() <= 253 && valid_rest_host(host) && !host.contains(":") && !host.contains("[") && !host.contains("]") {
+            slot.with { mut metrics =>
+                metrics.shared.with { store =>
+                    store.with { mut rows => record_rest(mut rows, host, "", REST_DNS, elapsed) }
+                }
+            }
+        }
+    }
+    match move result {
+        .Ok(ips) => move ips,
+        .Err(_) => fail Error { message: "DNS lookup failed" },
+    }
 }

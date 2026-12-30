@@ -60,12 +60,12 @@ priv fn read_identity(settings: ConnectionConfig) -> Option<tls.ClientIdentity> 
     .Some(tls.ClientIdentity.from_pem(settings.cert_data, settings.key_data, std.sys.Clock.wall()) ?? fail identity_error())
 }
 
-priv fn prepare_endpoint(move settings: ConnectionConfig) -> PreparedEndpoint from {}
+priv fn prepare_endpoint(move settings: ConnectionConfig, rest: Option<view std.sync.Mutex<RestCounters>>) -> PreparedEndpoint from {}
     needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
     defer settings.key_data.zeroize()
     let identity = read_identity(settings)?
     errdefer { if move identity is .Some(id) { tls.ClientIdentity.wipe(move id) } }
-    let endpoint = configured_endpoint(settings)?
+    let endpoint = endpoint_with_metrics(settings, rest)?
     if identity is .Some(id) {
         endpoint.client_identity = std.enc.hex_32(id.fingerprint())
         endpoint.client_files = ClientFiles {
@@ -82,6 +82,11 @@ priv fn prepare_endpoint(move settings: ConnectionConfig) -> PreparedEndpoint fr
 
 priv fn registration_endpoint(config: Registration) -> PreparedEndpoint from {}
     needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    manager_endpoint(config, .None)?
+}
+
+priv fn manager_endpoint(config: Registration, rest: Option<view std.sync.Mutex<RestCounters>>) -> PreparedEndpoint from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
     let settings = connection_for(config.endpoint, config.ca_file, config.token_file, config.kubeconfig)?
     settings.http2 = config.http2
     if config.reload_client_certificate { settings.reload_client_certificate = true }
@@ -90,7 +95,7 @@ priv fn registration_endpoint(config: Registration) -> PreparedEndpoint from {}
         settings.cert_file = config.client_cert_file.clone()
         settings.key_file = config.client_key_file.clone()
     }
-    prepare_endpoint(move settings)?
+    prepare_endpoint(move settings, rest)?
 }
 
 priv fn retained_identity(identity: Option<tls.ClientIdentity>) -> Option<tls.ClientIdentity> from {} {
@@ -124,7 +129,7 @@ priv fn fresh_connection(client: Client) -> Client from {} {
 
 priv fn open_configured(move config: ConnectionConfig) -> ApiClient from {}
     needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
-    let PreparedEndpoint { endpoint, identity } = move prepare_endpoint(move config)?
+    let PreparedEndpoint { endpoint, identity } = move prepare_endpoint(move config, .None)?
     let connection = connect_identity(move endpoint, std.sync.Mutex.into_inner(move identity))
     ApiClient { connection, discovered: Map.new<str, Discovery>() }
 }

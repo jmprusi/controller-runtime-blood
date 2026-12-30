@@ -1,6 +1,9 @@
 namespace mirror.runtime
 
 priv struct ClientCredentials {
+    intercept_request: bool = false,
+    intercept_response: bool = false,
+    redact_stream: bool = false,
     max_retries: u64 = 0,
     watch_retries: u64 = 0,
     qps: u64 = 0,
@@ -45,7 +48,8 @@ priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerC
         let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
         let flag = pair.before
         let value = pair.after
-        let boolean = arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || arg == "--status-json" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" || arg == "--force" || arg == "--dry-run" || arg == "--all-pages" || arg == "--metadata-only" ||
+        let boolean = arg == "--intercept-request" || arg == "--intercept-response" ||
+            arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || arg == "--status-json" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" || arg == "--force" || arg == "--dry-run" || arg == "--all-pages" || arg == "--metadata-only" ||
             arg == "--allow-watch-bookmarks" || arg == "--send-initial-events" || arg == "--controller" ||
             (op.verb == "logs" && (arg == "--previous" || arg == "--timestamps" || arg == "--follow"))
         if seen.contains(flag) || (value.is_empty() && !boolean) {
@@ -58,6 +62,9 @@ priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerC
         if flag == "--api-burst" { auth.burst = api_rate_value(value)?; continue }
         if flag == "--client-certificate-refresh-ms" { auth.client_certificate_refresh_ms = parse_client_refresh(value)?; continue }
         if arg == "--reload-client-certificate" { auth.reload_client_certificate = true; continue }
+        if arg == "--intercept-request" { auth.intercept_request = true; continue }
+        if arg == "--intercept-response" { auth.intercept_response = true; continue }
+        if arg == "--intercept-stream=redact" { auth.redact_stream = true; continue }
         if arg == "--http2" { auth.http2 = true; continue }
         if arg == "--status-json" { continue }
         if op.verb == "create-or-patch" && arg == "--with-status" { op.status = true; continue }
@@ -139,6 +146,11 @@ priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerC
             _ => fail Error { message: "unknown option: $flag" },
         }
     }
+    if (auth.intercept_request && !has_body(op)) || (auth.intercept_response && !has_body(op) && op.verb != "get") ||
+        (auth.redact_stream && op.verb != "watch" && op.verb != "logs") ||
+        (op.metadata_only && (auth.intercept_request || auth.intercept_response || auth.redact_stream)) {
+        fail Error { message: "unexpected interception mode" }
+    }
     validate_api_rate(auth.qps, auth.burst)?
     (op, auth, owner, logs)
 }
@@ -168,6 +180,9 @@ pub fn run_client(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { Error, std.sys.IoError, std.json.Bad } {
     let (op, auth, owner, logs) = parse_operation(args)?
+    if auth.intercept_request || auth.intercept_response {
+        fail Error { message: "object interception requires run_client_command with a concurrent scheduler" }
+    }
     if op.verb == "openapi" {
         validate_api_version(op.version)?
         let api = cli_client(args[1], auth)?
@@ -181,6 +196,15 @@ pub fn run_client(args: Vec<str>)
         validate_pod_logs(op.ns, op.name, logs)?
         let api = cli_client(args[1], auth)?
         defer ApiClient.close(move api)
+        if auth.redact_stream {
+            let stream = api.stream_pod_logs_with(op.ns, op.name, logs, ClientRedactor {})?
+            defer InterceptedPodLogStream.close(move stream)
+            loop {
+                let .Some(chunk) = stream.next()? else { break }
+                std.sys.Stdio.write_out(chunk)?
+            }
+            return
+        }
         let stream = api.stream_pod_logs(op.ns, op.name, logs)?
         defer PodLogStream.close(move stream)
         loop {
@@ -214,6 +238,15 @@ pub fn run_client(args: Vec<str>)
     } else { validate_op(op)? }
     let api = cli_client(args[1], auth)?
     if op.verb == "watch" {
+        if auth.redact_stream {
+            let stream = ApiClient.watch_with(move api, op, ClientRedactor {})?
+            defer InterceptedWatch.close(move stream)
+            loop {
+                let .Some(event) = stream.next()? else { break }
+                emit(event)?
+            }
+            return
+        }
         let stream = ApiClient.watch(move api, op)?
         defer ApiWatch.close(move stream)
         loop {
@@ -245,6 +278,19 @@ pub fn run_client(args: Vec<str>)
 pub fn run_client_command(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sys.Signals }
     fails { Error, std.sys.IoError, std.json.Bad } {
+    for arg in args {
+        if arg != "--intercept-request" && arg != "--intercept-response" { continue }
+        let (op, auth, _, _) = parse_operation(args)?
+        validate_op(op)?
+        let bytes = std.sys.Stdio.read_all_bytes(response_limit(.API))?
+        let raw = std.bytes.Bytes.into_str(move bytes) ?? fail invalid_transform()
+        let input = transform_input(raw, op, auth.intercept_request, auth.intercept_response) ?? fail invalid_transform()
+        let api = cli_client(args[1], auth)?
+        defer ApiClient.close(move api)
+        let reply = cli_transform(mut api, op, input)?
+        if !reply.is_empty() { emit(reply)? }
+        return
+    }
     if args.len() < 3 || args[2] != "logs" { return run_client(args)? }
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move watcher) ?? () }

@@ -104,16 +104,24 @@ pub fn install_crd(mut api: mirror.runtime.ApiClient, raw: str) -> mirror.runtim
     let desired = definition(raw)?
     let op = mirror.runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
     let created = mirror.runtime.Object.from_json(api.execute(op, raw)?)?
+    return wait_for_crd(mut api, created, desired, std.sys.Clock.now() + 10_000_000_000, 25)?
+}
+
+priv fn wait_for_crd(mut api: mirror.runtime.ApiClient, created: mirror.runtime.Object, desired: Definition,
+    end: u64, poll_ms: u64) -> mirror.runtime.Object from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
     let resource = mirror.runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
     let changed = mirror.runtime.Error { message: "installed CRD disappeared or changed identity" }
     if created.version != CRD_VERSION || created.kind != CRD_KIND || created.metadata.name != desired.metadata.name ||
-       created.metadata.uid.is_empty() { fail changed }
-    let end = std.sys.Clock.now() + 10_000_000_000
+       created.metadata.uid.is_empty() || !created.metadata.ns.is_empty() { fail changed }
     loop {
         let current = api.get_object(resource, desired.metadata.name)? ?? fail changed
         if current.metadata.uid != created.metadata.uid { fail changed }
         if established(current.raw)? && discovered(mut api, desired.spec)? { return move current }
-        if std.sys.Clock.now() >= end { fail mirror.runtime.Error { message: "CRD did not become discoverable" } }
-        std.tasks.sleep(std.time.millis(25)) ?? fail mirror.runtime.Error { message: "CRD installation cancelled" }
+        let now = std.sys.Clock.now()
+        if now >= end { fail mirror.runtime.Error { message: "CRD did not become discoverable: ${desired.metadata.name}" } }
+        let delay = std.num.min<u64>(end - now, poll_ms * 1_000_000)
+        std.tasks.sleep(std.time.nanos(delay)) ?? fail mirror.runtime.Error { message: "CRD installation cancelled" }
     }
 }

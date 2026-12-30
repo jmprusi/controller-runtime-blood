@@ -1,0 +1,217 @@
+namespace mirror.workqueue
+
+// Force collisions and keep all 64 bits of a user-defined request key.
+@derive(Eq)
+priv struct WorkKey { group: str, id: u64 }
+
+impl std.Hash for WorkKey { fn hash(key: WorkKey) -> u64 { 7 } }
+impl ConcurrentKey for WorkKey { fn owned_key(key: WorkKey) -> WorkKey { key.clone() } }
+
+test "concurrent queue dirty once and FIFO for colliding user keys" {
+    let q = ConcurrentQueue.new<WorkKey>()
+    defer ConcurrentQueue.close(move q)
+    let a = WorkKey { group: "a", id: 4_611_686_018_427_387_911 }
+    let b = WorkKey { group: "b", id: a.id }
+    q.add(a)
+    q.add(a)
+    assert q.len() == 1 && q.get()? == .Some(a.clone())
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let one = fork { for i in 0..10 { q.add(a) } }
+            let two = fork { for i in 0..10 { q.add(a) } }
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+    }
+    q.add(b)
+    assert q.len() == 1 && !q.done(b)
+    assert q.done(a) && q.len() == 2
+    assert q.get()? == .Some(b.clone()) && q.get()? == .Some(a.clone())
+    assert q.done(b) && q.done(a) && !q.done(a)
+    assert q.len() == 0
+}
+
+test "concurrent queue earliest delay survives immediate offer and has no stale deadlines" {
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    q.add_after("a", 500_000)
+    q.add_after("a", 200_000)
+    q.add_after("a", 400_000)
+    q.add_after("a", 0)
+    assert q.len() == 1 && q.get()? == .Some("a") && q.done("a")
+    assert q.len() == 0
+    q.state.with { mut s =>
+        assert s.alarms.len() == 1 && s.positions.len() == 1
+        let now = std.sync.wait_clock_ns()
+        assert s.alarms[0].due > now && s.alarms[0].due <= now + 200_000_000_000
+        promote_due(mut s, s.alarms[0].due)
+    }
+    q.add("b")
+    assert q.len() == 2 && q.get()? == .Some("a") && q.get()? == .Some("b")
+    assert q.done("a") && q.done("b")
+    q.state.with { mut s => promote_due(mut s, std.u64.MAX) }
+    assert q.len() == 0
+}
+
+test "concurrent queue forget resets limiter without unscheduling in-flight work" {
+    let q = ConcurrentQueue.with_policy<str>(RetryPolicy { base_ms: 100_000, max_ms: 400_000 })
+    defer ConcurrentQueue.close(move q)
+    q.add("a")
+    assert q.get()? == .Some("a")
+    q.add_rate_limited("a")
+    assert q.done("a") && q.num_requeues("a") == 1
+    q.state.with { mut s => promote_due(mut s, std.u64.MAX) }
+    assert q.len() == 1 && q.get()? == .Some("a")
+    let before = std.sync.wait_clock_ns()
+    q.add_rate_limited("a")
+    q.add_rate_limited("a")
+    assert q.num_requeues("a") == 3 && q.num_requeues("b") == 0
+    q.forget("a")
+    assert q.num_requeues("a") == 0
+    q.state.with { mut s =>
+        assert s.alarms.len() == 1
+        assert s.alarms[0].due >= before + 200_000_000_000
+        assert s.alarms[0].due <= std.sync.wait_clock_ns() + 200_000_000_000
+        promote_due(mut s, std.u64.MAX)
+    }
+    assert q.len() == 0 && q.done("a") && q.len() == 1
+    assert q.get()? == .Some("a") && q.done("a") && q.len() == 0
+}
+
+test "concurrent queue shutdown returns buffered keys and ignores new offers" {
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    q.add("a")
+    assert q.get()? == .Some("a")
+    q.add("a")
+    q.add("b")
+    q.add_after("future", std.u64.MAX)
+    q.shut_down()
+    q.add("b")
+    assert q.done("a") && q.len() == 2
+    assert q.get()? == .Some("b") && q.done("b")
+    assert q.get()? == .Some("a") && q.done("a")
+    q.add("b")
+    q.add_after("a", 1)
+    assert q.get()?.is_none() && q.shutting_down()
+    q.shut_down()
+    q.shut_down_with_drain()?
+}
+
+test "concurrent queue waits for Done and shutdown can interrupt drain" {
+    provide { std.tasks.PoolTasks } {
+        for force in [false, true] {
+            let q = ConcurrentQueue.new<str>()
+            defer ConcurrentQueue.close(move q)
+            let stopped = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move stopped)
+            let drained = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move drained)
+            q.add("a")
+            assert q.get()? == .Some("a")
+            scope {
+                let reader = fork { let _ = stopped.send((try q.get()) is .Ok(.None)) }
+                let waiter = fork { let _ = drained.send((try q.shut_down_with_drain()).is_ok()) }
+                let stopped_ok = stopped.recv_timeout(2_000_000_000)
+                let running = q.shutting_down() && drained.try_recv().is_err()
+                let done = if force { q.shut_down(); true } else { q.done("a") }
+                let result = drained.recv_timeout(2_000_000_000)
+                std.tasks.Task.cancel(move reader)
+                std.tasks.Task.cancel(move waiter)
+                if force { assert q.done("a") }
+                assert stopped_ok == .Ok(true) && running && done && result == .Ok(true)
+            }
+        }
+    }
+}
+
+priv fn have_waiters(q: ConcurrentQueue<str>, count: u64) -> bool {
+    let until = std.sync.wait_clock_ns() + 2_000_000_000
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    while std.sync.wait_clock_ns() < until {
+        if (q.state.with { mut s => s.changed.strong_count() > count }) { return true }
+        let _ = pause.wait_timeout(100_000)
+    }
+    false
+}
+
+test "concurrent queue cancels one waiter while another receives an earlier deadline" {
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    q.add_after("later", 120_000)
+    let signal = std.sync.Channel.new<Option<str>>(1)
+    defer std.sync.Channel.release(move signal)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let two = fork {
+                let value = try q.get()
+                if value is .Ok(key) { let _ = signal.send(key.clone()) }
+            }
+            let both = scope {
+                let one = fork { (try q.get()).is_err() }
+                let waiting = have_waiters(q, 2)
+                std.tasks.Task.cancel(move one)
+                waiting
+            }
+            let single = q.state.with { mut s => s.changed.strong_count() == 2 }
+            let before = std.sync.wait_clock_ns()
+            q.add_after("later", 4)
+            let answer = signal.recv_timeout(2_000_000_000)
+            let after = std.sync.wait_clock_ns()
+            std.tasks.Task.cancel(move two)
+            assert both
+            assert single
+            assert answer == .Ok(.Some("later"))
+            assert after >= before + 4_000_000
+            assert q.done("later") && q.len() == 0 && !q.shutting_down()
+        }
+    }
+}
+
+test "concurrent queue wakes every parked reader at shutdown" {
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    let signal = std.sync.Channel.new<bool>(2)
+    defer std.sync.Channel.release(move signal)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let first = fork { let _ = signal.send((try q.get()) is .Ok(.None)) }
+            let second = fork { let _ = signal.send((try q.get()) is .Ok(.None)) }
+            let both = have_waiters(q, 2)
+            q.shut_down()
+            let a = signal.recv_timeout(2_000_000_000)
+            let b = signal.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move first)
+            std.tasks.Task.cancel(move second)
+            assert both && a == .Ok(true) && b == .Ok(true)
+        }
+    }
+}
+
+test "concurrent queue bounds duplicate timers and retires all indexed entries" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let q = ConcurrentQueue.new<u64>()
+        defer ConcurrentQueue.close(move q)
+        q.state.with { mut s =>
+            for k in 0u64..10_000 {
+                schedule_alarm(mut s, k, now + 70_000 - k)
+                schedule_alarm(mut s, k, now + 80_000 - k)
+                schedule_alarm(mut s, k, now + 40_000 - k)
+            }
+            assert s.positions.len() == 10_000 && s.alarms.len() == 10_000
+            promote_due(mut s, now + 35_000)
+            assert s.positions.len() == 5_000 && s.alarms.len() == 5_000 && s.ready.len() == 5_000
+            promote_due(mut s, std.u64.MAX)
+            assert s.positions.is_empty() && s.alarms.is_empty() && s.ready.len() == 10_000
+        }
+        q.shut_down()
+        for i in 0u64..10_000 {
+            let expected = 9_999 - i
+            assert q.get()? == .Some(expected) && q.done(expected)
+        }
+        assert q.get()?.is_none()
+        assert q.state.with { mut s => s.keys.is_empty() && s.counts.is_empty() && s.running == 0 }
+    }
+}

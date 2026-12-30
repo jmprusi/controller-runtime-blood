@@ -2,7 +2,7 @@
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
-.PHONY: build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
 .PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
@@ -10,6 +10,18 @@
 .PHONY: requests test-requests rollout test-rollout test-scope test-scheduling
 .PHONY: upstream-greeting bench-live webhookcert test-webhookcert test-fake test-request-map test-logs test-http2 test-client-cert test-metrics
 .PHONY: test-field-paths test-metadata test-list test-checks test-transform test-mixed test-resync test-runnables test-streaming bench-transform bench-report
+
+# Never remove the build directory wholesale. Preserve offline inputs,
+# private local files and any active temporary workspaces.
+clean:
+	@test ! -L .build || { echo "Refusing to clean a symlinked .build" >&2; exit 1; }
+	rm -f .build/controller-lab .build/minimal .build/greeting .build/greeting-standalone \
+		.build/podnode .build/rollout .build/requests .build/stream .build/bloodclient \
+		.build/crdgen .build/webhookcert .build/blood-envtest .build/nativeclient \
+		.build/reference .build/reference-stripped .build/upstream-greeting \
+		.build/benchmark.txt .build/benchmark-live.txt \
+		.build/greeting-linux-amd64.tar .build/greeting-linux-arm64.tar
+	rm -rf .build/zig-local .build/zig-global .build/gocache
 
 # Build the native runtime, example applications and developer tools without Go.
 build: check controller-lab examples tools
@@ -228,6 +240,8 @@ test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|
 test-cache: test-go test-unit test-blood
 
 test-typed-queue: bloodclient
+	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
+	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue"
 	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver)$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
@@ -303,7 +317,8 @@ test-live-blood: setup-envtest blood-envtest nativeclient
 		tmp=$$(mktemp -d "$$root/.build/lab.XXXXXX"); \
 		trap 'rmdir "$$tmp"' EXIT; \
 		"$$root/.build/blood-envtest" "$$root/.tools/envtest-1.37.0" \
-			"$$tmp/run" "$$root/.build/nativeclient" --timeout-ms=30000; \
+			"$$tmp/run" "$$root/.build/nativeclient" --timeout-ms=30000 \
+			--user=writer,operators,team-a --user=reader; \
 		test ! -e "$$tmp/run"; \
 		echo "Blood operator and CRD checks passed"
 

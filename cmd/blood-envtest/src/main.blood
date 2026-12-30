@@ -12,6 +12,7 @@ priv struct Plan {
     root: str,
     binary: str,
     timeout_ms: u64,
+    users: Vec<FixtureUser>,
 }
 
 priv fn absolute(path: str) -> bool {
@@ -24,20 +25,28 @@ priv fn absolute(path: str) -> bool {
 }
 
 priv fn arguments(args: Vec<str>) -> Plan from {} fails { Problem } {
-    let usage = "usage: blood-envtest ASSETS NEW_DIR TEST_BINARY [--timeout-ms=N] (absolute paths)"
-    if args.len() < 3 || args.len() > 4 || !absolute(args[0]) || !absolute(args[1]) || !absolute(args[2]) {
+    let usage = "usage: blood-envtest ASSETS NEW_DIR TEST_BINARY [--timeout-ms=N] [--user=NAME[,GROUP...] ...] (absolute paths)"
+    if args.len() < 3 || args.len() > 36 || !absolute(args[0]) || !absolute(args[1]) || !absolute(args[2]) {
         fail Problem { message: usage }
     }
+    let users = Vec.new<FixtureUser>()
     let timeout_ms: u64 = 30_000
-    if args.len() == 4 {
+    let timeout_set = false
+    for i in 3..args.len() {
+        let arg = args[i]
+        if arg.starts_with("--user=") {
+            add_user(mut users, arg[7..].clone())?
+            continue
+        }
         let prefix = "--timeout-ms="
-        if !args[3].starts_with(prefix) { fail Problem { message: usage } }
-        let value = args[3][prefix.len()..]
-        for i in 0..value.len() { let c = value.byte(i); if c < '0' || c > '9' { fail Problem { message: usage } } }
+        if timeout_set || !arg.starts_with(prefix) { fail Problem { message: usage } }
+        timeout_set = true
+        let value = arg[prefix.len()..]
+        for j in 0..value.len() { let c = value.byte(j); if c < '0' || c > '9' { fail Problem { message: usage } } }
         timeout_ms = std.num.parse_u64(value) ?? 0
         if timeout_ms == 0 || timeout_ms > 300_000 { fail Problem { message: usage } }
     }
-    Plan { assets: args[0].clone(), root: args[1].clone(), binary: args[2].clone(), timeout_ms }
+    Plan { assets: args[0].clone(), root: args[1].clone(), binary: args[2].clone(), timeout_ms, users }
 }
 
 priv fn safe_mode(mode: u16) -> bool {
@@ -111,7 +120,7 @@ priv fn supervise(plan: Plan)
     let identity = stat.file_id() ?? fail Problem { message: "missing workspace identity" }
     defer clean(plan.root, identity)?
     if stat.mode & 0o077 != 0 { fail Problem { message: "workspace not private" } }
-    prepare(plan.root, std.sys.Clock.wall()) ?? fail Problem { message: "fixture credential setup failed" }
+    prepare(plan.root, std.sys.Clock.wall(), plan.users) ?? fail Problem { message: "fixture credential setup failed" }
     launch(plan, watcher)?
 }
 

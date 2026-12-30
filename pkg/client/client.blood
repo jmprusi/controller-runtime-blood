@@ -465,7 +465,7 @@ priv fn commit_operation(mut api: ApiClient, op: Operation, target: ResourceTarg
         return commit_named_delete(mut api, op, target)?
     }
     if !api.interceptors.is_empty() && has_body(op) {
-        if move transform_write(api, op, body)? is .Some(prepared) {
+        if move transform_write(api, op, target, body)? is .Some(prepared) {
             return commit_prepared(mut api, op, target, prepared)?
         }
     }
@@ -500,7 +500,7 @@ priv fn commit_reserved(mut api: ApiClient, op: Operation, target: ResourceTarge
             let accepted: Option<str> = try checked_body(reply.clone())
             if accepted.is_some() { count_acknowledged_patch(api, op) }
         }
-        client_response(api, op, mut reply)?
+        client_response_target(api, op, "", target.kind, target.version, mut reply)?
     }
     move reply
 }

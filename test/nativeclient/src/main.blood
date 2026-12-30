@@ -48,13 +48,18 @@ priv fn reconcile_once(config: ctrl.Config, resource: mirror.runtime.Resource)
 priv fn exercise(mut stage: u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let config = mirror.envtest.Environment.current()?.config()?
+    let env = mirror.envtest.Environment.current()?
+    let config = env.config()?
     stage = 32
     let api = config.client()?
     defer mirror.runtime.ApiClient.close(move api)
     let options = mirror.runtime.ApplyOptions { field_manager: "operator-test", field_validation: "Strict" }
     stage = 33
     let _ = api.apply_object(mirror.runtime.Resource { version: "v1", kind: "Namespace" }, NS, "{}", options)?
+    stage = 49
+    check_user(env, "writer", ["operators", "team-a", "system:authenticated"])?
+    stage = 50
+    check_user(env, "reader", ["system:authenticated"])?
     stage = 42
     let invalid_map = mirror.runtime.Error { message: "minimal controller changed an unexpected field" }
     let raw = r#"{"metadata":{"labels":{"demo.example/enabled":"true"},"annotations":{"keep":"yes"}},"data":{"message":"hello"}}"#
@@ -73,7 +78,7 @@ priv fn exercise(mut stage: u8)
         fail invalid_map
     }
     stage = 34
-    let _ = mirror.envtest.install_crd(mut api, DEFINITION)?
+    let installed = install_fixtures(mut api, mut stage)?
     stage = 35
     let duplicate = try {
         let _ = mirror.envtest.install_crd(mut api, DEFINITION)?
@@ -111,6 +116,8 @@ priv fn exercise(mut stage: u8)
     let last = api.get_object(notes, "example")? ?? fail invalid
     api.delete_observed(last)?
     if api.get_object(notes, "example")? is .Some(_) { fail invalid }
+    stage = 46
+    clean_fixtures(mut api, installed, mut stage)?
 }
 
 pub fn main() -> u8 {

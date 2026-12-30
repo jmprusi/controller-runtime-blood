@@ -69,7 +69,12 @@ func nativeEnvironmentProbe() int {
 		}
 		time.Sleep(40 * time.Second)
 		return 26
+	case "users":
+		return nativeUsersProbe(endpoint, dir)
 	case "success":
+		if _, err := os.Lstat(filepath.Join(dir, "users")); !errors.Is(err, os.ErrNotExist) {
+			return 28
+		}
 	default:
 		return 27
 	}
@@ -95,6 +100,32 @@ func nativeEnvironmentProbe() int {
 	got, err := api.CoreV1().ConfigMaps(ns).Get(ctx, "proof", metav1.GetOptions{})
 	if err != nil || got.UID != cm.UID || got.Data["value"] != "present" {
 		return 19
+	}
+	return 0
+}
+
+func nativeUsersProbe(endpoint, dir string) int {
+	users := filepath.Join(dir, "users")
+	for _, path := range []string{users, filepath.Join(users, "writer"), filepath.Join(users, "reader"), filepath.Join(users, "writer", "token"), filepath.Join(users, "reader", "token")} {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+			return 31
+		}
+		if filepath.Base(path) == "token" {
+			if !info.Mode().IsRegular() || info.Size() != 44 {
+				return 32
+			}
+		} else if !info.IsDir() {
+			return 33
+		}
+	}
+	config := func(token string) *rest.Config {
+		return &rest.Config{Host: endpoint, TLSClientConfig: rest.TLSClientConfig{CAFile: filepath.Join(dir, "ca.crt")}, BearerTokenFile: token, Timeout: 5 * time.Second}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := verifyFixtureUsers(ctx, config(filepath.Join(dir, "token")), config(filepath.Join(users, "writer", "token")), config(filepath.Join(users, "reader", "token"))); err != nil {
+		return 34
 	}
 	return 0
 }
@@ -217,11 +248,56 @@ func TestBloodEnvtestSupervisor(t *testing.T) {
 	}
 }
 
+func launchWithUsers(t *testing.T, root, binary string) *exec.Cmd {
+	t.Helper()
+	cmd := nativeLaunch(t, root, binary, 30000)
+	cmd.Args = append(cmd.Args, "--user=writer,operators,team-a", "--user=reader")
+	return cmd
+}
+
+// Both this test and TestKubernetesEnvtestUsers run verifyFixtureUsers.
+func TestBloodEnvtestUsers(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(localPhysicalPath(t, t.TempDir()), "users")
+	cmd := launchWithUsers(t, root, localPhysicalPath(t, self))
+	out, err := cmd.CombinedOutput()
+	verifyNativeExit(t, cmd, root, out, err, 0)
+}
+
+func TestBloodEnvtestRejectUsers(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"--user=writer,system:masters"},
+		{"--user=blood-envtest"},
+		{"--user=../escape"},
+		{"--user=writer,operators", "--user=writer"},
+		{"--user=writer,team,team"},
+		{"--user=writer,admin\nuser"},
+	} {
+		root := filepath.Join(localPhysicalPath(t, t.TempDir()), "invalid-users")
+		cmd := nativeLaunch(t, root, localPhysicalPath(t, self), 5000)
+		cmd.Args = append(cmd.Args, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil || bytes.Contains(out, []byte("started")) {
+			t.Fatal("invalid user accepted")
+		}
+		if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("invalid users left a workspace")
+		}
+	}
+}
+
 // The child uses only the Blood test package, manager, and transport. Go
 // observes process state, exit status, and cleanup from outside the fixture.
 func TestBloodEnvtestNativeClient(t *testing.T) {
 	root := filepath.Join(localPhysicalPath(t, t.TempDir()), "native")
-	cmd := nativeLaunch(t, root, localPhysicalPath(t, "../../.build/nativeclient"), 30000)
+	cmd := launchWithUsers(t, root, localPhysicalPath(t, "../../.build/nativeclient"))
 	out, err := cmd.CombinedOutput()
 	verifyNativeExit(t, cmd, root, out, err, 0)
 }

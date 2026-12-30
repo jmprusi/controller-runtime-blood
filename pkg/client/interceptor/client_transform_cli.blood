@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+// The sample uses a single stdin envelope so neither original nor
+// replacement payloads appear in the argument vector.
+priv struct TransformInput {
+    request: str = "",
+    replacement: str = "",
+    response: str = "",
+}
+
+priv fn transform_input(raw: str, op: Operation, request: bool, response: bool) -> TransformInput from {}
+    fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let input = TransformInput {}
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let value = std.bytes.to_str(field.value.raw()?) ?? fail invalid_transform()
+        match field.key_str()? {
+            "request" => { input.request = move value },
+            "replacement" => { input.replacement = move value },
+            "response" => { input.response = move value },
+            _ => fail invalid_transform(),
+        }
+    }
+    if has_body(op) == input.request.is_empty() || request == input.replacement.is_empty() ||
+        response == input.response.is_empty() { fail invalid_transform() }
+    move input
+}
+
+priv fn cli_call(mut api: ApiClient, op: Operation, body: str) -> Result<str, Error> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try { Result.Ok(api.execute(op, body)?) } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => Result.Err(invalid_transform()),
+        err => if err.http_code == 0 { Result.Err(invalid_transform()) } else { Result.Err(move err) },
+    }
+}
+
+priv fn cli_write_transform(mut api: ApiClient, op: Operation, request: str, next: str) -> Result<str, Error> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if next.is_empty() { return cli_call(mut api, op, request) }
+    let replacement = next.clone()
+    let result = try api.with_request_transform<Result<str, Error>>({ _op, _before =>
+        Result.Ok(replacement.clone())
+    }) { mut scoped =>
+        cli_call(mut scoped, op, request)
+    }
+    match move result { .Ok(value) => move value, .Err(error) => Result.Err(move error) }
+}
+
+priv fn cli_transform(mut api: ApiClient, op: Operation, input: TransformInput) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error } {
+    let result = if input.response.is_empty() { cli_write_transform(mut api, op, input.request, input.replacement) } else {
+        let replacement = input.response.clone()
+        api.with_reply_transform<Result<str, Error>>({ _op, _before =>
+            Result.Ok(replacement.clone())
+        }) { mut scoped =>
+            cli_write_transform(mut scoped, op, input.request, input.replacement)
+        }?
+    }
+    match move result {
+        .Ok(value) => move value,
+        .Err(error) => fail error,
+    }
+}
+
+priv struct ClientRedactor {}
+
+priv fn mask_watch_data(raw: str) -> WatchDecision from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let .Some(data) = doc.get_field("data")? else { return .Keep }
+    if !(data.kind()? is .Object) { fail invalid_transform() }
+    if data.get_field("secret")?.is_none() { return .Keep }
+    let object = std.bytes.to_str(data.raw()?) ?? fail invalid_transform()
+    let masked = set_review_field(object, "secret", r#""[redacted]""#)?
+    .Replace { raw: set_review_field(raw, "data", masked)? }
+}
+
+impl WatchInterceptor for ClientRedactor {
+    fn event(h: ClientRedactor, event_type: str, obj: Object) -> WatchDecision {
+        mask_watch_data(obj.raw) ?? WatchDecision.Reject { error: invalid_transform() }
+    }
+    fn failure_message(h: ClientRedactor, error: Error) -> Option<str> { .Some("[redacted]") }
+}
+
+impl PodLogInterceptor for ClientRedactor {
+    fn chunk(h: ClientRedactor, data: [u8]) -> LogDecision {
+        let masked = std.bytes.Bytes.new()
+        for b in data { masked.push_byte(if b == '\r' || b == '\n' { b } else { '*' }) }
+        .Replace { data: move masked }
+    }
+    fn failure_message(h: ClientRedactor, error: Error) -> Option<str> { .Some("[redacted]") }
+}

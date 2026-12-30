@@ -62,6 +62,7 @@ and verification steps also need Python 3.9 or newer.
 | --- | --- |
 | `make` | Build the native tools, examples and sample controller in `.build/` |
 | `make controller-lab` | Build the [Blood conformance host](cmd/controller-lab/) in `.build/controller-lab` |
+| `make clean` | Remove local binaries, benchmark logs and project-local compiler caches while keeping offline inputs and `dist/` |
 | `make test-unit` | Run the Blood tests |
 | `make verify-blood` | Build, lint, test, check generated bindings and docs, then verify both archives |
 | `make test-package` | Reproduce the archive checksums and compile the extracted SDK offline |
@@ -81,7 +82,7 @@ The source archive adds development tools, comparisons and reports.
 The project tests against **controller-runtime v0.25.3**, **client-go v0.37.4**
 and a disposable **Kubernetes 1.37.0** API server with etcd.
 
-- [x] **4,146 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
+- [x] **4,246 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
 - [x] Generic and typed clients, CRDs, server-side apply, status and scale, shared caches, indexes, work queues, leader election, probes, metrics and webhooks.
 - [x] Generated bindings type-checked for 72 top-level built-in resources and 42 named JSON subresources. Live operations cover a subset of those types.
 - [ ] Full upstream parity remains open. Examples include arbitrary cache and client constructors, recovery from native traps, complete Kubernetes codecs, and streaming exec, attach and port-forward transports.

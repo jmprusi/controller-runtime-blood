@@ -6,6 +6,10 @@ namespace mirror.runtime
 pub trait WatchInterceptor {
     fn before(h: Self, op: Operation) -> ClientDecision from {} { .Proceed }
     fn event(h: Self, event_type: str, obj: Object) -> WatchDecision from {};
+    /// Inspect a progress object. A bookmark may be rejected but never rewritten.
+    fn bookmark(h: Self, raw: str) -> ClientDecision from {} { .Proceed }
+    /// Observe a terminal error and optionally replace the diagnostic message.
+    fn failure_message(h: Self, error: Error) -> Option<str> from {} { .None }
 }
 
 /// Replace accepts a complete full-object document with unchanged type,
@@ -44,7 +48,14 @@ priv fn open_intercepted_watch<H: WatchInterceptor>(move api: ApiClient, op: Ope
         ApiClient.close(move api)
         fail err
     }
-    let stream = open_api_watch(move api, op, expected)?
+    let stream = try { open_api_watch(move api, op, expected)? } catch {
+        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal } => {
+            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal }
+            let message = hook.failure_message(err)
+            fail stream_diagnostic(move err, move message)
+        },
+        err => fail err,
+    }
     errdefer ApiWatch.close(move stream)
     let target = resolved_list_scope(stream.api.discovered,
         Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() })?
@@ -73,8 +84,12 @@ priv fn intercept_frame<H: WatchInterceptor>(hook: H, resource: Resource, projec
     -> Option<str> from {} fails { Error, std.json.Bad } {
     let event = document(text)?
     let action = event.field("type")?.as_str()?
-    if action == "BOOKMARK" { return .Some(move text) }
     let value = event.field("object")?
+    if action == "BOOKMARK" {
+        let raw = std.bytes.to_str(value.raw()?) ?? fail invalid_transform()
+        if move hook.bookmark(raw) is .Reject { error } { fail error }
+        return .Some(move text)
+    }
     let obj = if projected { metadata_object(value, resource, false, false)? }
         else { decode_event(value, resource, false, false)? }
     match move decide_watch_event(hook, action, obj, projected)? {
@@ -106,12 +121,17 @@ priv fn read_intercepted<H: WatchInterceptor>(mut watch: InterceptedWatch<H>) ->
     }
 }
 
-/// BOOKMARK bypasses the policy. Kubernetes ERROR and any other failure
+/// BOOKMARK bypasses event(). Kubernetes ERROR and any other failure
 /// terminate this stream. Subsequent reads report the same error.
 pub fn InterceptedWatch.next<H: WatchInterceptor>(mut watch: InterceptedWatch<H>) -> Option<str> from {}
     needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if watch.failed is .Some(err) { fail err.clone() }
     try { read_intercepted(mut watch)? } catch {
-        err => { watch.failed = .Some(err.clone()); fail err },
+        err => {
+            let message = watch.hook.failure_message(err)
+            let failure = stream_diagnostic(move err, move message)
+            watch.failed = .Some(failure.clone())
+            fail failure
+        },
     }
 }

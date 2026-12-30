@@ -14,7 +14,7 @@ pub struct ClientReply {
 }
 
 @derive(Copy, std.Eq)
-priv enum HookPhase { Request, Response, Transform, ListTransform, WriteTransform, PatchTransform, Fake }
+priv enum HookPhase { Request, Response, Transform, ListTransform, WriteTransform, PatchTransform, RequestTransform, ReplyTransform, Fake }
 priv struct ClientCheck { op: Operation, payload: ClientReply }
 priv enum HookResult { Proceed, Reject { error: Error }, Replace { body: str }, Reply { reply: FakeReply } }
 priv linear struct ClientInterceptor {
@@ -94,6 +94,16 @@ priv fn interceptor_scope<T>(mut api: ApiClient, phase: HookPhase,
     transform: (Operation, str) -> Result<str, Error> from {},
     fake: (Operation, str) -> FakeDecision from {},
     work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    client_hook_scope<T>(mut api, phase, check, after, transform, unused_reply_change, fake, work)?
+}
+
+priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
+    check: (Operation, str) -> ClientDecision from {},
+    after: (Operation, ClientReply) -> ClientDecision from {},
+    transform: (Operation, str) -> Result<str, Error> from {},
+    reply_change: (Operation, ClientReply) -> Result<str, Error> from {},
+    fake: (Operation, str) -> FakeDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
     let ready = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move ready)
     let requests = std.sync.Channel.new<ClientCheck>(1)
@@ -118,7 +128,11 @@ priv fn interceptor_scope<T>(mut api: ApiClient, phase: HookPhase,
                         .Request => hook_result(check(req.op, req.payload.body)),
                         .Response => hook_result(after(req.op, req.payload)),
                         .Fake => fake_result(fake(req.op, req.payload.body)),
-                        .Transform | .ListTransform | .WriteTransform | .PatchTransform => match move transform(req.op, req.payload.body) {
+                        .ReplyTransform => match move reply_change(req.op, req.payload) {
+                            .Ok(body) => HookResult.Replace { body },
+                            .Err(error) => HookResult.Reject { error },
+                        },
+                        .Transform | .ListTransform | .WriteTransform | .PatchTransform | .RequestTransform => match move transform(req.op, req.payload.body) {
                             .Ok(body) => HookResult.Replace { body },
                             .Err(error) => HookResult.Reject { error },
                         },

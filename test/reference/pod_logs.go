@@ -184,7 +184,7 @@ func (c *OperatorClient) openPodLogs(ctx context.Context, ns, pod string, opts P
 	if err := c.api.waitForREST(req); err != nil {
 		return nil, err
 	}
-	resp, err := podLogHTTPClient(c.api.http, opts.Follow).Do(req)
+	resp, err := podLogHTTPClient(c.api.http, opts.Follow).Do(c.api.rest.traceDNS(req))
 	c.api.rest.observe(req, resp)
 	if err != nil {
 		return nil, err

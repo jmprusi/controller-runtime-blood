@@ -282,11 +282,11 @@ scrape against the requests at an HTTPS gateway, including a real revision
 conflict, child creation and deletion.
 
 To measure latency and payload sizes, select one or more histograms with
-`--rest-metrics=duration,request-size,response-size` and enable the metrics
+`--rest-metrics=duration,request-size,response-size,dns` and enable the metrics
 listener. In Blood, set `manager.rest_metrics` to a `RESTMetricOptions`
-with the desired `duration`, `request_size`, `response_size` and
+with the desired `duration`, `request_size`, `response_size`, `dns` and
 `rate_limiter` fields set to `true`. In Go, set `Manager.RESTMetrics`
-with `Duration`, `RequestSize`, `ResponseSize` and `RateLimiter`.
+with `Duration`, `RequestSize`, `ResponseSize`, `DNS` and `RateLimiter`.
 Each defaults to off.
 
 | Option | Prometheus histogram |
@@ -295,13 +295,21 @@ Each defaults to off.
 | `request-size` | `rest_client_request_size_bytes` |
 | `response-size` | `rest_client_response_size_bytes` |
 | `rate-limiter` | `rest_client_rate_limiter_duration_seconds` |
+| `dns` | `rest_client_dns_resolution_duration_seconds` |
+
+The [DNS histogram](../test/conformance/rest_dns_test.go) uses the resolved
+host name as its only label, without a port. It counts local lookups,
+including failed resolutions. IP literals do not trigger DNS samples.
+With a tunnel the local resolver sees the proxy name. Blood resolves
+when preparing an endpoint and reuses the result. Go observes lookups
+on dial. Counts can differ even with the same API requests.
 
 With [API throttling](client.md#limit-api-traffic) enabled, `rate-limiter` records
 a sample at the end of each token wait, including immediate grants and
 interrupted waits. A cancelled wait can therefore appear in the histogram
 without an HTTP attempt. See the [shared cases](../test/conformance/api_rate_metrics_test.go).
 
-The histogram labels are `host` and uppercase HTTP `verb`. Empty request
+The other histograms use `host` and uppercase HTTP `verb`. Empty request
 bodies count as zero bytes. For an ordinary read with retries, request
 size is sampled per attempt. Duration covers the whole call, including
 waits. Response size measures the final decoded reply. Watches, streaming

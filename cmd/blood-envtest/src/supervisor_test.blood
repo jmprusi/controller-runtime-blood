@@ -20,7 +20,7 @@ test "envtest private workspace uses separate serving and issuer keys and only p
     provide { std.sys.Random.Fixed, std.sys.MemFs() } {
         std.sys.Fs.create_dir_mode("test", 0o700)?
         let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
-        prepare("test", now)?
+        prepare("test", now, [])?
         let client = std.sys.Fs.list("test/client")?
         assert client.len() == 2
         let ca = std.sys.Fs.read("test/client/ca.crt")?
@@ -41,7 +41,7 @@ test "envtest private workspace uses separate serving and issuer keys and only p
         assert std.bytes.eq(csv.view_of()[..token.len()], token.view_of())
         assert std.bytes.eq(csv.view_of()[token.len()..], ",blood-envtest,1,system:masters\n")
         assert (try write_new("test/client/token", "overwrite")).is_err()
-        let repeated: Option<()> = try prepare("test", now)
+        let repeated: Option<()> = try prepare("test", now, [])
         assert repeated.is_none()
     }
 }

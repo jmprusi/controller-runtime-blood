@@ -4,6 +4,49 @@ Use this [package](package.blood) for keyed work without a Kubernetes
 client. It has no package dependencies. The release checks also test
 it in an isolated workspace.
 
+## Concurrent workers
+
+Use [ConcurrentQueue](concurrent_queue.blood) for independent producers
+and workers. Its blocking `get` returns `None` after shutdown once the
+ready queue is empty. A cancelled wait reports `std.tasks.Cancelled`.
+Pair each successful `get` with exactly one `done`, including on failure.
+
+```blood
+let q = mirror.workqueue.ConcurrentQueue.new<str>()
+defer mirror.workqueue.ConcurrentQueue.close(move q)
+q.add("dev/hello")
+let .Some(key) = q.get()? else { return }
+q.add(key)
+assert q.len() == 0
+assert q.done(key)
+q.shut_down()
+assert q.get()? == .Some("dev/hello")
+assert q.done(key)
+assert q.get()?.is_none()
+```
+
+Multiple offers for an active key produce one follow-up when the worker
+calls `done`. `len` counts only ready items. A future `add_after(key, ms)`
+survives an immediate offer. The earliest positive deadline wins. The
+queue uses one [indexed timer](concurrent_delays.blood) per delayed key
+and wakes blocked readers when that deadline moves earlier.
+
+`add_rate_limited` advances the key's retry history. Call `num_requeues`
+to enforce a retry budget and `forget` after success or terminal failure.
+Forgetting a key leaves its scheduled work intact. `new` starts at 5 ms,
+caps exponential delays at 1,000 seconds and shares 10 tokens per second
+with a burst of 100. `with_policy<K>` configures the delays and bucket.
+Workers decide when to give up, so `RetryPolicy.attempts` does not apply.
+
+`shut_down_with_drain` rejects new work and waits for in-flight keys.
+`shut_down` releases a waiting drain. Both leave buffered items available.
+Join all users before `close`. Use `str`, `u64` or a portable key that
+implements `Eq`, `std.Hash` and `ConcurrentKey.owned_key`. See the
+[concurrency tests](concurrent_queue_test.blood) for task scopes, colliding
+keys, cancellation and a 10,000-key example.
+
+## Single dispatcher
+
 The [queue](queue.blood) coalesces repeated events. If an event arrives
 while a key is being processed, finishing that key makes one more
 reconciliation available.

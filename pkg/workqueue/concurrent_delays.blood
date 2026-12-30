@@ -1,0 +1,82 @@
+namespace mirror.workqueue
+
+// A waiting item is independent of the ready/processing set: adding it
+// directly or calling Forget leaves a future notification intact. Keep a
+// single heap slot per key, even when the deadline moves earlier repeatedly.
+priv fn swap_alarm<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, a: u64, b: u64) {
+    s.alarms.swap(a, b)
+    s.positions.insert(s.alarms[a].key.owned_key(), a)
+    s.positions.insert(s.alarms[b].key.owned_key(), b)
+}
+
+priv fn schedule_alarm<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K, due: u64) {
+    let i = s.alarms.len()
+    if s.positions.lookup(key) is .Some(pos) {
+        if due >= s.alarms[pos].due { return }
+        i = pos
+        s.alarms[i].due = due
+    } else {
+        s.positions.insert(key.owned_key(), i)
+        s.alarms.push(Alarm { key: key.owned_key(), due })
+    }
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if s.alarms[parent].due <= due { break }
+        swap_alarm(mut s, i, parent)
+        i = parent
+    }
+    if i == 0 { wake_queue(mut s) }
+}
+
+priv fn promote_due<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, now: u64) {
+    while !s.alarms.is_empty() && s.alarms[0].due <= now {
+        let alarm = s.alarms.swap_remove(0) ?? return
+        let _ = s.positions.remove(alarm.key)
+        offer_key(mut s, alarm.key)
+        if s.alarms.is_empty() { break }
+        s.positions.insert(s.alarms[0].key.owned_key(), 0)
+        let i = 0u64
+        loop {
+            let child = i * 2 + 1
+            if child >= s.alarms.len() { break }
+            if child + 1 < s.alarms.len() && s.alarms[child + 1].due < s.alarms[child].due { child += 1 }
+            if s.alarms[i].due <= s.alarms[child].due { break }
+            swap_alarm(mut s, i, child)
+            i = child
+        }
+    }
+}
+
+priv fn offer_after<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K, now: u64, delay_ns: u64) {
+    if s.stopped { return }
+    promote_due(mut s, now)
+    if delay_ns == 0 { offer_key(mut s, key) }
+    else { schedule_alarm(mut s, key, now.saturating_add(delay_ns)) }
+}
+
+/// Schedule a separate notification after delay_ms. Zero means Add.
+/// Of multiple outstanding positive delays the earliest one wins.
+pub fn ConcurrentQueue.add_after<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>, key: K, delay_ms: u64) {
+    q.state.with { mut s => offer_after(mut s, key, std.sync.wait_clock_ns(), delay_ms.saturating_mul(1_000_000)) }
+}
+
+pub fn ConcurrentQueue.add_rate_limited<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>, key: K) {
+    q.state.with { mut s => offer_retry(mut s, key) }
+}
+
+priv fn offer_retry<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K) {
+    let now = std.sync.wait_clock_ns()
+    let count = s.counts.lookup(key) ?? 0
+    s.counts.insert(key.owned_key(), count.saturating_add(1))
+    let delay = retry_backoff_ms(s.policy, count)
+    let bucket = reserve_retry(mut s.bucket, now, s.policy)
+    offer_after(mut s, key, now, std.num.max(delay.saturating_mul(1_000_000), bucket))
+}
+
+pub fn ConcurrentQueue.num_requeues<K: Eq + std.Hash + std.Portable>(q: ConcurrentQueue<K>, key: K) -> u64 {
+    q.state.with { mut s => s.counts.lookup(key) ?? 0 }
+}
+
+pub fn ConcurrentQueue.forget<K: Eq + std.Hash + std.Portable>(q: ConcurrentQueue<K>, key: K) {
+    q.state.with { mut s => let _ = s.counts.remove(key) }
+}

@@ -6,6 +6,9 @@ namespace mirror.runtime
 @derive(Copy)
 pub struct RESTMetricOptions {
     pub duration: bool = false,
+    /// Observe actual local lookups during endpoint preparation, including
+    /// failures. Reusing the prepared addresses produces no extra samples.
+    pub dns: bool = false,
     pub request_size: bool = false,
     pub response_size: bool = false,
     pub rate_limiter: bool = false,
@@ -13,7 +16,7 @@ pub struct RESTMetricOptions {
 }
 
 priv fn rest_enabled(options: RESTMetricOptions) -> bool {
-    options.duration || options.request_size || options.response_size || options.rate_limiter || options.retries
+    options.dns || options.duration || options.request_size || options.response_size || options.rate_limiter || options.retries
 }
 
 priv fn parse_rest_metrics(value: str) -> RESTMetricOptions from {} fails { Error } {
@@ -21,11 +24,12 @@ priv fn parse_rest_metrics(value: str) -> RESTMetricOptions from {} fails { Erro
     if value.is_empty() || value.starts_with(",") || value.ends_with(",") { fail Error { message: "expected REST metric names" } }
     for name in value.split(",") {
         if name == "duration" && !next.duration { next.duration = true }
+        else if name == "dns" && !next.dns { next.dns = true }
         else if name == "request-size" && !next.request_size { next.request_size = true }
         else if name == "response-size" && !next.response_size { next.response_size = true }
         else if name == "retries" && !next.retries { next.retries = true }
         else if name == "rate-limiter" && !next.rate_limiter { next.rate_limiter = true }
-        else { fail Error { message: "expected unique REST metric names from duration,request-size,response-size,rate-limiter,retries" } }
+        else { fail Error { message: "expected unique REST metric names from duration,request-size,response-size,rate-limiter,retries,dns" } }
     }
     next
 }
@@ -44,7 +48,9 @@ priv struct RestHistogram {
     sum: u64 = 0,
 }
 
-priv fn rest_duration(metric: u64) -> bool { metric == 0 || metric == 3 }
+priv const REST_DNS: u64 = 4
+
+priv fn rest_duration(metric: u64) -> bool { metric == 0 || metric == 3 || metric == REST_DNS }
 
 // The metrics mutex protects a complete observation. Keep the unbounded
 // request path, object and query out of both the key and the stored value.
@@ -92,18 +98,20 @@ priv fn rest_value(metric: u64, value: u64) -> str from {} {
 }
 
 priv fn write_rest_histograms(mut out: std.bytes.Bytes, rows: Map<RestHistogramKey, RestHistogram>) {
-    for metric in 0..4 {
+    for metric in 0..5 {
         let name = match metric {
             0 => "rest_client_request_duration_seconds",
             1 => "rest_client_request_size_bytes",
             2 => "rest_client_response_size_bytes",
-            _ => "rest_client_rate_limiter_duration_seconds",
+            3 => "rest_client_rate_limiter_duration_seconds",
+            _ => "rest_client_dns_resolution_duration_seconds",
         }
         let help = match metric {
             0 => "Request latency in seconds. Broken down by verb and host.",
             1 => "Request size in bytes. Broken down by verb and host.",
             2 => "Response size in bytes. Broken down by verb and host.",
-            _ => "Client side rate limiter latency in seconds. Broken down by verb, and host.",
+            3 => "Client side rate limiter latency in seconds. Broken down by verb, and host.",
+            _ => "DNS resolver latency in seconds. Broken down by host.",
         }
         let first = true
         rows.for_each { key, row =>
@@ -112,7 +120,8 @@ priv fn write_rest_histograms(mut out: std.bytes.Bytes, rows: Map<RestHistogramK
                     out.push_str("# HELP $name $help\n# TYPE $name histogram\n")
                     first = false
                 }
-                let labels = "host=\"${key.host}\",verb=\"${key.verb}\""
+                let labels = if metric == REST_DNS { "host=\"${key.host}\"" }
+                    else { "host=\"${key.host}\",verb=\"${key.verb}\"" }
                 let count = 0u64
                 let finite = if rest_duration(metric) { 12u64 } else { 11u64 }
                 for i in 0..finite {

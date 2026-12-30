@@ -7,9 +7,9 @@ kube-apiserver binaries, waits for readiness over verified HTTPS, runs
 one trusted test program, then terminates and reaps its children.
 The [test library](../pkg/envtest/) configures the same client and
 manager an operator uses. The [test program](../test/nativeclient/src/main.blood)
-runs the minimal controller and a two-version Note CRD, checks owner
-references and status, and verifies that a second reconciliation leaves
-resource versions unchanged.
+checks named users, installs a directory of CRDs, adds a served version
+to the Note API, and runs an operator twice. It checks owner references,
+status and stable resource versions, then exercises scoped cleanup.
 
 ## Run without a Go test harness
 
@@ -24,10 +24,12 @@ make setup-envtest blood-envtest nativeclient
 root=$(pwd -P)
 tmp=$(mktemp -d "$root/.build/lab.XXXXXX")
 "$root/.build/blood-envtest" "$root/.tools/envtest-1.37.0" \
-  "$tmp/run" "$root/.build/nativeclient" --timeout-ms=30000
+  "$tmp/run" "$root/.build/nativeclient" --timeout-ms=30000 \
+  --user=writer,operators,team-a --user=reader
 rmdir "$tmp"
 ```
 
+The sample uses both named users. A custom test can omit `--user`.
 A successful run exits zero. The test receives no command-line arguments.
 A failure reports a phase or exit code without forwarding the child's logs.
 The deadline is 30 seconds by default, configurable from 1 to 300000 ms.
@@ -69,6 +71,46 @@ attempts one create. A duplicate returns the Kubernetes conflict. After
 creation it polls for `Established` and checks every served version's
 discovery mapping, resource name and scope. The 10-second polling limit
 is checked between API calls. The supervisor also bounds the full test.
+
+## Install and update a directory of CRDs
+
+```blood
+let options = mirror.envtest.CRDInstallOptions {
+    paths: ["config/crd", "override.yaml"],
+    error_if_path_missing: true,
+}
+let installed = mirror.envtest.install_crds(mut api, options)?
+```
+
+Paths are relative to the test process's working directory. Prepare files
+inside the fixture or pass absolute paths from your test program.
+The [manifest loader](../pkg/envtest/README.md#install-crds-from-files)
+accepts regular YAML and JSON files, including multiple documents.
+It reads a directory in filename order and uses the last matching
+definition for each CRD. Existing definitions are updated in place.
+The call waits until each served version is discoverable.
+
+For scoped setup, use [`with_crds`](../pkg/envtest/README.md#clean-up-crds)
+to request deletion of newly created definitions on exit. Existing CRDs
+remain installed, including updates from the test. `uninstall_crds` deletes
+the specified observed definitions explicitly. Removing a CRD also removes
+its instances. Both cleanup paths guard against same-name replacements.
+
+## Test access with a second identity
+
+```blood
+let env = mirror.envtest.Environment.current()?
+let writer = env.user_config("writer")?.client()?
+defer mirror.runtime.ApiClient.close(move writer)
+```
+
+The supervisor provisions each requested user with a distinct private
+token at startup. The supplied groups confer only the permissions granted
+by Kubernetes. The [same RBAC test](../test/integration/envtest_users_test.go)
+runs with Go-issued certificates and Blood-issued fixture tokens. It
+checks both identities, observes a denied write, grants only ConfigMap
+creation to `team-a`, then checks that the reader still cannot write and
+the writer cannot read. See [user limits](../pkg/envtest/README.md#exercise-rbac-with-named-users).
 
 ## Limits
 

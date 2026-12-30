@@ -10,15 +10,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,146 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 794 | Native tests with the verdict cache disabled |
-| [Isolated queue package](../pkg/workqueue/) | 43 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 7 | Offline application, manager configuration and test fixture checks |
-| [Go reference](../test/reference/) | 589 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Shared contract](../test/conformance/) | 4,246 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 817 | Native tests with the verdict cache disabled |
+| [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
+| [Extracted SDK](../scripts/test-package.sh) | 16 | Offline application, manager configuration and test fixture checks |
+| [Go reference](../test/reference/) | 591 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 184 | Controllers, client fakes, watch streams and certificate tooling |
-| Local API server suite | 467 | 464 Kubernetes cases, two queue checks and a certificate check |
-| [Blood test launcher](../test/integration/native_envtest_test.go) | 12 | Startup, timeout, failure cleanup and a native operator on a local cluster |
+| Examples and offline integration | 190 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Local API server suite | 469 | 466 Kubernetes cases, two queue checks and a certificate check |
+| [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
 | [Linux image checks](../scripts/build-operator-image.sh) | 2 | Static amd64 and arm64 binaries and image archive structure |
 
@@ -98,6 +98,7 @@ nor client needs curl at runtime.
 | Command | What it runs |
 | --- | --- |
 | `make test-minimal` | Build the minimal operator and run the offline starter tests |
+| `make clean` | Remove local build outputs and project compiler caches after testing. Keep offline inputs, `dist/` and unrelated files. |
 | `make verify-blood` | Check the Blood project and both distributions with no Go toolchain |
 | `make test-live-blood` | Start Kubernetes with the native launcher and verify the resulting writes |
 | `make lint` | Check the Blood workspace for warnings |

@@ -47,3 +47,27 @@ pub fn Environment.config(env: Environment) -> ctrl.Config from {} fails { mirro
     config.http2 = true
     move config
 }
+
+/// Use one user provisioned by --user=NAME[,GROUP...] before API startup.
+/// A missing user or unsafe credential path fails without consulting
+/// ambient credentials or falling back to the fixture's admin identity.
+pub fn Environment.user_config(env: Environment, name: str) -> ctrl.Config from {}
+    needs { std.sys.Fs } fails { mirror.runtime.Error } {
+    let bad = mirror.runtime.Error { message: "unknown or unsafe blood-envtest user" }
+    if !mirror.runtime.valid_dns_label(name) || name == "blood-envtest" || name == "1" ||
+       name == "admin" || name == "system" { fail bad }
+    let users = "${env.dir}/users"
+    let dir = "$users/$name"
+    let resolved = std.sys.Fs.resolve(dir) ?? fail bad
+    if resolved != dir { fail bad }
+    for path in [users.clone(), dir.clone()] {
+        let info = std.sys.Fs.stat(path) ?? fail bad
+        if info.kind != .Dir || info.mode & 0o077 != 0 { fail bad }
+    }
+    let token = "$dir/token"
+    let file = std.sys.Fs.stat(token) ?? fail bad
+    if file.kind != .File || file.mode & 0o077 != 0 || file.nlink > 1 || file.len != 44 { fail bad }
+    let config = ctrl.Config.bearer(env.endpoint, "${env.dir}/ca.crt", token)?
+    config.http2 = true
+    move config
+}

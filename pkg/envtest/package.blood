@@ -1,5 +1,7 @@
 Package {
     name: "mirror.envtest",
     caps: [.Fs],
-    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] }],
+    test_caps: [.Clock, .Scheduler, .Net],
+    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] },
+           Dep { name: "yaml", caps: [] }],
 }

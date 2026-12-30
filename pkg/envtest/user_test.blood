@@ -1,0 +1,25 @@
+namespace mirror.envtest
+
+test "native fixture users select distinct private credentials with no administrator fallback" {
+    provide { std.sys.MemFs() } {
+        let endpoint = "https://127.0.0.1:12345"
+        let env = fixture_environment(endpoint, "/work/client")?
+        for dir in ["/work", "/work/client", "/work/client/users", "/work/client/users/reader",
+                    "/work/client/users/short", "/work/client/users/linked"] {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        let users = "/work/client/users"
+        save_manifest("$users/reader/token", "01234567890123456789012345678901234567890123")?
+        save_manifest("$users/short/token", "short")?
+        std.sys.Fs.symlink("$users/reader/token", "$users/linked/token")?
+        std.sys.Fs.symlink("$users/reader", "$users/alias")?
+        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }
+        let user = env.user_config("reader")?.registration(resource, "")
+        let root = env.config()?.registration(resource, "")
+        assert user.endpoint == endpoint && user.ca_file == root.ca_file && user.http2
+        assert user.token_file == "$users/reader/token" && user.token_file != root.token_file
+        for name in ["", "system:masters", "admin", "blood-envtest", "1", ".", "../client", "writer", "short", "linked", "alias"] {
+            assert (try env.user_config(name)).is_err()
+        }
+    }
+}

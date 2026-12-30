@@ -1,0 +1,78 @@
+namespace mirror.envtest
+
+priv struct CRDIdentity { name: str, uid: str, group: str }
+
+priv fn crd_identity(obj: mirror.runtime.Object) -> CRDIdentity from {} fails { mirror.runtime.Error } {
+    let bad = mirror.runtime.Error { message: "expected a cluster-scoped v1 CRD with observed UID and resourceVersion" }
+    let meta = obj.metadata
+    if obj.version != CRD_VERSION || obj.kind != CRD_KIND || !meta.ns.is_empty() ||
+       meta.uid.is_empty() || meta.version.is_empty() { fail bad }
+    let parts = std.text.split_once(meta.name, ".") ?? fail bad
+    if !mirror.runtime.valid_dns_label(parts.before) || !mirror.runtime.valid_dns_subdomain(parts.after) { fail bad }
+    CRDIdentity { name: meta.name.clone(), uid: meta.uid.clone(), group: parts.after.clone() }
+}
+
+priv fn remove_definition(mut api: mirror.runtime.ApiClient, id: CRDIdentity)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = mirror.runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
+    let .Some(current) = api.get_object(target, id.name)? else {
+        api.invalidate_group(id.group)
+        return
+    }
+    if current.metadata.uid != id.uid {
+        fail mirror.runtime.Error { message: "refusing to uninstall a replacement CRD: ${id.name}" }
+    }
+    if current.metadata.deleting.is_none() { api.delete_observed(current)? }
+    api.invalidate_group(id.group)
+}
+
+// Attempt every cleanup even when an earlier definition could not be
+// removed. Never turn a changed UID, permission failure or malformed
+// response into authority to retry a delete without preconditions.
+priv fn remove_crds(mut api: mirror.runtime.ApiClient, ids: Vec<CRDIdentity>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error } {
+    let first: Option<mirror.runtime.Error> = .None
+    for id in ids {
+        try { remove_definition(mut api, id)? } catch {
+            std.sys.IoError { .. } | std.json.Bad { .. } => {
+                if first.is_none() { first = .Some(mirror.runtime.Error { message: "CRD cleanup failed: ${id.name}" }) }
+            },
+            err => { if first.is_none() { first = .Some(move err) } },
+        }
+    }
+    if move first is .Some(err) { fail err }
+}
+
+/// Request deletion of these observed CRDs only. Preflight every identity
+/// before contacting the API. Missing or already deleting is success. This
+/// does not wait for finalizers, and never strips them.
+pub fn uninstall_crds(mut api: mirror.runtime.ApiClient, installed: Vec<mirror.runtime.Object>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error } {
+    let seen = Map.new<str, bool>()
+    let ids = Vec.new<CRDIdentity>()
+    for obj in installed {
+        let id = crd_identity(obj)?
+        if seen.contains(id.name) { fail mirror.runtime.Error { message: "duplicate CRD identity" } }
+        seen.insert(id.name.clone(), true)
+        ids.push(move id)
+    }
+    remove_crds(mut api, ids)?
+}
+
+/// Install fixtures and run a test with the observed definitions. On
+/// return, including ordinary failure during setup or the callback, request
+/// deletion only for CRDs newly created here. Updates are not rolled back.
+/// Return a Result from the callback. Setup and callback failures take
+/// precedence over cleanup failures.
+pub fn with_crds<T>(mut api: mirror.runtime.ApiClient, options: CRDInstallOptions,
+    run: (mut mirror.runtime.ApiClient, move Vec<mirror.runtime.Object>) -> Result<T, mirror.runtime.Error> from {}) -> T from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let created = Vec.new<CRDIdentity>()
+    defer remove_crds(mut api, created)?
+    let observed = install_files(mut api, options, mut created)?
+    run(mut api, move observed)?
+}

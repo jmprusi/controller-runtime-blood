@@ -1,0 +1,60 @@
+namespace bloodenvtest
+
+priv struct FixtureUser { name: str, groups: Vec<str> }
+
+// A single lower-case DNS label works as a directory component and an
+// unquoted CSV atom. In particular no user or group can name system:*.
+priv fn valid_principal(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || name.starts_with("-") || name.ends_with("-") ||
+       name == "blood-envtest" || name == "1" || name == "admin" || name == "system" { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn add_user(mut users: Vec<FixtureUser>, raw: str) fails { Problem } {
+    let bad = Problem { message: "invalid or duplicate fixture user or group" }
+    if users.len() >= 32 || raw.len() > 2111 || raw.is_empty() || raw.ends_with(",") { fail bad }
+    let parts = raw.split(",")
+    if parts.is_empty() || parts.len() > 33 || !valid_principal(parts[0]) { fail bad }
+    for user in users { if user.name == parts[0] { fail bad } }
+    let groups = Vec.new<str>()
+    for i in 1..parts.len() {
+        if !valid_principal(parts[i]) || groups.contains(parts[i]) { fail bad }
+        groups.push(parts[i].clone())
+    }
+    users.push(FixtureUser { name: parts[0].clone(), groups })
+}
+
+// kube-apiserver loads one static token CSV before startup. Stream each
+// row without copying credentials into immutable strings, argv or logs.
+priv fn write_tokens(root: str, users: Vec<FixtureUser>, entropy: [u8])
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !users.is_empty() { std.sys.Fs.create_dir_mode("$root/client/users", 0o700)? }
+    let csv = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/server/tokens.csv"), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move csv)?
+    for i in 0..(users.len() + 1) {
+        let raw = entropy[i*32..(i+1)*32]
+        for j in 0..i {
+            if std.bytes.eq(raw, entropy[j*32..(j+1)*32]) { fail Problem { message: "duplicate fixture token" } }
+        }
+        let token = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(32, .Standard))
+        defer token.zeroize()
+        let _ = std.enc.base64_encode_into(raw, .Standard, mut token)
+        if i == 0 {
+            write_new("$root/client/token", token)?
+            std.sys.Fs.write_all(csv, token)?
+            std.sys.Fs.write_all(csv, ",blood-envtest,1,system:masters\n")?
+        } else {
+            let user = users[i-1]
+            let dir = "$root/client/users/${user.name}"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            write_new("$dir/token", token)?
+            std.sys.Fs.write_all(csv, token)?
+            let groups = if user.groups.is_empty() { "" } else { ",\"${std.text.join(user.groups, ",")}\"" }
+            std.sys.Fs.write_all(csv, ",${user.name},user-${user.name}$groups\n")?
+        }
+    }
+}

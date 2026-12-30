@@ -60,7 +60,7 @@ func parseOperation(args []string) (operation, error) {
 	seen := map[string]bool{}
 	for _, arg := range flags {
 		flag, value, hasValue := strings.Cut(arg, "=")
-		boolean := arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || flag == "--kubeconfig-server-options" || flag == "--kubeconfig-proxy" || flag == "--kubeconfig-proxy-auth" || flag == "--status-json" || flag == "--force" || flag == "--dry-run" || flag == "--all-pages" || flag == "--metadata-only" ||
+		boolean := arg == "--intercept-request" || arg == "--intercept-response" || arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || flag == "--kubeconfig-server-options" || flag == "--kubeconfig-proxy" || flag == "--kubeconfig-proxy-auth" || flag == "--status-json" || flag == "--force" || flag == "--dry-run" || flag == "--all-pages" || flag == "--metadata-only" ||
 			flag == "--allow-watch-bookmarks" || flag == "--send-initial-events" || arg == "--controller" ||
 			(op.logs != nil && (arg == "--timestamps" || arg == "--previous" || arg == "--follow"))
 		if seen[flag] || (!boolean && (!hasValue || value == "")) {
@@ -68,6 +68,12 @@ func parseOperation(args []string) (operation, error) {
 		}
 		seen[flag] = true
 		switch {
+		case arg == "--intercept-request":
+			op.interceptRequest = true
+		case arg == "--intercept-response":
+			op.interceptResponse = true
+		case arg == "--intercept-stream=redact":
+			op.redactStream = true
 		case flag == "--api-max-retries" || flag == "--api-watch-retries":
 			if err := apiRetriesFlag(&op.apiMaxRetries, &op.apiWatchRetries, flag, value); err != nil {
 				return op, err
@@ -185,6 +191,11 @@ func parseOperation(args []string) (operation, error) {
 			return op, fmt.Errorf("invalid %s flag %q", op.verb, flag)
 		}
 	}
+	if op.interceptRequest && !op.hasBody() || op.interceptResponse && !op.hasBody() && op.verb != "get" ||
+		op.redactStream && op.verb != "watch" && op.verb != "logs" ||
+		op.metadataOnly && (op.interceptRequest || op.interceptResponse || op.redactStream) {
+		return op, fmt.Errorf("unexpected interception mode")
+	}
 	if op.apiQPS == 0 && op.apiBurst != 0 {
 		return op, fmt.Errorf("--api-burst requires --api-qps")
 	}
@@ -241,8 +252,14 @@ func runClient(ctx context.Context, args []string, in io.Reader, out io.Writer) 
 		return err
 	}
 	var body []byte
-	if op.hasBody() || op.verb == "create-or-patch" || op.verb == "create-or-update" {
+	if op.interceptResponse || op.hasBody() || op.verb == "create-or-patch" || op.verb == "create-or-update" {
 		body, err = readBody(in)
+		if err != nil {
+			return err
+		}
+	}
+	if op.interceptRequest || op.interceptResponse {
+		body, err = op.readTransforms(body)
 		if err != nil {
 			return err
 		}
@@ -268,6 +285,9 @@ func runClient(ctx context.Context, args []string, in io.Reader, out io.Writer) 
 	case "logs":
 		signalCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if op.redactStream {
+			out = redactedLogs{out}
+		}
 		err = (&OperatorClient{api: c}).StreamPodLogs(signalCtx, op.namespace, op.name, *op.logs, out)
 		if signalCtx.Err() != nil && ctx.Err() == nil {
 			return nil
@@ -307,6 +327,9 @@ func runClient(ctx context.Context, args []string, in io.Reader, out io.Writer) 
 		}
 	default:
 		err = c.execute(ctx, op, body, out)
+	}
+	if op.redactStream {
+		err = redactStreamError(err)
 	}
 	if op.statusJSON {
 		return clientStatusDiagnostic(err)

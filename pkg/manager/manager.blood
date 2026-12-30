@@ -327,7 +327,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
     defer drop_endpoints(move endpoints)
     for entry in m.entries {
         try {
-            let prepared = registration_endpoint(entry.config)?
+            let prepared = manager_endpoint(entry.config, lifecycle.rest)?
             endpoints.push_linear(move prepared)
         } catch {
             Error { message, code, reason, .. } => fail Error { message: "controller ${entry.name}: $message", code, reason },
@@ -335,7 +335,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         }
     }
     if m.election is .Some(e) && e.config is .Some(config) {
-        endpoints.push_linear(prepare_election_endpoint(config)?)
+        endpoints.push_linear(prepare_election_endpoint(config, lifecycle.rest)?)
     }
     let budget = if m.api_qps > 0 { Option.Some(new_api_rate(m.api_qps, m.api_burst)) }
         else { Option.None<std.sync.Shared<std.sync.Channel<APITokens>>> }

@@ -496,6 +496,13 @@ these paths.
 
 ### Reusing the queue
 
+For producers and workers in separate tasks, use
+[`ConcurrentQueue.new<K>()`](../pkg/workqueue/README.md#concurrent-workers).
+It exposes the worker operations of client-go's `TypedRateLimitingInterface`.
+Workers may schedule future offers while a key is in flight. They must call
+`done` once per successful `get`. See the [client-go comparison](../test/integration/concurrent_workqueue_test.go).
+The manager's custom dispatcher callbacks still run serially.
+
 [`mirror.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
 has no Kubernetes or HTTP dependencies. One dispatcher owns its state.
 Create it with `Queue.new()` or `Queue.with_policy(policy)`. Call `add(key)`

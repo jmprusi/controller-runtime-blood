@@ -302,6 +302,15 @@ pub fn Queue.poll_with(mut q: Queue, name: str, now: u64, custom: Option<fn(str,
     rate_limited(mut q, name, now, 1, custom, true)
 }
 
+priv fn retry_backoff_ms(policy: RetryPolicy, previous: u64) -> u64 {
+    if policy.fast_attempts > 0 {
+        if previous >= policy.fast_attempts { return policy.max_ms }
+        return std.num.min(policy.base_ms, policy.max_ms)
+    }
+    let factor = 1u64 << std.num.min<u64>(previous, 63)
+    std.num.min(policy.max_ms, policy.base_ms.saturating_mul(factor))
+}
+
 priv fn rate_limited(mut q: Queue, name: str, now: u64, floor_ms: u64, custom: Option<fn(str, u64) -> u64>, poll: bool) -> bool {
     let .Some(state) = release_key(mut q, name) else { return false }
     let failures = if poll { 0u64 } else { state.failures.saturating_add(1) }
@@ -317,12 +326,7 @@ priv fn rate_limited(mut q: Queue, name: str, now: u64, floor_ms: u64, custom: O
         when(mut q.retry_state, key)
     } else if custom is .Some(callback) {
         callback(name, retry)
-    } else if q.policy.fast_attempts > 0 {
-        if retry <= q.policy.fast_attempts { q.policy.base_ms } else { q.policy.max_ms }
-    } else {
-        let factor = 1u64 << std.num.min<u64>(state.limited, 63)
-        q.policy.base_ms.saturating_mul(factor)
-    }
+    } else { retry_backoff_ms(q.policy, state.limited) }
     let backoff = std.num.min(q.policy.max_ms, delay)
     let priority = if state.dirty { std.num.max(state.priority, state.followup) } else { state.priority }
     let delay_ns = std.num.max(backoff, floor_ms).saturating_mul(1_000_000)

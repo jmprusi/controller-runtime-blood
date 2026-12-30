@@ -1,0 +1,88 @@
+namespace mirror.runtime
+
+/// A log interceptor operates on arbitrary binary chunks. A chunk can
+/// split a line, token or UTF-8 character. Callers must handle boundaries.
+pub trait PodLogInterceptor {
+    fn before(h: Self, ns: str, pod: str, options: PodLogOptions) -> ClientDecision from {} { .Proceed }
+    fn chunk(h: Self, data: [u8]) -> LogDecision from {};
+    fn failure_message(h: Self, error: Error) -> Option<str> from {} { .None }
+}
+
+pub enum LogDecision { Keep, Drop, Replace { data: std.bytes.Bytes }, Reject { error: Error } }
+
+pub linear struct InterceptedPodLogStream<H> {
+    priv stream: PodLogStream,
+    priv hook: H,
+    priv failed: Option<Error> = .None,
+}
+
+priv fn stream_diagnostic(move error: Error, move message: Option<str>) -> Error from {} {
+    if move message is .Some(text) {
+        if error.status_message.is_some() { error.status_message = .Some(text.clone()) }
+        else { error.reason = "" }
+        error.message = move text
+    }
+    move error
+}
+
+/// Validate the effective scope and consult the hook before discovery.
+/// As with stream_pod_logs the stream owns its socket, even for follow.
+pub fn ApiClient.stream_pod_logs_with<H: PodLogInterceptor>(mut api: ApiClient,
+    namespace_arg: str, pod: str, options: PodLogOptions, move hook: H)
+    -> InterceptedPodLogStream<H> from { hook }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let ns = if namespace_arg.is_empty() { api.defaults.ns.clone() } else { namespace_arg.clone() }
+    if !api.defaults.ns.is_empty() && api.defaults.ns != ns { fail Error { message: "pod outside client namespace" } }
+    validate_pod_logs(ns, pod, options)?
+    if move hook.before(ns, pod, options) is .Reject { error } { fail error }
+    let stream = try { api.stream_pod_logs(ns, pod, options)? } catch {
+        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal } => {
+            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal }
+            let message = hook.failure_message(err)
+            fail stream_diagnostic(move err, move message)
+        },
+        err => fail err,
+    }
+    InterceptedPodLogStream { stream, hook }
+}
+
+pub fn InterceptedPodLogStream.close<H: PodLogInterceptor>(move logs: InterceptedPodLogStream<H>)
+    needs { std.sys.Net, std.sys.Poll } {
+    let InterceptedPodLogStream { stream, .. } = move logs
+    PodLogStream.close(move stream)
+}
+
+priv fn next_log_chunk<H: PodLogInterceptor>(mut logs: InterceptedPodLogStream<H>) -> Option<std.bytes.Bytes> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let result = try { logs.stream.next()? } catch {
+            std.sys.IoError { .. } => fail interrupted_exchange("log stream interrupted"),
+            err => fail err,
+        }
+        let .Some(chunk) = move result else { return .None }
+        match move logs.hook.chunk(chunk) {
+            .Keep => return .Some(move chunk),
+            .Drop => (),
+            .Replace { data } => {
+                if data.len() > MAX_FRAME { fail Error { message: "oversized log chunk replacement" } }
+                if !data.is_empty() { return .Some(move data) }
+            },
+            .Reject { error } => fail error,
+        }
+    }
+}
+
+/// A terminal failure is sticky. No more bytes are consumed after rejection.
+pub fn InterceptedPodLogStream.next<H: PodLogInterceptor>(mut logs: InterceptedPodLogStream<H>) -> Option<std.bytes.Bytes> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if logs.failed is .Some(err) { fail err.clone() }
+    try { next_log_chunk(mut logs)? } catch {
+        err => {
+            let message = logs.hook.failure_message(err)
+            let failure = stream_diagnostic(move err, move message)
+            logs.failed = .Some(failure.clone())
+            fail failure
+        },
+    }
+}

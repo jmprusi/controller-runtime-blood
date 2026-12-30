@@ -1,0 +1,101 @@
+namespace mirror.runtime
+
+/// Rewrite prepared create, update, patch and apply requests, including
+/// subresources. Object replacements preserve type and metadata. Only a
+/// status endpoint can rewrite status, and there it is the only mutable
+/// field. JSON Patch is different: trusted callbacks replace the entire
+/// validated operation array, including tests and preconditions.
+///
+/// Requires PoolTasks. Defaults and discovery run first, then transforms
+/// from the innermost scope out, then request policies on the final body.
+/// Payloads may contain sensitive application data.
+pub fn ApiClient.with_request_transform<T>(mut api: ApiClient,
+    transform: (Operation, str) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .RequestTransform, ignore_request, ignore_reply, transform, delegate_fake, work)?
+}
+
+/// Transform a full object GET or write reply after delegation and cache
+/// acknowledgement. Outermost scopes run first. A successful response must
+/// keep its discovered type and complete metadata. A v1 Status failure
+/// permits only a new message. Code, details and retry hints are preserved.
+/// Rejecting a reply does not undo the operation. Never retry it blindly.
+/// LIST, DELETE, empty 204, metadata-only responses and streams bypass
+/// this scope. The callback may receive sensitive application data.
+pub fn ApiClient.with_reply_transform<T>(mut api: ApiClient,
+    transform: (Operation, ClientReply) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    client_hook_scope<T>(mut api, .ReplyTransform, ignore_request, ignore_reply, unused_transform, transform, delegate_fake, work)?
+}
+
+priv fn unused_reply_change(_op: Operation, _reply: ClientReply) -> Result<str, Error> from {} {
+    .Err(Error { message: "unexpected reply transformation" })
+}
+
+priv fn invalid_transform() -> Error {
+    Error { message: "invalid client transformation" }
+}
+
+priv fn check_request_transform_source(op: Operation, body: str) fails { Error, std.json.Bad } {
+    if body.len() > response_limit(.API) { fail invalid_transform() }
+    if op.patch_type == "json" { unique_patch_keys(document(body)?)? }
+    else { check_patch_source(op, body)? }
+}
+
+priv fn check_request_transform(op: Operation, target: ResourceTarget, original: str, replacement: str)
+    fails { Error, std.json.Bad } {
+    check_request_transform_source(op, replacement)?
+    if target.kind.is_empty() { validate_body(op, replacement)? }
+    else { validate_typed_body(op, replacement, target.kind, target.version)? }
+    if op.patch_type == "json" { return }
+    let a = document(original)?
+    let b = document(replacement)?
+    if op.status || op.subresource == "status" {
+        let left = edit_without_status(a)?
+        let right = edit_without_status(b)?
+        if !child_matches(document(left)?, document(right)?, true)? { fail invalid_transform() }
+        return
+    }
+    for key in ["apiVersion", "kind", "metadata", "status"] {
+        if !same_patch_member(a, b, key)? { fail invalid_transform() }
+    }
+}
+
+priv fn check_failure_transform(raw: str) -> str from {} fails { Error, std.json.Bad } {
+    let status = decode_api_status(raw)?
+    let doc = document(raw)?
+    if status.code < 400 || status.code > 599 || doc.field("apiVersion")?.as_str()? != "v1" ||
+        doc.field("status")?.as_str()? != "Failure" { fail invalid_transform() }
+    set_review_field(raw, "message", "null")?
+}
+
+priv fn check_reply_transform(op: Operation, kind: str, version: str, reply: Response, replacement: str)
+    fails { Error, std.json.Bad } {
+    if reply.body.len() > response_limit(.API) || replacement.len() > response_limit(.API) { fail invalid_transform() }
+    let a = document(reply.body)?
+    let b = document(replacement)?
+    for doc in [a, b] {
+        unique_patch_keys(doc)?
+        check_transform_names(doc, false)?
+        if doc.get_field("metadata")? is .Some(meta) {
+            check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+        }
+    }
+    if reply.code < 200 || reply.code >= 300 || (a.str_or("kind", "")? == "Status" && a.str_or("status", "")? == "Failure") {
+        let left = check_failure_transform(reply.body)?
+        let right = check_failure_transform(replacement)?
+        if !child_matches(document(left)?, document(right)?, true)? { fail invalid_transform() }
+        return
+    }
+    let expected_kind = if kind.is_empty() { op.kind.clone() } else { kind.clone() }
+    let expected_version = if version.is_empty() { op.version.clone() } else { version.clone() }
+    let meta = a.field("metadata")?
+    let name = meta.field("name")?.as_str()?
+    if !object_name(name) || (!op.name.is_empty() && op.name != name) || meta.str_or("namespace", "")? != op.ns ||
+        a.field("kind")?.as_str()? != expected_kind || a.field("apiVersion")?.as_str()? != expected_version {
+        fail invalid_transform()
+    }
+    for key in ["apiVersion", "kind", "metadata"] {
+        if !same_patch_member(a, b, key)? { fail invalid_transform() }
+    }
+}

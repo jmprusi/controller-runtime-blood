@@ -21,7 +21,7 @@ priv fn invalid_election_config() -> Error {
 
 // Load credentials before any discovery, retaining the validated identity
 // for the joined election lifetime and the optional post-join release.
-priv fn prepare_election_endpoint(c: ElectionClientConfig) -> PreparedEndpoint from {}
+priv fn prepare_election_endpoint(c: ElectionClientConfig, rest: Option<view std.sync.Mutex<RestCounters>>) -> PreparedEndpoint from {}
     needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error } {
     try {
         check_identity_files(c.endpoint, c.ca_file, c.token_file, c.client_cert_file, c.client_key_file)?
@@ -33,7 +33,7 @@ priv fn prepare_election_endpoint(c: ElectionClientConfig) -> PreparedEndpoint f
         if c.reload_client_certificate { config.reload_client_certificate = true }
         if c.client_certificate_refresh_ms > 0 { config.client_certificate_refresh_ms = c.client_certificate_refresh_ms }
         config.http2 = c.http2
-        prepare_endpoint(move config)?
+        prepare_endpoint(move config, rest)?
     } catch {
         Error { .. } => fail invalid_election_config(),
         std.sys.IoError { .. } => fail invalid_election_config(),

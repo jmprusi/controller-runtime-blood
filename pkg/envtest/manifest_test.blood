@@ -1,0 +1,140 @@
+namespace mirror.envtest
+
+priv const SAMPLE_CRD: str = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: notes.lab.example
+  labels:
+    fixture: first
+spec:
+  group: lab.example
+  names: {kind: Note, plural: notes}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: |
+          first
+          ---
+          last
+        properties:
+          limit: {type: integer, default: 9007199254740993}
+          enabled: {type: boolean, default: false}
+          answer: {type: string, default: "true"}
+  - name: v1beta1
+    served: true
+    storage: false
+"#
+
+priv fn save_manifest(path: str, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, raw)?
+}
+
+test "native fixture manifest selection follows path then filename order and preserves YAML field types" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("files", 0o700)?
+        std.sys.Fs.create_dir_mode("files/nested", 0o700)?
+        save_manifest("files/20-winner.yml", SAMPLE_CRD.replace("first", "winner"))?
+        save_manifest("files/10-initial.yaml", "---\nkind: ConfigMap\n---\n$SAMPLE_CRD\n---\n")?
+        save_manifest("files/ignored.txt", "invalid: [")?
+        save_manifest("files/nested/bad.yaml", "invalid: [")?
+        save_manifest("files/30-extra.json", r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"tags.lab.example"},"spec":{"group":"lab.example","names":{"kind":"Tag","plural":"tags"},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true}]}}"#)?
+        let found = read_crd_files(CRDInstallOptions { paths: ["absent", "files"] })?
+        assert found.len() == 2 && found[0].contains(r#""fixture":"winner""#)
+        assert found[0].contains(r#""default":9007199254740993"#)
+        assert found[0].contains(r#""default":false"#) && found[0].contains(r#""default":"true""#)
+        assert found[0].contains(r#"\n---\n"#)
+        assert definition(found[1])?.metadata.name == "tags.lab.example"
+        let last = read_crd_files(CRDInstallOptions { paths: ["files", "files/10-initial.yaml"] })?
+        assert last.len() == 2 && last[0].contains(r#""fixture":"first""#)
+    }
+}
+
+test "native fixture rejects required missing paths, non-manifest files, duplicate keys and broken inputs" {
+    provide { std.sys.MemFs() } {
+        assert read_crd_files(CRDInstallOptions {})?.is_empty()
+        assert read_crd_files(CRDInstallOptions { paths: ["absent"] })?.is_empty()
+        save_manifest("broken.yaml", "invalid: [")?
+        save_manifest("dup.json", r#"{"kind":"Secret","kind":"CustomResourceDefinition"}"#)?
+        save_manifest("malformed.yml", SAMPLE_CRD.replace("notes.lab.example", "different.lab.example"))?
+        save_manifest("alias.yaml", "apiVersion: &a v1\nkind: *a\n")?
+        save_manifest("other.txt", SAMPLE_CRD)?
+        for path in ["absent", "", "broken.yaml", "dup.json", "malformed.yml", "alias.yaml", "other.txt"] {
+            let options = CRDInstallOptions { paths: [path.clone()], error_if_path_missing: true }
+            let read: Option<Vec<str>> = try read_crd_files(options)
+            assert read.is_none()
+        }
+    }
+}
+
+priv const NOTES_PATH: str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/notes.lab.example"
+
+priv fn discover_crds() -> mirror.runtime.ApiStep {
+    mirror.runtime.ApiStep { method: "GET", path: "/apis/apiextensions.k8s.io/v1",
+        reply: r#"{"groupVersion":"apiextensions.k8s.io/v1","resources":[{"name":"customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false}]}"# }
+}
+
+priv fn note_observed(uid: str, rv: str) -> str from {} {
+    let raw = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"notes.lab.example","uid":"ID","resourceVersion":"REV"},"status":{"conditions":[{"type":"Established","status":"True"}]}}"#
+    raw.replace("ID", uid).replace("REV", rv)
+}
+
+priv fn read_note(uid: str, rv: str) -> mirror.runtime.ApiStep from {} {
+    mirror.runtime.ApiStep { method: "GET", path: NOTES_PATH, reply: note_observed(uid, rv) }
+}
+
+priv fn conflicting_update() -> mirror.runtime.ApiStep {
+    mirror.runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", status: 409,
+        reply: r#"{"kind":"Status","status":"Failure","code":409,"reason":"Conflict"}"# }
+}
+
+priv fn served_note(version: str) -> mirror.runtime.ApiStep from {} {
+    let reply = r#"{"groupVersion":"lab.example/VERSION","resources":[{"name":"notes","kind":"Note","namespaced":true}]}"#
+    mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/$version", reply: reply.replace("VERSION", version) }
+}
+
+test "native fixture retries conflicting CRD update at a new revision and waits for every served version" {
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), read_note("same", "1"), conflicting_update(), read_note("same", "2"),
+        mirror.runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", reply: note_observed("same", "3") },
+        read_note("same", "3"), served_note("v1"),
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1beta1", status: 404 },
+        read_note("same", "3"), served_note("v1"), served_note("v1beta1"),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        let options = CRDInstallOptions { paths: ["notes.yml"], poll_interval_ms: 1 }
+        let installed = install_crds(mut api, options)?
+        assert installed.len() == 1 && installed[0].metadata.version == "3"
+    }
+    let calls = script.verify()?
+    assert calls[2].body.contains(r#""resourceVersion":"1""#)
+    assert calls[4].body.contains(r#""resourceVersion":"2""#) && calls[4].body.contains("9007199254740993")
+}
+
+test "native fixture preflights every file before writing and never updates a recreated CRD" {
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), read_note("old", "1"), conflicting_update(), read_note("new", "2"),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        save_manifest("bad.yml", "invalid: [")?
+        let bad: Option<Vec<mirror.runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml", "bad.yml"] })
+        assert bad.is_none()
+        let replaced: Option<Vec<mirror.runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml"] })
+        assert replaced.is_none()
+    }
+    assert script.verify()?.len() == 4
+}

@@ -1,0 +1,80 @@
+namespace mirror.envtest
+
+priv fn save_definition(mut api: mirror.runtime.ApiClient, raw: str, name: str) -> (mirror.runtime.Object, bool) from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let resource = mirror.runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
+    let .Some(current) = api.get_object(resource, name)? else {
+        // Do not turn a concurrent create or an ambiguous write into an overwrite.
+        let op = mirror.runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
+        return (mirror.runtime.Object.from_json(api.execute(op, raw)?)?, true)
+    }
+    let changed = mirror.runtime.Error { message: "CRD changed identity during update: $name" }
+    let op = mirror.runtime.Operation {
+        verb: "update", version: CRD_VERSION, kind: CRD_KIND, name: name.clone(), field_validation: "Strict",
+    }
+    let desired = mirror.runtime.Unstructured.new(raw)?
+    let uid = current.metadata.uid.clone()
+    let revision = current.metadata.version.clone()
+    // client-go's default conflict backoff has four attempts. Use fixed
+    // delays in the fixture, and never update an object recreated meanwhile.
+    for delay in [10i64, 50, 250, 0] {
+        desired.set_nested_json(["metadata", "resourceVersion"], std.json.encode(revision))?
+        let body = desired.raw()
+        let reply = if delay == 0 { api.execute(op, body)? } else {
+            try { api.execute(op, body)? } catch {
+                mirror.runtime.Error { http_code: 409, code: 409, reason: "Conflict", .. } |
+                mirror.runtime.Error { http_code: 409, code: 409, reason: "", .. } => {
+                    std.tasks.sleep(std.time.millis(delay)) ?? fail mirror.runtime.Error { message: "CRD update cancelled" }
+                    let latest = api.get_object(resource, name)? ?? fail changed
+                    if latest.metadata.uid != uid { fail changed }
+                    revision = latest.metadata.version.clone()
+                    continue
+                },
+                err => fail err,
+            }
+        }
+        let updated = mirror.runtime.Object.from_json(reply)?
+        if updated.metadata.uid != uid { fail changed }
+        return (move updated, false)
+    }
+    fail changed
+}
+
+/// Preflight the complete file set, create missing definitions, and update
+/// existing definitions using the current resourceVersion. Wait for every
+/// served version and return observed CRDs in read_crd_files order. There
+/// is no rollback or deletion if a later API operation fails.
+pub fn install_crds(mut api: mirror.runtime.ApiClient, options: CRDInstallOptions) -> Vec<mirror.runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let created = Vec.new<CRDIdentity>()
+    install_files(mut api, options, mut created)?
+}
+
+priv fn install_files(mut api: mirror.runtime.ApiClient, options: CRDInstallOptions, mut created: Vec<CRDIdentity>)
+    -> Vec<mirror.runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let timeout = if options.max_time_ms == 0 { 10_000 } else { options.max_time_ms }
+    let interval = if options.poll_interval_ms == 0 { 100 } else { options.poll_interval_ms }
+    if timeout > 86_400_000 || interval > 86_400_000 {
+        fail mirror.runtime.Error { message: "CRD wait and poll durations must not exceed one day" }
+    }
+    let files = read_crd_files(options)?
+    let saved = Vec.new<mirror.runtime.Object>()
+    for raw in files {
+        let desired = definition(raw)?
+        let (result, added) = save_definition(mut api, raw, desired.metadata.name)?
+        if result.version != CRD_VERSION || result.kind != CRD_KIND || !result.metadata.ns.is_empty() ||
+           result.metadata.name != desired.metadata.name { fail mirror.runtime.Error { message: "unexpected CRD response" } }
+        if added { created.push(crd_identity(result)?) }
+        saved.push(move result)
+    }
+    let end = std.sys.Clock.now() + timeout * 1_000_000
+    let ready = Vec.new<mirror.runtime.Object>()
+    for i in 0..files.len() {
+        ready.push(wait_for_crd(mut api, saved[i], definition(files[i])?, end, interval)?)
+    }
+    move ready
+}

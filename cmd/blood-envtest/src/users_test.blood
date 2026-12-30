@@ -1,0 +1,62 @@
+namespace bloodenvtest
+
+test "envtest accepts bounded startup users and refuses unsafe CSV and directory names" {
+    let plan = arguments(["/assets", "/work/envtest", "/bin/test", "--user=writer,operators,team-a",
+                          "--timeout-ms=123", "--user=reader"])?
+    assert plan.timeout_ms == 123 && plan.users.len() == 2
+    assert plan.users[0].name == "writer" && std.text.join(plan.users[0].groups, ",") == "operators,team-a"
+    assert plan.users[1].name == "reader" && plan.users[1].groups.is_empty()
+    for raw in ["", ",writer", "reader,", "reader,,test", "reader,test,test", "a,admin", "team-a,1", "x,blood-envtest",
+                "system", "system:masters", "system:anonymous", "writer,system:masters", "writer,system:authenticated",
+                "writer,group\nadmin", "writer,\"group\"", "writer,unauthorized group", "writer,foo\r", "ß", "admin",
+                "blood-envtest", "1", "..", "/", "-leading", "trailing-", "Bad", "path/x", "a.b", "a\\b", "a\0b",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert (try arguments(["/assets", "/work/envtest", "/bin/test", "--user=$raw"])).is_err()
+    }
+    assert (try arguments(["/assets", "/work", "/bin/test", "--user=x", "--user=x"])).is_err()
+    assert (try arguments(["/assets", "/work", "/bin/test", "--user=x,a", "--user=x,b"])).is_err()
+    assert (try arguments(["/assets", "/work", "/bin/test", "--timeout-ms=1", "--timeout-ms=2"])).is_err()
+    let args: Vec<str> = ["/assets", "/work", "/bin/test"]
+    let group = "--user=team"
+    for i in 0..32 {
+        args.push("--user=test-$i")
+        group = "$group,g-$i"
+    }
+    assert arguments(args)?.users.len() == 32
+    args.push("--user=next")
+    assert (try arguments(args)).is_err()
+    assert arguments(["/assets", "/work", "/bin/test", group.clone()])?.users[0].groups.len() == 32
+    assert (try arguments(["/assets", "/work", "/bin/test", "$group,too-many"])).is_err()
+}
+
+test "envtest tokens are distinct, private, and encoded with optional CSV group membership" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("test", 0o700)?
+        let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
+        let plan = arguments(["/assets", "/work/envtest", "/bin/test", "--user=writer,operators,team-a", "--user=reader"])?
+        prepare("test", now, plan.users)?
+        let admin = std.sys.Fs.read("test/client/token")?
+        defer admin.zeroize()
+        let writer = std.sys.Fs.read("test/client/users/writer/token")?
+        defer writer.zeroize()
+        let reader = std.sys.Fs.read("test/client/users/reader/token")?
+        defer reader.zeroize()
+        assert admin.len() == 44 && writer.len() == 44 && reader.len() == 44
+        assert admin != writer && reader != writer && admin != reader
+        let expected = std.bytes.Bytes.new()
+        defer expected.zeroize()
+        expected.push_bytes(admin.view_of())
+        expected.push_str(",blood-envtest,1,system:masters\n")
+        expected.push_bytes(writer.view_of())
+        expected.push_str(",writer,user-writer,\"operators,team-a\"\n")
+        expected.push_bytes(reader.view_of())
+        expected.push_str(",reader,user-reader\n")
+        let csv = std.sys.Fs.read("test/server/tokens.csv")?
+        defer csv.zeroize()
+        assert csv == expected
+        for path in ["test/client/users", "test/client/users/writer", "test/client/users/reader",
+                     "test/client/users/writer/token", "test/client/users/reader/token", "test/server/tokens.csv"] {
+            assert std.sys.Fs.stat(path)?.mode & 0o077 == 0
+        }
+    }
+}

@@ -230,6 +230,18 @@ undo a committed mutation. The actual acknowledgement updates cache
 consistency before response callbacks run. A preflight rejection or a
 transport failure with no reply produces no response callback.
 
+Use `with_request_transform` for JSON Patch arrays and request bodies on
+discovered subresources. Object replacements retain the type and metadata.
+A status edit may change only status. A JSON Patch callback controls the
+whole operation array, including any revision tests.
+
+Use `with_reply_transform` to replace a full object GET or write reply
+without changing the type, key or metadata. A structured failure may
+change its message while keeping the code, details and retry hints.
+A rejected reply cannot undo an acknowledged write. See the
+[scoped interceptor examples](../pkg/client/interceptor/) and
+[shared cases](../test/conformance/client_intercepts_test.go).
+
 Use `api.with_write_transform<T>(transform) { mut scoped => ... }?` to
 inspect, reject or edit the prepared body of a parent CREATE or UPDATE.
 The callback gets the effective operation and JSON after discovery and
@@ -290,9 +302,10 @@ reader. It can keep or drop an event, reject the stream with a typed error
 or return `.Replace { raw }` for a full object. Preserve the API version,
 kind, complete metadata and status. The replacement becomes both the
 typed value and the observed JSON. A metadata-only watch never supplies
-the full payload and does not accept replacement. The hook cannot filter
-bookmarks or Kubernetes error events. A dropped change produces no
-synthetic delete. Direct stream errors are terminal.
+the full payload and does not accept replacement. The optional `bookmark` callback observes progress or rejects the stream.
+The `failure_message` callback can replace a terminal diagnostic while
+retaining its structured status. Neither hook can silently skip a cursor
+or a failure. A dropped change produces no synthetic delete.
 
 Close the stream with `InterceptedWatch.close(move stream)`,
 `InterceptedTypedWatch.close(move stream)` or the corresponding fake
@@ -301,6 +314,10 @@ checks one server watch, an omitted object, masked add, change and
 delete events, and cancellation at the API gateway.
 
 ## Read Pod logs
+
+`stream_pod_logs_with` lets a [PodLogInterceptor](../pkg/client/interceptor/#intercept-a-stream)
+keep, drop, replace or reject byte chunks. Treat chunk boundaries as
+arbitrary. One line or Unicode character can span two chunks.
 
 Use the `logs` verb to receive raw bytes. These examples read the
 previous container and follow only new output from the current one.

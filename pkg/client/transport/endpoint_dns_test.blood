@@ -1,0 +1,32 @@
+namespace mirror.runtime
+
+priv layer FixtureEndpointDNS: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "api.local" { return ["127.0.0.1"] }
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+}
+
+test "REST DNS records completed and failed local lookups with only a host label" {
+    let settings = parse_rest_metrics("dns")?
+    assert settings.dns && rest_enabled(settings) && !settings.duration
+    assert (try parse_rest_metrics("dns,dns")).is_err()
+    let slots = open_rest_counters(true, settings)
+    defer close_rest_slot(move slots)
+    let state = new_lifecycle(0)
+    state.rest = .Some(slots[0])
+    provide { FixtureEndpointDNS } {
+        let _ = resolve_endpoint("api.local", .None)?
+        assert !metrics_text(state).contains("rest_client_dns_")
+        let ips = resolve_endpoint("api.local", state.rest)?
+        assert ips.len() == 1 && ips[0] == "127.0.0.1"
+        assert (try resolve_endpoint("missing.local", state.rest)).is_err()
+        assert (try resolve_endpoint("bad:credential@host", state.rest)).is_err()
+    }
+    let text = metrics_text(state)
+    for host in ["api.local", "missing.local"] {
+        assert text.contains("rest_client_dns_resolution_duration_seconds_count{host=\"$host\"} 1\n")
+        assert text.contains("rest_client_dns_resolution_duration_seconds_bucket{host=\"$host\",le=\"+Inf\"} 1\n")
+    }
+    assert !text.contains("credential") && !text.contains("rest_client_request")
+}

@@ -20,27 +20,29 @@ import (
 // Keep request bodies opaque. Reading only the identity also preserves unknown
 // fields and precise numbers in custom resources and merge patches.
 type operation struct {
-	apiQPS, apiBurst, apiMaxRetries, apiWatchRetries int
-	identityFiles                                    clientFiles
-	reloadClientCertificate                          bool
-	clientCertificateRefresh                         time.Duration
-	http2                                            bool
-	logs                                             *PodLogOptions
-	owner                                            *ownerCommand
-	group                                            string // Only used by the standalone resolver.
-	statusJSON, withStatus                           bool
-	kubeconfig                                       Kubeconfig
-	caFile, tokenFile                                string
-	verb, version, kind, namespace, name             string
-	status, force, dryRun, allPages, metadataOnly    bool
-	subresource                                      string
-	labelSelector, fieldSelector, resourceVersion    string
-	resourceVersionMatch                             metav1.ResourceVersionMatch
-	timeoutSeconds                                   int64
-	allowWatchBookmarks, sendInitialEvents           bool
-	limit, continuation, fieldManager                string
-	patchType, fieldValidation, listKind             string
-	deleteOptions                                    *metav1.DeleteOptions
+	transforms                                        *clientTransforms
+	interceptRequest, interceptResponse, redactStream bool
+	apiQPS, apiBurst, apiMaxRetries, apiWatchRetries  int
+	identityFiles                                     clientFiles
+	reloadClientCertificate                           bool
+	clientCertificateRefresh                          time.Duration
+	http2                                             bool
+	logs                                              *PodLogOptions
+	owner                                             *ownerCommand
+	group                                             string // Only used by the standalone resolver.
+	statusJSON, withStatus                            bool
+	kubeconfig                                        Kubeconfig
+	caFile, tokenFile                                 string
+	verb, version, kind, namespace, name              string
+	status, force, dryRun, allPages, metadataOnly     bool
+	subresource                                       string
+	labelSelector, fieldSelector, resourceVersion     string
+	resourceVersionMatch                              metav1.ResourceVersionMatch
+	timeoutSeconds                                    int64
+	allowWatchBookmarks, sendInitialEvents            bool
+	limit, continuation, fieldManager                 string
+	patchType, fieldValidation, listKind              string
+	deleteOptions                                     *metav1.DeleteOptions
 }
 
 // Object names, unlike namespaces and discovery resource names, can include
@@ -243,6 +245,9 @@ func (c *apiClient) executeTracked(ctx context.Context, op operation, body []byt
 	}
 	if op.hasBody() && !typed {
 		if err := op.validateBody(body); err != nil {
+			if op.transforms != nil {
+				return errTransformation
+			}
 			return err
 		}
 	}
@@ -253,7 +258,7 @@ func (c *apiClient) executeTracked(ctx context.Context, op operation, body []byt
 		}
 		return result.write(out)
 	}
-	target, _, err := c.resolveTarget(ctx, op)
+	target, discovery, err := c.resolveTarget(ctx, op)
 	if err != nil {
 		return err
 	}
@@ -262,6 +267,15 @@ func (c *apiClient) executeTracked(ctx context.Context, op operation, body []byt
 		bodyOp := op
 		bodyOp.kind, bodyOp.version = target.kind, target.version
 		if err := bodyOp.validateBody(body); err != nil {
+			if op.transforms != nil {
+				return errTransformation
+			}
+			return err
+		}
+	}
+	if op.transforms != nil && op.transforms.request != nil {
+		body, err = op.transformBody(target, body)
+		if err != nil {
 			return err
 		}
 	}
@@ -302,7 +316,16 @@ func (c *apiClient) executeTracked(ctx context.Context, op operation, body []byt
 		}
 	case "watch":
 		_, err := c.call(ctx, method, path, "", nil, func(in io.Reader) error {
-			return watchJSON(in, func(_ string, _, raw json.RawMessage) error { return writeJSON(out, raw) })
+			return checkedWatchJSON(in, op.redactStream, func(action string, object, raw json.RawMessage) error {
+				if op.redactStream {
+					next, err := redactFrame(collectionScope(discovery, op), action, object, raw)
+					if err != nil {
+						return err
+					}
+					raw = next
+				}
+				return writeJSON(out, raw)
+			})
 		})
 		return err
 	}
@@ -315,9 +338,20 @@ func (c *apiClient) executeTracked(ctx context.Context, op operation, body []byt
 			return err
 		}
 	}
-	reply, err := c.call(ctx, method, path, media, body, nil)
+	var observed *transformedReply
+	if op.transforms != nil && op.transforms.response != nil {
+		observed = &transformedReply{}
+	}
+	reply, err := c.callObserved(ctx, method, path, media, "application/json", body, nil, apiBodyLimit, observed)
 	if sub != nil {
-		err = sub.finish(reply, err)
+		if ack := sub.finish(reply, err); ack != nil && err == nil {
+			return ack
+		} else {
+			err = ack
+		}
+	}
+	if observed != nil && observed.wire != 0 {
+		reply, err = op.transformReply(target, *observed, err)
 	}
 	if err != nil {
 		return err
@@ -349,6 +383,10 @@ func (c *apiClient) callWithAccept(ctx context.Context, method, path, media, acc
 }
 
 func (c *apiClient) callBounded(ctx context.Context, method, path, media, accept string, body []byte, stream func(io.Reader) error, limit int) (_ []byte, err error) {
+	return c.callObserved(ctx, method, path, media, accept, body, stream, limit, nil)
+}
+
+func (c *apiClient) callObserved(ctx context.Context, method, path, media, accept string, body []byte, stream func(io.Reader) error, limit int, observed *transformedReply) (_ []byte, err error) {
 	if accept == metadataAccept || accept == metadataListAccept {
 		defer func() { err = metadataError(err) }()
 	}
@@ -402,6 +440,9 @@ func (c *apiClient) callBounded(ctx context.Context, method, path, media, accept
 	if err != nil {
 		return nil, err
 	}
+	if observed != nil && resp.StatusCode != http.StatusNoContent {
+		observed.wire, observed.code, observed.body = resp.StatusCode, resp.StatusCode, data
+	}
 	if resp.StatusCode == http.StatusNoContent {
 		return nil, nil
 	}
@@ -423,6 +464,10 @@ func (c *apiClient) callBounded(ctx context.Context, method, path, media, accept
 				failure.inconsistent404 = !validMissingResponse(data)
 			}
 			recordResponseError(resp, failure)
+			if observed != nil {
+				observed.code = int(failure.Code)
+				observed.retryAfter = failure.RetryAfter
+			}
 			return nil, failure
 		}
 	}
@@ -487,6 +532,10 @@ type watchResponse struct {
 }
 
 func watchJSON(in io.Reader, emit func(string, json.RawMessage, json.RawMessage) error) error {
+	return checkedWatchJSON(in, false, emit)
+}
+
+func checkedWatchJSON(in io.Reader, strict bool, emit func(string, json.RawMessage, json.RawMessage) error) error {
 	dec := json.NewDecoder(in)
 	for {
 		var raw json.RawMessage
@@ -494,6 +543,13 @@ func watchJSON(in io.Reader, emit func(string, json.RawMessage, json.RawMessage)
 			return nil
 		} else if err != nil {
 			return err
+		}
+		if strict {
+			frame, err := transformDocument(raw)
+			fields, ok := frame.(map[string]any)
+			if err != nil || !ok || !unambiguousTransformKeys(fields, "type", "object") {
+				return errTransformation
+			}
 		}
 		var event struct {
 			Type   string

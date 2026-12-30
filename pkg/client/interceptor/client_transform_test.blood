@@ -1,0 +1,117 @@
+namespace mirror.runtime
+
+priv const INTERCEPT_DENIED: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409,"message":"private","details":{"name":"x","retryAfterSeconds":2}}"#
+
+test "client interceptor rewrites a status JSON Patch then receives the actual conflict exactly once" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", status: 409,
+            reply: INTERCEPT_DENIED, retry_after_ms: 3000 },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let intent = r#"[{"op":"replace","path":"/status/value","value":9007199254740993}]"#
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let done = api.with_request_transform<bool>({ op, body =>
+            if op.status && op.ns == "dev" && op.patch_type == "json" && body == "[]" {
+                return Result.Ok(intent.clone())
+            }
+            Result.Err(invalid_transform())
+        }) { mut outer =>
+            let nested = try outer.with_reply_transform<bool>({ op, reply =>
+                if op.status && reply.body == INTERCEPT_DENIED && reply.code == 409 &&
+                    reply.http_code == 409 && reply.retry_after_ms == 3000 {
+                    return Result.Ok(reply.body.replace("private", "masked"))
+                }
+                Result.Err(invalid_transform())
+            }) { mut inner =>
+                let op = defaults_op("patch")
+                op.ns = "dev"
+                op.status = true
+                op.patch_type = "json"
+                try { let _ = inner.execute(op, "[]")?; false } catch {
+                    Error { code, http_code, retry_after_ms, reason, status_message, details, .. } =>
+                        code == 409 && http_code == 409 && reason == "Conflict" && retry_after_ms == 3000 &&
+                        status_message == .Some("masked") && details is .Some(d) && d.name == "x",
+                    std.sys.IoError { .. } | std.json.Bad { .. } => false,
+                }
+            }
+            nested is .Ok(ok) && ok
+        }?
+        assert done && api.interceptors.is_empty()
+        assert api.get_object(edit_resource(), "x")?.is_some()
+    }
+    let calls = script.verify()?
+    assert calls.len() == 3 && calls[1].body == intent && calls[1].media == "application/json-patch+json"
+}
+
+priv struct StopOnBookmark { visits: view std.sync.Atomic<u64> }
+
+impl WatchInterceptor for StopOnBookmark {
+    fn event(h: StopOnBookmark, event_type: str, obj: Object) -> WatchDecision { .Keep }
+    fn bookmark(h: StopOnBookmark, raw: str) -> ClientDecision {
+        if raw.contains("initial-events-end") { count_watch_visit(h.visits) }
+        .Reject { error: Error { message: "private", code: 409 } }
+    }
+    fn failure_message(h: StopOnBookmark, error: Error) -> Option<str> {
+        count_watch_visit(h.visits)
+        .Some("stopped")
+    }
+}
+
+test "watch interceptor observes a bookmark and its terminal rejection once" {
+    let events = "$WATCH_TEST_MARK$WATCH_TEST_MARK"
+    let script = watch_script(events, "watch=true")?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let stream = ApiClient.watch_with(script.client(), hook_watch_op(), StopOnBookmark { visits })?
+        defer InterceptedWatch.close(move stream)
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false } catch {
+                Error { code, message, .. } => assert code == 409 && message == "stopped",
+            }
+        }
+    }
+    assert visits.load(.SeqCst) == 2 && script.verify()?.len() == 2
+}
+
+priv struct RejectLogs { early: bool }
+
+impl PodLogInterceptor for RejectLogs {
+    fn before(h: RejectLogs, ns: str, pod: str, options: PodLogOptions) -> ClientDecision {
+        if h.early { return .Reject { error: Error { message: "no subscription" } } }
+        .Proceed
+    }
+    fn chunk(h: RejectLogs, data: [u8]) -> LogDecision {
+        if data.len == 3 { return .Reject { error: Error { message: "blocked", code: 451 } } }
+        .Keep
+    }
+}
+
+test "pod log interceptor rejection prevents discovery or further stream output" {
+    let discovery = r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true},{"name":"pods/log","kind":"Pod","namespaced":true,"verbs":["get"]}]}"#
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        ApiStep { method: "GET", path: "/api/v1/namespaces/dev/pods/x/log", reply: "abc" },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        try {
+            let blocked = api.stream_pod_logs_with("dev", "x", PodLogOptions {}, RejectLogs { early: true })?
+            InterceptedPodLogStream.close(move blocked)
+            assert false
+        } catch { Error { message, .. } => assert message == "no subscription", err => fail err }
+        assert script.state.with { mut state => state.calls.is_empty() }
+        let stream = api.stream_pod_logs_with("dev", "x", PodLogOptions {}, RejectLogs { early: false })?
+        defer InterceptedPodLogStream.close(move stream)
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false } catch { Error { code, .. } => assert code == 451 }
+        }
+    }
+    assert script.verify()?.len() == 2
+}

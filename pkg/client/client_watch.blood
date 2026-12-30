@@ -86,7 +86,10 @@ priv fn next_api_event(mut pending: std.bytes.Bytes, eof: bool, metadata_scope: 
         err => fail err,
     }
     let .Some(event) = doc else { pending.clear(); return .None }
-    if intercepted { unique_patch_keys(event)? }
+    if intercepted {
+        unique_patch_keys(event)?
+        check_created_keys(event, ["type", "object"])?
+    }
     let action = event.field("type")?.as_str()?
     let obj = event.field("object")?
     if !(obj.kind()? is .Object) { fail Error { message: "invalid watch object" } }

@@ -95,7 +95,7 @@ func (c *apiClient) sendAPI(req *http.Request, stream bool, size int) (*http.Res
 			ctx, cancel = context.WithTimeout(req.Context(), requestTimeout)
 			current = req.WithContext(ctx)
 		}
-		resp, err := c.http.Do(current)
+		resp, err := c.http.Do(c.rest.traceDNS(current))
 		c.rest.observeAttempt(current, resp, size, attempt > 0)
 		if err != nil || attempt >= retries {
 			return resp, cancel, err

@@ -1,0 +1,105 @@
+namespace mirror.envtest
+
+priv fn missing_note() -> mirror.runtime.ApiStep {
+    mirror.runtime.ApiStep { method: "GET", path: NOTES_PATH, status: 404 }
+}
+
+priv fn delete_note() -> mirror.runtime.ApiStep {
+    mirror.runtime.ApiStep { method: "DELETE", path: NOTES_PATH, reply: "{}" }
+}
+
+priv fn posted_note() -> mirror.runtime.ApiStep {
+    mirror.runtime.ApiStep { method: "POST",
+        path: "/apis/apiextensions.k8s.io/v1/customresourcedefinitions?fieldValidation=Strict",
+        status: 201, reply: note_observed("fixture", "1") }
+}
+
+test "native fixture uninstall preflights every identity and deletes only the observed UID at the current revision" {
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), read_note("old", "3"), delete_note(), missing_note(), read_note("new", "8"),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let note = mirror.runtime.Object.from_json(note_observed("old", "1"))?
+        let other = mirror.runtime.Object.from_json(note_observed("other", "2").replace("notes.", "tags."))?
+        assert (try uninstall_crds(mut api, [note.clone(), note.clone()])).is_err()
+        other.kind = "Secret"
+        assert (try uninstall_crds(mut api, [note.clone(), other.clone()])).is_err()
+        other.kind = CRD_KIND
+        other.metadata.ns = "unexpected"
+        assert (try uninstall_crds(mut api, [note.clone(), other.clone()])).is_err()
+        other.metadata.ns = ""
+        other.metadata.uid = ""
+        assert (try uninstall_crds(mut api, [note.clone(), other.clone()])).is_err()
+        uninstall_crds(mut api, [note.clone()])?
+        uninstall_crds(mut api, [note.clone()])?
+        assert (try uninstall_crds(mut api, [note.clone()])).is_err()
+    }
+    let calls = script.verify()?
+    let opts = mirror.runtime.Unstructured.new(calls[2].body)?
+    assert opts.nested_string(["preconditions", "uid"])? == .Some("old")
+    assert opts.nested_string(["preconditions", "resourceVersion"])? == .Some("3")
+}
+
+test "native fixture scoped CRD cleanup after failed establishment runs without entering the callback" {
+    let rejected = note_observed("fixture", "2").replace("Established", "NamesAccepted").replace("True", "False")
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), missing_note(), posted_note(),
+        mirror.runtime.ApiStep { method: "GET", path: NOTES_PATH, reply: rejected },
+        read_note("fixture", "3"), delete_note(),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        let options = CRDInstallOptions { paths: ["notes.yml"] }
+        let result: Option<bool> = try with_crds<bool>(mut api, options) { mut _client, move _fixtures =>
+            Result.Ok(true)
+        }
+        assert result.is_none()
+    }
+    assert script.verify()?.len() == 6
+}
+
+test "native fixture scoped CRD cleanup runs on callback failure after fresh discovery" {
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), missing_note(), posted_note(), read_note("fixture", "2"), served_note("v1"), served_note("v1beta1"),
+        read_note("fixture", "3"), delete_note(),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        let options = CRDInstallOptions { paths: ["notes.yml"] }
+        let failed = try {
+            with_crds<bool>(mut api, options) { mut _client, move fixtures =>
+                if fixtures[0].metadata.uid != "fixture" { return Result.Ok(false) }
+                Result.Err(mirror.runtime.Error { message: "user failure" })
+            }?
+        } catch { mirror.runtime.Error { message, .. } => message == "user failure", err => fail err }
+        assert failed
+    }
+    assert script.verify()?.len() == 8
+}
+
+test "native fixture scoped CRDs never delete a definition that existed before entry" {
+    let script = mirror.runtime.ApiScript.new([
+        discover_crds(), read_note("preexisting", "4"),
+        mirror.runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", reply: note_observed("preexisting", "5") },
+        read_note("preexisting", "5"), served_note("v1"), served_note("v1beta1"),
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        let options = CRDInstallOptions { paths: ["notes.yml"] }
+        let uid = with_crds<str>(mut api, options) { mut _client, move fixtures => Result.Ok(fixtures[0].metadata.uid.clone()) }?
+        assert uid == "preexisting"
+    }
+    assert script.verify()?.len() == 6
+}

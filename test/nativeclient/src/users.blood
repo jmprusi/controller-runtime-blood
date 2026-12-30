@@ -1,0 +1,31 @@
+namespace nativeclient
+
+@derive(std.Json)
+priv struct Subject { username: str, uid: str, groups: Vec<str> }
+
+@derive(std.Json)
+priv struct ReviewStatus { @std.Json(rename: "userInfo") user: Subject }
+
+@derive(std.Json)
+priv struct Review { status: ReviewStatus }
+
+// Exercise the actual bearer credentials against the fixture, including
+// Kubernetes' implicit group membership and RBAC enforcement.
+priv fn check_user(env: mirror.envtest.Environment, name: str, groups: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = env.user_config(name)?.client()?
+    defer mirror.runtime.ApiClient.close(move api)
+    let review = mirror.runtime.Operation { verb: "create", version: "authentication.k8s.io/v1", kind: "SelfSubjectReview" }
+    let raw = api.execute(review, r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","spec":{}}"#)?
+    let seen = std.json.decode<Review>(raw)?.status.user
+    let invalid = mirror.runtime.Error { message: "unexpected disposable user identity" }
+    if seen.username != name || seen.uid != "user-$name" || seen.groups.len() != groups.len() { fail invalid }
+    for group in groups { if !seen.groups.contains(group) { fail invalid } }
+    let create = mirror.runtime.Operation { verb: "create", version: "v1", kind: "ConfigMap", ns: NS }
+    let forbidden = try {
+        let _ = api.execute(create, r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"forbidden"}}"#)?
+        false
+    } catch { mirror.runtime.Error { http_code: 403, code: 403, reason: "Forbidden", .. } => true, err => fail err }
+    if !forbidden { fail mirror.runtime.Error { message: "unprivileged fixture user could write" } }
+}

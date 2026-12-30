@@ -30,32 +30,37 @@ priv fn check_write_source(op: Operation, body: str) fails { Error, std.json.Bad
     }
 }
 
-priv fn transform_write(api: ApiClient, op: Operation, body: str) -> Option<str> from {} fails { Error, std.json.Bad } {
+priv fn transform_write(api: ApiClient, op: Operation, target: ResourceTarget, body: str) -> Option<str> from {} fails { Error, std.json.Bad } {
     let phase = if (op.verb == "patch" || op.verb == "apply") && op.patch_type != "json" &&
         (op.subresource.is_empty() || op.subresource == "status") { HookPhase.PatchTransform }
     else if (op.verb == "create" || op.verb == "update") && !op.status && op.subresource.is_empty() {
         HookPhase.WriteTransform
-    } else { return .None }
+    } else { HookPhase.RequestTransform }
     let latest: Option<str> = .None
     let i = api.interceptors.len()
     while i > 0 {
         i -= 1
         let gate = api.interceptors[i]
-        if gate.phase != phase { continue }
+        if gate.phase != phase && gate.phase != .RequestTransform { continue }
         let raw = if move std.mem.replace(mut latest, .None) is .Some(previous) {
             move previous
         } else {
-            if phase == .PatchTransform { check_patch_source(op, body)? }
-            else { check_write_source(op, body)? }
             body.clone()
         }
+        if gate.phase == .RequestTransform { check_request_transform_source(op, raw)? }
+        else if phase == .PatchTransform { check_patch_source(op, raw)? }
+        else { check_write_source(op, raw)? }
         let request = ClientReply { http_code: 0, code: 0, retry_after_ms: 0, body: raw }
         let .Some(next) = move run_interceptor(gate, op, move request)? else {
             fail Error { message: "missing write transformation" }
         }
-        if phase == .PatchTransform { check_patch_replacement(op, body, next)? }
-        else { check_object_replacement(body, next)? }
-        validate_body(op, next)?
+        if gate.phase == .RequestTransform {
+            check_request_transform(op, target, body, next)?
+        } else {
+            if phase == .PatchTransform { check_patch_replacement(op, body, next)? }
+            else { check_object_replacement(body, next)? }
+            validate_body(op, next)?
+        }
         latest = .Some(move next)
     }
     move latest

@@ -42,11 +42,18 @@ priv fn client_response(api: ApiClient, op: Operation, mut reply: Response) fail
 
 priv fn client_response_with_kind(api: ApiClient, op: Operation, list_kind: str, mut reply: Response)
     fails { Error, std.json.Bad } {
+    client_response_target(api, op, list_kind, "", "", mut reply)?
+}
+
+priv fn client_response_target(api: ApiClient, op: Operation, list_kind: str, kind: str, version: str, mut reply: Response)
+    fails { Error, std.json.Bad } {
     let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
     for i in 0..api.interceptors.len() {
         let hook = api.interceptors[i]
-        if hook.phase == .Request || hook.phase == .Fake ||
+        if hook.phase == .Request || hook.phase == .RequestTransform || hook.phase == .Fake ||
             hook.phase == .WriteTransform || hook.phase == .PatchTransform { continue }
+        if hook.phase == .ReplyTransform && (op.metadata_only || wire == 204 ||
+            (op.verb != "get" && !has_body(op))) { continue }
         if hook.phase == .ListTransform {
             if op.verb == "list" && !op.metadata_only && !op.status && op.subresource.is_empty() &&
                 wire == 200 && reply.code == 200 && api_status(reply.body).is_none() {
@@ -62,8 +69,11 @@ priv fn client_response_with_kind(api: ApiClient, op: Operation, list_kind: str,
         let visible = if op.metadata_only { "" } else { reply.body.clone() }
         let snapshot = ClientReply { http_code: wire, code: reply.code, retry_after_ms: reply.retry_after_ms, body: visible }
         if move run_interceptor(hook, op, move snapshot)? is .Some(replacement) {
-            if hook.phase != .Transform { fail Error { message: "unexpected response substitution" } }
-            check_get_replacement(op, reply.body, replacement)?
+            if hook.phase == .ReplyTransform {
+                check_reply_transform(op, kind, version, reply, replacement)?
+            } else if hook.phase == .Transform {
+                check_get_replacement(op, reply.body, replacement)?
+            } else { fail Error { message: "unexpected response substitution" } }
             reply.body = move replacement
         }
     }

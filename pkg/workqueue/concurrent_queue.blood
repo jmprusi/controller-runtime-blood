@@ -1,0 +1,204 @@
+namespace mirror.workqueue
+
+/// Copy an application key out of a locked queue or a producer's borrow.
+/// The result must own all nested data. Implement this with key.clone()
+/// for ordinary value types. Equality and hashing must agree on every copy.
+pub trait ConcurrentKey {
+    fn owned_key(key: Self) -> Self from {};
+}
+
+impl ConcurrentKey for str {
+    fn owned_key(key: str) -> str { key.clone() }
+}
+
+impl ConcurrentKey for u64 {
+    fn owned_key(key: u64) -> u64 { key }
+}
+
+/// A FIFO shared by concurrent producers and workers. Each successful
+/// get must be paired with done, including on errors. Rate history and
+/// delayed offers are independent of this lifetime.
+pub struct ConcurrentQueue<K> {
+    priv state: std.sync.Mutex<ConcurrentState<K>>,
+}
+
+@derive(Copy)
+priv enum KeyState { Ready, Running, Dirty }
+
+priv struct Alarm<K> { key: K, due: u64 }
+
+priv linear struct ConcurrentState<K> {
+    ready: std.VecDeque<K>,
+    keys: Map<K, KeyState>,
+    running: u64 = 0,
+    stopped: bool = false,
+    drain: bool = false,
+    changed: std.sync.Shared<std.sync.WaitFlag>,
+    alarms: Vec<Alarm<K>>,
+    positions: Map<K, u64>,
+    counts: Map<K, u64>,
+    bucket: RetryBucket = RetryBucket {},
+    policy: RetryPolicy,
+}
+
+/// Default client-go per-item exponential backoff and shared token bucket.
+pub fn ConcurrentQueue.new<K: Eq + std.Hash + ConcurrentKey + std.Portable>() -> ConcurrentQueue<K> {
+    ConcurrentQueue.with_policy<K>(RetryPolicy {
+        base_ms: 5, max_ms: 1_000_000, attempts: 0, qps: 10, burst: 100,
+    })
+}
+
+/// The worker decides when to stop retrying using num_requeues and forget.
+/// As with client-go AddRateLimited, the queue itself has no attempt limit.
+pub fn ConcurrentQueue.with_policy<K: Eq + std.Hash + ConcurrentKey + std.Portable>(policy: RetryPolicy) -> ConcurrentQueue<K> {
+    let state = ConcurrentState {
+        ready: std.VecDeque.new<K>(), keys: Map.new<K, KeyState>(),
+        alarms: Vec.new<Alarm<K>>(), positions: Map.new<K, u64>(),
+        counts: Map.new<K, u64>(), policy,
+        changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    ConcurrentQueue { state: std.sync.Mutex.new(move state) }
+}
+
+priv fn release_change(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+/// Release the owner after every borrowing worker has joined.
+pub fn ConcurrentQueue.close<K: std.Portable>(move q: ConcurrentQueue<K>) {
+    let ConcurrentQueue { state } = move q
+    let ConcurrentState { changed, .. } = std.sync.Mutex.into_inner(move state)
+    release_change(move changed)
+}
+
+// Subscribe and inspect under one lock, park outside it. One shared flag
+// covers all waiters until the next transition. The fast path never
+// allocates flags when no worker is actually waiting.
+priv fn wake_queue<K>(mut s: ConcurrentState<K>) {
+    if s.changed.strong_count() <= 1 { return }
+    let old = std.mem.replace(mut s.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    old.with { f => f.notify_all() }
+    release_change(move old)
+}
+
+priv fn park_queue(move change: std.sync.Shared<std.sync.WaitFlag>, deadline: Option<u64>) fails { std.tasks.Cancelled } {
+    let timeout = Option.None<u64>
+    if deadline is .Some(due) { timeout = .Some(due.saturating_sub(std.sync.wait_clock_ns())) }
+    let signalled = change.with { f => f.wait_cancel(timeout) }
+    release_change(move change)
+    if !signalled && std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+}
+
+priv fn offer_key<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K) {
+    match s.keys.lookup(key) {
+        .Some(.Running) => s.keys.insert(key.owned_key(), .Dirty),
+        .Some(_) => (),
+        .None => {
+            s.keys.insert(key.owned_key(), .Ready)
+            s.ready.push_back(key.owned_key())
+            wake_queue(mut s)
+        },
+    }
+}
+
+pub fn ConcurrentQueue.add<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>, key: K) {
+    q.state.with { mut s =>
+        if s.stopped { return }
+        promote_due(mut s, std.sync.wait_clock_ns())
+        offer_key(mut s, key)
+    }
+}
+
+/// Number of immediately available items, excluding workers and future offers.
+pub fn ConcurrentQueue.len<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>) -> u64 {
+    q.state.with { mut s =>
+        promote_due(mut s, std.sync.wait_clock_ns())
+        s.ready.len()
+    }
+}
+
+priv linear struct NextKey<K> {
+    key: Option<K> = .None,
+    signal: Option<std.sync.Shared<std.sync.WaitFlag>> = .None,
+    deadline: Option<u64> = .None,
+}
+
+priv fn next_key<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>) -> NextKey<K> from {} {
+    promote_due(mut s, std.sync.wait_clock_ns())
+    if s.ready.pop_front() is .Some(key) {
+        s.keys.insert(key.owned_key(), .Running)
+        s.running += 1
+        return NextKey { key: .Some(key.owned_key()) }
+    }
+    if s.stopped { return NextKey {} }
+    let deadline: Option<u64> = if s.alarms.is_empty() { Option.None<u64> } else { .Some(s.alarms[0].due) }
+    NextKey { signal: .Some(s.changed.share()), deadline }
+}
+
+/// Block until an item is ready, the task is cancelled, or shutdown has
+/// emptied the FIFO. Only the last case returns None.
+pub fn ConcurrentQueue.get<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>) -> Option<K> from {}
+    fails { std.tasks.Cancelled } {
+    loop {
+        let NextKey { key, signal, deadline } = q.state.with { mut s => next_key(mut s) }
+        let .Some(change) = move signal else { return move key }
+        park_queue(move change, deadline)?
+    }
+}
+
+/// Return true for a running key. Events received during processing
+/// produce one new item at the back, even if shutdown began meanwhile.
+pub fn ConcurrentQueue.done<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>, key: K) -> bool {
+    q.state.with { mut s => finish_active(mut s, key) }
+}
+
+priv fn finish_active<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K) -> bool {
+    promote_due(mut s, std.sync.wait_clock_ns())
+    match s.keys.lookup(key) {
+        .Some(.Running) => { let _ = s.keys.remove(key) },
+        .Some(.Dirty) => {
+            s.keys.insert(key.owned_key(), .Ready)
+            s.ready.push_back(key.owned_key())
+            wake_queue(mut s)
+        },
+        _ => return false,
+    }
+    s.running -= 1
+    if s.drain && s.running == 0 { wake_queue(mut s) }
+    true
+}
+
+pub fn ConcurrentQueue.shutting_down<K: std.Portable>(q: ConcurrentQueue<K>) -> bool {
+    q.state.with { mut s => s.stopped }
+}
+
+priv fn stop_queue<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, drain: bool) {
+    if !s.stopped {
+        promote_due(mut s, std.sync.wait_clock_ns())
+        s.alarms.clear()
+        s.positions.clear()
+        s.stopped = true
+    }
+    s.drain = drain
+    wake_queue(mut s)
+}
+
+/// Ignore new offers, wake blocked workers, and interrupt any waiting drains.
+pub fn ConcurrentQueue.shut_down<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>) {
+    q.state.with { mut s => stop_queue(mut s, false) }
+}
+
+/// Like client-go, wait for in-flight work to finish. Buffered keys
+/// remain available to get. A concurrent shut_down releases this wait.
+pub fn ConcurrentQueue.shut_down_with_drain<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentQueue<K>)
+    fails { std.tasks.Cancelled } {
+    q.state.with { mut s => stop_queue(mut s, true) }
+    loop {
+        let signal: Option<std.sync.Shared<std.sync.WaitFlag>> = q.state.with { mut s =>
+            if s.drain && s.running != 0 { return .Some(s.changed.share()) }
+            Option.None<std.sync.Shared<std.sync.WaitFlag>>
+        }
+        let .Some(change) = move signal else { return }
+        park_queue(move change, .None)?
+    }
+}
