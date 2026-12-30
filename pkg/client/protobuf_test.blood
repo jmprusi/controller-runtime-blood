@@ -1,0 +1,201 @@
+namespace controller_runtime
+
+priv const NEGOTIATED_CM: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"one","namespace":"dev","uid":"uid-1","resourceVersion":"42"},"data":{"x":"private"}}"#
+priv const NEGOTIATED_STATUS: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}"#
+
+test "protobuf preference is scoped to ordinary supported reads and carried through every list page" {
+    let discovery = r#"{"groupVersion":"v1","resources":[{"name":"configmaps","namespaced":true,"kind":"ConfigMap"},{"name":"configmaps/status","namespaced":true,"kind":"ConfigMap","verbs":["get"]}]}"#
+    let crds = r#"{"groupVersion":"example.org/v1","resources":[{"name":"notes","namespaced":true,"kind":"Note"}]}"#
+    let page = r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"43","continue":"abc"},"items":[ROW]}"#
+    let path = "/api/v1/namespaces/dev/configmaps"
+    let cm = NEGOTIATED_CM
+    let list = page.replace("ROW", cm)
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        ApiStep { method: "GET", path: "$path/one", reply: cm.clone() },
+        ApiStep { method: "GET", path: "$path/one", reply: cm.clone() },
+        ApiStep { method: "GET", path: "$path?limit=1", reply: list.clone() },
+        ApiStep { method: "GET", path: "$path?continue=abc&limit=1", reply: list.replace("abc", "").replace("one", "two") },
+        ApiStep { method: "GET", path: path.clone(), reply: list.clone() },
+        ApiStep { method: "GET", path: "$path/one", reply: cm.clone() },
+        ApiStep { method: "GET", path: "$path/one/status", reply: cm.clone() },
+        ApiStep { method: "PATCH", path: "$path/one", reply: cm.clone() },
+        ApiStep { method: "GET", path: "/apis/example.org/v1", reply: crds },
+        ApiStep { method: "GET", path: "/apis/example.org/v1/namespaces/dev/notes/one",
+            reply: cm.replace("ConfigMap", "Note").replace("v1", "example.org/v1") },
+        ApiStep { method: "GET", path: "$path/missing", status: 404, reply: NEGOTIATED_STATUS },
+        ApiStep { method: "GET", path: path.clone(), reply: list.replace("ConfigMapList", "Roster") },
+        ApiStep { method: "GET", path: "$path/one", reply: cm.clone() },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let resource = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+        let op = Operation { version: "v1", kind: "ConfigMap", ns: "dev", name: "one", verb: "get" }
+        assert api.execute(op, "")? == cm
+        api.use_protobuf(true)
+        assert api.get_object(resource, "one")? is .Some(found) && found.raw == cm
+        let result = api.list_objects(resource, ListOptions { limit: 1 })?
+        assert result.items.len() == 2 && result.items[1].metadata.name == "two"
+        let collection = Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "list" }
+        assert api.execute(collection, "")? == list
+        op.metadata_only = true
+        assert !api.execute(op, "")?.contains("private")
+        op.metadata_only = false
+        op.status = true
+        assert api.execute(op, "")? == cm
+        op.status = false
+        op.verb = "patch"
+        assert api.execute(op, "{}")? == cm
+        assert api.get_object(Resource { ns: "dev", version: "example.org/v1", kind: "Note" }, "one")?.is_some()
+        assert api.get_object(resource, "missing")?.is_none()
+        assert api.list_page(resource, ListOptions { list_kind: "Roster" })?.items.len() == 1
+        api.use_protobuf(false)
+        assert api.get_object(resource, "one")?.is_some()
+    }
+    let calls = script.verify()?
+    for i in 0..calls.len() {
+        let accept = if (i >= 2 && i <= 5) || i == 11 {
+            "application/vnd.kubernetes.protobuf,application/json"
+        } else if i == 6 { METADATA_ACCEPT } else { "application/json" }
+        assert calls[i].accept == accept
+    }
+    assert protobuf_read(Resource { version: "v1", kind: "ConfigMap", ns: "dev" }, "", "UnknownRoster").is_none()
+}
+
+test "protobuf media recognition rejects ambiguous and unnegotiated layouts" {
+    let mime = "application/vnd.kubernetes.protobuf"
+    for media in [mime.clone(), "Application/Vnd.Kubernetes.Protobuf; wire=one", "$mime; x=\"one;two\""] {
+        assert protobuf_media(Headers { media: media.clone() })?
+    }
+    assert !protobuf_media(Headers { media: "application/json; charset=utf-8" })?
+    for media in ["", "application/yaml", "application/octet-stream", "$mime-x", "$mime;bad",
+                  "$mime; x=", "$mime;", "$mime; x=1;  ", "$mime; x=\"a\nb\"", "$mime, application/json", "$mime; bad=\"unterminated"] {
+        assert (try protobuf_media(Headers { media: media.clone() })).is_err()
+    }
+    let h = Headers { code: 200 }
+    parse_response_field(mut h, "Content-Type: application/json")?
+    parse_response_field(mut h, "content-type: $mime")?
+    assert (try protobuf_media(h)).is_err()
+    assert (try check_format(mime)).is_err()
+}
+
+priv fn negotiated_test_bytes(text: str) -> std.bytes.Bytes from {} {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    move bytes
+}
+
+test "protobuf responses enforce size identity and Status validation even when JSON was selected" {
+    let .Some(read) = protobuf_read(Resource { version: "v1", kind: "ConfigMap", ns: "dev" }, "one", "") else { assert false; return }
+    let raw = NEGOTIATED_CM
+    assert negotiated_payload(negotiated_test_bytes(raw), read, false, 200, raw.len())? == raw
+    assert (try negotiated_payload(negotiated_test_bytes(raw), read, false, 200, raw.len() - 1)).is_err()
+    assert (try negotiated_payload(negotiated_test_bytes(raw), read, true, 200, raw.len())).is_err()
+    assert (try negotiated_payload(negotiated_test_bytes(raw), read, false, 403, raw.len())).is_err()
+    for bad in [raw.replace("dev", "other"), raw.replace("uid-1", ""), raw.replace("42", ""),
+                raw.replace("one", "two"), raw.replace("ConfigMap", "Secret"), raw.replace("v1", "v2"),
+                raw.replace(r#""name":"one""#, r#""name":"one","name":"one""#)] {
+        let .Err(err) = try negotiated_payload(negotiated_test_bytes(bad), read, false, 200, 4096) else { assert false; return }
+        assert err.code == 0 && !err.message.contains("private")
+    }
+    for code in [200u64, 404u64] {
+        let text = negotiated_payload(negotiated_test_bytes(NEGOTIATED_STATUS), read, false, code, 4096)?
+        let ack = api_response(code, move text, 2500)
+        assert ack.http_code == code && ack.code == 404 && ack.retry_after_ms == 2500
+        assert object_not_found(ack) == (code == 404)
+    }
+    let .Some(list) = protobuf_read(Resource { version: "v1", kind: "ConfigMap", ns: "*" }, "", "") else { assert false; return }
+    let page = r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"9"},"items":[ITEM]}"#
+    assert (try validate_negotiated_body(page.replace("ITEM", raw), list, 200)).is_ok()
+    assert (try validate_negotiated_body(page.replace("ITEM", raw.replace("ConfigMap", "Secret")), list, 200)).is_err()
+    assert (try validate_negotiated_body(page.replace("ITEM", raw.replace("dev", "")), list, 200)).is_err()
+    assert (try validate_negotiated_body(page.replace("ITEM", raw), read, 200)).is_err()
+}
+
+test "protobuf preference is inherited independently by every pooled session" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        api.use_protobuf(true)
+        let pool = api.pool(2)?
+        defer ApiClientPool.close(move pool)
+        api.use_protobuf(false)
+        for _ in 0..2 {
+            let enabled = pool.with_client<bool> { mut session => session.connection.endpoint.protobuf }?
+            assert enabled
+        }
+    }
+}
+
+// Encoded with k8s.io/apimachinery v0.37.4 serializer/protobuf.NewSerializer.
+// Includes the Kubernetes magic and runtime.Unknown envelope, not just
+// the type-specific generated message.
+test "protobuf negotiated response accepts gzip ConfigMap, a continued page and binary NotFound" {
+    let cm = std.enc.base64_decode_vec("azhzAAoPCgJ2MRIJQ29uZmlnTWFwEisKHQoDb25lEgAaA2RldiIAKgV1aWQtMTICNDI4AEIAEgoKAXgSBWhlbGxvGgAiAA==", .Standard)?
+    let page = std.enc.base64_decode_vec("azhzAAoTCgJ2MRINQ29uZmlnTWFwTGlzdBI6CgsKABICNDMaA2FiYxIrCh0KA29uZRIAGgNkZXYiACoFdWlkLTEyAjQyOABCABIKCgF4EgVoZWxsbxoAIgA=", .Standard)?
+    let failure = std.enc.base64_decode_vec("azhzAAoMCgJ2MRIGU3RhdHVzEiAKBgoAEgAaABIHRmFpbHVyZRoAIghOb3RGb3VuZDCUAxoAIgA=", .Standard)?
+    let resource = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let .Some(get) = protobuf_read(resource, "one", "") else { assert false; return }
+    let .Some(list) = protobuf_read(resource, "", "") else { assert false; return }
+    let decoder = new_decoder()
+    let input = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    input.push_bytes(std.compress.gzip.compress(cm))
+    decompress(mut decoder, mut input, mut bytes, true)?
+    let binary = protobuf_media(Headers { media: "application/vnd.kubernetes.protobuf" })?
+    let raw = negotiated_payload(move bytes, get, binary, 200, 4096)?
+    let obj = document(raw)?
+    assert obj.field("apiVersion")?.as_str()? == "v1" && obj.field("kind")?.as_str()? == "ConfigMap"
+    assert obj.field("metadata")?.field("resourceVersion")?.as_str()? == "42"
+    assert obj.field("metadata")?.field("uid")?.as_str()? == "uid-1"
+    assert obj.field("data")?.field("x")?.as_str()? == "hello"
+    let small = std.bytes.Bytes.new()
+    small.push_bytes(cm)
+    assert (try negotiated_payload(move small, get, binary, 200, cm.len())).is_err()
+    let wrong = std.bytes.Bytes.new()
+    wrong.push_bytes(cm)
+    assert (try negotiated_payload(move wrong, list, binary, 200, 4096)).is_err()
+    let rows = std.bytes.Bytes.new()
+    rows.push_bytes(page)
+    let body = negotiated_payload(move rows, list, binary, 200, 4096)?
+    let collection = document(body)?
+    assert collection.field("kind")?.as_str()? == "ConfigMapList"
+    assert collection.field("metadata")?.field("resourceVersion")?.as_str()? == "43"
+    assert collection.field("metadata")?.field("continue")?.as_str()? == "abc"
+    let items = collection.field("items")?
+    let .Some(first) = items.next_elem()? else { assert false; return }
+    assert first.field("data")?.field("x")?.as_str()? == "hello" && items.next_elem()?.is_none()
+    for code in [200u64, 404u64] {
+        let reply = std.bytes.Bytes.new()
+        reply.push_bytes(failure)
+        let status = negotiated_payload(move reply, get, binary, code, 4096)?
+        let ack = api_response(code, move status, 1500)
+        assert ack.http_code == code && ack.code == 404 && ack.retry_after_ms == 1500
+        assert object_not_found(ack) == (code == 404)
+    }
+}
+
+test "protobuf preference keeps watch feed identities separate and preserves HTTP2 authorization" {
+    let source = Binding {
+        resource: Resource { version: "v1", kind: "ConfigMap", ns: "dev" },
+        collection: "/api/v1/namespaces/dev/configmaps", legacy: false,
+        endpoint: Endpoint { authority: "local", addresses: [], token: "", config: .None, http2: true },
+    }
+    let plain = physical_feed_key(source, 0, "dev", "", WatchSelectors {}, CacheProjection {}, true)?
+    source.endpoint.protobuf = true
+    let encoded = physical_feed_key(source, 0, "dev", "", WatchSelectors {}, CacheProjection {}, true)?
+    assert !same_credentials(plain, encoded) && plain != encoded
+    let .Some(read) = protobuf_read(source.resource, "", "") else { assert false; return }
+    let fields = h2_fields(WireRequest { method: "GET", path: source.collection,
+        accept: PROTOBUF_ACCEPT, protobuf: .Some(read) }, source.endpoint, "fixture")
+    let accept = false
+    let auth = false
+    for field in fields {
+        let key = std.bytes.to_str(field.name)?
+        if key == "accept" { accept = std.bytes.to_str(field.value)? == PROTOBUF_ACCEPT }
+        if key == "authorization" { auth = std.bytes.to_str(field.value)? == "Bearer fixture" && field.never_index }
+    }
+    assert accept && auth
+}

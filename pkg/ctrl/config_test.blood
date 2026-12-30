@@ -43,3 +43,11 @@ test "ctrl bearer file credentials fail closed on missing inputs and plaintext U
     assert (try Config.bearer("http://127.0.0.1:1234", "/ca", "/token")).is_err()
     assert (try Config.bearer("kubeconfig", "/ca", "/token")).is_err()
 }
+
+test "protobuf preference is opt in and follows the cluster config into worker registration" {
+    let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let cfg = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
+    assert !cfg.registration(cm, "").protobuf
+    cfg.protobuf = true
+    assert cfg.registration(cm, "").protobuf
+}

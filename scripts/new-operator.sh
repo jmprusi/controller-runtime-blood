@@ -14,11 +14,13 @@ esac
 tls="$root/.tools/tls-client-0.0.25"
 yaml="$root/.tools/yaml-0.0.25"
 http="$root/.tools/http-0.0.25"
+proto="$root/.tools/proto-0.0.25"
 if [ ! -f "$tls/package.blood" ] || [ ! -f "$tls/LICENSE" ] ||
    ! cmp -s "$root/scripts/blood-tls-client/tls.patch" "$tls/client.patch" ||
    ! cmp -s "$root/scripts/blood-tls-client/client_auth.blood" "$tls/client_auth.blood" ||
    ! cmp -s "$root/scripts/blood-tls-client/server_auth.blood" "$tls/server_auth.blood" ||
    [ ! -f "$http/package.blood" ] || [ ! -f "$http/LICENSE" ] ||
+   [ ! -f "$proto/package.blood" ] || [ ! -f "$proto/LICENSE" ] || \
    [ ! -f "$yaml/package.blood" ] || [ ! -f "$yaml/LICENSE" ]; then
     echo "Run 'make setup-blood' in $root first" >&2
     exit 1
@@ -47,6 +49,7 @@ cp -R "$root/pkg/." "$target/pkg/"
 cp -R "$tls" "$target/tls"
 cp -R "$http" "$target/http"
 cp -R "$yaml" "$target/yaml"
+cp -R "$proto" "$target/proto"
 # The application sits one level below the exported workspace root.
 sed 's|(src/operator.blood)|(app/src/operator.blood)|g' "$root/examples/greeting/README.md" > "$target/README.md"
 cp "$root/.gitignore" "$target/.gitignore"
@@ -62,6 +65,6 @@ cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$target/"
 if [ -f "$root/NOTICE" ]; then cp "$root/NOTICE" "$target/"; fi
 cp "$root/examples/greeting/greeting.yaml" "$target/greeting.yaml"
 cat > "$target/workspace.blood" <<'WORKSPACE'
-Workspace { members: ["app", "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest", "crdgen", "webhookcert", "tls", "http", "yaml"], toolchain: "0.0.25" }
+Workspace { members: ["app", "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest", "pkg/protobuf", "crdgen", "webhookcert", "tls", "http", "yaml", "proto"], toolchain: "0.0.25" }
 WORKSPACE
 printf '%s\n' "Created Blood workspace in $target"

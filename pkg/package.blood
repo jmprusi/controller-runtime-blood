@@ -3,6 +3,7 @@ Package {
     caps: [.Fs],
     test_caps: [.Clock, .Scheduler, .Net],
     deps: [Dep { name: "controller_runtime.workqueue", caps: [] },
+           Dep { name: "controller_runtime.protobuf", caps: [] },
            Dep { name: "tls", caps: [.Fs] }, Dep { name: "http", caps: [] },
            Dep { name: "yaml", caps: [] }],
 }

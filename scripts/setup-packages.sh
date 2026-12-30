@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the native TLS, HTTP and YAML libraries from one matching Blood release.
+# Install the native TLS, HTTP, YAML and protobuf libraries from one matching Blood release.
 set -eu
 cd "$(dirname "$0")/.."
 version=0.0.25
@@ -7,8 +7,9 @@ digest=26bbe6ab2fc277aca02817b9020e592d89e1af0b32552dfbc6a0aa7e460205ca
 tls=".tools/tls-$version"
 yaml=".tools/yaml-$version"
 http=".tools/http-$version"
+proto=".tools/proto-$version"
 if [ -f "$tls/package.blood" ] && [ -f "$yaml/package.blood" ] &&
-   [ -f "$http/package.blood" ]; then exit 0; fi
+   [ -f "$http/package.blood" ] && [ -f "$proto/package.blood" ]; then exit 0; fi
 mkdir -p .tools
 tmp=$(mktemp -d .tools/download-packages.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
@@ -26,11 +27,12 @@ else
   printf '%s  %s\n' "$digest" "$file" | shasum -a 256 -c -
 fi
 src="blood-$version"
-tar -xzf "$file" -C "$tmp" "$src/pkg/tls" "$src/pkg/http" "$src/pkg/yaml" "$src/LICENSE"
+tar -xzf "$file" -C "$tmp" "$src/pkg/tls" "$src/pkg/http" "$src/pkg/yaml" "$src/pkg/proto" "$src/LICENSE"
 # The release manifest uses paths and test packages from the compiler
-# workspace. Keep library sources unchanged and omit its tests and tls.io.
+# workspace. Keep library sources unchanged and omit upstream tests, tls.io and the schema generator.
 mv "$tmp/$src/pkg/tls/io" "$tmp/unused-io"
-for name in tls yaml; do
+mv "$tmp/$src/pkg/proto/gen" "$tmp/unused-gen"
+for name in tls yaml proto; do
   target=".tools/$name-$version"
   if [ -f "$target/package.blood" ]; then continue; fi
   lib="$tmp/$src/pkg/$name"

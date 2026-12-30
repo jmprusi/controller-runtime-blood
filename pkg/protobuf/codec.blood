@@ -1,0 +1,103 @@
+namespace controller_runtime.protobuf
+
+/// A malformed, oversized or unrecognized Kubernetes protobuf response.
+/// Contains no server bytes, field values or credentials.
+@derive(Copy)
+pub struct Invalid {}
+
+/// Only external objects with a schema in this release can negotiate binary reads.
+pub fn supports(version: str, kind: str) -> bool { root_id(version, kind) != 0 }
+
+priv const MAX_MESSAGE: u64 = 64 * 1024 * 1024
+priv const MAX_FIELDS: u64 = 524288
+priv const MAX_DEPTH: u64 = 48
+
+// A budget spans the envelope and all nested messages. Reader's own limits
+// apply separately to a single slice. The JSON builder checks the remaining
+// output capacity at each recursive call, including keys and punctuation.
+@derive(Copy)
+priv struct Budget { fields: u64 = MAX_FIELDS }
+
+priv fn reader(data: [u8]) -> proto.Reader from {} fails { Invalid } {
+    proto.Reader.new(data, proto.Options {
+        max_message_bytes: MAX_MESSAGE, max_depth: MAX_DEPTH, max_fields: MAX_FIELDS,
+    }) ?? fail Invalid {}
+}
+
+priv fn step(mut budget: Budget, mut r: proto.Reader, data: [u8]) -> Option<proto.Field> from {} fails { Invalid } {
+    let next = r.next(data) ?? fail Invalid {}
+    if next.is_some() {
+        if budget.fields == 0 { fail Invalid {} }
+        budget.fields -= 1
+    }
+    next
+}
+
+priv fn bytes_of(data: [u8], f: proto.Field) -> [u8] from { data } fails { Invalid } {
+    if f.wire() != .LengthDelimited { fail Invalid {} }
+    f.payload(data)
+}
+
+priv fn string_of(data: [u8], f: proto.Field, limit: u64) -> str from {} fails { Invalid } {
+    let bytes = bytes_of(data, f)?
+    if bytes.len() > limit { fail Invalid {} }
+    bytes.to_str() ?? fail Invalid {}
+}
+
+priv fn one(mut seen: Map<u32, bool>, f: proto.Field) fails { Invalid } {
+    if seen.contains(f.number()) { fail Invalid {} }
+    seen.insert(f.number(), true)
+}
+
+priv fn type_meta(mut budget: Budget, data: [u8]) -> (str, str) from {} fails { Invalid } {
+    let r = reader(data)?
+    let seen = Map.new<u32, bool>()
+    let version = ""
+    let kind = ""
+    while step(mut budget, mut r, data)? is .Some(f) {
+        one(mut seen, f)?
+        match f.number() {
+            1 => version = string_of(data, f, 256)?,
+            2 => kind = string_of(data, f, 256)?,
+            _ => fail Invalid {},
+        }
+    }
+    if kind.is_empty() || version.is_empty() { fail Invalid {} }
+    (move version, move kind)
+}
+
+/// Decode k8s\\x00 plus runtime.Unknown. Check the GVK before interpreting
+/// the inner bytes. Kubernetes may return a Status instead of a resource.
+/// The same limit bounds the uncompressed wire message and JSON document.
+pub fn decode(bytes: [u8], version: str, kind: str, limit: u64) -> str from {} fails { Invalid } {
+    if bytes.len() < 4 || bytes.len() > limit || bytes.len() > MAX_MESSAGE ||
+        bytes[0] != 'k' || bytes[1] != '8' || bytes[2] != 's' || bytes[3] != 0 { fail Invalid {} }
+    let data = bytes[4..]
+    let r = reader(data)?
+    let budget = Budget {}
+    let seen = Map.new<u32, bool>()
+    let meta: Option<proto.Field> = .None
+    let body: Option<proto.Field> = .None
+    while step(mut budget, mut r, data)? is .Some(f) {
+        one(mut seen, f)?
+        match f.number() {
+            1 => meta = .Some(f),
+            2 => body = .Some(f),
+            3 => if !bytes_of(data, f)?.is_empty() { fail Invalid {} },
+            4 => {
+                let mime = string_of(data, f, 96)?
+                if !mime.is_empty() && mime != "application/vnd.kubernetes.protobuf" { fail Invalid {} }
+            },
+            _ => fail Invalid {},
+        }
+    }
+    let (api_version, actual) = type_meta(mut budget, bytes_of(data, meta ?? fail Invalid {})?)?
+    if (version != api_version || kind != actual) && (api_version != "v1" || actual != "Status") { fail Invalid {} }
+    let id = root_id(api_version, actual)
+    if id == 0 { fail Invalid {} }
+    let raw = bytes_of(data, body ?? fail Invalid {})?
+    let maximum = if limit > MAX_MESSAGE { MAX_MESSAGE } else { limit }
+    // Both names come from a closed, generated table.
+    let prefix = "\"apiVersion\":\"$api_version\",\"kind\":\"$actual\""
+    message(mut budget, raw, id, maximum, 0, prefix)?
+}

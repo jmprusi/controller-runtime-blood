@@ -6,6 +6,7 @@ namespace controller_runtime
 priv struct FeedKey {
     excluded: str = "",
     http2: bool = false,
+    protobuf: bool = false,
     client_identity: str = "",
     client_files: ClientFiles = ClientFiles {},
     transform: u64 = 0,
@@ -101,7 +102,7 @@ priv fn physical_feed_key(b: Binding, id: u64, ns: str, selector: str, filters: 
         list_page_size: b.list_page_size,
         endpoint: b.endpoint.authority.clone(), ca_file: b.endpoint.ca_file.clone(), token_file: b.endpoint.token_file.clone(),
         client_files: b.endpoint.client_files.clone(),
-        http2: b.endpoint.http2, client_identity: b.endpoint.client_identity.clone(), base_path: b.endpoint.base_path.clone(), server_name: b.endpoint.server_name.clone(),
+        protobuf: b.endpoint.protobuf, http2: b.endpoint.http2, client_identity: b.endpoint.client_identity.clone(), base_path: b.endpoint.base_path.clone(), server_name: b.endpoint.server_name.clone(),
         proxy: b.endpoint.proxy.clone(), proxy_identity: b.endpoint.proxy_identity.clone(),
         ca_identity: b.endpoint.ca_identity.clone(), token: b.endpoint.token.clone(),
         collection: physical_collection(b, ns)?, kind: b.resource.kind.clone(),

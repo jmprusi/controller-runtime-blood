@@ -17,7 +17,7 @@ BLOOD_OFFLINE=1 "$compiler" build -o ../greeting
 
 Edit `app/src/main.blood` to register the resources and watches, and
 `app/src/operator.blood` to implement your policy. The exported project
-includes the runtime, TLS, HTTP and YAML sources, the CRD, a binding generator
+includes the runtime, TLS, HTTP, YAML and protobuf sources, the CRD, a binding generator
 and a lab certificate tool. It builds offline with the same compiler
 and a native linker. The operator requires no Go
 process, shell, curl or kubectl at runtime.

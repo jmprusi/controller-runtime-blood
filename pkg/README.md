@@ -2,18 +2,19 @@
 
 `controller_runtime` implements Kubernetes controller-runtime in Blood.
 Choose `ctrl` for cluster and manager setup, then use `controller_runtime`
-types in your reconciler. Two additional packages expose queues and test
-fixtures independently.
+types in your reconciler. Additional packages provide independent queues,
+Kubernetes wire decoding and test fixtures.
 
 | Blood dependency | Package | Purpose |
 | --- | --- | --- |
 | `ctrl` | [ctrl](ctrl/) | Cluster selection, direct client, manager and controller constructors |
 | `controller_runtime` | [runtime](package.blood) | Kubernetes clients, caches, controllers, reconciliation, webhooks and manager lifecycle |
 | `controller_runtime.workqueue` | [workqueue](workqueue/) | Independent queues, rate limiters, timers and metrics with no Kubernetes dependency |
+| `controller_runtime.protobuf` | [protobuf](protobuf/) | Pure Blood decoder for Kubernetes protobuf envelopes on supported reads |
 | `controller_runtime.envtest` | [envtest](envtest/) | Test-only client configuration, CRD installation and discovery checks |
 
-The runtime depends on `controller_runtime.workqueue` and the local HTTP, TLS and YAML
-libraries. `ctrl` depends on `controller_runtime`. `controller_runtime.envtest` depends on `ctrl`
+The runtime depends on `controller_runtime.workqueue`, `controller_runtime.protobuf`
+and the local HTTP, TLS and YAML libraries. `ctrl` depends on `controller_runtime`. `controller_runtime.envtest` depends on `ctrl`
 and `controller_runtime`. Production controllers can leave out the test package.
 Only the test launcher starts external tools.
 
@@ -37,5 +38,5 @@ lists the source changes required for older applications.
 | Diagnostics and Kubernetes Events | [healthz](healthz/) · [metrics](metrics/) · [log](log/) · [event](event/) |
 
 For an offline application, use the development checkout's `make package`
-and unpack the SDK. It includes the four packages and their pinned dependencies.
+and unpack the SDK. It includes the five packages and their pinned dependencies.
 Copying just `pkg/` leaves the transport dependencies unresolved.

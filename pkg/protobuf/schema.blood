@@ -1,0 +1,1787 @@
+// Generated from the external Kubernetes types pinned in test/go.mod.
+// See test/wirecontract/schema_test.go. Do not edit by hand.
+namespace controller_runtime.protobuf
+
+priv fn root_id(version: str, kind: str) -> u64 {
+    if version == "v1" {
+        return match kind {
+            "Binding" => 1,
+            "ComponentStatus" => 6,
+            "ComponentStatusList" => 8,
+            "ConfigMap" => 11,
+            "ConfigMapList" => 12,
+            "Endpoints" => 13,
+            "EndpointsList" => 17,
+            "Event" => 18,
+            "EventList" => 21,
+            "LimitRange" => 22,
+            "LimitRangeList" => 25,
+            "List" => 26,
+            "Namespace" => 27,
+            "NamespaceList" => 31,
+            "Node" => 32,
+            "NodeList" => 51,
+            "PersistentVolume" => 52,
+            "PersistentVolumeClaim" => 83,
+            "PersistentVolumeClaimList" => 95,
+            "PersistentVolumeList" => 96,
+            "Pod" => 97,
+            "PodList" => 211,
+            "PodTemplate" => 212,
+            "PodTemplateList" => 214,
+            "RangeAllocation" => 215,
+            "ReplicationController" => 216,
+            "ReplicationControllerList" => 220,
+            "ResourceQuota" => 221,
+            "ResourceQuotaList" => 226,
+            "Secret" => 227,
+            "SecretList" => 228,
+            "Service" => 229,
+            "ServiceAccount" => 239,
+            "ServiceAccountList" => 240,
+            "ServiceList" => 241,
+            "Status" => 242,
+            _ => 0,
+        }
+    }
+    if version == "admissionregistration.k8s.io/v1" {
+        return match kind {
+            "MutatingAdmissionPolicy" => 245,
+            "MutatingAdmissionPolicyBinding" => 257,
+            "MutatingAdmissionPolicyBindingList" => 260,
+            "MutatingAdmissionPolicyList" => 261,
+            "MutatingWebhookConfiguration" => 262,
+            "MutatingWebhookConfigurationList" => 266,
+            "ValidatingAdmissionPolicy" => 267,
+            "ValidatingAdmissionPolicyBinding" => 274,
+            "ValidatingAdmissionPolicyBindingList" => 276,
+            "ValidatingAdmissionPolicyList" => 277,
+            "ValidatingWebhookConfiguration" => 278,
+            "ValidatingWebhookConfigurationList" => 280,
+            _ => 0,
+        }
+    }
+    if version == "admissionregistration.k8s.io/v1alpha1" {
+        return match kind {
+            "MutatingAdmissionPolicy" => 281,
+            "MutatingAdmissionPolicyBinding" => 291,
+            "MutatingAdmissionPolicyBindingList" => 294,
+            "MutatingAdmissionPolicyList" => 295,
+            "ValidatingAdmissionPolicy" => 296,
+            "ValidatingAdmissionPolicyBinding" => 303,
+            "ValidatingAdmissionPolicyBindingList" => 305,
+            "ValidatingAdmissionPolicyList" => 306,
+            _ => 0,
+        }
+    }
+    if version == "admissionregistration.k8s.io/v1beta1" {
+        return match kind {
+            "MutatingAdmissionPolicy" => 307,
+            "MutatingAdmissionPolicyBinding" => 317,
+            "MutatingAdmissionPolicyBindingList" => 320,
+            "MutatingAdmissionPolicyList" => 321,
+            "MutatingWebhookConfiguration" => 322,
+            "MutatingWebhookConfigurationList" => 326,
+            "ValidatingAdmissionPolicy" => 327,
+            "ValidatingAdmissionPolicyBinding" => 334,
+            "ValidatingAdmissionPolicyBindingList" => 336,
+            "ValidatingAdmissionPolicyList" => 337,
+            "ValidatingWebhookConfiguration" => 338,
+            "ValidatingWebhookConfigurationList" => 340,
+            _ => 0,
+        }
+    }
+    if version == "apps/v1" {
+        return match kind {
+            "ControllerRevision" => 341,
+            "ControllerRevisionList" => 342,
+            "DaemonSet" => 343,
+            "DaemonSetList" => 349,
+            "Deployment" => 350,
+            "DeploymentList" => 356,
+            "ReplicaSet" => 357,
+            "ReplicaSetList" => 361,
+            "StatefulSet" => 362,
+            "StatefulSetList" => 370,
+            _ => 0,
+        }
+    }
+    if version == "apps/v1beta1" {
+        return match kind {
+            "ControllerRevision" => 371,
+            "ControllerRevisionList" => 372,
+            "Deployment" => 373,
+            "DeploymentList" => 380,
+            "Scale" => 381,
+            "StatefulSet" => 384,
+            "StatefulSetList" => 392,
+            _ => 0,
+        }
+    }
+    if version == "apps/v1beta2" {
+        return match kind {
+            "ControllerRevision" => 393,
+            "ControllerRevisionList" => 394,
+            "DaemonSet" => 395,
+            "DaemonSetList" => 401,
+            "Deployment" => 402,
+            "DeploymentList" => 408,
+            "ReplicaSet" => 409,
+            "ReplicaSetList" => 413,
+            "Scale" => 414,
+            "StatefulSet" => 417,
+            "StatefulSetList" => 425,
+            _ => 0,
+        }
+    }
+    if version == "authentication.k8s.io/v1" {
+        return match kind {
+            "SelfSubjectReview" => 426,
+            "TokenRequest" => 429,
+            "TokenReview" => 433,
+            _ => 0,
+        }
+    }
+    if version == "authentication.k8s.io/v1alpha1" {
+        return match kind {
+            "SelfSubjectReview" => 436,
+            _ => 0,
+        }
+    }
+    if version == "authentication.k8s.io/v1beta1" {
+        return match kind {
+            "SelfSubjectReview" => 438,
+            "TokenReview" => 440,
+            _ => 0,
+        }
+    }
+    if version == "authorization.k8s.io/v1" {
+        return match kind {
+            "LocalSubjectAccessReview" => 444,
+            "SelfSubjectAccessReview" => 452,
+            "SelfSubjectRulesReview" => 454,
+            "SubjectAccessReview" => 459,
+            _ => 0,
+        }
+    }
+    if version == "authorization.k8s.io/v1beta1" {
+        return match kind {
+            "LocalSubjectAccessReview" => 460,
+            "SelfSubjectAccessReview" => 465,
+            "SelfSubjectRulesReview" => 467,
+            "SubjectAccessReview" => 472,
+            _ => 0,
+        }
+    }
+    if version == "autoscaling/v1" {
+        return match kind {
+            "HorizontalPodAutoscaler" => 473,
+            "HorizontalPodAutoscalerList" => 477,
+            "Scale" => 478,
+            _ => 0,
+        }
+    }
+    if version == "autoscaling/v2" {
+        return match kind {
+            "HorizontalPodAutoscaler" => 481,
+            "HorizontalPodAutoscalerList" => 504,
+            _ => 0,
+        }
+    }
+    if version == "batch/v1" {
+        return match kind {
+            "CronJob" => 505,
+            "CronJobList" => 526,
+            "Job" => 527,
+            "JobList" => 531,
+            _ => 0,
+        }
+    }
+    if version == "batch/v1beta1" {
+        return match kind {
+            "CronJob" => 532,
+            "CronJobList" => 536,
+            _ => 0,
+        }
+    }
+    if version == "certificates.k8s.io/v1" {
+        return match kind {
+            "CertificateSigningRequest" => 537,
+            "CertificateSigningRequestList" => 541,
+            "ClusterTrustBundle" => 542,
+            "ClusterTrustBundleList" => 544,
+            "PodCertificateRequest" => 545,
+            "PodCertificateRequestList" => 548,
+            _ => 0,
+        }
+    }
+    if version == "certificates.k8s.io/v1alpha1" {
+        return match kind {
+            "ClusterTrustBundle" => 549,
+            "ClusterTrustBundleList" => 551,
+            _ => 0,
+        }
+    }
+    if version == "certificates.k8s.io/v1beta1" {
+        return match kind {
+            "CertificateSigningRequest" => 552,
+            "CertificateSigningRequestList" => 556,
+            "ClusterTrustBundle" => 557,
+            "ClusterTrustBundleList" => 559,
+            "PodCertificateRequest" => 560,
+            "PodCertificateRequestList" => 563,
+            _ => 0,
+        }
+    }
+    if version == "coordination.k8s.io/v1" {
+        return match kind {
+            "Lease" => 564,
+            "LeaseList" => 566,
+            _ => 0,
+        }
+    }
+    if version == "coordination.k8s.io/v1alpha2" {
+        return match kind {
+            "LeaseCandidate" => 567,
+            "LeaseCandidateList" => 569,
+            _ => 0,
+        }
+    }
+    if version == "coordination.k8s.io/v1beta1" {
+        return match kind {
+            "Lease" => 570,
+            "LeaseCandidate" => 572,
+            "LeaseCandidateList" => 574,
+            "LeaseList" => 575,
+            _ => 0,
+        }
+    }
+    if version == "discovery.k8s.io/v1" {
+        return match kind {
+            "EndpointSlice" => 576,
+            "EndpointSliceList" => 583,
+            _ => 0,
+        }
+    }
+    if version == "discovery.k8s.io/v1beta1" {
+        return match kind {
+            "EndpointSlice" => 584,
+            "EndpointSliceList" => 591,
+            _ => 0,
+        }
+    }
+    if version == "events.k8s.io/v1" {
+        return match kind {
+            "Event" => 592,
+            "EventList" => 594,
+            _ => 0,
+        }
+    }
+    if version == "events.k8s.io/v1beta1" {
+        return match kind {
+            "Event" => 595,
+            "EventList" => 597,
+            _ => 0,
+        }
+    }
+    if version == "extensions/v1beta1" {
+        return match kind {
+            "DaemonSet" => 598,
+            "DaemonSetList" => 604,
+            "Deployment" => 605,
+            "DeploymentList" => 612,
+            "Ingress" => 613,
+            "IngressList" => 625,
+            "NetworkPolicy" => 626,
+            "NetworkPolicyList" => 633,
+            "ReplicaSet" => 634,
+            "ReplicaSetList" => 638,
+            "Scale" => 639,
+            _ => 0,
+        }
+    }
+    if version == "flowcontrol.apiserver.k8s.io/v1" {
+        return match kind {
+            "FlowSchema" => 642,
+            "FlowSchemaList" => 655,
+            "PriorityLevelConfiguration" => 656,
+            "PriorityLevelConfigurationList" => 664,
+            _ => 0,
+        }
+    }
+    if version == "flowcontrol.apiserver.k8s.io/v1beta1" {
+        return match kind {
+            "FlowSchema" => 665,
+            "FlowSchemaList" => 678,
+            "PriorityLevelConfiguration" => 679,
+            "PriorityLevelConfigurationList" => 687,
+            _ => 0,
+        }
+    }
+    if version == "flowcontrol.apiserver.k8s.io/v1beta2" {
+        return match kind {
+            "FlowSchema" => 688,
+            "FlowSchemaList" => 701,
+            "PriorityLevelConfiguration" => 702,
+            "PriorityLevelConfigurationList" => 710,
+            _ => 0,
+        }
+    }
+    if version == "flowcontrol.apiserver.k8s.io/v1beta3" {
+        return match kind {
+            "FlowSchema" => 711,
+            "FlowSchemaList" => 724,
+            "PriorityLevelConfiguration" => 725,
+            "PriorityLevelConfigurationList" => 733,
+            _ => 0,
+        }
+    }
+    if version == "internal.apiserver.k8s.io/v1alpha1" {
+        return match kind {
+            "StorageVersion" => 734,
+            "StorageVersionList" => 739,
+            _ => 0,
+        }
+    }
+    if version == "lifecycle.k8s.io/v1alpha1" {
+        return match kind {
+            "Eviction" => 740,
+            "EvictionList" => 748,
+            "EvictionRequest" => 749,
+            "EvictionRequestList" => 754,
+            _ => 0,
+        }
+    }
+    if version == "meta.k8s.io/v1" {
+        return match kind {
+            "PartialObjectMetadata" => 755,
+            "PartialObjectMetadataList" => 756,
+            _ => 0,
+        }
+    }
+    if version == "networking.k8s.io/v1" {
+        return match kind {
+            "IPAddress" => 757,
+            "IPAddressList" => 760,
+            "Ingress" => 761,
+            "IngressClass" => 775,
+            "IngressClassList" => 778,
+            "IngressList" => 779,
+            "NetworkPolicy" => 780,
+            "NetworkPolicyList" => 787,
+            "ServiceCIDR" => 788,
+            "ServiceCIDRList" => 791,
+            _ => 0,
+        }
+    }
+    if version == "networking.k8s.io/v1beta1" {
+        return match kind {
+            "IPAddress" => 792,
+            "IPAddressList" => 795,
+            "Ingress" => 796,
+            "IngressClass" => 808,
+            "IngressClassList" => 811,
+            "IngressList" => 812,
+            "ServiceCIDR" => 813,
+            "ServiceCIDRList" => 816,
+            _ => 0,
+        }
+    }
+    if version == "node.k8s.io/v1" {
+        return match kind {
+            "RuntimeClass" => 817,
+            "RuntimeClassList" => 820,
+            _ => 0,
+        }
+    }
+    if version == "node.k8s.io/v1alpha1" {
+        return match kind {
+            "RuntimeClass" => 821,
+            "RuntimeClassList" => 825,
+            _ => 0,
+        }
+    }
+    if version == "node.k8s.io/v1beta1" {
+        return match kind {
+            "RuntimeClass" => 826,
+            "RuntimeClassList" => 829,
+            _ => 0,
+        }
+    }
+    if version == "policy/v1" {
+        return match kind {
+            "Eviction" => 830,
+            "PodDisruptionBudget" => 833,
+            "PodDisruptionBudgetList" => 836,
+            _ => 0,
+        }
+    }
+    if version == "policy/v1beta1" {
+        return match kind {
+            "Eviction" => 837,
+            "PodDisruptionBudget" => 838,
+            "PodDisruptionBudgetList" => 841,
+            _ => 0,
+        }
+    }
+    if version == "rbac.authorization.k8s.io/v1" {
+        return match kind {
+            "ClusterRole" => 842,
+            "ClusterRoleBinding" => 845,
+            "ClusterRoleBindingList" => 848,
+            "ClusterRoleList" => 849,
+            "Role" => 850,
+            "RoleBinding" => 851,
+            "RoleBindingList" => 852,
+            "RoleList" => 853,
+            _ => 0,
+        }
+    }
+    if version == "rbac.authorization.k8s.io/v1alpha1" {
+        return match kind {
+            "ClusterRole" => 854,
+            "ClusterRoleBinding" => 857,
+            "ClusterRoleBindingList" => 860,
+            "ClusterRoleList" => 861,
+            "Role" => 862,
+            "RoleBinding" => 863,
+            "RoleBindingList" => 864,
+            "RoleList" => 865,
+            _ => 0,
+        }
+    }
+    if version == "rbac.authorization.k8s.io/v1beta1" {
+        return match kind {
+            "ClusterRole" => 866,
+            "ClusterRoleBinding" => 869,
+            "ClusterRoleBindingList" => 872,
+            "ClusterRoleList" => 873,
+            "Role" => 874,
+            "RoleBinding" => 875,
+            "RoleBindingList" => 876,
+            "RoleList" => 877,
+            _ => 0,
+        }
+    }
+    if version == "resource.k8s.io/v1" {
+        return match kind {
+            "DeviceClass" => 878,
+            "DeviceClassList" => 885,
+            "DeviceTaintRule" => 886,
+            "DeviceTaintRuleList" => 891,
+            "ResourceClaim" => 892,
+            "ResourceClaimList" => 911,
+            "ResourceClaimTemplate" => 912,
+            "ResourceClaimTemplateList" => 914,
+            "ResourceSlice" => 915,
+            "ResourceSliceList" => 929,
+            _ => 0,
+        }
+    }
+    if version == "resource.k8s.io/v1alpha3" {
+        return match kind {
+            "DeviceTaintRule" => 930,
+            "DeviceTaintRuleList" => 935,
+            "ResourcePoolStatusRequest" => 936,
+            "ResourcePoolStatusRequestList" => 943,
+            _ => 0,
+        }
+    }
+    if version == "resource.k8s.io/v1beta1" {
+        return match kind {
+            "DeviceClass" => 944,
+            "DeviceClassList" => 951,
+            "ResourceClaim" => 952,
+            "ResourceClaimList" => 970,
+            "ResourceClaimTemplate" => 971,
+            "ResourceClaimTemplateList" => 973,
+            "ResourceSlice" => 974,
+            "ResourceSliceList" => 990,
+            _ => 0,
+        }
+    }
+    if version == "resource.k8s.io/v1beta2" {
+        return match kind {
+            "DeviceClass" => 991,
+            "DeviceClassList" => 998,
+            "DeviceTaintRule" => 999,
+            "DeviceTaintRuleList" => 1004,
+            "ResourceClaim" => 1005,
+            "ResourceClaimList" => 1024,
+            "ResourceClaimTemplate" => 1025,
+            "ResourceClaimTemplateList" => 1027,
+            "ResourceSlice" => 1028,
+            "ResourceSliceList" => 1042,
+            _ => 0,
+        }
+    }
+    if version == "scheduling.k8s.io/v1" {
+        return match kind {
+            "PriorityClass" => 1043,
+            "PriorityClassList" => 1044,
+            _ => 0,
+        }
+    }
+    if version == "scheduling.k8s.io/v1alpha3" {
+        return match kind {
+            "CompositePodGroup" => 1045,
+            "CompositePodGroupList" => 1056,
+            "PodGroup" => 1057,
+            "PodGroupList" => 1069,
+            "Workload" => 1070,
+            "WorkloadList" => 1075,
+            _ => 0,
+        }
+    }
+    if version == "scheduling.k8s.io/v1beta1" {
+        return match kind {
+            "PodGroup" => 1076,
+            "PodGroupList" => 1090,
+            "PriorityClass" => 1091,
+            "PriorityClassList" => 1092,
+            "Workload" => 1093,
+            "WorkloadList" => 1105,
+            _ => 0,
+        }
+    }
+    if version == "storage.k8s.io/v1" {
+        return match kind {
+            "CSIDriver" => 1106,
+            "CSIDriverList" => 1109,
+            "CSINode" => 1110,
+            "CSINodeList" => 1117,
+            "CSIStorageCapacity" => 1118,
+            "CSIStorageCapacityList" => 1119,
+            "StorageClass" => 1120,
+            "StorageClassList" => 1123,
+            "VolumeAttachment" => 1124,
+            "VolumeAttachmentList" => 1129,
+            "VolumeAttributesClass" => 1130,
+            "VolumeAttributesClassList" => 1131,
+            _ => 0,
+        }
+    }
+    if version == "storage.k8s.io/v1alpha1" {
+        return match kind {
+            "CSIStorageCapacity" => 1132,
+            "CSIStorageCapacityList" => 1133,
+            "VolumeAttachment" => 1134,
+            "VolumeAttachmentList" => 1139,
+            "VolumeAttributesClass" => 1140,
+            "VolumeAttributesClassList" => 1141,
+            _ => 0,
+        }
+    }
+    if version == "storage.k8s.io/v1beta1" {
+        return match kind {
+            "CSIDriver" => 1142,
+            "CSIDriverList" => 1145,
+            "CSINode" => 1146,
+            "CSINodeList" => 1153,
+            "CSIStorageCapacity" => 1154,
+            "CSIStorageCapacityList" => 1155,
+            "StorageClass" => 1156,
+            "StorageClassList" => 1157,
+            "VolumeAttachment" => 1158,
+            "VolumeAttachmentList" => 1163,
+            "VolumeAttributesClass" => 1164,
+            "VolumeAttributesClassList" => 1165,
+            _ => 0,
+        }
+    }
+    if version == "storagemigration.k8s.io/v1" {
+        return match kind {
+            "StorageVersionMigration" => 1166,
+            "StorageVersionMigrationList" => 1170,
+            _ => 0,
+        }
+    }
+    if version == "storagemigration.k8s.io/v1beta1" {
+        return match kind {
+            "StorageVersionMigration" => 1171,
+            "StorageVersionMigrationList" => 1174,
+            _ => 0,
+        }
+    }
+    0
+}
+
+priv fn descriptor(id: u64) -> str from {} {
+    match id {
+        1 => "1:metadata:2 2:target:5", // v1.Binding
+        2 => "1:name:s? 2:generateName:s? 3:namespace:s? 4:selfLink:s? 5:uid:s? 6:resourceVersion:s? 7:generation:j? 8:creationTimestamp:t? 9:deletionTimestamp:t 10:deletionGracePeriodSeconds:j 11:labels:+s? 12:annotations:+s? 13:ownerReferences:*3? 14:finalizers:*s? 17:managedFields:*4?", // v1.ObjectMeta
+        3 => "5:apiVersion:s 1:kind:s 3:name:s 4:uid:s 6:controller:b 7:blockOwnerDeletion:b", // v1.OwnerReference
+        4 => "1:manager:s? 2:operation:s? 3:apiVersion:s? 4:time:t 6:fieldsType:s? 7:fieldsV1:f 8:subresource:s?", // v1.ManagedFieldsEntry
+        5 => "1:kind:s? 2:namespace:s? 3:name:s? 4:uid:s? 5:apiVersion:s? 6:resourceVersion:s? 7:fieldPath:s?", // v1.ObjectReference
+        6 => "1:metadata:2 2:conditions:*7?", // v1.ComponentStatus
+        7 => "1:type:s 2:status:s 3:message:s? 4:error:s?", // v1.ComponentCondition
+        8 => "1:metadata:9 2:items:*6!", // v1.ComponentStatusList
+        9 => "1:selfLink:s? 2:resourceVersion:s? 3:continue:s? 4:remainingItemCount:j 5:shardInfo:10", // v1.ListMeta
+        10 => "1:selector:s", // v1.ShardInfo
+        11 => "1:metadata:2 4:immutable:b 2:data:+s? 3:binaryData:+d?", // v1.ConfigMap
+        12 => "1:metadata:9 2:items:*11!", // v1.ConfigMapList
+        13 => "1:metadata:2 2:subsets:*14?", // v1.Endpoints
+        14 => "1:addresses:*15? 2:notReadyAddresses:*15? 3:ports:*16?", // v1.EndpointSubset
+        15 => "1:ip:s 3:hostname:s? 4:nodeName:s 2:targetRef:5", // v1.EndpointAddress
+        16 => "1:name:s? 2:port:i 3:protocol:s? 4:appProtocol:s", // v1.EndpointPort
+        17 => "1:metadata:9 2:items:*13!", // v1.EndpointsList
+        18 => "1:metadata:2 2:involvedObject:5 3:reason:s? 4:message:s? 5:source:19 6:firstTimestamp:t 7:lastTimestamp:t 8:count:i? 9:type:s? 10:eventTime:u 11:series:20 12:action:s? 13:related:5 14:reportingComponent:s 15:reportingInstance:s", // v1.Event
+        19 => "1:component:s? 2:host:s?", // v1.EventSource
+        20 => "1:count:i? 2:lastObservedTime:u", // v1.EventSeries
+        21 => "1:metadata:9 2:items:*18!", // v1.EventList
+        22 => "1:metadata:2 2:spec:23", // v1.LimitRange
+        23 => "1:limits:*24!", // v1.LimitRangeSpec
+        24 => "1:type:s 2:max:+q? 3:min:+q? 4:default:+q? 5:defaultRequest:+q? 6:maxLimitRequestRatio:+q?", // v1.LimitRangeItem
+        25 => "1:metadata:9 2:items:*22!", // v1.LimitRangeList
+        26 => "1:metadata:9 2:items:*r!", // v1.List
+        27 => "1:metadata:2 2:spec:28 3:status:29", // v1.Namespace
+        28 => "1:finalizers:*s?", // v1.NamespaceSpec
+        29 => "1:phase:s? 2:conditions:*30?", // v1.NamespaceStatus
+        30 => "1:type:s 2:status:s 4:lastTransitionTime:t 5:reason:s? 6:message:s?", // v1.NamespaceCondition
+        31 => "1:metadata:9 2:items:*27!", // v1.NamespaceList
+        32 => "1:metadata:2 2:spec:33 3:status:38", // v1.Node
+        33 => "1:podCIDR:s? 7:podCIDRs:*s? 3:providerID:s? 4:unschedulable:b? 5:taints:*34? 6:configSource:35 2:externalID:s? 8:podPreemptionPolicy:37", // v1.NodeSpec
+        34 => "1:key:s 2:value:s? 3:effect:s 4:timeAdded:t", // v1.Taint
+        35 => "2:configMap:36", // v1.NodeConfigSource
+        36 => "1:namespace:s 2:name:s 3:uid:s? 4:resourceVersion:s? 5:kubeletConfigKey:s", // v1.ConfigMapNodeConfigSource
+        37 => "1:disableResizePreemption:*s?", // v1.NodePodPreemptionPolicy
+        38 => "1:capacity:+q? 2:allocatable:+q? 3:phase:s? 4:conditions:*39? 5:addresses:*40? 6:daemonEndpoints:41 7:nodeInfo:43 8:images:*45? 9:volumesInUse:*s? 10:volumesAttached:*46? 11:config:47 12:runtimeHandlers:*48? 13:features:50 14:declaredFeatures:*s?", // v1.NodeStatus
+        39 => "1:type:s 2:status:s 3:lastHeartbeatTime:t 4:lastTransitionTime:t 5:reason:s? 6:message:s?", // v1.NodeCondition
+        40 => "1:type:s 2:address:s", // v1.NodeAddress
+        41 => "1:kubeletEndpoint:42", // v1.NodeDaemonEndpoints
+        42 => "1:Port:i", // v1.DaemonEndpoint
+        43 => "1:machineID:s 2:systemUUID:s 3:bootID:s 4:kernelVersion:s 5:osImage:s 6:containerRuntimeVersion:s 7:kubeletVersion:s 8:kubeProxyVersion:s 9:operatingSystem:s 10:architecture:s 11:swap:44 12:runningInUserNamespace:b", // v1.NodeSystemInfo
+        44 => "1:capacity:j", // v1.NodeSwapStatus
+        45 => "1:names:*s! 2:sizeBytes:j?", // v1.ContainerImage
+        46 => "1:name:s 2:devicePath:s", // v1.AttachedVolume
+        47 => "1:assigned:35 2:active:35 3:lastKnownGood:35 4:error:s?", // v1.NodeConfigStatus
+        48 => "1:name:s 2:features:49", // v1.NodeRuntimeHandler
+        49 => "1:recursiveReadOnlyMounts:b 2:userNamespaces:b", // v1.NodeRuntimeHandlerFeatures
+        50 => "1:supplementalGroupsPolicy:b", // v1.NodeFeatures
+        51 => "1:metadata:9 2:items:*32!", // v1.NodeList
+        52 => "1:metadata:2 2:spec:53 3:status:82", // v1.PersistentVolume
+        53 => "1:capacity:+q? 2::54 3:accessModes:*s? 4:claimRef:5 5:persistentVolumeReclaimPolicy:s? 6:storageClassName:s? 7:mountOptions:*s? 8:volumeMode:s 9:nodeAffinity:78 10:volumeAttributesClassName:s", // v1.PersistentVolumeSpec
+        54 => "1:gcePersistentDisk:55 2:awsElasticBlockStore:56 3:hostPath:57 4:glusterfs:58 5:nfs:59 6:rbd:60 7:iscsi:62 8:cinder:63 9:cephfs:64 10:fc:65 11:flocker:66 12:flexVolume:67 13:azureFile:68 14:vsphereVolume:69 15:quobyte:70 16:azureDisk:71 17:photonPersistentDisk:72 18:portworxVolume:73 19:scaleIO:74 20:local:75 21:storageos:76 22:csi:77", // v1.PersistentVolumeSource
+        55 => "1:pdName:s 2:fsType:s? 3:partition:i? 4:readOnly:b?", // v1.GCEPersistentDiskVolumeSource
+        56 => "1:volumeID:s 2:fsType:s? 3:partition:i? 4:readOnly:b?", // v1.AWSElasticBlockStoreVolumeSource
+        57 => "1:path:s 2:type:s", // v1.HostPathVolumeSource
+        58 => "1:endpoints:s 2:path:s 3:readOnly:b? 4:endpointsNamespace:s", // v1.GlusterfsPersistentVolumeSource
+        59 => "1:server:s 2:path:s 3:readOnly:b?", // v1.NFSVolumeSource
+        60 => "1:monitors:*s! 2:image:s 3:fsType:s? 4:pool:s? 5:user:s? 6:keyring:s? 7:secretRef:61 8:readOnly:b?", // v1.RBDPersistentVolumeSource
+        61 => "1:name:s? 2:namespace:s?", // v1.SecretReference
+        62 => "1:targetPortal:s 2:iqn:s 3:lun:i 4:iscsiInterface:s? 5:fsType:s? 6:readOnly:b? 7:portals:*s? 8:chapAuthDiscovery:b? 11:chapAuthSession:b? 10:secretRef:61 12:initiatorName:s", // v1.ISCSIPersistentVolumeSource
+        63 => "1:volumeID:s 2:fsType:s? 3:readOnly:b? 4:secretRef:61", // v1.CinderPersistentVolumeSource
+        64 => "1:monitors:*s! 2:path:s? 3:user:s? 4:secretFile:s? 5:secretRef:61 6:readOnly:b?", // v1.CephFSPersistentVolumeSource
+        65 => "1:targetWWNs:*s? 2:lun:i 3:fsType:s? 4:readOnly:b? 5:wwids:*s?", // v1.FCVolumeSource
+        66 => "1:datasetName:s? 2:datasetUUID:s?", // v1.FlockerVolumeSource
+        67 => "1:driver:s 2:fsType:s? 3:secretRef:61 4:readOnly:b? 5:options:+s?", // v1.FlexPersistentVolumeSource
+        68 => "1:secretName:s 2:shareName:s 3:readOnly:b? 4:secretNamespace:s!", // v1.AzureFilePersistentVolumeSource
+        69 => "1:volumePath:s 2:fsType:s? 3:storagePolicyName:s? 4:storagePolicyID:s?", // v1.VsphereVirtualDiskVolumeSource
+        70 => "1:registry:s 2:volume:s 3:readOnly:b? 4:user:s? 5:group:s? 6:tenant:s?", // v1.QuobyteVolumeSource
+        71 => "1:diskName:s 2:diskURI:s 3:cachingMode:s 4:fsType:s 5:readOnly:b 6:kind:s", // v1.AzureDiskVolumeSource
+        72 => "1:pdID:s 2:fsType:s?", // v1.PhotonPersistentDiskVolumeSource
+        73 => "1:volumeID:s 2:fsType:s? 3:readOnly:b?", // v1.PortworxVolumeSource
+        74 => "1:gateway:s 2:system:s 3:secretRef:61! 4:sslEnabled:b? 5:protectionDomain:s? 6:storagePool:s? 7:storageMode:s? 8:volumeName:s? 9:fsType:s? 10:readOnly:b?", // v1.ScaleIOPersistentVolumeSource
+        75 => "1:path:s 2:fsType:s", // v1.LocalVolumeSource
+        76 => "1:volumeName:s? 2:volumeNamespace:s? 3:fsType:s? 4:readOnly:b? 5:secretRef:5", // v1.StorageOSPersistentVolumeSource
+        77 => "1:driver:s 2:volumeHandle:s 3:readOnly:b? 4:fsType:s? 5:volumeAttributes:+s? 6:controllerPublishSecretRef:61 7:nodeStageSecretRef:61 8:nodePublishSecretRef:61 9:controllerExpandSecretRef:61 10:nodeExpandSecretRef:61", // v1.CSIPersistentVolumeSource
+        78 => "1:required:79", // v1.VolumeNodeAffinity
+        79 => "1:nodeSelectorTerms:*80!", // v1.NodeSelector
+        80 => "1:matchExpressions:*81? 2:matchFields:*81?", // v1.NodeSelectorTerm
+        81 => "1:key:s 2:operator:s 3:values:*s?", // v1.NodeSelectorRequirement
+        82 => "1:phase:s? 2:message:s? 3:reason:s? 4:lastPhaseTransitionTime:t", // v1.PersistentVolumeStatus
+        83 => "1:metadata:2 2:spec:84 3:status:90", // v1.PersistentVolumeClaim
+        84 => "1:accessModes:*s? 4:selector:85 2:resources:87 3:volumeName:s? 5:storageClassName:s 6:volumeMode:s 7:dataSource:88 8:dataSourceRef:89 9:volumeAttributesClassName:s", // v1.PersistentVolumeClaimSpec
+        85 => "1:matchLabels:+s? 2:matchExpressions:*86?", // v1.LabelSelector
+        86 => "1:key:s 2:operator:s 3:values:*s?", // v1.LabelSelectorRequirement
+        87 => "1:limits:+q? 2:requests:+q?", // v1.VolumeResourceRequirements
+        88 => "1:apiGroup:s! 2:kind:s 3:name:s", // v1.TypedLocalObjectReference
+        89 => "1:apiGroup:s! 2:kind:s 3:name:s 4:namespace:s", // v1.TypedObjectReference
+        90 => "1:phase:s? 2:accessModes:*s? 3:capacity:+q? 4:conditions:*91? 5:allocatedResources:+q? 7:allocatedResourceStatuses:+s? 8:currentVolumeAttributesClassName:s 9:modifyVolumeStatus:92 10:healthStatus:93", // v1.PersistentVolumeClaimStatus
+        91 => "1:type:s 2:status:s 3:lastProbeTime:t 4:lastTransitionTime:t 5:reason:s? 6:message:s?", // v1.PersistentVolumeClaimCondition
+        92 => "1:targetVolumeAttributesClassName:s? 2:status:s", // v1.ModifyVolumeStatus
+        93 => "1:healthConditions:*94? 2:lastTransitionTime:t", // v1.VolumeHealthStatus
+        94 => "1:status:s 2:reason:s 3:message:s?", // v1.VolumeHealthCondition
+        95 => "1:metadata:9 2:items:*83!", // v1.PersistentVolumeClaimList
+        96 => "1:metadata:9 2:items:*52!", // v1.PersistentVolumeList
+        97 => "1:metadata:2 2:spec:98 3:status:188", // v1.Pod
+        98 => "1:volumes:*99? 20:initContainers:*133? 2:containers:*133! 34:ephemeralContainers:*166? 3:restartPolicy:s? 4:terminationGracePeriodSeconds:j 5:activeDeadlineSeconds:j 6:dnsPolicy:s? 7:nodeSelector:+s? 8:serviceAccountName:s? 9:serviceAccount:s? 21:automountServiceAccountToken:b 10:nodeName:s? 11:hostNetwork:b? 12:hostPID:b? 13:hostIPC:b? 27:shareProcessNamespace:b 14:securityContext:168 15:imagePullSecrets:*106? 16:hostname:s? 17:subdomain:s? 18:affinity:170 19:schedulerName:s? 22:tolerations:*177? 23:hostAliases:*178? 24:priorityClassName:s? 25:priority:i 26:dnsConfig:179 28:readinessGates:*181? 29:runtimeClassName:s 30:enableServiceLinks:b 31:preemptionPolicy:s 32:overhead:+q? 33:topologySpreadConstraints:*182? 35:setHostnameAsFQDN:b 36:os:183 37:hostUsers:b 38:schedulingGates:*184? 39:resourceClaims:*185? 40:resources:143 41:hostnameOverride:s 43:schedulingGroup:186 44:evictionResponders:*187?", // v1.PodSpec
+        99 => "1:name:s 2::100", // v1.Volume
+        100 => "1:hostPath:57 2:emptyDir:101 3:gcePersistentDisk:55 4:awsElasticBlockStore:56 5:gitRepo:102 6:secret:103 7:nfs:59 8:iscsi:105 9:glusterfs:107 10:persistentVolumeClaim:108 11:rbd:109 12:flexVolume:110 13:cinder:111 14:cephfs:112 15:flocker:66 16:downwardAPI:113 17:fc:65 18:azureFile:117 19:configMap:118 20:vsphereVolume:69 21:quobyte:70 22:azureDisk:71 23:photonPersistentDisk:72 26:projected:119 24:portworxVolume:73 25:scaleIO:127 27:storageos:128 28:csi:129 29:ephemeral:130 30:image:132", // v1.VolumeSource
+        101 => "1:medium:s? 2:sizeLimit:q 3:mode:i", // v1.EmptyDirVolumeSource
+        102 => "1:repository:s 2:revision:s? 3:directory:s?", // v1.GitRepoVolumeSource
+        103 => "1:secretName:s? 2:items:*104? 3:defaultMode:i 4:optional:b 5:defaultUser:j", // v1.SecretVolumeSource
+        104 => "1:key:s 2:path:s 3:mode:i 4:user:j", // v1.KeyToPath
+        105 => "1:targetPortal:s 2:iqn:s 3:lun:i 4:iscsiInterface:s? 5:fsType:s? 6:readOnly:b? 7:portals:*s? 8:chapAuthDiscovery:b? 11:chapAuthSession:b? 10:secretRef:106 12:initiatorName:s", // v1.ISCSIVolumeSource
+        106 => "1:name:s?", // v1.LocalObjectReference
+        107 => "1:endpoints:s 2:path:s 3:readOnly:b?", // v1.GlusterfsVolumeSource
+        108 => "1:claimName:s 2:readOnly:b?", // v1.PersistentVolumeClaimVolumeSource
+        109 => "1:monitors:*s! 2:image:s 3:fsType:s? 4:pool:s? 5:user:s? 6:keyring:s? 7:secretRef:106 8:readOnly:b?", // v1.RBDVolumeSource
+        110 => "1:driver:s 2:fsType:s? 3:secretRef:106 4:readOnly:b? 5:options:+s?", // v1.FlexVolumeSource
+        111 => "1:volumeID:s 2:fsType:s? 3:readOnly:b? 4:secretRef:106", // v1.CinderVolumeSource
+        112 => "1:monitors:*s! 2:path:s? 3:user:s? 4:secretFile:s? 5:secretRef:106 6:readOnly:b?", // v1.CephFSVolumeSource
+        113 => "1:items:*114? 2:defaultMode:i 3:defaultUser:j", // v1.DownwardAPIVolumeSource
+        114 => "1:path:s 2:fieldRef:115 3:resourceFieldRef:116 4:mode:i 5:user:j", // v1.DownwardAPIVolumeFile
+        115 => "1:apiVersion:s? 2:fieldPath:s", // v1.ObjectFieldSelector
+        116 => "1:containerName:s? 2:resource:s 3:divisor:q", // v1.ResourceFieldSelector
+        117 => "1:secretName:s 2:shareName:s 3:readOnly:b?", // v1.AzureFileVolumeSource
+        118 => "1::106 2:items:*104? 3:defaultMode:i 4:optional:b 5:defaultUser:j", // v1.ConfigMapVolumeSource
+        119 => "1:sources:*120! 2:defaultMode:i 3:defaultUser:j", // v1.ProjectedVolumeSource
+        120 => "1:secret:121 2:downwardAPI:122 3:configMap:123 4:serviceAccountToken:124 5:clusterTrustBundle:125 6:podCertificate:126", // v1.VolumeProjection
+        121 => "1::106 2:items:*104? 4:optional:b", // v1.SecretProjection
+        122 => "1:items:*114?", // v1.DownwardAPIProjection
+        123 => "1::106 2:items:*104? 4:optional:b", // v1.ConfigMapProjection
+        124 => "1:audience:s? 2:expirationSeconds:j 3:path:s 4:user:j", // v1.ServiceAccountTokenProjection
+        125 => "1:name:s 2:signerName:s 3:labelSelector:85 5:optional:b 4:path:s 6:user:j", // v1.ClusterTrustBundleProjection
+        126 => "1:signerName:s? 2:keyType:s? 3:maxExpirationSeconds:i 4:credentialBundlePath:s? 5:keyPath:s? 6:certificateChainPath:s? 7:userAnnotations:+s? 8:user:j", // v1.PodCertificateProjection
+        127 => "1:gateway:s 2:system:s 3:secretRef:106! 4:sslEnabled:b? 5:protectionDomain:s? 6:storagePool:s? 7:storageMode:s? 8:volumeName:s? 9:fsType:s? 10:readOnly:b?", // v1.ScaleIOVolumeSource
+        128 => "1:volumeName:s? 2:volumeNamespace:s? 3:fsType:s? 4:readOnly:b? 5:secretRef:106", // v1.StorageOSVolumeSource
+        129 => "1:driver:s 2:readOnly:b 3:fsType:s 4:volumeAttributes:+s? 5:nodePublishSecretRef:106", // v1.CSIVolumeSource
+        130 => "1:volumeClaimTemplate:131", // v1.EphemeralVolumeSource
+        131 => "1:metadata:2 2:spec:84", // v1.PersistentVolumeClaimTemplate
+        132 => "1:reference:s? 2:pullPolicy:s?", // v1.ImageVolumeSource
+        133 => "1:name:s 2:image:s? 3:command:*s? 4:args:*s? 5:workingDir:s? 6:ports:*134? 19:envFrom:*135? 7:env:*138? 8:resources:143 23:resizePolicy:*145? 24:restartPolicy:s 25:restartPolicyRules:*146? 9:volumeMounts:*148? 21:volumeDevices:*149? 10:livenessProbe:150 11:readinessProbe:150 22:startupProbe:150 12:lifecycle:157 13:terminationMessagePath:s? 20:terminationMessagePolicy:s? 14:imagePullPolicy:s? 15:securityContext:160 16:stdin:b? 17:stdinOnce:b? 18:tty:b?", // v1.Container
+        134 => "1:name:s? 2:hostPort:i? 3:containerPort:i 4:protocol:s? 5:hostIP:s?", // v1.ContainerPort
+        135 => "1:prefix:s? 2:configMapRef:136 3:secretRef:137", // v1.EnvFromSource
+        136 => "1::106 2:optional:b", // v1.ConfigMapEnvSource
+        137 => "1::106 2:optional:b", // v1.SecretEnvSource
+        138 => "1:name:s 2:value:s? 3:valueFrom:139", // v1.EnvVar
+        139 => "1:fieldRef:115 2:resourceFieldRef:116 3:configMapKeyRef:140 4:secretKeyRef:141 5:fileKeyRef:142", // v1.EnvVarSource
+        140 => "1::106 2:key:s 3:optional:b", // v1.ConfigMapKeySelector
+        141 => "1::106 2:key:s 3:optional:b", // v1.SecretKeySelector
+        142 => "1:volumeName:s 2:path:s 3:key:s 4:optional:b", // v1.FileKeySelector
+        143 => "1:limits:+q? 2:requests:+q? 3:claims:*144?", // v1.ResourceRequirements
+        144 => "1:name:s 2:request:s?", // v1.ResourceClaim
+        145 => "1:resourceName:s 2:restartPolicy:s", // v1.ContainerResizePolicy
+        146 => "1:action:s? 2:exitCodes:147", // v1.ContainerRestartRule
+        147 => "1:operator:s? 2:values:*i?", // v1.ContainerRestartRuleOnExitCodes
+        148 => "1:name:s 2:readOnly:b? 7:recursiveReadOnly:s 3:mountPath:s 4:subPath:s? 5:mountPropagation:s 6:subPathExpr:s? 8:bindMountOptions:*s?", // v1.VolumeMount
+        149 => "1:name:s 2:devicePath:s", // v1.VolumeDevice
+        150 => "1::151 2:initialDelaySeconds:i? 3:timeoutSeconds:i? 4:periodSeconds:i? 5:successThreshold:i? 6:failureThreshold:i? 7:terminationGracePeriodSeconds:j", // v1.Probe
+        151 => "1:exec:152 2:httpGet:153 3:tcpSocket:155 4:grpc:156", // v1.ProbeHandler
+        152 => "1:command:*s?", // v1.ExecAction
+        153 => "1:path:s? 2:port:x 3:host:s? 4:scheme:s? 5:httpHeaders:*154? 6:protocol:s", // v1.HTTPGetAction
+        154 => "1:name:s 2:value:s", // v1.HTTPHeader
+        155 => "1:port:x 2:host:s?", // v1.TCPSocketAction
+        156 => "1:port:i 2:service:s! 3:mode:s", // v1.GRPCAction
+        157 => "1:postStart:158 2:preStop:158 3:stopSignal:s", // v1.Lifecycle
+        158 => "1:exec:152 2:httpGet:153 3:tcpSocket:155 4:sleep:159", // v1.LifecycleHandler
+        159 => "1:seconds:j", // v1.SleepAction
+        160 => "1:capabilities:161 2:privileged:b 3:seLinuxOptions:162 10:windowsOptions:163 4:runAsUser:j 8:runAsGroup:j 5:runAsNonRoot:b 6:readOnlyRootFilesystem:b 7:allowPrivilegeEscalation:b 9:procMount:s 11:seccompProfile:164 12:appArmorProfile:165", // v1.SecurityContext
+        161 => "1:add:*s? 2:drop:*s?", // v1.Capabilities
+        162 => "1:user:s? 2:role:s? 3:type:s? 4:level:s?", // v1.SELinuxOptions
+        163 => "1:gmsaCredentialSpecName:s 2:gmsaCredentialSpec:s 3:runAsUserName:s 4:hostProcess:b", // v1.WindowsSecurityContextOptions
+        164 => "1:type:s 2:localhostProfile:s", // v1.SeccompProfile
+        165 => "1:type:s 2:localhostProfile:s", // v1.AppArmorProfile
+        166 => "1::167 2:targetContainerName:s?", // v1.EphemeralContainer
+        167 => "1:name:s 2:image:s? 3:command:*s? 4:args:*s? 5:workingDir:s? 6:ports:*134? 19:envFrom:*135? 7:env:*138? 8:resources:143 23:resizePolicy:*145? 24:restartPolicy:s 25:restartPolicyRules:*146? 9:volumeMounts:*148? 21:volumeDevices:*149? 10:livenessProbe:150 11:readinessProbe:150 22:startupProbe:150 12:lifecycle:157 13:terminationMessagePath:s? 20:terminationMessagePolicy:s? 14:imagePullPolicy:s? 15:securityContext:160 16:stdin:b? 17:stdinOnce:b? 18:tty:b?", // v1.EphemeralContainerCommon
+        168 => "1:seLinuxOptions:162 8:windowsOptions:163 2:runAsUser:j 6:runAsGroup:j 3:runAsNonRoot:b 4:supplementalGroups:*j? 12:supplementalGroupsPolicy:s 5:fsGroup:j 7:sysctls:*169? 9:fsGroupChangePolicy:s 10:seccompProfile:164 11:appArmorProfile:165 13:seLinuxChangePolicy:s", // v1.PodSecurityContext
+        169 => "1:name:s 2:value:s", // v1.Sysctl
+        170 => "1:nodeAffinity:171 2:podAffinity:173 3:podAntiAffinity:176", // v1.Affinity
+        171 => "1:requiredDuringSchedulingIgnoredDuringExecution:79 2:preferredDuringSchedulingIgnoredDuringExecution:*172?", // v1.NodeAffinity
+        172 => "1:weight:i 2:preference:80", // v1.PreferredSchedulingTerm
+        173 => "1:requiredDuringSchedulingIgnoredDuringExecution:*174? 2:preferredDuringSchedulingIgnoredDuringExecution:*175?", // v1.PodAffinity
+        174 => "1:labelSelector:85 2:namespaces:*s? 3:topologyKey:s 4:namespaceSelector:85 5:matchLabelKeys:*s? 6:mismatchLabelKeys:*s?", // v1.PodAffinityTerm
+        175 => "1:weight:i 2:podAffinityTerm:174", // v1.WeightedPodAffinityTerm
+        176 => "1:requiredDuringSchedulingIgnoredDuringExecution:*174? 2:preferredDuringSchedulingIgnoredDuringExecution:*175?", // v1.PodAntiAffinity
+        177 => "1:key:s? 2:operator:s? 3:value:s? 4:effect:s? 5:tolerationSeconds:j", // v1.Toleration
+        178 => "1:ip:s 2:hostnames:*s?", // v1.HostAlias
+        179 => "1:nameservers:*s? 2:searches:*s? 3:options:*180?", // v1.PodDNSConfig
+        180 => "1:name:s? 2:value:s", // v1.PodDNSConfigOption
+        181 => "1:conditionType:s", // v1.PodReadinessGate
+        182 => "1:maxSkew:i 2:topologyKey:s 3:whenUnsatisfiable:s 4:labelSelector:85 5:minDomains:i 6:nodeAffinityPolicy:s 7:nodeTaintsPolicy:s 8:matchLabelKeys:*s?", // v1.TopologySpreadConstraint
+        183 => "1:name:s", // v1.PodOS
+        184 => "1:name:s", // v1.PodSchedulingGate
+        185 => "1:name:s 3:resourceClaimName:s 4:resourceClaimTemplateName:s", // v1.PodResourceClaim
+        186 => "1:podGroupName:s", // v1.PodSchedulingGroup
+        187 => "1:name:s 2:priority:i!", // v1.EvictionResponder
+        188 => "17:observedGeneration:j? 1:phase:s? 2:conditions:*189? 3:message:s? 4:reason:s? 11:nominatedNodeName:s? 5:hostIP:s? 16:hostIPs:*190? 6:podIP:s? 12:podIPs:*191? 7:startTime:t 10:initContainerStatuses:*192? 8:containerStatuses:*192? 9:qosClass:s? 13:ephemeralContainerStatuses:*192? 14:resize:s? 15:resourceClaimStatuses:*204? 18:extendedResourceClaimStatus:205 19:allocatedResources:+q? 20:resources:143 21:nodeAllocatableResourceClaimStatuses:*207? 22:volumeHealth:*210?", // v1.PodStatus
+        189 => "1:type:s 7:observedGeneration:j? 2:status:s 3:lastProbeTime:t 4:lastTransitionTime:t 5:reason:s? 6:message:s?", // v1.PodCondition
+        190 => "1:ip:s", // v1.HostIP
+        191 => "1:ip:s", // v1.PodIP
+        192 => "1:name:s 2:state:193 3:lastState:193 4:ready:b 5:restartCount:i 6:image:s 7:imageID:s 8:containerID:s? 9:started:b 10:allocatedResources:+q? 11:resources:143 12:volumeMounts:*197? 13:user:200 14:allocatedResourcesStatus:*202? 15:stopSignal:s", // v1.ContainerStatus
+        193 => "1:waiting:194 2:running:195 3:terminated:196", // v1.ContainerState
+        194 => "1:reason:s? 2:message:s?", // v1.ContainerStateWaiting
+        195 => "1:startedAt:t", // v1.ContainerStateRunning
+        196 => "1:exitCode:i 2:signal:i? 3:reason:s? 4:message:s? 5:startedAt:t 6:finishedAt:t 7:containerID:s?", // v1.ContainerStateTerminated
+        197 => "1:name:s 2:mountPath:s 3:readOnly:b? 4:recursiveReadOnly:s 5:volumeStatus:198", // v1.VolumeMountStatus
+        198 => "1:image:199", // v1.VolumeStatus
+        199 => "1:imageRef:s?", // v1.ImageVolumeStatus
+        200 => "1:linux:201", // v1.ContainerUser
+        201 => "1:uid:j 2:gid:j 3:supplementalGroups:*j?", // v1.LinuxContainerUser
+        202 => "1:name:s 2:resources:*203?", // v1.ResourceStatus
+        203 => "1:resourceID:s 2:health:s? 6:message:s", // v1.ResourceHealth
+        204 => "1:name:s 2:resourceClaimName:s", // v1.PodResourceClaimStatus
+        205 => "1:requestMappings:*206! 2:resourceClaimName:s", // v1.PodExtendedResourceClaimStatus
+        206 => "1:containerName:s 2:resourceName:s 3:requestName:s", // v1.ContainerExtendedResourceRequest
+        207 => "1:resourceClaimName:s 2:containers:*s? 4:mapping:*208? 5:overhead:*209?", // v1.NodeAllocatableResourceClaimStatus
+        208 => "1:name:s 2:quantity:q!", // v1.NodeAllocatableMappedResources
+        209 => "1:name:s 2:perPod:q 3:perContainer:q", // v1.NodeAllocatableOverheadResources
+        210 => "1:name:s 2:healthConditions:*94? 3:lastTransitionTime:t", // v1.PodVolumeHealth
+        211 => "1:metadata:9 2:items:*97!", // v1.PodList
+        212 => "1:metadata:2 2:template:213", // v1.PodTemplate
+        213 => "1:metadata:2 2:spec:98", // v1.PodTemplateSpec
+        214 => "1:metadata:9 2:items:*212!", // v1.PodTemplateList
+        215 => "1:metadata:2 2:range:s 3:data:d!", // v1.RangeAllocation
+        216 => "1:metadata:2 2:spec:217 3:status:218", // v1.ReplicationController
+        217 => "1:replicas:i 4:minReadySeconds:i? 2:selector:+s? 3:template:213", // v1.ReplicationControllerSpec
+        218 => "1:replicas:i 2:fullyLabeledReplicas:i? 4:readyReplicas:i? 5:availableReplicas:i? 3:observedGeneration:j? 6:conditions:*219?", // v1.ReplicationControllerStatus
+        219 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.ReplicationControllerCondition
+        220 => "1:metadata:9 2:items:*216!", // v1.ReplicationControllerList
+        221 => "1:metadata:2 2:spec:222 3:status:225", // v1.ResourceQuota
+        222 => "1:hard:+q? 2:scopes:*s? 3:scopeSelector:223", // v1.ResourceQuotaSpec
+        223 => "1:matchExpressions:*224?", // v1.ScopeSelector
+        224 => "1:scopeName:s 2:operator:s 3:values:*s?", // v1.ScopedResourceSelectorRequirement
+        225 => "1:hard:+q? 2:used:+q?", // v1.ResourceQuotaStatus
+        226 => "1:metadata:9 2:items:*221!", // v1.ResourceQuotaList
+        227 => "1:metadata:2 5:immutable:b 2:data:+d? 4:stringData:+s? 3:type:s?", // v1.Secret
+        228 => "1:metadata:9 2:items:*227!", // v1.SecretList
+        229 => "1:metadata:2 2:spec:230 3:status:234", // v1.Service
+        230 => "1:ports:*231? 2:selector:+s? 3:clusterIP:s? 18:clusterIPs:*s? 4:type:s? 5:externalIPs:*s? 7:sessionAffinity:s? 8:loadBalancerIP:s? 9:loadBalancerSourceRanges:*s? 10:externalName:s? 11:externalTrafficPolicy:s? 12:healthCheckNodePort:i? 13:publishNotReadyAddresses:b? 14:sessionAffinityConfig:232 19:ipFamilies:*s? 17:ipFamilyPolicy:s 20:allocateLoadBalancerNodePorts:b 21:loadBalancerClass:s 22:internalTrafficPolicy:s 23:trafficDistribution:s", // v1.ServiceSpec
+        231 => "1:name:s? 2:protocol:s? 6:appProtocol:s 3:port:i 4:targetPort:x 5:nodePort:i?", // v1.ServicePort
+        232 => "1:clientIP:233", // v1.SessionAffinityConfig
+        233 => "1:timeoutSeconds:i", // v1.ClientIPConfig
+        234 => "1:loadBalancer:235 2:conditions:*238?", // v1.ServiceStatus
+        235 => "1:ingress:*236?", // v1.LoadBalancerStatus
+        236 => "1:ip:s? 2:hostname:s? 3:ipMode:s 4:ports:*237?", // v1.LoadBalancerIngress
+        237 => "1:port:i 2:protocol:s 3:error:s", // v1.PortStatus
+        238 => "1:type:s 2:status:s 3:observedGeneration:j? 4:lastTransitionTime:t 5:reason:s 6:message:s", // v1.Condition
+        239 => "1:metadata:2 2:secrets:*5? 3:imagePullSecrets:*106? 4:automountServiceAccountToken:b", // v1.ServiceAccount
+        240 => "1:metadata:9 2:items:*239!", // v1.ServiceAccountList
+        241 => "1:metadata:9 2:items:*229!", // v1.ServiceList
+        242 => "1:metadata:9 2:status:s? 3:message:s? 4:reason:s? 5:details:243 6:code:i?", // v1.Status
+        243 => "1:name:s? 2:group:s? 3:kind:s? 6:uid:s? 4:causes:*244? 5:retryAfterSeconds:i?", // v1.StatusDetails
+        244 => "1:reason:s? 2:message:s? 3:field:s?", // v1.StatusCause
+        245 => "1:metadata:2 2:spec:246", // v1.MutatingAdmissionPolicy
+        246 => "1:paramKind:247 2:matchConstraints:248 3:variables:*252? 4:mutations:*253? 5:failurePolicy:s 6:matchConditions:*256? 7:reinvocationPolicy:s?", // v1.MutatingAdmissionPolicySpec
+        247 => "1:apiVersion:s? 2:kind:s?", // v1.ParamKind
+        248 => "1:namespaceSelector:85 2:objectSelector:85 3:resourceRules:*249? 4:excludeResourceRules:*249? 7:matchPolicy:s", // v1.MatchResources
+        249 => "1:resourceNames:*s? 2::250", // v1.NamedRuleWithOperations
+        250 => "1:operations:*s? 2::251", // v1.RuleWithOperations
+        251 => "1:apiGroups:*s? 2:apiVersions:*s? 3:resources:*s? 4:scope:s", // v1.Rule
+        252 => "1:name:s 2:expression:s", // v1.Variable
+        253 => "2:patchType:s 3:applyConfiguration:254 4:jsonPatch:255", // v1.Mutation
+        254 => "1:expression:s?", // v1.ApplyConfiguration
+        255 => "1:expression:s?", // v1.JSONPatch
+        256 => "1:name:s 2:expression:s", // v1.MatchCondition
+        257 => "1:metadata:2 2:spec:258", // v1.MutatingAdmissionPolicyBinding
+        258 => "1:policyName:s? 2:paramRef:259 3:matchResources:248", // v1.MutatingAdmissionPolicyBindingSpec
+        259 => "1:name:s? 2:namespace:s? 3:selector:85 4:parameterNotFoundAction:s", // v1.ParamRef
+        260 => "1:metadata:9 2:items:*257!", // v1.MutatingAdmissionPolicyBindingList
+        261 => "1:metadata:9 2:items:*245!", // v1.MutatingAdmissionPolicyList
+        262 => "1:metadata:2 2:webhooks:*263?", // v1.MutatingWebhookConfiguration
+        263 => "1:name:s 2:clientConfig:264 3:rules:*250? 4:failurePolicy:s 9:matchPolicy:s 5:namespaceSelector:85 11:objectSelector:85 6:sideEffects:s! 7:timeoutSeconds:i 8:admissionReviewVersions:*s! 10:reinvocationPolicy:s 12:matchConditions:*256?", // v1.MutatingWebhook
+        264 => "3:url:s 1:service:265 2:caBundle:d?", // v1.WebhookClientConfig
+        265 => "1:namespace:s 2:name:s 3:path:s 4:port:i", // v1.ServiceReference
+        266 => "1:metadata:9 2:items:*262!", // v1.MutatingWebhookConfigurationList
+        267 => "1:metadata:2 2:spec:268 3:status:271", // v1.ValidatingAdmissionPolicy
+        268 => "1:paramKind:247 2:matchConstraints:248 3:validations:*269? 4:failurePolicy:s 5:auditAnnotations:*270? 6:matchConditions:*256? 7:variables:*252?", // v1.ValidatingAdmissionPolicySpec
+        269 => "1:expression:s 2:message:s? 3:reason:s 4:messageExpression:s?", // v1.Validation
+        270 => "1:key:s 2:valueExpression:s", // v1.AuditAnnotation
+        271 => "1:observedGeneration:j? 2:typeChecking:272 3:conditions:*238?", // v1.ValidatingAdmissionPolicyStatus
+        272 => "1:expressionWarnings:*273?", // v1.TypeChecking
+        273 => "2:fieldRef:s 3:warning:s", // v1.ExpressionWarning
+        274 => "1:metadata:2 2:spec:275", // v1.ValidatingAdmissionPolicyBinding
+        275 => "1:policyName:s? 2:paramRef:259 3:matchResources:248 4:validationActions:*s?", // v1.ValidatingAdmissionPolicyBindingSpec
+        276 => "1:metadata:9 2:items:*274!", // v1.ValidatingAdmissionPolicyBindingList
+        277 => "1:metadata:9 2:items:*267!", // v1.ValidatingAdmissionPolicyList
+        278 => "1:metadata:2 2:webhooks:*279?", // v1.ValidatingWebhookConfiguration
+        279 => "1:name:s 2:clientConfig:264 3:rules:*250? 4:failurePolicy:s 9:matchPolicy:s 5:namespaceSelector:85 10:objectSelector:85 6:sideEffects:s! 7:timeoutSeconds:i 8:admissionReviewVersions:*s! 11:matchConditions:*256?", // v1.ValidatingWebhook
+        280 => "1:metadata:9 2:items:*278!", // v1.ValidatingWebhookConfigurationList
+        281 => "1:metadata:2 2:spec:282", // v1alpha1.MutatingAdmissionPolicy
+        282 => "1:paramKind:283 2:matchConstraints:284 3:variables:*286? 4:mutations:*287? 5:failurePolicy:s 6:matchConditions:*290? 7:reinvocationPolicy:s?", // v1alpha1.MutatingAdmissionPolicySpec
+        283 => "1:apiVersion:s? 2:kind:s?", // v1alpha1.ParamKind
+        284 => "1:namespaceSelector:85 2:objectSelector:85 3:resourceRules:*285? 4:excludeResourceRules:*285? 7:matchPolicy:s", // v1alpha1.MatchResources
+        285 => "1:resourceNames:*s? 2::250", // v1alpha1.NamedRuleWithOperations
+        286 => "1:name:s 2:expression:s", // v1alpha1.Variable
+        287 => "2:patchType:s 3:applyConfiguration:288 4:jsonPatch:289", // v1alpha1.Mutation
+        288 => "1:expression:s?", // v1alpha1.ApplyConfiguration
+        289 => "1:expression:s?", // v1alpha1.JSONPatch
+        290 => "1:name:s 2:expression:s", // v1alpha1.MatchCondition
+        291 => "1:metadata:2 2:spec:292", // v1alpha1.MutatingAdmissionPolicyBinding
+        292 => "1:policyName:s? 2:paramRef:293 3:matchResources:284", // v1alpha1.MutatingAdmissionPolicyBindingSpec
+        293 => "1:name:s? 2:namespace:s? 3:selector:85 4:parameterNotFoundAction:s", // v1alpha1.ParamRef
+        294 => "1:metadata:9 2:items:*291!", // v1alpha1.MutatingAdmissionPolicyBindingList
+        295 => "1:metadata:9 2:items:*281!", // v1alpha1.MutatingAdmissionPolicyList
+        296 => "1:metadata:2 2:spec:297 3:status:300", // v1alpha1.ValidatingAdmissionPolicy
+        297 => "1:paramKind:283 2:matchConstraints:284 3:validations:*298? 4:failurePolicy:s 5:auditAnnotations:*299? 6:matchConditions:*290? 7:variables:*286?", // v1alpha1.ValidatingAdmissionPolicySpec
+        298 => "1:expression:s 2:message:s? 3:reason:s 4:messageExpression:s?", // v1alpha1.Validation
+        299 => "1:key:s 2:valueExpression:s", // v1alpha1.AuditAnnotation
+        300 => "1:observedGeneration:j? 2:typeChecking:301 3:conditions:*238?", // v1alpha1.ValidatingAdmissionPolicyStatus
+        301 => "1:expressionWarnings:*302?", // v1alpha1.TypeChecking
+        302 => "2:fieldRef:s 3:warning:s", // v1alpha1.ExpressionWarning
+        303 => "1:metadata:2 2:spec:304", // v1alpha1.ValidatingAdmissionPolicyBinding
+        304 => "1:policyName:s? 2:paramRef:293 3:matchResources:284 4:validationActions:*s?", // v1alpha1.ValidatingAdmissionPolicyBindingSpec
+        305 => "1:metadata:9 2:items:*303!", // v1alpha1.ValidatingAdmissionPolicyBindingList
+        306 => "1:metadata:9 2:items:*296!", // v1alpha1.ValidatingAdmissionPolicyList
+        307 => "1:metadata:2 2:spec:308", // v1beta1.MutatingAdmissionPolicy
+        308 => "1:paramKind:309 2:matchConstraints:310 3:variables:*312? 4:mutations:*313? 5:failurePolicy:s 6:matchConditions:*316? 7:reinvocationPolicy:s?", // v1beta1.MutatingAdmissionPolicySpec
+        309 => "1:apiVersion:s? 2:kind:s?", // v1beta1.ParamKind
+        310 => "1:namespaceSelector:85 2:objectSelector:85 3:resourceRules:*311? 4:excludeResourceRules:*311? 7:matchPolicy:s", // v1beta1.MatchResources
+        311 => "1:resourceNames:*s? 2::250", // v1beta1.NamedRuleWithOperations
+        312 => "1:name:s 2:expression:s", // v1beta1.Variable
+        313 => "2:patchType:s 3:applyConfiguration:314 4:jsonPatch:315", // v1beta1.Mutation
+        314 => "1:expression:s?", // v1beta1.ApplyConfiguration
+        315 => "1:expression:s?", // v1beta1.JSONPatch
+        316 => "1:name:s 2:expression:s", // v1beta1.MatchCondition
+        317 => "1:metadata:2 2:spec:318", // v1beta1.MutatingAdmissionPolicyBinding
+        318 => "1:policyName:s? 2:paramRef:319 3:matchResources:310", // v1beta1.MutatingAdmissionPolicyBindingSpec
+        319 => "1:name:s? 2:namespace:s? 3:selector:85 4:parameterNotFoundAction:s", // v1beta1.ParamRef
+        320 => "1:metadata:9 2:items:*317!", // v1beta1.MutatingAdmissionPolicyBindingList
+        321 => "1:metadata:9 2:items:*307!", // v1beta1.MutatingAdmissionPolicyList
+        322 => "1:metadata:2 2:webhooks:*323?", // v1beta1.MutatingWebhookConfiguration
+        323 => "1:name:s 2:clientConfig:324 3:rules:*250? 4:failurePolicy:s 9:matchPolicy:s 5:namespaceSelector:85 11:objectSelector:85 6:sideEffects:s 7:timeoutSeconds:i 8:admissionReviewVersions:*s? 10:reinvocationPolicy:s 12:matchConditions:*316?", // v1beta1.MutatingWebhook
+        324 => "3:url:s 1:service:325 2:caBundle:d?", // v1beta1.WebhookClientConfig
+        325 => "1:namespace:s 2:name:s 3:path:s 4:port:i", // v1beta1.ServiceReference
+        326 => "1:metadata:9 2:items:*322!", // v1beta1.MutatingWebhookConfigurationList
+        327 => "1:metadata:2 2:spec:328 3:status:331", // v1beta1.ValidatingAdmissionPolicy
+        328 => "1:paramKind:309 2:matchConstraints:310 3:validations:*329? 4:failurePolicy:s 5:auditAnnotations:*330? 6:matchConditions:*316? 7:variables:*312?", // v1beta1.ValidatingAdmissionPolicySpec
+        329 => "1:expression:s 2:message:s? 3:reason:s 4:messageExpression:s?", // v1beta1.Validation
+        330 => "1:key:s 2:valueExpression:s", // v1beta1.AuditAnnotation
+        331 => "1:observedGeneration:j? 2:typeChecking:332 3:conditions:*238?", // v1beta1.ValidatingAdmissionPolicyStatus
+        332 => "1:expressionWarnings:*333?", // v1beta1.TypeChecking
+        333 => "2:fieldRef:s 3:warning:s", // v1beta1.ExpressionWarning
+        334 => "1:metadata:2 2:spec:335", // v1beta1.ValidatingAdmissionPolicyBinding
+        335 => "1:policyName:s? 2:paramRef:319 3:matchResources:310 4:validationActions:*s?", // v1beta1.ValidatingAdmissionPolicyBindingSpec
+        336 => "1:metadata:9 2:items:*334!", // v1beta1.ValidatingAdmissionPolicyBindingList
+        337 => "1:metadata:9 2:items:*327!", // v1beta1.ValidatingAdmissionPolicyList
+        338 => "1:metadata:2 2:webhooks:*339?", // v1beta1.ValidatingWebhookConfiguration
+        339 => "1:name:s 2:clientConfig:324 3:rules:*250? 4:failurePolicy:s 9:matchPolicy:s 5:namespaceSelector:85 10:objectSelector:85 6:sideEffects:s 7:timeoutSeconds:i 8:admissionReviewVersions:*s? 11:matchConditions:*316?", // v1beta1.ValidatingWebhook
+        340 => "1:metadata:9 2:items:*338!", // v1beta1.ValidatingWebhookConfigurationList
+        341 => "1:metadata:2 2:data:r 3:revision:j", // v1.ControllerRevision
+        342 => "1:metadata:9 2:items:*341!", // v1.ControllerRevisionList
+        343 => "1:metadata:2 2:spec:344 3:status:347", // v1.DaemonSet
+        344 => "1:selector:85! 2:template:213 3:updateStrategy:345 4:minReadySeconds:i? 6:revisionHistoryLimit:i", // v1.DaemonSetSpec
+        345 => "1:type:s? 2:rollingUpdate:346", // v1.DaemonSetUpdateStrategy
+        346 => "1:maxUnavailable:x 2:maxSurge:x", // v1.RollingUpdateDaemonSet
+        347 => "1:currentNumberScheduled:i 2:numberMisscheduled:i 3:desiredNumberScheduled:i 4:numberReady:i 5:observedGeneration:j? 6:updatedNumberScheduled:i? 7:numberAvailable:i? 8:numberUnavailable:i? 9:collisionCount:i 10:conditions:*348?", // v1.DaemonSetStatus
+        348 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.DaemonSetCondition
+        349 => "1:metadata:9 2:items:*343!", // v1.DaemonSetList
+        350 => "1:metadata:2 2:spec:351 3:status:354", // v1.Deployment
+        351 => "1:replicas:i 2:selector:85! 3:template:213 4:strategy:352 5:minReadySeconds:i? 6:revisionHistoryLimit:i 7:paused:b? 9:progressDeadlineSeconds:i", // v1.DeploymentSpec
+        352 => "1:type:s? 2:rollingUpdate:353", // v1.DeploymentStrategy
+        353 => "1:maxUnavailable:x 2:maxSurge:x", // v1.RollingUpdateDeployment
+        354 => "1:observedGeneration:j? 2:replicas:i? 3:updatedReplicas:i? 7:readyReplicas:i? 4:availableReplicas:i? 5:unavailableReplicas:i? 9:terminatingReplicas:i 6:conditions:*355? 8:collisionCount:i", // v1.DeploymentStatus
+        355 => "1:type:s 2:status:s 6:lastUpdateTime:t 7:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.DeploymentCondition
+        356 => "1:metadata:9 2:items:*350!", // v1.DeploymentList
+        357 => "1:metadata:2 2:spec:358 3:status:359", // v1.ReplicaSet
+        358 => "1:replicas:i 4:minReadySeconds:i? 2:selector:85! 3:template:213", // v1.ReplicaSetSpec
+        359 => "1:replicas:i 2:fullyLabeledReplicas:i? 4:readyReplicas:i? 5:availableReplicas:i? 7:terminatingReplicas:i 3:observedGeneration:j? 6:conditions:*360?", // v1.ReplicaSetStatus
+        360 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.ReplicaSetCondition
+        361 => "1:metadata:9 2:items:*357!", // v1.ReplicaSetList
+        362 => "1:metadata:2 2:spec:363 3:status:368", // v1.StatefulSet
+        363 => "1:replicas:i 2:selector:85! 3:template:213 4:volumeClaimTemplates:*83? 5:serviceName:s 6:podManagementPolicy:s? 7:updateStrategy:364 8:revisionHistoryLimit:i 9:minReadySeconds:i? 10:persistentVolumeClaimRetentionPolicy:366 11:ordinals:367", // v1.StatefulSetSpec
+        364 => "1:type:s? 2:rollingUpdate:365", // v1.StatefulSetUpdateStrategy
+        365 => "1:partition:i 2:maxUnavailable:x", // v1.RollingUpdateStatefulSetStrategy
+        366 => "1:whenDeleted:s? 2:whenScaled:s?", // v1.StatefulSetPersistentVolumeClaimRetentionPolicy
+        367 => "1:start:i", // v1.StatefulSetOrdinals
+        368 => "1:observedGeneration:j? 2:replicas:i 3:readyReplicas:i? 4:currentReplicas:i? 5:updatedReplicas:i? 6:currentRevision:s? 7:updateRevision:s? 9:collisionCount:i 10:conditions:*369? 11:availableReplicas:i", // v1.StatefulSetStatus
+        369 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.StatefulSetCondition
+        370 => "1:metadata:9 2:items:*362!", // v1.StatefulSetList
+        371 => "1:metadata:2 2:data:r 3:revision:j", // v1beta1.ControllerRevision
+        372 => "1:metadata:9 2:items:*371!", // v1beta1.ControllerRevisionList
+        373 => "1:metadata:2 2:spec:374 3:status:378", // v1beta1.Deployment
+        374 => "1:replicas:i 2:selector:85 3:template:213 4:strategy:375 5:minReadySeconds:i? 6:revisionHistoryLimit:i 7:paused:b? 8:rollbackTo:377 9:progressDeadlineSeconds:i", // v1beta1.DeploymentSpec
+        375 => "1:type:s? 2:rollingUpdate:376", // v1beta1.DeploymentStrategy
+        376 => "1:maxUnavailable:x 2:maxSurge:x", // v1beta1.RollingUpdateDeployment
+        377 => "1:revision:j?", // v1beta1.RollbackConfig
+        378 => "1:observedGeneration:j? 2:replicas:i? 3:updatedReplicas:i? 7:readyReplicas:i? 4:availableReplicas:i? 5:unavailableReplicas:i? 9:terminatingReplicas:i 6:conditions:*379? 8:collisionCount:i", // v1beta1.DeploymentStatus
+        379 => "1:type:s 2:status:s 6:lastUpdateTime:t 7:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.DeploymentCondition
+        380 => "1:metadata:9 2:items:*373!", // v1beta1.DeploymentList
+        381 => "1:metadata:2 2:spec:382 3:status:383", // v1beta1.Scale
+        382 => "1:replicas:i?", // v1beta1.ScaleSpec
+        383 => "1:replicas:i 2:selector:+s? 3:targetSelector:s?", // v1beta1.ScaleStatus
+        384 => "1:metadata:2 2:spec:385 3:status:390", // v1beta1.StatefulSet
+        385 => "1:replicas:i 2:selector:85 3:template:213 4:volumeClaimTemplates:*83? 5:serviceName:s 6:podManagementPolicy:s? 7:updateStrategy:386 8:revisionHistoryLimit:i 9:minReadySeconds:i? 10:persistentVolumeClaimRetentionPolicy:388 11:ordinals:389", // v1beta1.StatefulSetSpec
+        386 => "1:type:s? 2:rollingUpdate:387", // v1beta1.StatefulSetUpdateStrategy
+        387 => "1:partition:i 2:maxUnavailable:x", // v1beta1.RollingUpdateStatefulSetStrategy
+        388 => "1:whenDeleted:s? 2:whenScaled:s?", // v1beta1.StatefulSetPersistentVolumeClaimRetentionPolicy
+        389 => "1:start:i", // v1beta1.StatefulSetOrdinals
+        390 => "1:observedGeneration:j 2:replicas:i 3:readyReplicas:i? 4:currentReplicas:i? 5:updatedReplicas:i? 6:currentRevision:s? 7:updateRevision:s? 9:collisionCount:i 10:conditions:*391? 11:availableReplicas:i", // v1beta1.StatefulSetStatus
+        391 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.StatefulSetCondition
+        392 => "1:metadata:9 2:items:*384!", // v1beta1.StatefulSetList
+        393 => "1:metadata:2 2:data:r 3:revision:j", // v1beta2.ControllerRevision
+        394 => "1:metadata:9 2:items:*393!", // v1beta2.ControllerRevisionList
+        395 => "1:metadata:2 2:spec:396 3:status:399", // v1beta2.DaemonSet
+        396 => "1:selector:85! 2:template:213 3:updateStrategy:397 4:minReadySeconds:i? 6:revisionHistoryLimit:i", // v1beta2.DaemonSetSpec
+        397 => "1:type:s? 2:rollingUpdate:398", // v1beta2.DaemonSetUpdateStrategy
+        398 => "1:maxUnavailable:x 2:maxSurge:x", // v1beta2.RollingUpdateDaemonSet
+        399 => "1:currentNumberScheduled:i 2:numberMisscheduled:i 3:desiredNumberScheduled:i 4:numberReady:i 5:observedGeneration:j? 6:updatedNumberScheduled:i? 7:numberAvailable:i? 8:numberUnavailable:i? 9:collisionCount:i 10:conditions:*400?", // v1beta2.DaemonSetStatus
+        400 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.DaemonSetCondition
+        401 => "1:metadata:9 2:items:*395!", // v1beta2.DaemonSetList
+        402 => "1:metadata:2 2:spec:403 3:status:406", // v1beta2.Deployment
+        403 => "1:replicas:i 2:selector:85! 3:template:213 4:strategy:404 5:minReadySeconds:i? 6:revisionHistoryLimit:i 7:paused:b? 9:progressDeadlineSeconds:i", // v1beta2.DeploymentSpec
+        404 => "1:type:s? 2:rollingUpdate:405", // v1beta2.DeploymentStrategy
+        405 => "1:maxUnavailable:x 2:maxSurge:x", // v1beta2.RollingUpdateDeployment
+        406 => "1:observedGeneration:j? 2:replicas:i? 3:updatedReplicas:i? 7:readyReplicas:i? 4:availableReplicas:i? 5:unavailableReplicas:i? 9:terminatingReplicas:i 6:conditions:*407? 8:collisionCount:i", // v1beta2.DeploymentStatus
+        407 => "1:type:s 2:status:s 6:lastUpdateTime:t 7:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.DeploymentCondition
+        408 => "1:metadata:9 2:items:*402!", // v1beta2.DeploymentList
+        409 => "1:metadata:2 2:spec:410 3:status:411", // v1beta2.ReplicaSet
+        410 => "1:replicas:i 4:minReadySeconds:i? 2:selector:85! 3:template:213", // v1beta2.ReplicaSetSpec
+        411 => "1:replicas:i 2:fullyLabeledReplicas:i? 4:readyReplicas:i? 5:availableReplicas:i? 7:terminatingReplicas:i 3:observedGeneration:j? 6:conditions:*412?", // v1beta2.ReplicaSetStatus
+        412 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.ReplicaSetCondition
+        413 => "1:metadata:9 2:items:*409!", // v1beta2.ReplicaSetList
+        414 => "1:metadata:2 2:spec:415 3:status:416", // v1beta2.Scale
+        415 => "1:replicas:i?", // v1beta2.ScaleSpec
+        416 => "1:replicas:i 2:selector:+s? 3:targetSelector:s?", // v1beta2.ScaleStatus
+        417 => "1:metadata:2 2:spec:418 3:status:423", // v1beta2.StatefulSet
+        418 => "1:replicas:i 2:selector:85! 3:template:213 4:volumeClaimTemplates:*83? 5:serviceName:s 6:podManagementPolicy:s? 7:updateStrategy:419 8:revisionHistoryLimit:i 9:minReadySeconds:i? 10:persistentVolumeClaimRetentionPolicy:421 11:ordinals:422", // v1beta2.StatefulSetSpec
+        419 => "1:type:s? 2:rollingUpdate:420", // v1beta2.StatefulSetUpdateStrategy
+        420 => "1:partition:i 2:maxUnavailable:x", // v1beta2.RollingUpdateStatefulSetStrategy
+        421 => "1:whenDeleted:s? 2:whenScaled:s?", // v1beta2.StatefulSetPersistentVolumeClaimRetentionPolicy
+        422 => "1:start:i", // v1beta2.StatefulSetOrdinals
+        423 => "1:observedGeneration:j? 2:replicas:i 3:readyReplicas:i? 4:currentReplicas:i? 5:updatedReplicas:i? 6:currentRevision:s? 7:updateRevision:s? 9:collisionCount:i 10:conditions:*424? 11:availableReplicas:i", // v1beta2.StatefulSetStatus
+        424 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.StatefulSetCondition
+        425 => "1:metadata:9 2:items:*417!", // v1beta2.StatefulSetList
+        426 => "1:metadata:2 2:status:427", // v1.SelfSubjectReview
+        427 => "1:userInfo:428", // v1.SelfSubjectReviewStatus
+        428 => "1:username:s? 2:uid:s? 3:groups:*s? 4:extra:+a?", // v1.UserInfo
+        429 => "1:metadata:2 2:spec:430 3:status:432", // v1.TokenRequest
+        430 => "1:audiences:*s! 4:expirationSeconds:j! 3:boundObjectRef:431! 5:attestations:+a?", // v1.TokenRequestSpec
+        431 => "1:kind:s? 2:apiVersion:s? 3:name:s? 4:uid:s?", // v1.BoundObjectReference
+        432 => "1:token:s 2:expirationTimestamp:t", // v1.TokenRequestStatus
+        433 => "1:metadata:2 2:spec:434 3:status:435", // v1.TokenReview
+        434 => "1:token:s? 2:audiences:*s?", // v1.TokenReviewSpec
+        435 => "1:authenticated:b? 2:user:428 4:audiences:*s? 3:error:s?", // v1.TokenReviewStatus
+        436 => "1:metadata:2 2:status:437", // v1alpha1.SelfSubjectReview
+        437 => "1:userInfo:428", // v1alpha1.SelfSubjectReviewStatus
+        438 => "1:metadata:2 2:status:439", // v1beta1.SelfSubjectReview
+        439 => "1:userInfo:428", // v1beta1.SelfSubjectReviewStatus
+        440 => "1:metadata:2 2:spec:441 3:status:442", // v1beta1.TokenReview
+        441 => "1:token:s? 2:audiences:*s?", // v1beta1.TokenReviewSpec
+        442 => "1:authenticated:b? 2:user:443 4:audiences:*s? 3:error:s?", // v1beta1.TokenReviewStatus
+        443 => "1:username:s? 2:uid:s? 3:groups:*s? 4:extra:+a?", // v1beta1.UserInfo
+        444 => "1:metadata:2 2:spec:445 3:status:451", // v1.LocalSubjectAccessReview
+        445 => "1:resourceAttributes:446 2:nonResourceAttributes:450 3:user:s? 4:groups:*s? 5:extra:+a? 6:uid:s?", // v1.SubjectAccessReviewSpec
+        446 => "1:namespace:s? 2:verb:s? 3:group:s? 4:version:s? 5:resource:s? 6:subresource:s? 7:name:s? 8:fieldSelector:447 9:labelSelector:449", // v1.ResourceAttributes
+        447 => "1:rawSelector:s? 2:requirements:*448?", // v1.FieldSelectorAttributes
+        448 => "1:key:s 2:operator:s 3:values:*s?", // v1.FieldSelectorRequirement
+        449 => "1:rawSelector:s? 2:requirements:*86?", // v1.LabelSelectorAttributes
+        450 => "1:path:s? 2:verb:s?", // v1.NonResourceAttributes
+        451 => "1:allowed:b 4:denied:b? 2:reason:s? 3:evaluationError:s?", // v1.SubjectAccessReviewStatus
+        452 => "1:metadata:2 2:spec:453 3:status:451", // v1.SelfSubjectAccessReview
+        453 => "1:resourceAttributes:446 2:nonResourceAttributes:450", // v1.SelfSubjectAccessReviewSpec
+        454 => "1:metadata:2 2:spec:455 3:status:456", // v1.SelfSubjectRulesReview
+        455 => "1:namespace:s?", // v1.SelfSubjectRulesReviewSpec
+        456 => "1:resourceRules:*457! 2:nonResourceRules:*458! 3:incomplete:b 4:evaluationError:s?", // v1.SubjectRulesReviewStatus
+        457 => "1:verbs:*s! 2:apiGroups:*s? 3:resources:*s? 4:resourceNames:*s?", // v1.ResourceRule
+        458 => "1:verbs:*s! 2:nonResourceURLs:*s?", // v1.NonResourceRule
+        459 => "1:metadata:2 2:spec:445 3:status:451", // v1.SubjectAccessReview
+        460 => "1:metadata:2 2:spec:461 3:status:464", // v1beta1.LocalSubjectAccessReview
+        461 => "1:resourceAttributes:462 2:nonResourceAttributes:463 3:user:s? 4:group:*s? 5:extra:+a? 6:uid:s?", // v1beta1.SubjectAccessReviewSpec
+        462 => "1:namespace:s? 2:verb:s? 3:group:s? 4:version:s? 5:resource:s? 6:subresource:s? 7:name:s? 8:fieldSelector:447 9:labelSelector:449", // v1beta1.ResourceAttributes
+        463 => "1:path:s? 2:verb:s?", // v1beta1.NonResourceAttributes
+        464 => "1:allowed:b 4:denied:b? 2:reason:s? 3:evaluationError:s?", // v1beta1.SubjectAccessReviewStatus
+        465 => "1:metadata:2 2:spec:466 3:status:464", // v1beta1.SelfSubjectAccessReview
+        466 => "1:resourceAttributes:462 2:nonResourceAttributes:463", // v1beta1.SelfSubjectAccessReviewSpec
+        467 => "1:metadata:2 2:spec:468 3:status:469", // v1beta1.SelfSubjectRulesReview
+        468 => "1:namespace:s?", // v1beta1.SelfSubjectRulesReviewSpec
+        469 => "1:resourceRules:*470! 2:nonResourceRules:*471! 3:incomplete:b 4:evaluationError:s?", // v1beta1.SubjectRulesReviewStatus
+        470 => "1:verbs:*s! 2:apiGroups:*s? 3:resources:*s? 4:resourceNames:*s?", // v1beta1.ResourceRule
+        471 => "1:verbs:*s! 2:nonResourceURLs:*s?", // v1beta1.NonResourceRule
+        472 => "1:metadata:2 2:spec:461 3:status:464", // v1beta1.SubjectAccessReview
+        473 => "1:metadata:2 2:spec:474 3:status:476", // v1.HorizontalPodAutoscaler
+        474 => "1:scaleTargetRef:475 2:minReplicas:i 3:maxReplicas:i 4:targetCPUUtilizationPercentage:i", // v1.HorizontalPodAutoscalerSpec
+        475 => "1:kind:s 2:name:s 3:apiVersion:s?", // v1.CrossVersionObjectReference
+        476 => "1:observedGeneration:j 2:lastScaleTime:t 3:currentReplicas:i 4:desiredReplicas:i 5:currentCPUUtilizationPercentage:i", // v1.HorizontalPodAutoscalerStatus
+        477 => "1:metadata:9 2:items:*473!", // v1.HorizontalPodAutoscalerList
+        478 => "1:metadata:2 2:spec:479 3:status:480", // v1.Scale
+        479 => "1:replicas:i?", // v1.ScaleSpec
+        480 => "1:replicas:i 2:selector:s?", // v1.ScaleStatus
+        481 => "1:metadata:2 2:spec:482 3:status:495", // v2.HorizontalPodAutoscaler
+        482 => "1:scaleTargetRef:483 2:minReplicas:i 3:maxReplicas:i 4:metrics:*484? 5:behavior:492", // v2.HorizontalPodAutoscalerSpec
+        483 => "1:kind:s 2:name:s 3:apiVersion:s?", // v2.CrossVersionObjectReference
+        484 => "1:type:s 2:object:485 3:pods:488 4:resource:489 7:containerResource:490 5:external:491", // v2.MetricSpec
+        485 => "1:describedObject:483 2:target:486 3:metric:487", // v2.ObjectMetricSource
+        486 => "1:type:s 2:value:q 3:averageValue:q 4:averageUtilization:i", // v2.MetricTarget
+        487 => "1:name:s 2:selector:85", // v2.MetricIdentifier
+        488 => "1:metric:487 2:target:486", // v2.PodsMetricSource
+        489 => "1:name:s 2:target:486", // v2.ResourceMetricSource
+        490 => "1:name:s 2:target:486 3:container:s", // v2.ContainerResourceMetricSource
+        491 => "1:metric:487 2:target:486", // v2.ExternalMetricSource
+        492 => "1:scaleUp:493 2:scaleDown:493", // v2.HorizontalPodAutoscalerBehavior
+        493 => "3:stabilizationWindowSeconds:i 1:selectPolicy:s 2:policies:*494? 4:tolerance:q", // v2.HPAScalingRules
+        494 => "1:type:s 2:value:i 3:periodSeconds:i", // v2.HPAScalingPolicy
+        495 => "1:observedGeneration:j 2:lastScaleTime:t 3:currentReplicas:i? 4:desiredReplicas:i 5:currentMetrics:*496! 6:conditions:*503?", // v2.HorizontalPodAutoscalerStatus
+        496 => "1:type:s 2:object:497 3:pods:499 4:resource:500 7:containerResource:501 5:external:502", // v2.MetricStatus
+        497 => "1:metric:487 2:current:498 3:describedObject:483", // v2.ObjectMetricStatus
+        498 => "1:value:q 2:averageValue:q 3:averageUtilization:i", // v2.MetricValueStatus
+        499 => "1:metric:487 2:current:498", // v2.PodsMetricStatus
+        500 => "1:name:s 2:current:498", // v2.ResourceMetricStatus
+        501 => "1:name:s 2:current:498 3:container:s", // v2.ContainerResourceMetricStatus
+        502 => "1:metric:487 2:current:498", // v2.ExternalMetricStatus
+        503 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s? 6:observedGeneration:j", // v2.HorizontalPodAutoscalerCondition
+        504 => "1:metadata:9 2:items:*481!", // v2.HorizontalPodAutoscalerList
+        505 => "1:metadata:2 2:spec:506 3:status:525", // v1.CronJob
+        506 => "1:schedule:s 8:timeZone:s 2:startingDeadlineSeconds:j 3:concurrencyPolicy:s? 4:suspend:b 5:jobTemplate:507 6:successfulJobsHistoryLimit:i 7:failedJobsHistoryLimit:i", // v1.CronJobSpec
+        507 => "1:metadata:2 2:spec:508", // v1.JobTemplateSpec
+        508 => "1:parallelism:i 2:completions:i 3:activeDeadlineSeconds:j 11:podFailurePolicy:509 16:successPolicy:513 7:backoffLimit:i 12:backoffLimitPerIndex:i 13:maxFailedIndexes:i 4:selector:85 5:manualSelector:b 6:template:213 8:ttlSecondsAfterFinished:i 9:completionMode:s 10:suspend:b 14:podReplacementPolicy:s 15:managedBy:s 17:scheduling:515", // v1.JobSpec
+        509 => "1:rules:*510!", // v1.PodFailurePolicy
+        510 => "1:action:s 2:onExitCodes:511 3:onPodConditions:*512?", // v1.PodFailurePolicyRule
+        511 => "1:containerName:s 2:operator:s 3:values:*i!", // v1.PodFailurePolicyOnExitCodesRequirement
+        512 => "1:type:s 2:status:s", // v1.PodFailurePolicyOnPodConditionsPattern
+        513 => "1:rules:*514!", // v1.SuccessPolicy
+        514 => "1:succeededIndexes:s 2:succeededCount:i", // v1.SuccessPolicyRule
+        515 => "1:schedulingPolicy:516 2:schedulingConstraints:519 3:disruptionMode:521 4:resourceClaims:*524?", // v1.JobSchedulingConfiguration
+        516 => "1:basic:517 2:gang:518", // v1alpha3.WorkloadPodGroupSchedulingPolicy
+        517 => "", // v1alpha3.WorkloadPodGroupBasicSchedulingPolicy
+        518 => "1:minCount:i", // v1alpha3.WorkloadPodGroupGangSchedulingPolicy
+        519 => "1:topology:*520?", // v1alpha3.WorkloadPodGroupSchedulingConstraints
+        520 => "1:key:s", // v1alpha3.TopologyConstraint
+        521 => "1:single:522 2:all:523", // v1alpha3.WorkloadPodGroupDisruptionMode
+        522 => "", // v1alpha3.WorkloadPodGroupSingleDisruptionMode
+        523 => "", // v1alpha3.WorkloadPodGroupAllDisruptionMode
+        524 => "1:name:s 2:resourceClaimName:s 3:resourceClaimTemplateName:s", // v1alpha3.WorkloadPodGroupResourceClaim
+        525 => "1:active:*5? 4:lastScheduleTime:t 5:lastSuccessfulTime:t", // v1.CronJobStatus
+        526 => "1:metadata:9 2:items:*505!", // v1.CronJobList
+        527 => "1:metadata:2 2:spec:508 3:status:528", // v1.Job
+        528 => "1:conditions:*529? 2:startTime:t 3:completionTime:t 4:active:i? 5:succeeded:i? 6:failed:i? 11:terminating:i 7:completedIndexes:s? 10:failedIndexes:s 8:uncountedTerminatedPods:530 9:ready:i", // v1.JobStatus
+        529 => "1:type:s 2:status:s 3:lastProbeTime:t 4:lastTransitionTime:t 5:reason:s? 6:message:s?", // v1.JobCondition
+        530 => "1:succeeded:*s? 2:failed:*s?", // v1.UncountedTerminatedPods
+        531 => "1:metadata:9 2:items:*527!", // v1.JobList
+        532 => "1:metadata:2 2:spec:533 3:status:535", // v1beta1.CronJob
+        533 => "1:schedule:s 8:timeZone:s 2:startingDeadlineSeconds:j 3:concurrencyPolicy:s? 4:suspend:b 5:jobTemplate:534 6:successfulJobsHistoryLimit:i 7:failedJobsHistoryLimit:i", // v1beta1.CronJobSpec
+        534 => "1:metadata:2 2:spec:508", // v1beta1.JobTemplateSpec
+        535 => "1:active:*5? 4:lastScheduleTime:t 5:lastSuccessfulTime:t", // v1beta1.CronJobStatus
+        536 => "1:metadata:9 2:items:*532!", // v1beta1.CronJobList
+        537 => "1:metadata:2 2:spec:538 3:status:539", // v1.CertificateSigningRequest
+        538 => "1:request:d! 7:signerName:s 8:expirationSeconds:i 5:usages:*s? 2:username:s? 3:uid:s? 4:groups:*s? 6:extra:+a?", // v1.CertificateSigningRequestSpec
+        539 => "1:conditions:*540? 2:certificate:d?", // v1.CertificateSigningRequestStatus
+        540 => "1:type:s 6:status:s 2:reason:s? 3:message:s? 4:lastUpdateTime:t 5:lastTransitionTime:t", // v1.CertificateSigningRequestCondition
+        541 => "1:metadata:9 2:items:*537!", // v1.CertificateSigningRequestList
+        542 => "1:metadata:2 2:spec:543", // v1.ClusterTrustBundle
+        543 => "1:signerName:s? 2:trustBundle:s", // v1.ClusterTrustBundleSpec
+        544 => "1:metadata:9 2:items:*542!", // v1.ClusterTrustBundleList
+        545 => "1:metadata:2 2:spec:546 3:status:547", // v1.PodCertificateRequest
+        546 => "1:signerName:s 2:podName:s 3:podUID:s 4:serviceAccountName:s 5:serviceAccountUID:s 6:nodeName:s 7:nodeUID:s 8:maxExpirationSeconds:i 12:stubPKCS10Request:d! 11:unverifiedUserAnnotations:+s?", // v1.PodCertificateRequestSpec
+        547 => "1:conditions:*238? 2:certificateChain:s? 4:notBefore:t 5:beginRefreshAt:t 6:notAfter:t", // v1.PodCertificateRequestStatus
+        548 => "1:metadata:9 2:items:*545!", // v1.PodCertificateRequestList
+        549 => "1:metadata:2 2:spec:550", // v1alpha1.ClusterTrustBundle
+        550 => "1:signerName:s? 2:trustBundle:s", // v1alpha1.ClusterTrustBundleSpec
+        551 => "1:metadata:9 2:items:*549!", // v1alpha1.ClusterTrustBundleList
+        552 => "1:metadata:2 2:spec:553 3:status:554", // v1beta1.CertificateSigningRequest
+        553 => "1:request:d! 7:signerName:s 8:expirationSeconds:i 5:usages:*s? 2:username:s? 3:uid:s? 4:groups:*s? 6:extra:+a?", // v1beta1.CertificateSigningRequestSpec
+        554 => "1:conditions:*555? 2:certificate:d?", // v1beta1.CertificateSigningRequestStatus
+        555 => "1:type:s 6:status:s 2:reason:s? 3:message:s? 4:lastUpdateTime:t 5:lastTransitionTime:t", // v1beta1.CertificateSigningRequestCondition
+        556 => "1:metadata:9 2:items:*552!", // v1beta1.CertificateSigningRequestList
+        557 => "1:metadata:2 2:spec:558", // v1beta1.ClusterTrustBundle
+        558 => "1:signerName:s? 2:trustBundle:s", // v1beta1.ClusterTrustBundleSpec
+        559 => "1:metadata:9 2:items:*557!", // v1beta1.ClusterTrustBundleList
+        560 => "1:metadata:2 2:spec:561 3:status:562", // v1beta1.PodCertificateRequest
+        561 => "1:signerName:s 2:podName:s 3:podUID:s 4:serviceAccountName:s 5:serviceAccountUID:s 6:nodeName:s 7:nodeUID:s 8:maxExpirationSeconds:i 9:pkixPublicKey:d! 10:proofOfPossession:d! 12:stubPKCS10Request:d! 11:unverifiedUserAnnotations:+s?", // v1beta1.PodCertificateRequestSpec
+        562 => "1:conditions:*238? 2:certificateChain:s? 4:notBefore:t 5:beginRefreshAt:t 6:notAfter:t", // v1beta1.PodCertificateRequestStatus
+        563 => "1:metadata:9 2:items:*560!", // v1beta1.PodCertificateRequestList
+        564 => "1:metadata:2 2:spec:565", // v1.Lease
+        565 => "1:holderIdentity:s 2:leaseDurationSeconds:i 3:acquireTime:u 4:renewTime:u 5:leaseTransitions:i 6:strategy:s 7:preferredHolder:s", // v1.LeaseSpec
+        566 => "1:metadata:9 2:items:*564!", // v1.LeaseList
+        567 => "1:metadata:2 2:spec:568", // v1alpha2.LeaseCandidate
+        568 => "1:leaseName:s 2:pingTime:u 3:renewTime:u 4:binaryVersion:s 5:emulationVersion:s? 6:strategy:s?", // v1alpha2.LeaseCandidateSpec
+        569 => "1:metadata:9 2:items:*567!", // v1alpha2.LeaseCandidateList
+        570 => "1:metadata:2 2:spec:571", // v1beta1.Lease
+        571 => "1:holderIdentity:s 2:leaseDurationSeconds:i 3:acquireTime:u 4:renewTime:u 5:leaseTransitions:i 6:strategy:s 7:preferredHolder:s", // v1beta1.LeaseSpec
+        572 => "1:metadata:2 2:spec:573", // v1beta1.LeaseCandidate
+        573 => "1:leaseName:s 2:pingTime:u 3:renewTime:u 4:binaryVersion:s 5:emulationVersion:s? 6:strategy:s?", // v1beta1.LeaseCandidateSpec
+        574 => "1:metadata:9 2:items:*572!", // v1beta1.LeaseCandidateList
+        575 => "1:metadata:9 2:items:*570!", // v1beta1.LeaseList
+        576 => "1:metadata:2 4:addressType:s 2:endpoints:*577! 3:ports:*582!", // v1.EndpointSlice
+        577 => "1:addresses:*s! 2:conditions:578 3:hostname:s 4:targetRef:5 5:deprecatedTopology:+s? 6:nodeName:s 7:zone:s 8:hints:579", // v1.Endpoint
+        578 => "1:ready:b 2:serving:b 3:terminating:b", // v1.EndpointConditions
+        579 => "1:forZones:*580? 2:forNodes:*581?", // v1.EndpointHints
+        580 => "1:name:s", // v1.ForZone
+        581 => "1:name:s", // v1.ForNode
+        582 => "1:name:s 2:protocol:s 3:port:i 4:appProtocol:s", // v1.EndpointPort
+        583 => "1:metadata:9 2:items:*576!", // v1.EndpointSliceList
+        584 => "1:metadata:2 4:addressType:s 2:endpoints:*585! 3:ports:*590!", // v1beta1.EndpointSlice
+        585 => "1:addresses:*s! 2:conditions:586 3:hostname:s 4:targetRef:5 5:topology:+s? 6:nodeName:s 7:hints:587", // v1beta1.Endpoint
+        586 => "1:ready:b 2:serving:b 3:terminating:b", // v1beta1.EndpointConditions
+        587 => "1:forZones:*588? 2:forNodes:*589?", // v1beta1.EndpointHints
+        588 => "1:name:s", // v1beta1.ForZone
+        589 => "1:name:s", // v1beta1.ForNode
+        590 => "1:name:s 2:protocol:s 3:port:i 4:appProtocol:s", // v1beta1.EndpointPort
+        591 => "1:metadata:9 2:items:*584!", // v1beta1.EndpointSliceList
+        592 => "1:metadata:2 2:eventTime:u 3:series:593 4:reportingController:s? 5:reportingInstance:s? 6:action:s? 7:reason:s? 8:regarding:5 9:related:5 10:note:s? 11:type:s? 12:deprecatedSource:19 13:deprecatedFirstTimestamp:t 14:deprecatedLastTimestamp:t 15:deprecatedCount:i?", // v1.Event
+        593 => "1:count:i 2:lastObservedTime:u", // v1.EventSeries
+        594 => "1:metadata:9 2:items:*592!", // v1.EventList
+        595 => "1:metadata:2 2:eventTime:u 3:series:596 4:reportingController:s? 5:reportingInstance:s? 6:action:s? 7:reason:s? 8:regarding:5 9:related:5 10:note:s? 11:type:s? 12:deprecatedSource:19 13:deprecatedFirstTimestamp:t 14:deprecatedLastTimestamp:t 15:deprecatedCount:i?", // v1beta1.Event
+        596 => "1:count:i 2:lastObservedTime:u", // v1beta1.EventSeries
+        597 => "1:metadata:9 2:items:*595!", // v1beta1.EventList
+        598 => "1:metadata:2 2:spec:599 3:status:602", // v1beta1.DaemonSet
+        599 => "1:selector:85 2:template:213 3:updateStrategy:600 4:minReadySeconds:i? 5:templateGeneration:j? 6:revisionHistoryLimit:i", // v1beta1.DaemonSetSpec
+        600 => "1:type:s? 2:rollingUpdate:601", // v1beta1.DaemonSetUpdateStrategy
+        601 => "1:maxUnavailable:x 2:maxSurge:x", // v1beta1.RollingUpdateDaemonSet
+        602 => "1:currentNumberScheduled:i 2:numberMisscheduled:i 3:desiredNumberScheduled:i 4:numberReady:i 5:observedGeneration:j? 6:updatedNumberScheduled:i? 7:numberAvailable:i? 8:numberUnavailable:i? 9:collisionCount:i 10:conditions:*603?", // v1beta1.DaemonSetStatus
+        603 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.DaemonSetCondition
+        604 => "1:metadata:9 2:items:*598!", // v1beta1.DaemonSetList
+        605 => "1:metadata:2 2:spec:606 3:status:610", // v1beta1.Deployment
+        606 => "1:replicas:i 2:selector:85 3:template:213 4:strategy:607 5:minReadySeconds:i? 6:revisionHistoryLimit:i 7:paused:b? 8:rollbackTo:609 9:progressDeadlineSeconds:i", // v1beta1.DeploymentSpec
+        607 => "1:type:s? 2:rollingUpdate:608", // v1beta1.DeploymentStrategy
+        608 => "1:maxUnavailable:x 2:maxSurge:x", // v1beta1.RollingUpdateDeployment
+        609 => "1:revision:j?", // v1beta1.RollbackConfig
+        610 => "1:observedGeneration:j? 2:replicas:i? 3:updatedReplicas:i? 7:readyReplicas:i? 4:availableReplicas:i? 5:unavailableReplicas:i? 9:terminatingReplicas:i 6:conditions:*611? 8:collisionCount:i", // v1beta1.DeploymentStatus
+        611 => "1:type:s 2:status:s 6:lastUpdateTime:t 7:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.DeploymentCondition
+        612 => "1:metadata:9 2:items:*605!", // v1beta1.DeploymentList
+        613 => "1:metadata:2 2:spec:614 3:status:621", // v1beta1.Ingress
+        614 => "4:ingressClassName:s 1:backend:615 2:tls:*616? 3:rules:*617?", // v1beta1.IngressSpec
+        615 => "1:serviceName:s? 2:servicePort:x 3:resource:88", // v1beta1.IngressBackend
+        616 => "1:hosts:*s? 2:secretName:s?", // v1beta1.IngressTLS
+        617 => "1:host:s? 2::618", // v1beta1.IngressRule
+        618 => "1:http:619", // v1beta1.IngressRuleValue
+        619 => "1:paths:*620!", // v1beta1.HTTPIngressRuleValue
+        620 => "1:path:s? 3:pathType:s 2:backend:615", // v1beta1.HTTPIngressPath
+        621 => "1:loadBalancer:622", // v1beta1.IngressStatus
+        622 => "1:ingress:*623?", // v1beta1.IngressLoadBalancerStatus
+        623 => "1:ip:s? 2:hostname:s? 4:ports:*624?", // v1beta1.IngressLoadBalancerIngress
+        624 => "1:port:i 2:protocol:s 3:error:s", // v1beta1.IngressPortStatus
+        625 => "1:metadata:9 2:items:*613!", // v1beta1.IngressList
+        626 => "1:metadata:2 2:spec:627", // v1beta1.NetworkPolicy
+        627 => "1:podSelector:85 2:ingress:*628? 3:egress:*632? 4:policyTypes:*s?", // v1beta1.NetworkPolicySpec
+        628 => "1:ports:*629? 2:from:*630?", // v1beta1.NetworkPolicyIngressRule
+        629 => "1:protocol:s 2:port:x 3:endPort:i", // v1beta1.NetworkPolicyPort
+        630 => "1:podSelector:85 2:namespaceSelector:85 3:ipBlock:631", // v1beta1.NetworkPolicyPeer
+        631 => "1:cidr:s 2:except:*s?", // v1beta1.IPBlock
+        632 => "1:ports:*629? 2:to:*630?", // v1beta1.NetworkPolicyEgressRule
+        633 => "1:metadata:9 2:items:*626!", // v1beta1.NetworkPolicyList
+        634 => "1:metadata:2 2:spec:635 3:status:636", // v1beta1.ReplicaSet
+        635 => "1:replicas:i 4:minReadySeconds:i? 2:selector:85 3:template:213", // v1beta1.ReplicaSetSpec
+        636 => "1:replicas:i 2:fullyLabeledReplicas:i? 4:readyReplicas:i? 5:availableReplicas:i? 7:terminatingReplicas:i 3:observedGeneration:j? 6:conditions:*637?", // v1beta1.ReplicaSetStatus
+        637 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.ReplicaSetCondition
+        638 => "1:metadata:9 2:items:*634!", // v1beta1.ReplicaSetList
+        639 => "1:metadata:2 2:spec:640 3:status:641", // v1beta1.Scale
+        640 => "1:replicas:i?", // v1beta1.ScaleSpec
+        641 => "1:replicas:i 2:selector:+s? 3:targetSelector:s?", // v1beta1.ScaleStatus
+        642 => "1:metadata:2 2:spec:643 3:status:653", // v1.FlowSchema
+        643 => "1:priorityLevelConfiguration:644 2:matchingPrecedence:i 3:distinguisherMethod:645 4:rules:*646?", // v1.FlowSchemaSpec
+        644 => "1:name:s", // v1.PriorityLevelConfigurationReference
+        645 => "1:type:s", // v1.FlowDistinguisherMethod
+        646 => "1:subjects:*647! 2:resourceRules:*651? 3:nonResourceRules:*652?", // v1.PolicyRulesWithSubjects
+        647 => "1:kind:s 2:user:648 3:group:649 4:serviceAccount:650", // v1.Subject
+        648 => "1:name:s", // v1.UserSubject
+        649 => "1:name:s", // v1.GroupSubject
+        650 => "1:namespace:s 2:name:s", // v1.ServiceAccountSubject
+        651 => "1:verbs:*s! 2:apiGroups:*s! 3:resources:*s! 4:clusterScope:b? 5:namespaces:*s!", // v1.ResourcePolicyRule
+        652 => "1:verbs:*s! 6:nonResourceURLs:*s!", // v1.NonResourcePolicyRule
+        653 => "1:conditions:*654?", // v1.FlowSchemaStatus
+        654 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.FlowSchemaCondition
+        655 => "1:metadata:9 2:items:*642!", // v1.FlowSchemaList
+        656 => "1:metadata:2 2:spec:657 3:status:662", // v1.PriorityLevelConfiguration
+        657 => "1:type:s 2:limited:658 3:exempt:661", // v1.PriorityLevelConfigurationSpec
+        658 => "1:nominalConcurrencyShares:i! 2:limitResponse:659 3:lendablePercent:i 4:borrowingLimitPercent:i", // v1.LimitedPriorityLevelConfiguration
+        659 => "1:type:s 2:queuing:660", // v1.LimitResponse
+        660 => "1:queues:i 2:handSize:i 3:queueLengthLimit:i", // v1.QueuingConfiguration
+        661 => "1:nominalConcurrencyShares:i 2:lendablePercent:i", // v1.ExemptPriorityLevelConfiguration
+        662 => "1:conditions:*663?", // v1.PriorityLevelConfigurationStatus
+        663 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.PriorityLevelConfigurationCondition
+        664 => "1:metadata:9 2:items:*656!", // v1.PriorityLevelConfigurationList
+        665 => "1:metadata:2 2:spec:666 3:status:676", // v1beta1.FlowSchema
+        666 => "1:priorityLevelConfiguration:667 2:matchingPrecedence:i 3:distinguisherMethod:668 4:rules:*669?", // v1beta1.FlowSchemaSpec
+        667 => "1:name:s", // v1beta1.PriorityLevelConfigurationReference
+        668 => "1:type:s", // v1beta1.FlowDistinguisherMethod
+        669 => "1:subjects:*670! 2:resourceRules:*674? 3:nonResourceRules:*675?", // v1beta1.PolicyRulesWithSubjects
+        670 => "1:kind:s 2:user:671 3:group:672 4:serviceAccount:673", // v1beta1.Subject
+        671 => "1:name:s", // v1beta1.UserSubject
+        672 => "1:name:s", // v1beta1.GroupSubject
+        673 => "1:namespace:s 2:name:s", // v1beta1.ServiceAccountSubject
+        674 => "1:verbs:*s! 2:apiGroups:*s! 3:resources:*s! 4:clusterScope:b? 5:namespaces:*s!", // v1beta1.ResourcePolicyRule
+        675 => "1:verbs:*s! 6:nonResourceURLs:*s!", // v1beta1.NonResourcePolicyRule
+        676 => "1:conditions:*677?", // v1beta1.FlowSchemaStatus
+        677 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.FlowSchemaCondition
+        678 => "1:metadata:9 2:items:*665!", // v1beta1.FlowSchemaList
+        679 => "1:metadata:2 2:spec:680 3:status:685", // v1beta1.PriorityLevelConfiguration
+        680 => "1:type:s 2:limited:681 3:exempt:684", // v1beta1.PriorityLevelConfigurationSpec
+        681 => "1:assuredConcurrencyShares:i 2:limitResponse:682 3:lendablePercent:i 4:borrowingLimitPercent:i", // v1beta1.LimitedPriorityLevelConfiguration
+        682 => "1:type:s 2:queuing:683", // v1beta1.LimitResponse
+        683 => "1:queues:i 2:handSize:i 3:queueLengthLimit:i", // v1beta1.QueuingConfiguration
+        684 => "1:nominalConcurrencyShares:i 2:lendablePercent:i", // v1beta1.ExemptPriorityLevelConfiguration
+        685 => "1:conditions:*686?", // v1beta1.PriorityLevelConfigurationStatus
+        686 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta1.PriorityLevelConfigurationCondition
+        687 => "1:metadata:9 2:items:*679!", // v1beta1.PriorityLevelConfigurationList
+        688 => "1:metadata:2 2:spec:689 3:status:699", // v1beta2.FlowSchema
+        689 => "1:priorityLevelConfiguration:690 2:matchingPrecedence:i 3:distinguisherMethod:691 4:rules:*692?", // v1beta2.FlowSchemaSpec
+        690 => "1:name:s", // v1beta2.PriorityLevelConfigurationReference
+        691 => "1:type:s", // v1beta2.FlowDistinguisherMethod
+        692 => "1:subjects:*693! 2:resourceRules:*697? 3:nonResourceRules:*698?", // v1beta2.PolicyRulesWithSubjects
+        693 => "1:kind:s 2:user:694 3:group:695 4:serviceAccount:696", // v1beta2.Subject
+        694 => "1:name:s", // v1beta2.UserSubject
+        695 => "1:name:s", // v1beta2.GroupSubject
+        696 => "1:namespace:s 2:name:s", // v1beta2.ServiceAccountSubject
+        697 => "1:verbs:*s! 2:apiGroups:*s! 3:resources:*s! 4:clusterScope:b? 5:namespaces:*s!", // v1beta2.ResourcePolicyRule
+        698 => "1:verbs:*s! 6:nonResourceURLs:*s!", // v1beta2.NonResourcePolicyRule
+        699 => "1:conditions:*700?", // v1beta2.FlowSchemaStatus
+        700 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.FlowSchemaCondition
+        701 => "1:metadata:9 2:items:*688!", // v1beta2.FlowSchemaList
+        702 => "1:metadata:2 2:spec:703 3:status:708", // v1beta2.PriorityLevelConfiguration
+        703 => "1:type:s 2:limited:704 3:exempt:707", // v1beta2.PriorityLevelConfigurationSpec
+        704 => "1:assuredConcurrencyShares:i 2:limitResponse:705 3:lendablePercent:i 4:borrowingLimitPercent:i", // v1beta2.LimitedPriorityLevelConfiguration
+        705 => "1:type:s 2:queuing:706", // v1beta2.LimitResponse
+        706 => "1:queues:i 2:handSize:i 3:queueLengthLimit:i", // v1beta2.QueuingConfiguration
+        707 => "1:nominalConcurrencyShares:i 2:lendablePercent:i", // v1beta2.ExemptPriorityLevelConfiguration
+        708 => "1:conditions:*709?", // v1beta2.PriorityLevelConfigurationStatus
+        709 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta2.PriorityLevelConfigurationCondition
+        710 => "1:metadata:9 2:items:*702!", // v1beta2.PriorityLevelConfigurationList
+        711 => "1:metadata:2 2:spec:712 3:status:722", // v1beta3.FlowSchema
+        712 => "1:priorityLevelConfiguration:713 2:matchingPrecedence:i 3:distinguisherMethod:714 4:rules:*715?", // v1beta3.FlowSchemaSpec
+        713 => "1:name:s", // v1beta3.PriorityLevelConfigurationReference
+        714 => "1:type:s", // v1beta3.FlowDistinguisherMethod
+        715 => "1:subjects:*716! 2:resourceRules:*720? 3:nonResourceRules:*721?", // v1beta3.PolicyRulesWithSubjects
+        716 => "1:kind:s 2:user:717 3:group:718 4:serviceAccount:719", // v1beta3.Subject
+        717 => "1:name:s", // v1beta3.UserSubject
+        718 => "1:name:s", // v1beta3.GroupSubject
+        719 => "1:namespace:s 2:name:s", // v1beta3.ServiceAccountSubject
+        720 => "1:verbs:*s! 2:apiGroups:*s! 3:resources:*s! 4:clusterScope:b? 5:namespaces:*s!", // v1beta3.ResourcePolicyRule
+        721 => "1:verbs:*s! 6:nonResourceURLs:*s!", // v1beta3.NonResourcePolicyRule
+        722 => "1:conditions:*723?", // v1beta3.FlowSchemaStatus
+        723 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta3.FlowSchemaCondition
+        724 => "1:metadata:9 2:items:*711!", // v1beta3.FlowSchemaList
+        725 => "1:metadata:2 2:spec:726 3:status:731", // v1beta3.PriorityLevelConfiguration
+        726 => "1:type:s 2:limited:727 3:exempt:730", // v1beta3.PriorityLevelConfigurationSpec
+        727 => "1:nominalConcurrencyShares:i 2:limitResponse:728 3:lendablePercent:i 4:borrowingLimitPercent:i", // v1beta3.LimitedPriorityLevelConfiguration
+        728 => "1:type:s 2:queuing:729", // v1beta3.LimitResponse
+        729 => "1:queues:i 2:handSize:i 3:queueLengthLimit:i", // v1beta3.QueuingConfiguration
+        730 => "1:nominalConcurrencyShares:i 2:lendablePercent:i", // v1beta3.ExemptPriorityLevelConfiguration
+        731 => "1:conditions:*732?", // v1beta3.PriorityLevelConfigurationStatus
+        732 => "1:type:s? 2:status:s? 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1beta3.PriorityLevelConfigurationCondition
+        733 => "1:metadata:9 2:items:*725!", // v1beta3.PriorityLevelConfigurationList
+        734 => "1:metadata:2 2:spec:735 3:status:736", // v1alpha1.StorageVersion
+        735 => "", // v1alpha1.StorageVersionSpec
+        736 => "1:storageVersions:*737? 2:commonEncodingVersion:s 3:conditions:*738?", // v1alpha1.StorageVersionStatus
+        737 => "1:apiServerID:s? 2:encodingVersion:s? 3:decodableVersions:*s? 4:servedVersions:*s?", // v1alpha1.ServerStorageVersion
+        738 => "1:type:s 2:status:s 3:observedGeneration:j? 4:lastTransitionTime:t 5:reason:s 6:message:s?", // v1alpha1.StorageVersionCondition
+        739 => "1:metadata:9 2:items:*734!", // v1alpha1.StorageVersionList
+        740 => "1:metadata:2 2:spec:741 3:status:744", // v1alpha1.Eviction
+        741 => "1:target:742", // v1alpha1.EvictionSpec
+        742 => "1:pod:743", // v1alpha1.EvictionTarget
+        743 => "1:name:s 2:uid:s", // v1alpha1.EvictionPodReference
+        744 => "1:conditions:*238? 2:observedGeneration:j 3:requesters:*745? 4:targetResponders:*746? 5:responders:*747?", // v1alpha1.EvictionStatus
+        745 => "1:name:s 2:intent:s", // v1alpha1.Requester
+        746 => "1:name:s 2:priority:i! 3:state:s", // v1alpha1.TargetResponder
+        747 => "1:name:s 2:startTime:t 3:heartbeatTime:t 4:expectedCompletionTime:t 5:completionTime:t 6:message:s", // v1alpha1.ResponderStatus
+        748 => "1:metadata:9 2:items:*740!", // v1alpha1.EvictionList
+        749 => "1:metadata:2 2:spec:750 3:status:753", // v1alpha1.EvictionRequest
+        750 => "1:target:751 2:requester:s 3:intent:s", // v1alpha1.EvictionRequestSpec
+        751 => "1:pod:752", // v1alpha1.EvictionRequestTarget
+        752 => "1:name:s 2:uid:s", // v1alpha1.EvictionRequestPodReference
+        753 => "1:conditions:*238? 2:observedGeneration:j", // v1alpha1.EvictionRequestStatus
+        754 => "1:metadata:9 2:items:*749!", // v1alpha1.EvictionRequestList
+        755 => "1:metadata:2", // v1.PartialObjectMetadata
+        756 => "1:metadata:9 2:items:*755!", // v1.PartialObjectMetadataList
+        757 => "1:metadata:2 2:spec:758", // v1.IPAddress
+        758 => "1:parentRef:759", // v1.IPAddressSpec
+        759 => "1:group:s? 2:resource:s? 3:namespace:s? 4:name:s?", // v1.ParentReference
+        760 => "1:metadata:9 2:items:*757!", // v1.IPAddressList
+        761 => "1:metadata:2 2:spec:762 3:status:771", // v1.Ingress
+        762 => "4:ingressClassName:s 1:defaultBackend:763 2:tls:*766? 3:rules:*767?", // v1.IngressSpec
+        763 => "4:service:764 3:resource:88", // v1.IngressBackend
+        764 => "1:name:s 2:port:765", // v1.IngressServiceBackend
+        765 => "1:name:s? 2:number:i?", // v1.ServiceBackendPort
+        766 => "1:hosts:*s? 2:secretName:s?", // v1.IngressTLS
+        767 => "1:host:s? 2::768", // v1.IngressRule
+        768 => "1:http:769", // v1.IngressRuleValue
+        769 => "1:paths:*770!", // v1.HTTPIngressRuleValue
+        770 => "1:path:s? 3:pathType:s! 2:backend:763", // v1.HTTPIngressPath
+        771 => "1:loadBalancer:772", // v1.IngressStatus
+        772 => "1:ingress:*773?", // v1.IngressLoadBalancerStatus
+        773 => "1:ip:s? 2:hostname:s? 4:ports:*774?", // v1.IngressLoadBalancerIngress
+        774 => "1:port:i 2:protocol:s 3:error:s", // v1.IngressPortStatus
+        775 => "1:metadata:2 2:spec:776", // v1.IngressClass
+        776 => "1:controller:s? 2:parameters:777", // v1.IngressClassSpec
+        777 => "1:apiGroup:s 2:kind:s 3:name:s 4:scope:s! 5:namespace:s", // v1.IngressClassParametersReference
+        778 => "1:metadata:9 2:items:*775!", // v1.IngressClassList
+        779 => "1:metadata:9 2:items:*761!", // v1.IngressList
+        780 => "1:metadata:2 2:spec:781", // v1.NetworkPolicy
+        781 => "1:podSelector:85 2:ingress:*782? 3:egress:*786? 4:policyTypes:*s?", // v1.NetworkPolicySpec
+        782 => "1:ports:*783? 2:from:*784?", // v1.NetworkPolicyIngressRule
+        783 => "1:protocol:s 2:port:x 3:endPort:i", // v1.NetworkPolicyPort
+        784 => "1:podSelector:85 2:namespaceSelector:85 3:ipBlock:785", // v1.NetworkPolicyPeer
+        785 => "1:cidr:s 2:except:*s?", // v1.IPBlock
+        786 => "1:ports:*783? 2:to:*784?", // v1.NetworkPolicyEgressRule
+        787 => "1:metadata:9 2:items:*780!", // v1.NetworkPolicyList
+        788 => "1:metadata:2 2:spec:789 3:status:790", // v1.ServiceCIDR
+        789 => "1:cidrs:*s?", // v1.ServiceCIDRSpec
+        790 => "1:conditions:*238?", // v1.ServiceCIDRStatus
+        791 => "1:metadata:9 2:items:*788!", // v1.ServiceCIDRList
+        792 => "1:metadata:2 2:spec:793", // v1beta1.IPAddress
+        793 => "1:parentRef:794", // v1beta1.IPAddressSpec
+        794 => "1:group:s? 2:resource:s? 3:namespace:s? 4:name:s?", // v1beta1.ParentReference
+        795 => "1:metadata:9 2:items:*792!", // v1beta1.IPAddressList
+        796 => "1:metadata:2 2:spec:797 3:status:804", // v1beta1.Ingress
+        797 => "4:ingressClassName:s 1:backend:798 2:tls:*799? 3:rules:*800?", // v1beta1.IngressSpec
+        798 => "1:serviceName:s? 2:servicePort:x 3:resource:88", // v1beta1.IngressBackend
+        799 => "1:hosts:*s? 2:secretName:s?", // v1beta1.IngressTLS
+        800 => "1:host:s? 2::801", // v1beta1.IngressRule
+        801 => "1:http:802", // v1beta1.IngressRuleValue
+        802 => "1:paths:*803!", // v1beta1.HTTPIngressRuleValue
+        803 => "1:path:s? 3:pathType:s 2:backend:798", // v1beta1.HTTPIngressPath
+        804 => "1:loadBalancer:805", // v1beta1.IngressStatus
+        805 => "1:ingress:*806?", // v1beta1.IngressLoadBalancerStatus
+        806 => "1:ip:s? 2:hostname:s? 4:ports:*807?", // v1beta1.IngressLoadBalancerIngress
+        807 => "1:port:i 2:protocol:s 3:error:s", // v1beta1.IngressPortStatus
+        808 => "1:metadata:2 2:spec:809", // v1beta1.IngressClass
+        809 => "1:controller:s? 2:parameters:810", // v1beta1.IngressClassSpec
+        810 => "1:apiGroup:s 2:kind:s 3:name:s 4:scope:s! 5:namespace:s", // v1beta1.IngressClassParametersReference
+        811 => "1:metadata:9 2:items:*808!", // v1beta1.IngressClassList
+        812 => "1:metadata:9 2:items:*796!", // v1beta1.IngressList
+        813 => "1:metadata:2 2:spec:814 3:status:815", // v1beta1.ServiceCIDR
+        814 => "1:cidrs:*s?", // v1beta1.ServiceCIDRSpec
+        815 => "1:conditions:*238?", // v1beta1.ServiceCIDRStatus
+        816 => "1:metadata:9 2:items:*813!", // v1beta1.ServiceCIDRList
+        817 => "1:metadata:2 2:handler:s 3:overhead:818 4:scheduling:819", // v1.RuntimeClass
+        818 => "1:podFixed:+q?", // v1.Overhead
+        819 => "1:nodeSelector:+s? 2:tolerations:*177?", // v1.Scheduling
+        820 => "1:metadata:9 2:items:*817!", // v1.RuntimeClassList
+        821 => "1:metadata:2 2:spec:822", // v1alpha1.RuntimeClass
+        822 => "1:runtimeHandler:s 2:overhead:823 3:scheduling:824", // v1alpha1.RuntimeClassSpec
+        823 => "1:podFixed:+q?", // v1alpha1.Overhead
+        824 => "1:nodeSelector:+s? 2:tolerations:*177?", // v1alpha1.Scheduling
+        825 => "1:metadata:9 2:items:*821!", // v1alpha1.RuntimeClassList
+        826 => "1:metadata:2 2:handler:s 3:overhead:827 4:scheduling:828", // v1beta1.RuntimeClass
+        827 => "1:podFixed:+q?", // v1beta1.Overhead
+        828 => "1:nodeSelector:+s? 2:tolerations:*177?", // v1beta1.Scheduling
+        829 => "1:metadata:9 2:items:*826!", // v1beta1.RuntimeClassList
+        830 => "1:metadata:2 2:deleteOptions:831", // v1.Eviction
+        831 => "1:gracePeriodSeconds:j 2:preconditions:832 3:orphanDependents:b 4:propagationPolicy:s 5:dryRun:*s? 6:ignoreStoreReadErrorWithClusterBreakingPotential:b", // v1.DeleteOptions
+        832 => "1:uid:s 2:resourceVersion:s", // v1.Preconditions
+        833 => "1:metadata:2 2:spec:834 3:status:835", // v1.PodDisruptionBudget
+        834 => "1:minAvailable:x 2:selector:85 3:maxUnavailable:x 4:unhealthyPodEvictionPolicy:s", // v1.PodDisruptionBudgetSpec
+        835 => "1:observedGeneration:j? 2:disruptedPods:+t? 3:disruptionsAllowed:i 4:currentHealthy:i 5:desiredHealthy:i 6:expectedPods:i 7:conditions:*238?", // v1.PodDisruptionBudgetStatus
+        836 => "1:metadata:9 2:items:*833!", // v1.PodDisruptionBudgetList
+        837 => "1:metadata:2 2:deleteOptions:831", // v1beta1.Eviction
+        838 => "1:metadata:2 2:spec:839 3:status:840", // v1beta1.PodDisruptionBudget
+        839 => "1:minAvailable:x 2:selector:85 3:maxUnavailable:x 4:unhealthyPodEvictionPolicy:s", // v1beta1.PodDisruptionBudgetSpec
+        840 => "1:observedGeneration:j? 2:disruptedPods:+t? 3:disruptionsAllowed:i 4:currentHealthy:i 5:desiredHealthy:i 6:expectedPods:i 7:conditions:*238?", // v1beta1.PodDisruptionBudgetStatus
+        841 => "1:metadata:9 2:items:*838!", // v1beta1.PodDisruptionBudgetList
+        842 => "1:metadata:2 2:rules:*843! 3:aggregationRule:844", // v1.ClusterRole
+        843 => "1:verbs:*s! 2:apiGroups:*s? 3:resources:*s? 4:resourceNames:*s? 5:nonResourceURLs:*s?", // v1.PolicyRule
+        844 => "1:clusterRoleSelectors:*85?", // v1.AggregationRule
+        845 => "1:metadata:2 2:subjects:*846? 3:roleRef:847", // v1.ClusterRoleBinding
+        846 => "1:kind:s 2:apiGroup:s? 3:name:s 4:namespace:s?", // v1.Subject
+        847 => "1:apiGroup:s 2:kind:s 3:name:s", // v1.RoleRef
+        848 => "1:metadata:9 2:items:*845!", // v1.ClusterRoleBindingList
+        849 => "1:metadata:9 2:items:*842!", // v1.ClusterRoleList
+        850 => "1:metadata:2 2:rules:*843!", // v1.Role
+        851 => "1:metadata:2 2:subjects:*846? 3:roleRef:847", // v1.RoleBinding
+        852 => "1:metadata:9 2:items:*851!", // v1.RoleBindingList
+        853 => "1:metadata:9 2:items:*850!", // v1.RoleList
+        854 => "1:metadata:2 2:rules:*855! 3:aggregationRule:856", // v1alpha1.ClusterRole
+        855 => "1:verbs:*s! 3:apiGroups:*s? 4:resources:*s? 5:resourceNames:*s? 6:nonResourceURLs:*s?", // v1alpha1.PolicyRule
+        856 => "1:clusterRoleSelectors:*85?", // v1alpha1.AggregationRule
+        857 => "1:metadata:2 2:subjects:*858? 3:roleRef:859", // v1alpha1.ClusterRoleBinding
+        858 => "1:kind:s 2:apiVersion:s? 3:name:s 4:namespace:s?", // v1alpha1.Subject
+        859 => "1:apiGroup:s 2:kind:s 3:name:s", // v1alpha1.RoleRef
+        860 => "1:metadata:9 2:items:*857!", // v1alpha1.ClusterRoleBindingList
+        861 => "1:metadata:9 2:items:*854!", // v1alpha1.ClusterRoleList
+        862 => "1:metadata:2 2:rules:*855!", // v1alpha1.Role
+        863 => "1:metadata:2 2:subjects:*858? 3:roleRef:859", // v1alpha1.RoleBinding
+        864 => "1:metadata:9 2:items:*863!", // v1alpha1.RoleBindingList
+        865 => "1:metadata:9 2:items:*862!", // v1alpha1.RoleList
+        866 => "1:metadata:2 2:rules:*867! 3:aggregationRule:868", // v1beta1.ClusterRole
+        867 => "1:verbs:*s! 2:apiGroups:*s? 3:resources:*s? 4:resourceNames:*s? 5:nonResourceURLs:*s?", // v1beta1.PolicyRule
+        868 => "1:clusterRoleSelectors:*85?", // v1beta1.AggregationRule
+        869 => "1:metadata:2 2:subjects:*870? 3:roleRef:871", // v1beta1.ClusterRoleBinding
+        870 => "1:kind:s 2:apiGroup:s? 3:name:s 4:namespace:s?", // v1beta1.Subject
+        871 => "1:apiGroup:s 2:kind:s 3:name:s", // v1beta1.RoleRef
+        872 => "1:metadata:9 2:items:*869!", // v1beta1.ClusterRoleBindingList
+        873 => "1:metadata:9 2:items:*866!", // v1beta1.ClusterRoleList
+        874 => "1:metadata:2 2:rules:*867!", // v1beta1.Role
+        875 => "1:metadata:2 2:subjects:*870? 3:roleRef:871", // v1beta1.RoleBinding
+        876 => "1:metadata:9 2:items:*875!", // v1beta1.RoleBindingList
+        877 => "1:metadata:9 2:items:*874!", // v1beta1.RoleList
+        878 => "1:metadata:2 2:spec:879", // v1.DeviceClass
+        879 => "1:selectors:*880? 2:config:*882? 4:extendedResourceName:s", // v1.DeviceClassSpec
+        880 => "1:cel:881", // v1.DeviceSelector
+        881 => "1:expression:s", // v1.CELDeviceSelector
+        882 => "1::883", // v1.DeviceClassConfiguration
+        883 => "1:opaque:884", // v1.DeviceConfiguration
+        884 => "1:driver:s 2:parameters:r", // v1.OpaqueDeviceConfiguration
+        885 => "1:metadata:9 2:items:*878!", // v1.DeviceClassList
+        886 => "1:metadata:2 2:spec:887 3:status:890", // v1.DeviceTaintRule
+        887 => "1:deviceSelector:888 2:taint:889", // v1.DeviceTaintRuleSpec
+        888 => "2:driver:s 3:pool:s 4:device:s", // v1.DeviceTaintSelector
+        889 => "1:key:s 2:value:s? 3:effect:s 4:timeAdded:t", // v1.DeviceTaint
+        890 => "1:conditions:*238?", // v1.DeviceTaintRuleStatus
+        891 => "1:metadata:9 2:items:*886!", // v1.DeviceTaintRuleList
+        892 => "1:metadata:2 2:spec:893 3:status:903", // v1.ResourceClaim
+        893 => "1:devices:894", // v1.ResourceClaimSpec
+        894 => "1:requests:*895! 2:constraints:*901? 3:config:*902?", // v1.DeviceClaim
+        895 => "1:name:s 2:exactly:896 3:firstAvailable:*900?", // v1.DeviceRequest
+        896 => "1:deviceClassName:s 2:selectors:*880? 3:allocationMode:s? 4:count:j? 5:adminAccess:b 6:tolerations:*897? 7:capacity:898 8:derivedAttributes:*899?", // v1.ExactDeviceRequest
+        897 => "1:key:s? 2:operator:s? 3:value:s? 4:effect:s? 5:tolerationSeconds:j", // v1.DeviceToleration
+        898 => "1:requests:+q?", // v1.CapacityRequirements
+        899 => "1:name:s 2:expression:s", // v1.DeviceDerivedAttribute
+        900 => "1:name:s 2:deviceClassName:s 3:selectors:*880? 4:allocationMode:s? 5:count:j? 6:tolerations:*897? 7:capacity:898 8:derivedAttributes:*899?", // v1.DeviceSubRequest
+        901 => "1:requests:*s? 2:matchAttribute:s 3:distinctAttribute:s", // v1.DeviceConstraint
+        902 => "1:requests:*s? 2::883", // v1.DeviceClaimConfiguration
+        903 => "1:allocation:904 2:reservedFor:*908? 4:devices:*909?", // v1.ResourceClaimStatus
+        904 => "1:devices:905 3:nodeSelector:79 5:allocationTimestamp:t", // v1.AllocationResult
+        905 => "1:results:*906? 2:config:*907?", // v1.DeviceAllocationResult
+        906 => "1:request:s 2:driver:s 3:pool:s 4:device:s 5:adminAccess:b 6:tolerations:*897? 7:bindingConditions:*s? 8:bindingFailureConditions:*s? 9:shareID:s 10:consumedCapacity:+q? 11:skipNodeOperations:*s?", // v1.DeviceRequestAllocationResult
+        907 => "1:source:s 2:requests:*s? 3::883", // v1.DeviceAllocationConfiguration
+        908 => "1:apiGroup:s? 3:resource:s 4:name:s 5:uid:s", // v1.ResourceClaimConsumerReference
+        909 => "1:driver:s 2:pool:s 3:device:s 7:shareID:s 4:conditions:*238! 5:data:r 6:networkData:910", // v1.AllocatedDeviceStatus
+        910 => "1:interfaceName:s? 2:ips:*s? 3:hardwareAddress:s?", // v1.NetworkDeviceData
+        911 => "1:metadata:9 2:items:*892!", // v1.ResourceClaimList
+        912 => "1:metadata:2 2:spec:913", // v1.ResourceClaimTemplate
+        913 => "1:metadata:2 2:spec:893", // v1.ResourceClaimTemplateSpec
+        914 => "1:metadata:9 2:items:*912!", // v1.ResourceClaimTemplateList
+        915 => "1:metadata:2 2:spec:916", // v1.ResourceSlice
+        916 => "1:driver:s 2:pool:917 3:nodeName:s 4:nodeSelector:79 5:allNodes:b 6:devices:*918? 7:perDeviceNodeSelection:b 8:sharedCounters:*928? 9:partitionTypeAttribute:s 10:skipNodeOperations:*s?", // v1.ResourceSliceSpec
+        917 => "1:name:s 2:generation:j 3:resourceSliceCount:j", // v1.ResourcePool
+        918 => "1:name:s 2:attributes:+919? 3:capacity:+920? 4:consumesCounters:*923? 5:nodeName:s 6:nodeSelector:79 7:allNodes:b 8:taints:*889? 9:bindsToNode:b 10:bindingConditions:*s? 11:bindingFailureConditions:*s? 12:allowMultipleAllocations:b 14:nodeAllocatableResources:+925?", // v1.Device
+        919 => "2:int:j 3:bool:b 4:string:s 5:version:s 6:ints:*j? 7:bools:*b? 8:strings:*s? 9:versions:*s?", // v1.DeviceAttribute
+        920 => "1:value:q 2:requestPolicy:921", // v1.DeviceCapacity
+        921 => "1:default:q! 3:validValues:*q? 4:validRange:922", // v1.CapacityRequestPolicy
+        922 => "1:min:q 2:max:q 3:step:q", // v1.CapacityRequestPolicyRange
+        923 => "1:counterSet:s 2:counters:+924? 3:compatibilityGroups:*s?", // v1.DeviceCounterConsumption
+        924 => "1:value:q", // v1.Counter
+        925 => "3:mapping:926 4:overhead:927", // v1.NodeAllocatableResource
+        926 => "1:capacityKey:s 2:capacityMultiplier:q 3:deviceMultiplier:q", // v1.NodeAllocatableMapping
+        927 => "1:perPod:q 2:perContainer:q", // v1.NodeAllocatableOverhead
+        928 => "1:name:s 2:counters:+924?", // v1.CounterSet
+        929 => "1:metadata:9 2:items:*915!", // v1.ResourceSliceList
+        930 => "1:metadata:2 2:spec:931 3:status:934", // v1alpha3.DeviceTaintRule
+        931 => "1:deviceSelector:932 2:taint:933", // v1alpha3.DeviceTaintRuleSpec
+        932 => "2:driver:s 3:pool:s 4:device:s", // v1alpha3.DeviceTaintSelector
+        933 => "1:key:s 2:value:s? 3:effect:s 4:timeAdded:t", // v1alpha3.DeviceTaint
+        934 => "1:conditions:*238?", // v1alpha3.DeviceTaintRuleStatus
+        935 => "1:metadata:9 2:items:*930!", // v1alpha3.DeviceTaintRuleList
+        936 => "1:metadata:2 2:spec:937 3:status:938", // v1alpha3.ResourcePoolStatusRequest
+        937 => "1:driver:s 2:poolName:s 3:limit:i 4:defaultPartitionTypeAttribute:s", // v1alpha3.ResourcePoolStatusRequestSpec
+        938 => "6:poolCount:i 2:pools:*939? 3:conditions:*238?", // v1alpha3.ResourcePoolStatusRequestStatus
+        939 => "1:driver:s? 2:poolName:s? 9:generation:j 8:resourceSliceCount:i 4:totalDevices:i 5:allocatedDevices:i 6:availableDevices:i 7:unavailableDevices:i 3:nodeName:s 10:validationError:s 11:partitionSummary:*940? 13:shareableSummary:941", // v1alpha3.PoolStatus
+        940 => "4:attribute:s? 1:type:s? 2:total:i 3:allocatable:i", // v1alpha3.PartitionTypeStatus
+        941 => "1:fullyAvailableDevices:i 2:partiallyAvailableDevices:i 3:capacity:*942?", // v1alpha3.ShareableSummaryStatus
+        942 => "1:name:s? 2:total:q 3:consumed:q 4:available:q", // v1alpha3.ShareableCapacityStatus
+        943 => "1:metadata:9 2:items:*936!", // v1alpha3.ResourcePoolStatusRequestList
+        944 => "1:metadata:2 2:spec:945", // v1beta1.DeviceClass
+        945 => "1:selectors:*946? 2:config:*948? 4:extendedResourceName:s", // v1beta1.DeviceClassSpec
+        946 => "1:cel:947", // v1beta1.DeviceSelector
+        947 => "1:expression:s", // v1beta1.CELDeviceSelector
+        948 => "1::949", // v1beta1.DeviceClassConfiguration
+        949 => "1:opaque:950", // v1beta1.DeviceConfiguration
+        950 => "1:driver:s 2:parameters:r", // v1beta1.OpaqueDeviceConfiguration
+        951 => "1:metadata:9 2:items:*944!", // v1beta1.DeviceClassList
+        952 => "1:metadata:2 2:spec:953 3:status:962", // v1beta1.ResourceClaim
+        953 => "1:devices:954", // v1beta1.ResourceClaimSpec
+        954 => "1:requests:*955! 2:constraints:*960? 3:config:*961?", // v1beta1.DeviceClaim
+        955 => "1:name:s 2:deviceClassName:s 3:selectors:*946? 4:allocationMode:s? 5:count:j? 6:adminAccess:b 7:firstAvailable:*956? 8:tolerations:*957? 9:capacity:958 10:derivedAttributes:*959?", // v1beta1.DeviceRequest
+        956 => "1:name:s 2:deviceClassName:s 3:selectors:*946? 4:allocationMode:s? 5:count:j? 7:tolerations:*957? 8:capacity:958 9:derivedAttributes:*959?", // v1beta1.DeviceSubRequest
+        957 => "1:key:s? 2:operator:s? 3:value:s? 4:effect:s? 5:tolerationSeconds:j", // v1beta1.DeviceToleration
+        958 => "1:requests:+q?", // v1beta1.CapacityRequirements
+        959 => "1:name:s 2:expression:s", // v1beta1.DeviceDerivedAttribute
+        960 => "1:requests:*s? 2:matchAttribute:s 3:distinctAttribute:s", // v1beta1.DeviceConstraint
+        961 => "1:requests:*s? 2::949", // v1beta1.DeviceClaimConfiguration
+        962 => "1:allocation:963 2:reservedFor:*967? 4:devices:*968?", // v1beta1.ResourceClaimStatus
+        963 => "1:devices:964 3:nodeSelector:79 5:allocationTimestamp:t", // v1beta1.AllocationResult
+        964 => "1:results:*965? 2:config:*966?", // v1beta1.DeviceAllocationResult
+        965 => "1:request:s 2:driver:s 3:pool:s 4:device:s 5:adminAccess:b 6:tolerations:*957? 7:bindingConditions:*s? 8:bindingFailureConditions:*s? 9:shareID:s 10:consumedCapacity:+q? 11:skipNodeOperations:*s?", // v1beta1.DeviceRequestAllocationResult
+        966 => "1:source:s 2:requests:*s? 3::949", // v1beta1.DeviceAllocationConfiguration
+        967 => "1:apiGroup:s? 3:resource:s 4:name:s 5:uid:s", // v1beta1.ResourceClaimConsumerReference
+        968 => "1:driver:s 2:pool:s 3:device:s 7:shareID:s 4:conditions:*238! 5:data:r 6:networkData:969", // v1beta1.AllocatedDeviceStatus
+        969 => "1:interfaceName:s? 2:ips:*s? 3:hardwareAddress:s?", // v1beta1.NetworkDeviceData
+        970 => "1:metadata:9 2:items:*952!", // v1beta1.ResourceClaimList
+        971 => "1:metadata:2 2:spec:972", // v1beta1.ResourceClaimTemplate
+        972 => "1:metadata:2 2:spec:953", // v1beta1.ResourceClaimTemplateSpec
+        973 => "1:metadata:9 2:items:*971!", // v1beta1.ResourceClaimTemplateList
+        974 => "1:metadata:2 2:spec:975", // v1beta1.ResourceSlice
+        975 => "1:driver:s 2:pool:976 3:nodeName:s? 4:nodeSelector:79 5:allNodes:b? 6:devices:*977? 7:perDeviceNodeSelection:b 8:sharedCounters:*989? 9:partitionTypeAttribute:s 10:skipNodeOperations:*s?", // v1beta1.ResourceSliceSpec
+        976 => "1:name:s 2:generation:j 3:resourceSliceCount:j", // v1beta1.ResourcePool
+        977 => "1:name:s 2:basic:978", // v1beta1.Device
+        978 => "1:attributes:+979? 2:capacity:+980? 3:consumesCounters:*983? 4:nodeName:s 5:nodeSelector:79 6:allNodes:b 7:taints:*985? 8:bindsToNode:b 9:bindingConditions:*s? 10:bindingFailureConditions:*s? 11:allowMultipleAllocations:b 14:nodeAllocatableResources:+986?", // v1beta1.BasicDevice
+        979 => "2:int:j 3:bool:b 4:string:s 5:version:s 6:ints:*j? 7:bools:*b? 8:strings:*s? 9:versions:*s?", // v1beta1.DeviceAttribute
+        980 => "1:value:q 2:requestPolicy:981", // v1beta1.DeviceCapacity
+        981 => "1:default:q! 3:validValues:*q? 4:validRange:982", // v1beta1.CapacityRequestPolicy
+        982 => "1:min:q 2:max:q 3:step:q", // v1beta1.CapacityRequestPolicyRange
+        983 => "1:counterSet:s 2:counters:+984? 3:compatibilityGroups:*s?", // v1beta1.DeviceCounterConsumption
+        984 => "1:value:q", // v1beta1.Counter
+        985 => "1:key:s 2:value:s? 3:effect:s 4:timeAdded:t", // v1beta1.DeviceTaint
+        986 => "3:mapping:987 4:overhead:988", // v1beta1.NodeAllocatableResource
+        987 => "1:capacityKey:s 2:capacityMultiplier:q 3:deviceMultiplier:q", // v1beta1.NodeAllocatableMapping
+        988 => "1:perPod:q 2:perContainer:q", // v1beta1.NodeAllocatableOverhead
+        989 => "1:name:s 2:counters:+984?", // v1beta1.CounterSet
+        990 => "1:metadata:9 2:items:*974!", // v1beta1.ResourceSliceList
+        991 => "1:metadata:2 2:spec:992", // v1beta2.DeviceClass
+        992 => "1:selectors:*993? 2:config:*995? 4:extendedResourceName:s", // v1beta2.DeviceClassSpec
+        993 => "1:cel:994", // v1beta2.DeviceSelector
+        994 => "1:expression:s", // v1beta2.CELDeviceSelector
+        995 => "1::996", // v1beta2.DeviceClassConfiguration
+        996 => "1:opaque:997", // v1beta2.DeviceConfiguration
+        997 => "1:driver:s 2:parameters:r", // v1beta2.OpaqueDeviceConfiguration
+        998 => "1:metadata:9 2:items:*991!", // v1beta2.DeviceClassList
+        999 => "1:metadata:2 2:spec:1000 3:status:1003", // v1beta2.DeviceTaintRule
+        1000 => "1:deviceSelector:1001 2:taint:1002", // v1beta2.DeviceTaintRuleSpec
+        1001 => "2:driver:s 3:pool:s 4:device:s", // v1beta2.DeviceTaintSelector
+        1002 => "1:key:s 2:value:s? 3:effect:s 4:timeAdded:t", // v1beta2.DeviceTaint
+        1003 => "1:conditions:*238?", // v1beta2.DeviceTaintRuleStatus
+        1004 => "1:metadata:9 2:items:*999!", // v1beta2.DeviceTaintRuleList
+        1005 => "1:metadata:2 2:spec:1006 3:status:1016", // v1beta2.ResourceClaim
+        1006 => "1:devices:1007", // v1beta2.ResourceClaimSpec
+        1007 => "1:requests:*1008! 2:constraints:*1014? 3:config:*1015?", // v1beta2.DeviceClaim
+        1008 => "1:name:s 2:exactly:1009 3:firstAvailable:*1013?", // v1beta2.DeviceRequest
+        1009 => "1:deviceClassName:s 2:selectors:*993? 3:allocationMode:s? 4:count:j? 5:adminAccess:b 6:tolerations:*1010? 7:capacity:1011 8:derivedAttributes:*1012?", // v1beta2.ExactDeviceRequest
+        1010 => "1:key:s? 2:operator:s? 3:value:s? 4:effect:s? 5:tolerationSeconds:j", // v1beta2.DeviceToleration
+        1011 => "1:requests:+q?", // v1beta2.CapacityRequirements
+        1012 => "1:name:s 2:expression:s", // v1beta2.DeviceDerivedAttribute
+        1013 => "1:name:s 2:deviceClassName:s 3:selectors:*993? 4:allocationMode:s? 5:count:j? 6:tolerations:*1010? 7:capacity:1011 8:derivedAttributes:*1012?", // v1beta2.DeviceSubRequest
+        1014 => "1:requests:*s? 2:matchAttribute:s 3:distinctAttribute:s", // v1beta2.DeviceConstraint
+        1015 => "1:requests:*s? 2::996", // v1beta2.DeviceClaimConfiguration
+        1016 => "1:allocation:1017 2:reservedFor:*1021? 4:devices:*1022?", // v1beta2.ResourceClaimStatus
+        1017 => "1:devices:1018 3:nodeSelector:79 5:allocationTimestamp:t", // v1beta2.AllocationResult
+        1018 => "1:results:*1019? 2:config:*1020?", // v1beta2.DeviceAllocationResult
+        1019 => "1:request:s 2:driver:s 3:pool:s 4:device:s 5:adminAccess:b 6:tolerations:*1010? 7:bindingConditions:*s? 8:bindingFailureConditions:*s? 9:shareID:s 10:consumedCapacity:+q? 11:skipNodeOperations:*s?", // v1beta2.DeviceRequestAllocationResult
+        1020 => "1:source:s 2:requests:*s? 3::996", // v1beta2.DeviceAllocationConfiguration
+        1021 => "1:apiGroup:s? 3:resource:s 4:name:s 5:uid:s", // v1beta2.ResourceClaimConsumerReference
+        1022 => "1:driver:s 2:pool:s 3:device:s 7:shareID:s 4:conditions:*238! 5:data:r 6:networkData:1023", // v1beta2.AllocatedDeviceStatus
+        1023 => "1:interfaceName:s? 2:ips:*s? 3:hardwareAddress:s?", // v1beta2.NetworkDeviceData
+        1024 => "1:metadata:9 2:items:*1005!", // v1beta2.ResourceClaimList
+        1025 => "1:metadata:2 2:spec:1026", // v1beta2.ResourceClaimTemplate
+        1026 => "1:metadata:2 2:spec:1006", // v1beta2.ResourceClaimTemplateSpec
+        1027 => "1:metadata:9 2:items:*1025!", // v1beta2.ResourceClaimTemplateList
+        1028 => "1:metadata:2 2:spec:1029", // v1beta2.ResourceSlice
+        1029 => "1:driver:s 2:pool:1030 3:nodeName:s 4:nodeSelector:79 5:allNodes:b 6:devices:*1031? 7:perDeviceNodeSelection:b 8:sharedCounters:*1041? 9:partitionTypeAttribute:s 10:skipNodeOperations:*s?", // v1beta2.ResourceSliceSpec
+        1030 => "1:name:s 2:generation:j 3:resourceSliceCount:j", // v1beta2.ResourcePool
+        1031 => "1:name:s 2:attributes:+1032? 3:capacity:+1033? 4:consumesCounters:*1036? 5:nodeName:s 6:nodeSelector:79 7:allNodes:b 8:taints:*1002? 9:bindsToNode:b 10:bindingConditions:*s? 11:bindingFailureConditions:*s? 12:allowMultipleAllocations:b 14:nodeAllocatableResources:+1038?", // v1beta2.Device
+        1032 => "2:int:j 3:bool:b 4:string:s 5:version:s 6:ints:*j? 7:bools:*b? 8:strings:*s? 9:versions:*s?", // v1beta2.DeviceAttribute
+        1033 => "1:value:q 2:requestPolicy:1034", // v1beta2.DeviceCapacity
+        1034 => "1:default:q! 3:validValues:*q? 4:validRange:1035", // v1beta2.CapacityRequestPolicy
+        1035 => "1:min:q 2:max:q 3:step:q", // v1beta2.CapacityRequestPolicyRange
+        1036 => "1:counterSet:s 2:counters:+1037? 3:compatibilityGroups:*s?", // v1beta2.DeviceCounterConsumption
+        1037 => "1:value:q", // v1beta2.Counter
+        1038 => "3:mapping:1039 4:overhead:1040", // v1beta2.NodeAllocatableResource
+        1039 => "1:capacityKey:s 2:capacityMultiplier:q 3:deviceMultiplier:q", // v1beta2.NodeAllocatableMapping
+        1040 => "1:perPod:q 2:perContainer:q", // v1beta2.NodeAllocatableOverhead
+        1041 => "1:name:s 2:counters:+1037?", // v1beta2.CounterSet
+        1042 => "1:metadata:9 2:items:*1028!", // v1beta2.ResourceSliceList
+        1043 => "1:metadata:2 2:value:i 3:globalDefault:b? 4:description:s? 5:preemptionPolicy:s", // v1.PriorityClass
+        1044 => "1:metadata:9 2:items:*1043!", // v1.PriorityClassList
+        1045 => "1:metadata:2 2:spec:1046 3:status:1055", // v1alpha3.CompositePodGroup
+        1046 => "1:parentCompositePodGroupName:s 2:workloadRef:1047! 3:schedulingPolicy:1048 4:schedulingConstraints:1051 5:disruptionMode:1052 6:priorityClassName:s? 7:priority:i 8:preemptionPolicy:s", // v1alpha3.CompositePodGroupSpec
+        1047 => "1:workloadName:s 2:templateName:s", // v1alpha3.WorkloadReference
+        1048 => "1:basic:1049 2:gang:1050", // v1alpha3.CompositePodGroupSchedulingPolicy
+        1049 => "", // v1alpha3.CompositeBasicSchedulingPolicy
+        1050 => "1:minGroupCount:i", // v1alpha3.CompositeGangSchedulingPolicy
+        1051 => "1:topology:*520?", // v1alpha3.CompositePodGroupSchedulingConstraints
+        1052 => "1:single:1053 2:all:1054", // v1alpha3.CompositeDisruptionMode
+        1053 => "", // v1alpha3.SingleCompositeDisruptionMode
+        1054 => "", // v1alpha3.AllCompositeDisruptionMode
+        1055 => "1:conditions:*238?", // v1alpha3.CompositePodGroupStatus
+        1056 => "1:metadata:9 2:items:*1045!", // v1alpha3.CompositePodGroupList
+        1057 => "1:metadata:2 2:spec:1058 3:status:1067", // v1alpha3.PodGroup
+        1058 => "1:parentCompositePodGroupName:s 2:workloadRef:1047 3:schedulingPolicy:1059 4:schedulingConstraints:1062 5:resourceClaims:*1063? 6:disruptionMode:1064 7:priorityClassName:s? 8:priority:i 9:preemptionPolicy:s", // v1alpha3.PodGroupSpec
+        1059 => "1:basic:1060 2:gang:1061", // v1alpha3.PodGroupSchedulingPolicy
+        1060 => "", // v1alpha3.BasicSchedulingPolicy
+        1061 => "1:minCount:i", // v1alpha3.GangSchedulingPolicy
+        1062 => "1:topology:*520?", // v1alpha3.PodGroupSchedulingConstraints
+        1063 => "1:name:s 2:resourceClaimName:s 3:resourceClaimTemplateName:s", // v1alpha3.PodGroupResourceClaim
+        1064 => "1:single:1065 2:all:1066", // v1alpha3.DisruptionMode
+        1065 => "", // v1alpha3.SingleDisruptionMode
+        1066 => "", // v1alpha3.AllDisruptionMode
+        1067 => "1:conditions:*238? 2:resourceClaimStatuses:*1068?", // v1alpha3.PodGroupStatus
+        1068 => "1:name:s 2:resourceClaimName:s", // v1alpha3.PodGroupResourceClaimStatus
+        1069 => "1:metadata:9 2:items:*1057!", // v1alpha3.PodGroupList
+        1070 => "1:metadata:2 2:spec:1071", // v1alpha3.Workload
+        1071 => "1:controllerRef:1072 2:podGroupTemplates:*1073! 3:compositePodGroupTemplates:*1074?", // v1alpha3.WorkloadSpec
+        1072 => "1:apiGroup:s? 2:kind:s 3:name:s", // v1alpha3.TypedLocalObjectReference
+        1073 => "1:name:s 2:schedulingPolicy:1059 3:schedulingConstraints:1062! 4:resourceClaims:*1063? 5:disruptionMode:1064 6:priorityClassName:s? 7:priority:i 8:preemptionPolicy:s", // v1alpha3.PodGroupTemplate
+        1074 => "1:name:s 2:schedulingPolicy:1048 3:schedulingConstraints:1051 4:disruptionMode:1052 5:priorityClassName:s? 6:priority:i 7:preemptionPolicy:s 8:podGroupTemplates:*1073? 9:compositePodGroupTemplates:*1074?", // v1alpha3.CompositePodGroupTemplate
+        1075 => "1:metadata:9 2:items:*1070!", // v1alpha3.WorkloadList
+        1076 => "1:metadata:2 2:spec:1077 3:status:1088", // v1beta1.PodGroup
+        1077 => "1:parentCompositePodGroupName:s 2:workloadRef:1078 3:schedulingPolicy:1079 4:schedulingConstraints:1082 5:resourceClaims:*1084? 6:disruptionMode:1085 7:priorityClassName:s? 8:priority:i 9:preemptionPolicy:s", // v1beta1.PodGroupSpec
+        1078 => "1:workloadName:s 2:templateName:s", // v1beta1.WorkloadReference
+        1079 => "1:basic:1080 2:gang:1081", // v1beta1.PodGroupSchedulingPolicy
+        1080 => "", // v1beta1.BasicSchedulingPolicy
+        1081 => "1:minCount:i", // v1beta1.GangSchedulingPolicy
+        1082 => "1:topology:*1083?", // v1beta1.PodGroupSchedulingConstraints
+        1083 => "1:key:s", // v1beta1.TopologyConstraint
+        1084 => "1:name:s 2:resourceClaimName:s 3:resourceClaimTemplateName:s", // v1beta1.PodGroupResourceClaim
+        1085 => "1:single:1086 2:all:1087", // v1beta1.DisruptionMode
+        1086 => "", // v1beta1.SingleDisruptionMode
+        1087 => "", // v1beta1.AllDisruptionMode
+        1088 => "1:conditions:*238? 2:resourceClaimStatuses:*1089?", // v1beta1.PodGroupStatus
+        1089 => "1:name:s 2:resourceClaimName:s", // v1beta1.PodGroupResourceClaimStatus
+        1090 => "1:metadata:9 2:items:*1076!", // v1beta1.PodGroupList
+        1091 => "1:metadata:2 2:value:i 3:globalDefault:b? 4:description:s? 5:preemptionPolicy:s", // v1beta1.PriorityClass
+        1092 => "1:metadata:9 2:items:*1091!", // v1beta1.PriorityClassList
+        1093 => "1:metadata:2 2:spec:1094", // v1beta1.Workload
+        1094 => "1:controllerRef:1095 2:podGroupTemplates:*1096! 3:compositePodGroupTemplates:*1097?", // v1beta1.WorkloadSpec
+        1095 => "1:apiGroup:s? 2:kind:s 3:name:s", // v1beta1.TypedLocalObjectReference
+        1096 => "1:name:s 2:schedulingPolicy:1079 3:schedulingConstraints:1082! 4:resourceClaims:*1084? 5:disruptionMode:1085 6:priorityClassName:s? 7:priority:i 8:preemptionPolicy:s", // v1beta1.PodGroupTemplate
+        1097 => "1:name:s 2:schedulingPolicy:1098 3:schedulingConstraints:1101 4:disruptionMode:1102 5:priorityClassName:s? 6:priority:i 7:preemptionPolicy:s 8:podGroupTemplates:*1096? 9:compositePodGroupTemplates:*1097?", // v1beta1.CompositePodGroupTemplate
+        1098 => "1:basic:1099 2:gang:1100", // v1beta1.CompositePodGroupSchedulingPolicy
+        1099 => "", // v1beta1.CompositeBasicSchedulingPolicy
+        1100 => "1:minGroupCount:i", // v1beta1.CompositeGangSchedulingPolicy
+        1101 => "1:topology:*1083?", // v1beta1.CompositePodGroupSchedulingConstraints
+        1102 => "1:single:1103 2:all:1104", // v1beta1.CompositeDisruptionMode
+        1103 => "", // v1beta1.SingleCompositeDisruptionMode
+        1104 => "", // v1beta1.AllCompositeDisruptionMode
+        1105 => "1:metadata:9 2:items:*1093!", // v1beta1.WorkloadList
+        1106 => "1:metadata:2 2:spec:1107", // v1.CSIDriver
+        1107 => "1:attachRequired:b 2:podInfoOnMount:b 3:volumeLifecycleModes:*s? 4:storageCapacity:b 5:fsGroupPolicy:s 6:tokenRequests:*1108? 7:requiresRepublish:b 8:seLinuxMount:b 9:nodeAllocatableUpdatePeriodSeconds:j 10:serviceAccountTokenInSecrets:b 11:preventPodSchedulingIfMissing:b", // v1.CSIDriverSpec
+        1108 => "1:audience:s 2:expirationSeconds:j", // v1.TokenRequest
+        1109 => "1:metadata:9 2:items:*1106!", // v1.CSIDriverList
+        1110 => "1:metadata:2 2:spec:1111 3:status:1114", // v1.CSINode
+        1111 => "1:drivers:*1112!", // v1.CSINodeSpec
+        1112 => "1:name:s 2:nodeID:s 3:topologyKeys:*s! 4:allocatable:1113", // v1.CSINodeDriver
+        1113 => "1:count:i", // v1.VolumeNodeResources
+        1114 => "1:storageHealth:*1115?", // v1.CSINodeStatus
+        1115 => "1:name:s 2:healthConditions:*1116?", // v1.StorageHealth
+        1116 => "1:status:s 2:reason:s 3:message:s? 4:accessMode:s 5:volumeMode:s 6:lastTransitionTime:t", // v1.StorageHealthCondition
+        1117 => "1:metadata:9 2:items:*1110!", // v1.CSINodeList
+        1118 => "1:metadata:2 2:nodeTopology:85 3:storageClassName:s 4:capacity:q 5:maximumVolumeSize:q", // v1.CSIStorageCapacity
+        1119 => "1:metadata:9 2:items:*1118!", // v1.CSIStorageCapacityList
+        1120 => "1:metadata:2 2:provisioner:s 3:parameters:+s? 4:reclaimPolicy:s 5:mountOptions:*s? 6:allowVolumeExpansion:b 7:volumeBindingMode:s 8:allowedTopologies:*1121?", // v1.StorageClass
+        1121 => "1:matchLabelExpressions:*1122?", // v1.TopologySelectorTerm
+        1122 => "1:key:s 2:values:*s!", // v1.TopologySelectorLabelRequirement
+        1123 => "1:metadata:9 2:items:*1120!", // v1.StorageClassList
+        1124 => "1:metadata:2 2:spec:1125 3:status:1127", // v1.VolumeAttachment
+        1125 => "1:attacher:s 2:source:1126 3:nodeName:s", // v1.VolumeAttachmentSpec
+        1126 => "1:persistentVolumeName:s 2:inlineVolumeSpec:53", // v1.VolumeAttachmentSource
+        1127 => "1:attached:b 2:attachmentMetadata:+s? 3:attachError:1128 4:detachError:1128", // v1.VolumeAttachmentStatus
+        1128 => "1:time:t 2:message:s? 3:errorCode:i", // v1.VolumeError
+        1129 => "1:metadata:9 2:items:*1124!", // v1.VolumeAttachmentList
+        1130 => "1:metadata:2 2:driverName:s 3:parameters:+s?", // v1.VolumeAttributesClass
+        1131 => "1:metadata:9 2:items:*1130!", // v1.VolumeAttributesClassList
+        1132 => "1:metadata:2 2:nodeTopology:85 3:storageClassName:s 4:capacity:q 5:maximumVolumeSize:q", // v1alpha1.CSIStorageCapacity
+        1133 => "1:metadata:9 2:items:*1132!", // v1alpha1.CSIStorageCapacityList
+        1134 => "1:metadata:2 2:spec:1135 3:status:1137", // v1alpha1.VolumeAttachment
+        1135 => "1:attacher:s 2:source:1136 3:nodeName:s", // v1alpha1.VolumeAttachmentSpec
+        1136 => "1:persistentVolumeName:s 2:inlineVolumeSpec:53", // v1alpha1.VolumeAttachmentSource
+        1137 => "1:attached:b 2:attachmentMetadata:+s? 3:attachError:1138 4:detachError:1138", // v1alpha1.VolumeAttachmentStatus
+        1138 => "1:time:t 2:message:s? 3:errorCode:i", // v1alpha1.VolumeError
+        1139 => "1:metadata:9 2:items:*1134!", // v1alpha1.VolumeAttachmentList
+        1140 => "1:metadata:2 2:driverName:s 3:parameters:+s?", // v1alpha1.VolumeAttributesClass
+        1141 => "1:metadata:9 2:items:*1140!", // v1alpha1.VolumeAttributesClassList
+        1142 => "1:metadata:2 2:spec:1143", // v1beta1.CSIDriver
+        1143 => "1:attachRequired:b 2:podInfoOnMount:b 3:volumeLifecycleModes:*s? 4:storageCapacity:b 5:fsGroupPolicy:s 6:tokenRequests:*1144? 7:requiresRepublish:b 8:seLinuxMount:b 9:nodeAllocatableUpdatePeriodSeconds:j 10:serviceAccountTokenInSecrets:b 11:preventPodSchedulingIfMissing:b", // v1beta1.CSIDriverSpec
+        1144 => "1:audience:s 2:expirationSeconds:j", // v1beta1.TokenRequest
+        1145 => "1:metadata:9 2:items:*1142!", // v1beta1.CSIDriverList
+        1146 => "1:metadata:2 2:spec:1147 3:status:1150", // v1beta1.CSINode
+        1147 => "1:drivers:*1148!", // v1beta1.CSINodeSpec
+        1148 => "1:name:s 2:nodeID:s 3:topologyKeys:*s! 4:allocatable:1149", // v1beta1.CSINodeDriver
+        1149 => "1:count:i", // v1beta1.VolumeNodeResources
+        1150 => "1:storageHealth:*1151?", // v1beta1.CSINodeStatus
+        1151 => "1:name:s 2:healthConditions:*1152?", // v1beta1.StorageHealth
+        1152 => "1:status:s 2:reason:s 3:message:s? 4:accessMode:s 5:volumeMode:s 6:lastTransitionTime:t", // v1beta1.StorageHealthCondition
+        1153 => "1:metadata:9 2:items:*1146!", // v1beta1.CSINodeList
+        1154 => "1:metadata:2 2:nodeTopology:85 3:storageClassName:s 4:capacity:q 5:maximumVolumeSize:q", // v1beta1.CSIStorageCapacity
+        1155 => "1:metadata:9 2:items:*1154!", // v1beta1.CSIStorageCapacityList
+        1156 => "1:metadata:2 2:provisioner:s 3:parameters:+s? 4:reclaimPolicy:s 5:mountOptions:*s? 6:allowVolumeExpansion:b 7:volumeBindingMode:s 8:allowedTopologies:*1121?", // v1beta1.StorageClass
+        1157 => "1:metadata:9 2:items:*1156!", // v1beta1.StorageClassList
+        1158 => "1:metadata:2 2:spec:1159 3:status:1161", // v1beta1.VolumeAttachment
+        1159 => "1:attacher:s 2:source:1160 3:nodeName:s", // v1beta1.VolumeAttachmentSpec
+        1160 => "1:persistentVolumeName:s 2:inlineVolumeSpec:53", // v1beta1.VolumeAttachmentSource
+        1161 => "1:attached:b 2:attachmentMetadata:+s? 3:attachError:1162 4:detachError:1162", // v1beta1.VolumeAttachmentStatus
+        1162 => "1:time:t 2:message:s? 3:errorCode:i", // v1beta1.VolumeError
+        1163 => "1:metadata:9 2:items:*1158!", // v1beta1.VolumeAttachmentList
+        1164 => "1:metadata:2 2:driverName:s 3:parameters:+s?", // v1beta1.VolumeAttributesClass
+        1165 => "1:metadata:9 2:items:*1164!", // v1beta1.VolumeAttributesClassList
+        1166 => "1:metadata:2 2:spec:1167 3:status:1169", // v1.StorageVersionMigration
+        1167 => "1:resource:1168", // v1.StorageVersionMigrationSpec
+        1168 => "1:group:s 2:resource:s", // v1.GroupResource
+        1169 => "1:conditions:*238? 2:resourceVersion:s?", // v1.StorageVersionMigrationStatus
+        1170 => "1:metadata:9 2:items:*1166!", // v1.StorageVersionMigrationList
+        1171 => "1:metadata:2 2:spec:1172 3:status:1173", // v1beta1.StorageVersionMigration
+        1172 => "1:resource:1168", // v1beta1.StorageVersionMigrationSpec
+        1173 => "1:conditions:*238? 2:resourceVersion:s?", // v1beta1.StorageVersionMigrationStatus
+        1174 => "1:metadata:9 2:items:*1171!", // v1beta1.StorageVersionMigrationList
+        _ => "",
+    }
+}

@@ -2,6 +2,7 @@
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
+- [Prefer protobuf for built-in reads](#prefer-protobuf-for-built-in-reads)
 - [Scale a workload without writing its parent](#scale-a-workload-without-writing-its-parent)
 - [Limit API traffic](#limit-api-traffic)
 - [Retry a read or a failed watch handshake](#retry-a-read-or-a-failed-watch-handshake)
@@ -82,6 +83,33 @@ preserves unknown fields and large integer tokens. Successful JSON commands
 print a JSON object, or nothing for HTTP 204. A watch prints one JSON
 event per line until EOF. An API failure or watch ERROR event exits
 nonzero. The caller handles reconnection and expired versions.
+
+## Prefer protobuf for built-in reads
+
+JSON is the default. To prefer protobuf on supported GET and LIST requests,
+set the option before creating clients or registering a controller.
+
+```blood
+let config = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig { path: "lab.kubeconfig" })
+config.protobuf = true
+let api = config.client()?
+defer controller_runtime.ApiClient.close(move api)
+let maps = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+let snapshot = api.list_objects(maps, controller_runtime.ListOptions { limit: 50 })?
+```
+
+An existing client can call `api.use_protobuf(true)` and later
+`api.use_protobuf(false)`. A plain controller registration uses
+`Registration.protobuf`. No change to a reconciler or its object types
+is required. Each eligible page offers `application/vnd.kubernetes.protobuf`
+first and accepts JSON from the server. An invalid binary response fails the
+request. The client never retries a malformed payload as a different type.
+
+Discovery, CRDs, metadata-only reads, subresources, writes and watch
+streams continue to use their existing formats. A [live test](../test/integration/envtest_protobuf_test.go)
+checks actual media types for ConfigMaps, Secrets, Pods, Deployments,
+Leases, a missing object and a custom resource. The [decoder guide](../pkg/protobuf/)
+describes schema coverage, response limits and version skew.
 
 ## Scale a workload without writing its parent
 

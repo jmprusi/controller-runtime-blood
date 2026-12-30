@@ -27,10 +27,10 @@ for ignore in '*.key' '.blood/' '/greeting' '/generate' '/issue'; do
 done
 cmp "$root/LICENSE" LICENSE
 cmp "$root/THIRD_PARTY_NOTICES.md" THIRD_PARTY_NOTICES.md
-for pkg in ctrl workqueue envtest; do
+for pkg in ctrl workqueue envtest protobuf; do
     cmp "$root/pkg/$pkg/package.blood" "pkg/$pkg/package.blood"
 done
-for lib in tls http yaml; do
+for lib in tls http yaml proto; do
     test -s "$lib/LICENSE"
     test -s "$lib/package.blood"
 done

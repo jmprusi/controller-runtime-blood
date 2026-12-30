@@ -2,7 +2,7 @@
 
 The SDK is an editable Blood 0.0.25 workspace. It includes a small application,
 the runtime, the optional operator and test packages, and local copies of the
-HTTP, TLS and YAML dependencies. You need the matching compiler, its standard
+HTTP, TLS, YAML and protobuf dependencies. You need the matching compiler, its standard
 library and Clang 16 or newer. Building from the extracted archive needs
 neither Go nor network access.
 

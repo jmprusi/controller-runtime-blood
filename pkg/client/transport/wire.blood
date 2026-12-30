@@ -12,6 +12,10 @@ priv struct Headers {
     retry_seen: bool = false,
     read_retry_seconds: Option<u64> = .None,
     media: str = "",
+    // The legacy JSON client keeps the last value. Binary negotiation
+    // must not guess when more than one response media type is present.
+    has_media: bool = false,
+    repeated_media: bool = false,
 }
 
 priv fn Headers.parse(mut h: Headers, line: str) fails { Error } {
@@ -48,7 +52,11 @@ priv fn Headers.parse(mut h: Headers, line: str) fails { Error } {
                 if token.trim() == "close" { h.close = true }
             }
         },
-        "content-type" => { h.media = value.clone() },
+        "content-type" => {
+            h.repeated_media = h.has_media
+            h.has_media = true
+            h.media = value.clone()
+        },
         "retry-after" => read_retry_hint(mut h, value),
         _ => {},
     }
@@ -105,7 +113,7 @@ priv fn line_end(bytes: [u8], from: u64) -> Option<u64> fails { Error } {
 priv fn begin_sized(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, attempt: RESTAttempt) -> Transfer
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
     let transfer = measured_headers(mut client, fd, req, deadline, false, attempt)?
-    if transfer.headers.code < 300 { check_format(transfer.headers.media)? }
+    if transfer.headers.code < 300 && req.protobuf.is_none() { check_format(transfer.headers.media)? }
     move transfer
 }
 

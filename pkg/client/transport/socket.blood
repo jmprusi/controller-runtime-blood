@@ -2,6 +2,7 @@ namespace controller_runtime
 
 // Share endpoint settings across workers, never a socket or live TLS session.
 priv struct Endpoint {
+    protobuf: bool = false,
     http2: bool = false,
     client_identity: str = "",
     client_files: ClientFiles = ClientFiles {},
@@ -178,6 +179,7 @@ priv fn connect_until(mut client: Client, until: u64) -> std.os.Fd from {}
 }
 
 priv struct WireRequest {
+    protobuf: Option<view ProtobufRead> = .None,
     method: view str,
     path: view str,
     media: view str = "",

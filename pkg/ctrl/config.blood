@@ -13,6 +13,8 @@ pub struct Config {
     priv source: Source,
     /// When enabled every API connection must negotiate HTTP/2.
     pub http2: bool = false,
+    /// Prefer Kubernetes Protobuf for supported GET and LIST requests.
+    pub protobuf: bool = false,
 }
 
 pub fn Config.kubeconfig(selector: controller_runtime.Kubeconfig) -> Config from {} {
@@ -36,7 +38,7 @@ pub fn Config.in_cluster() -> Config from {} needs { std.sys.Env } fails { contr
 
 pub fn Config.client(config: Config) -> controller_runtime.ApiClient from {}
     needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { controller_runtime.Error, std.sys.IoError } {
-    match config.source {
+    let api = match config.source {
         .Kubeconfig { selector } => {
             if config.http2 { controller_runtime.ApiClient.from_kubeconfig_http2(selector)? }
             else { controller_runtime.ApiClient.from_kubeconfig(selector)? }
@@ -46,6 +48,8 @@ pub fn Config.client(config: Config) -> controller_runtime.ApiClient from {}
             else { controller_runtime.ApiClient.open(endpoint, ca, token)? }
         },
     }
+    api.use_protobuf(config.protobuf)
+    move api
 }
 
 /// A plain registration for advanced users and custom policies.
@@ -61,5 +65,6 @@ pub fn Config.registration(config: Config, resource: controller_runtime.Resource
         },
     }
     reg.http2 = config.http2
+    reg.protobuf = config.protobuf
     move reg
 }

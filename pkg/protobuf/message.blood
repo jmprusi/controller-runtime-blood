@@ -1,0 +1,151 @@
+namespace controller_runtime.protobuf
+
+priv fn push(mut out: std.text.Builder, text: str, limit: u64) fails { Invalid } {
+    if out.len() > limit || text.len() > limit - out.len() { fail Invalid {} }
+    out.push_str(text)
+}
+
+// Kubernetes serializes maps as repeated entry messages. Reject duplicate
+// keys instead of emitting ambiguous JSON or coalescing distinct values.
+priv fn map_values(mut budget: Budget, data: [u8], fields: Vec<proto.Field>,
+                   code: str, limit: u64, depth: u64) -> str from {} fails { Invalid } {
+    let keys = Map.new<str, bool>()
+    let out = std.text.Builder.new()
+    push(mut out, "{", limit)?
+    for item in fields {
+        let entry = bytes_of(data, item)?
+        let r = reader(entry)?
+        let k: Option<proto.Field> = .None
+        let v: Option<proto.Field> = .None
+        while step(mut budget, mut r, entry)? is .Some(f) {
+            if f.number() == 1 && k.is_none() { k = .Some(f) }
+            else if f.number() == 2 && v.is_none() { v = .Some(f) }
+            else { fail Invalid {} }
+        }
+        let name = string_of(entry, k ?? fail Invalid {}, limit - out.len())?
+        if keys.contains(name) { fail Invalid {} }
+        if out.len() > 1 { push(mut out, ",", limit)? }
+        let escaped = quoted(name, limit - out.len())?
+        keys.insert(move name, true)
+        push(mut out, escaped, limit)?
+        push(mut out, ":", limit)?
+        let raw = value(mut budget, entry, r, v ?? fail Invalid {}, code, limit - out.len(), depth)?
+        push(mut out, raw, limit)?
+    }
+    push(mut out, "}", limit)?
+    std.text.Builder.finish(move out)
+}
+
+// authentication.ExtraValue and similar named slices wrap field 1.
+priv fn string_values(mut budget: Budget, data: [u8], limit: u64) -> str from {} fails { Invalid } {
+    let r = reader(data)?
+    let out = std.text.Builder.new()
+    push(mut out, "[", limit)?
+    while step(mut budget, mut r, data)? is .Some(f) {
+        if f.number() != 1 { fail Invalid {} }
+        if out.len() > 1 { push(mut out, ",", limit)? }
+        let raw = quoted(string_of(data, f, limit - out.len())?, limit - out.len())?
+        push(mut out, raw, limit)?
+    }
+    push(mut out, "]", limit)?
+    std.text.Builder.finish(move out)
+}
+
+priv fn packed(mut budget: Budget, data: [u8], r: proto.Reader, f: proto.Field,
+               code: str, limit: u64) -> str from {} fails { Invalid } {
+    // Limit packed allocations before invoking the typed wire reader.
+    let n = f.payload(data).len()
+    if n > budget.fields || n > limit { fail Invalid {} }
+    budget.fields -= n
+    if code == "i" {
+        let values = Vec.new<i32>()
+        r.read_repeated_int32(data, f, mut values) ?? fail Invalid {}
+        return std.json.encode(values)
+    }
+    if code == "j" {
+        let values = Vec.new<i64>()
+        r.read_repeated_int64(data, f, mut values) ?? fail Invalid {}
+        return std.json.encode(values)
+    }
+    let values = Vec.new<bool>()
+    r.read_repeated_bool(data, f, mut values) ?? fail Invalid {}
+    std.json.encode(values)
+}
+
+priv fn repeated(mut budget: Budget, data: [u8], r: proto.Reader, fields: Vec<proto.Field>,
+                 code: str, limit: u64, depth: u64) -> str from {} fails { Invalid } {
+    let out = std.text.Builder.new()
+    push(mut out, "[", limit)?
+    for f in fields {
+        let raw = if (code == "i" || code == "j" || code == "b") && f.wire() == .LengthDelimited {
+            let array = packed(mut budget, data, r, f, code, limit - out.len())?
+            array[1..array.len()-1].clone()
+        } else {
+            value(mut budget, data, r, f, code, limit - out.len(), depth)?
+        }
+        if raw.is_empty() { continue }
+        if out.len() > 1 { push(mut out, ",", limit)? }
+        push(mut out, raw, limit)?
+    }
+    push(mut out, "]", limit)?
+    std.text.Builder.finish(move out)
+}
+
+priv fn render(mut budget: Budget, data: [u8], r: proto.Reader, fields: Vec<proto.Field>,
+               code: str, limit: u64, depth: u64) -> str from {} fails { Invalid } {
+    if code.starts_with("+") { return map_values(mut budget, data, fields, code[1..], limit, depth)? }
+    if code.starts_with("*") { return repeated(mut budget, data, r, fields, code[1..], limit, depth)? }
+    if fields.len() != 1 { fail Invalid {} }
+    value(mut budget, data, r, fields[0], code, limit, depth)?
+}
+
+priv fn message(mut budget: Budget, data: [u8], id: u64, limit: u64,
+                depth: u64, prefix: str) -> str from {} fails { Invalid } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    let r = reader(data)?
+    let entries = Map.new<u32, Vec<proto.Field>>()
+    while step(mut budget, mut r, data)? is .Some(f) {
+        let bucket = entries.remove(f.number()) ?? Vec.new<proto.Field>()
+        bucket.push(f)
+        entries.insert(f.number(), move bucket)
+    }
+    let out = std.text.Builder.new()
+    push(mut out, "{", limit)?
+    push(mut out, prefix, limit)?
+    // Each generated token is number:jsonName:type. An empty name
+    // flattens an embedded struct. '?' omits a JSON zero value.
+    // '!' emits null for an absent pointer, map or slice.
+    for token in descriptor(id).split(" ") {
+        if token.is_empty() { continue }
+        let parts = token.split(":")
+        let number = std.num.parse_u64(parts[0]) ?? fail Invalid {}
+        let name = parts[1]
+        let t = parts[2]
+        let omit = t.ends_with("?")
+        let nullable = t.ends_with("!")
+        let code = if omit || nullable { t[0..t.len()-1].clone() } else { t.clone() }
+        let raw = if move entries.remove(number.to_u32()) is .Some(fields) {
+            render(mut budget, data, r, fields, code, limit - out.len(), depth)?
+        } else if nullable {
+            if name == "items" && code.starts_with("*") { "[]" } else { "null" }
+        } else { continue }
+        if omit && (raw == "\"\"" || raw == "0" || raw == "false" || raw == "null" || raw == "[]" || raw == "{}") {
+            continue
+        }
+        if name.is_empty() {
+            if raw == "{}" { continue }
+            if !raw.starts_with("{") || !raw.ends_with("}") { fail Invalid {} }
+            if out.len() > 1 { push(mut out, ",", limit)? }
+            push(mut out, raw[1..raw.len()-1], limit)?
+        } else {
+            if out.len() > 1 { push(mut out, ",", limit)? }
+            push(mut out, "\"$name\":", limit)?
+            push(mut out, raw, limit)?
+        }
+    }
+    // A field from a newer schema must not silently disappear on a later
+    // read-modify-write. Fail this opted-in read instead of losing data.
+    if !entries.is_empty() { fail Invalid {} }
+    push(mut out, "}", limit)?
+    std.text.Builder.finish(move out)
+}

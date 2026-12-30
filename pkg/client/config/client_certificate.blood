@@ -95,7 +95,9 @@ priv fn manager_endpoint(config: Registration, rest: Option<view std.sync.Mutex<
         settings.cert_file = config.client_cert_file.clone()
         settings.key_file = config.client_key_file.clone()
     }
-    prepare_endpoint(move settings, rest)?
+    let prepared = prepare_endpoint(move settings, rest)?
+    prepared.endpoint.protobuf = config.protobuf
+    move prepared
 }
 
 priv fn retained_identity(identity: Option<tls.ClientIdentity>) -> Option<tls.ClientIdentity> from {} {

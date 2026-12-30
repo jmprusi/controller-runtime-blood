@@ -270,7 +270,9 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Tunnel verified API TLS through anonymous or authenticated SOCKS5 with proxy DNS and watch recovery. [Shared](test/conformance/kubeconfig_socks_test.go) · [Live](test/integration/envtest_kubeconfig_socks_test.go)
 - [x] Tunnel API TLS through an HTTPS CONNECT proxy with independent proxy roots and DNS or IP identity. Keep API client certificates inside the tunnel. [Shared](test/conformance/kubeconfig_https_proxy_test.go) · [Live](test/integration/envtest_kubeconfig_https_proxy_test.go)
 - [ ] Support credential plugins and the remaining kubeconfig transport surface. Runtime subprocesses are intentionally excluded from Blood.
-- [ ] Negotiate protobuf for supported Kubernetes resources and multiplex concurrent HTTP/2 exchanges on one connection.
+- [x] Opt into native protobuf for full GET and paginated LIST of registered types, with JSON fallback and Kubernetes Status decoding. Compare 640 encodings across 320 registered versions and kinds. [Decoder](pkg/protobuf/) · [Wire cases](test/wirecontract/roundtrip_test.go) · [Live](test/integration/envtest_protobuf_test.go)
+- [ ] Encode protobuf writes, negotiate binary metadata and watch streams, and support extension schemas.
+- [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 
 ## Verification

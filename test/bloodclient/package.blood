@@ -3,5 +3,6 @@ Package {
     entry: "bloodclient.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
     deps: [Dep { name: "controller_runtime.workqueue", caps: [] },
+           Dep { name: "controller_runtime.protobuf", caps: [] },
            Dep { name: "controller_runtime", caps: [.Fs, .Scheduler] }],
 }

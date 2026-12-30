@@ -3,8 +3,8 @@
 ## Blood libraries
 
 The runtime uses [Anomaly's Blood v0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25).
-The portable workspace includes the YAML library, the HTTP/1 codec subset and
-the TLS library with local client and server authentication changes. The TLS
+The portable workspace includes YAML and protobuf, an HTTP/1 and HTTP/2
+codec subset, and TLS with local client and server authentication changes. The TLS
 extension lives in `scripts/blood-tls-client/` in the development checkout.
 Each exported dependency retains its original license. The following notice
 applies to the Anomaly components.
@@ -30,6 +30,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Kubernetes API schema
+
+[The decoder table](pkg/protobuf/schema.blood) is generated from external
+type and field declarations in Kubernetes API, apimachinery and client-go
+v0.37.4. Copyright The Kubernetes Authors. The upstream projects are
+distributed under the [Apache License 2.0](LICENSE). The table records the
+field numbers, JSON names, type references and omission rules used for the
+native Blood implementation. The Go comparison code stays under `test/`.
 
 ## Development tools
 

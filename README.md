@@ -70,7 +70,7 @@ and verification steps also need Python 3.9 or newer.
 | `make test-package` | Reproduce the archive checksums and compile the extracted SDK offline |
 | `make test-live-blood` | Run the [native launcher](docs/envtest.md) with disposable Kubernetes and etcd binaries |
 
-The SDK contains four packages, pinned dependencies and the minimal example.
+The SDK contains five packages, pinned dependencies and the minimal example.
 The source archive adds development tools, comparisons and reports.
 
 | Output in `dist/` | Use |
@@ -86,6 +86,7 @@ and a disposable **Kubernetes 1.37.0** API server with etcd.
 
 - [x] **4,273 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
 - [x] Generic and typed clients, CRDs, server-side apply, status and scale, shared caches, indexes, work queues, leader election, probes, metrics and webhooks.
+- [x] Opt-in protobuf reads for registered Kubernetes types. The [wire tests](test/wirecontract/) compare 640 encoded examples against the pinned Go serializer. CRDs keep using JSON.
 - [x] Generated bindings type-checked for 72 top-level built-in resources and 42 named JSON subresources. Live operations cover a subset of those types.
 - [ ] Full upstream parity remains open. Examples include arbitrary cache and client constructors, recovery from native traps, complete Kubernetes codecs, and streaming exec, attach and port-forward transports.
 

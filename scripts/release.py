@@ -30,7 +30,7 @@ IGNORES = (
     "examples/greeting/webhooks/server/.gitignore",
     "examples/greeting/webhooks-mtls/client-auth/.gitignore",
 )
-DEPENDENCIES = {"tls": "tls-client", "http": "http", "yaml": "yaml"}
+DEPENDENCIES = {"tls": "tls-client", "http": "http", "yaml": "yaml", "proto": "proto"}
 
 
 def regular(path):
@@ -75,7 +75,7 @@ def library():
     files["README.md"] = regular(ROOT / "docs" / "SDK.md")
     files[".gitignore"] = regular(ROOT / ".gitignore") + b"\n# Built by the SDK example\n/minimal\n"
     files["workspace.blood"] = ('''Workspace {
-    members: ["app", "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest", "tls", "http", "yaml"],
+    members: ["app", "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest", "pkg/protobuf", "tls", "http", "yaml", "proto"],
     toolchain: "%s",
 }
 ''' % VERSION).encode()

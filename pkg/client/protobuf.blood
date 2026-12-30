@@ -1,0 +1,32 @@
+namespace controller_runtime
+
+/// Negotiate Kubernetes Protobuf on supported, full-object GET and LIST
+/// requests. Each page accepts JSON too. Discovery, metadata-only reads,
+/// subresources, watches, writes and unsupported types keep their normal
+/// encoding. A pool inherits this preference from its template.
+pub fn ApiClient.use_protobuf(mut api: ApiClient, enabled: bool) {
+    api.connection.endpoint.protobuf = enabled
+}
+
+priv fn protobuf_read(resource: Resource, name: str, list_kind: str) -> Option<ProtobufRead> from {} {
+    if !controller_runtime.protobuf.supports(resource.version, resource.kind) { return .None }
+    let kind = if !name.is_empty() { resource.kind.clone() }
+        else if list_kind.is_empty() { "${resource.kind}List" } else { list_kind.clone() }
+    if name.is_empty() && !controller_runtime.protobuf.supports(resource.version, kind) { return .None }
+    .Some(ProtobufRead { resource: resource.clone(), kind, name: name.clone() })
+}
+
+priv fn read_object_request(mut api: ApiClient, op: Operation, path: str, list_kind: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    if api.connection.endpoint.protobuf {
+        let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+        if op.verb == "list" && op.ns.is_empty() {
+            resource.ns = resolved_list_scope(api.discovered, resource)?.ns
+        }
+        if protobuf_read(resource, op.name, list_kind) is .Some(read) {
+            return api_request(mut api, WireRequest { method: "GET", path, accept: PROTOBUF_ACCEPT, protobuf: .Some(read) })?
+        }
+    }
+    api_request(mut api, WireRequest { method: "GET", path })?
+}

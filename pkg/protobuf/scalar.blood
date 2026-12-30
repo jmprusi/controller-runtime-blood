@@ -1,0 +1,114 @@
+namespace controller_runtime.protobuf
+
+// JSON fragments are kept as text throughout, including all signed
+// 64-bit counters, quantities, generation numbers and timestamp seconds.
+priv fn binary(data: [u8], limit: u64) -> str from {} fails { Invalid } {
+    let n = std.enc.base64_encoded_len(data.len(), .Standard)
+    if n + 2 > limit { fail Invalid {} }
+    let bytes = std.bytes.Bytes.zeroed(n)
+    let _ = std.enc.base64_encode_into(data, .Standard, mut bytes)
+    let text = std.bytes.Bytes.into_str(move bytes) ?? fail Invalid {}
+    "\"$text\""
+}
+
+priv fn quoted(text: str, limit: u64) -> str from {} fails { Invalid } {
+    if text.len() + 2 > limit { fail Invalid {} }
+    // A hostile string consisting of control bytes may grow sixfold.
+    if text.len() > (limit - 2) / 6 {
+        let n = 2 + text.len()
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b == '"' || b == '\\' || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 { n += 1 }
+            else if b < 32 { n += 5 }
+            if n > limit { fail Invalid {} }
+        }
+    }
+    let result = std.json.encode(text)
+    if result.len() > limit { fail Invalid {} }
+    move result
+}
+
+priv fn iso_time(mut budget: Budget, data: [u8], micro: bool) -> str from {} fails { Invalid } {
+    if data.is_empty() { return "null" }
+    let r = reader(data)?
+    let seen = Map.new<u32, bool>()
+    let seconds: i64 = 0
+    let ns: i32 = 0
+    while step(mut budget, mut r, data)? is .Some(f) {
+        one(mut seen, f)?
+        match f.number() {
+            1 => seconds = r.int64(data, f) ?? fail Invalid {},
+            2 => ns = r.int32(data, f) ?? fail Invalid {},
+            _ => fail Invalid {},
+        }
+    }
+    if seconds < -62135596800 || seconds > 253402300799 || ns < 0 || ns >= 1000000000 { fail Invalid {} }
+    // std.time.Timestamp uses i64 nanoseconds. Normalize onto an entire
+    // Gregorian cycle (1800..2200) before multiplying, then restore year.
+    let years: i32 = 0
+    while seconds < -5364662400 { seconds += 12622780800; years -= 400 }
+    while seconds >= 7258118400 { seconds -= 12622780800; years += 400 }
+    let date = std.time.utc(std.time.Timestamp { ns: seconds * 1000000000 + ns.to_i64() })
+    date.date.year += years
+    if !micro { return "\"${std.time.format_civil(date, "%FT%T")}Z\"" }
+    let stamp = std.time.format_civil(date, "%FT%T.%N")
+    if stamp.len() < 26 { fail Invalid {} }
+    "\"${stamp[0..26]}Z\""
+}
+
+priv fn int_or_string(mut budget: Budget, data: [u8], limit: u64) -> str from {} fails { Invalid } {
+    let r = reader(data)?
+    let seen = Map.new<u32, bool>()
+    let tag: i64 = 0
+    let value: i32 = 0
+    let text = ""
+    while step(mut budget, mut r, data)? is .Some(f) {
+        one(mut seen, f)?
+        match f.number() {
+            1 => tag = r.int64(data, f) ?? fail Invalid {},
+            2 => value = r.int32(data, f) ?? fail Invalid {},
+            3 => text = string_of(data, f, limit)?,
+            _ => fail Invalid {},
+        }
+    }
+    if tag == 0 { return "$value" }
+    if tag == 1 { return quoted(text, limit)? }
+    fail Invalid {}
+}
+
+priv fn embedded(mut budget: Budget, data: [u8], code: str, limit: u64) -> str from {} fails { Invalid } {
+    let r = reader(data)?
+    let entry = step(mut budget, mut r, data)?
+    let .Some(f) = entry else {
+        if code == "q" { return "\"0\"" }
+        return "null"
+    }
+    if f.number() != 1 || step(mut budget, mut r, data)?.is_some() { fail Invalid {} }
+    let raw = string_of(data, f, limit)?
+    if code == "q" { return quoted(raw, limit)? }
+    // FieldsV1 and RawExtension carry a complete JSON document. Never
+    // concatenate unvalidated wire text, including trailing documents.
+    let cursor = std.json.Cursor.new(raw)
+    let doc = cursor.next_doc() ?? fail Invalid {}
+    if doc.is_none() || !cursor.at_end() { fail Invalid {} }
+    move raw
+}
+
+priv fn value(mut budget: Budget, data: [u8], r: proto.Reader, f: proto.Field,
+              code: str, limit: u64, depth: u64) -> str from {} fails { Invalid } {
+    match code {
+        "s" => quoted(string_of(data, f, limit)?, limit)?,
+        "b" => if (r.bool(data, f) ?? fail Invalid {}) { "true" } else { "false" },
+        "i" => std.json.encode(r.int32(data, f) ?? fail Invalid {}),
+        "j" => std.json.encode(r.int64(data, f) ?? fail Invalid {}),
+        "d" => binary(bytes_of(data, f)?, limit)?,
+        "u" | "t" => iso_time(mut budget, bytes_of(data, f)?, code == "u")?,
+        "x" => int_or_string(mut budget, bytes_of(data, f)?, limit)?,
+        "q" | "f" | "r" => embedded(mut budget, bytes_of(data, f)?, code, limit)?,
+        "a" => string_values(mut budget, bytes_of(data, f)?, limit)?,
+        _ => {
+            let id = std.num.parse_u64(code) ?? fail Invalid {}
+            message(mut budget, bytes_of(data, f)?, id, limit, depth + 1, "")?
+        },
+    }
+}

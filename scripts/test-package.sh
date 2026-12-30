@@ -34,10 +34,10 @@ test -z "$(find "$src" -name '*.go' ! -path "$src/test/*" -print)"
 test ! -e "$sdk/.tools"
 grep -Fxq '/minimal' "$sdk/.gitignore"
 grep -Fxq '*.key' "$sdk/.gitignore"
-for name in tls http yaml; do
+for name in tls http yaml proto; do
     test -s "$sdk/$name/LICENSE"
 done
-for name in pkg pkg/ctrl pkg/envtest pkg/workqueue; do
+for name in pkg pkg/ctrl pkg/envtest pkg/workqueue pkg/protobuf; do
     cmp "$src/$name/package.blood" "$sdk/$name/package.blood"
 done
 export BLOOD_OFFLINE=1 BLOOD_NO_VERDICT_CACHE=1
@@ -54,7 +54,7 @@ cd "$work/solo/workqueue"
 
 cd "$sdk/app"
 "$compiler" check --db "$work/isolated.db"
-"$compiler" test --db "$work/isolated.db" -k "minimal controller" -k "ctrl " -k "native fixture"
+"$compiler" test --db "$work/isolated.db" -k "minimal controller" -k "ctrl " -k "native fixture" -k "protobuf"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"
 code=0
 "$work/minimal" 2>"$work/usage" || code=$?

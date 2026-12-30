@@ -1,0 +1,1 @@
+Package { name: "controller_runtime.protobuf", caps: [], deps: [Dep { name: "proto", caps: [] }] }

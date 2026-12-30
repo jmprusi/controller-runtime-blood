@@ -28,7 +28,7 @@ make setup-blood
 
 In an exported workspace, use Blood 0.0.25. Set `BLOOD` to the absolute path
 of its compiler, for example the original checkout’s `.tools/blood/blood`.
-The runtime and its pinned TLS, HTTP and YAML dependencies are local source packages.
+The runtime and its pinned TLS, HTTP, YAML and protobuf dependencies are local source packages.
 The build needs no Go installation or network connection. The export
 includes the project's Apache License 2.0 and third-party notices.
 

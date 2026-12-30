@@ -181,7 +181,7 @@ priv fn dynamic_resource(a: Resource, b: Resource) -> bool {
 }
 
 priv fn same_credentials(a: FeedKey, b: FeedKey) -> bool {
-    a.client_files == b.client_files && a.client_identity == b.client_identity && a.http2 == b.http2 && a.endpoint == b.endpoint && a.proxy == b.proxy &&
+    a.client_files == b.client_files && a.client_identity == b.client_identity && a.http2 == b.http2 && a.protobuf == b.protobuf && a.endpoint == b.endpoint && a.proxy == b.proxy &&
         a.proxy_identity == b.proxy_identity && a.base_path == b.base_path && a.server_name == b.server_name &&
         a.ca_file == b.ca_file && a.ca_identity == b.ca_identity &&
         a.token_file == b.token_file && a.token == b.token && a.list_page_size == b.list_page_size

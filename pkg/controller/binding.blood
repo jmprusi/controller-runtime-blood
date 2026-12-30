@@ -85,12 +85,21 @@ priv fn binding_list(binding: Binding, mut client: Client, selector: str, contin
         let path = "${binding.collection}$query"
         return request(mut client, WireRequest { method: "GET", path, accept: METADATA_LIST_ACCEPT })?
     }
+    if !binding.legacy && client.endpoint.protobuf &&
+        protobuf_read(binding.resource, "", "") is .Some(read) {
+        let path = "${binding.collection}$query"
+        return request(mut client, WireRequest { method: "GET", path, accept: PROTOBUF_ACCEPT, protobuf: .Some(read) })?
+    }
     exchange(mut client, "list", "${binding.collection}$query", "")?
 }
 
 priv fn binding_get(binding: Binding, mut client: Client, key: str) -> Response
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     let path = scope_object_path(binding.resource, binding.collection, key)?
+    if !binding.legacy && !binding.metadata_only && client.endpoint.protobuf &&
+        protobuf_read(binding.resource, key, "") is .Some(read) {
+        return request(mut client, WireRequest { method: "GET", path, accept: PROTOBUF_ACCEPT, protobuf: .Some(read) })?
+    }
     exchange(mut client, "get", path, "")?
 }
 

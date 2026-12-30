@@ -1,0 +1,92 @@
+namespace controller_runtime
+
+priv const PROTOBUF_ACCEPT: str = "application/vnd.kubernetes.protobuf,application/json"
+
+priv fn invalid_protobuf() -> Error from {} {
+    Error { message: "invalid negotiated Kubernetes response" }
+}
+
+// Use the same token and quoted-parameter grammar as JSON responses. Only
+// a single, complete negotiated media type can select a binary decoder.
+priv fn protobuf_media(h: Headers) -> bool fails { Error } {
+    if h.repeated_media { fail invalid_protobuf() }
+    for i in 0..h.media.len() {
+        let c = h.media.byte(i)
+        if (c < 32 && c != '\t') || c == 127 { fail invalid_protobuf() }
+    }
+    let base = h.media.split(";")[0]
+    let mime = std.text.lower(base.trim())
+    let binary = mime == "application/vnd.kubernetes.protobuf"
+    if !binary && mime != "application/json" { fail invalid_protobuf() }
+    if base.len() != h.media.len() {
+        let parameters = h.media[base.len()..]
+        if parameters.trim().ends_with(";") || !json_media("application/json$parameters") { fail invalid_protobuf() }
+    }
+    binary
+}
+
+priv struct ProtobufRead {
+    resource: Resource,
+    kind: str,
+    name: str,
+}
+
+priv fn check_protobuf_item(item: std.json.Cursor, read: ProtobufRead, listing: bool)
+    fails { Error, std.json.Bad } {
+    // A Kubernetes List may omit each item's TypeMeta. Explicit values
+    // must still match the requested resource.
+    if listing {
+        match_identity(item, "apiVersion", read.resource.version)?
+        match_identity(item, "kind", read.resource.kind)?
+    }
+    let meta = item.field("metadata")?
+    let name = meta.field("name")?.as_str()?
+    let ns = meta.str_or("namespace", "")?
+    if !scope_accepts(read.resource.ns, ns) || !object_name(name) ||
+        (!listing && scope_key(read.resource.ns, ns, name) != read.name) || meta.field("uid")?.as_str()?.is_empty() ||
+        meta.field("resourceVersion")?.as_str()?.is_empty() { fail invalid_protobuf() }
+}
+
+priv fn check_protobuf_payload(raw: str, read: ProtobufRead, code: u64) fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let kind = doc.field("kind")?.as_str()?
+    if kind == "Status" {
+        check_watch_status(doc)?
+        let _ = decode_api_status(raw)?
+        return
+    }
+    if code < 200 || code >= 300 || kind != read.kind || doc.field("apiVersion")?.as_str()? != read.resource.version {
+        fail invalid_protobuf()
+    }
+    unique_patch_keys(doc)?
+    if !read.name.is_empty() { return check_protobuf_item(doc, read, false)? }
+    if doc.field("metadata")?.field("resourceVersion")?.as_str()?.is_empty() { fail invalid_protobuf() }
+    let rows = doc.field("items")?
+    if !(rows.kind()? is .Array) { fail invalid_protobuf() }
+    loop {
+        let .Some(item) = rows.next_elem()? else { break }
+        check_protobuf_item(item, read, true)?
+    }
+}
+
+// Keep response-size accounting before conversion to JSON.
+// Check both the input and the potentially larger JSON representation.
+priv fn negotiated_payload(move bytes: std.bytes.Bytes, read: ProtobufRead, binary: bool, code: u64, limit: u64)
+    -> str from {} fails { Error } {
+    if bytes.len() > limit { fail invalid_protobuf() }
+    let raw = if !binary {
+        std.bytes.Bytes.into_str(move bytes) ?? fail invalid_protobuf()
+    } else if code < 200 || code >= 300 {
+        controller_runtime.protobuf.decode(bytes.view_of(), "v1", "Status", limit) ?? fail invalid_protobuf()
+    } else {
+        controller_runtime.protobuf.decode(bytes.view_of(), read.resource.version, read.kind, limit) ?? fail invalid_protobuf()
+    }
+    if raw.len() > limit { fail invalid_protobuf() }
+    validate_negotiated_body(raw, read, code)?
+    move raw
+}
+
+priv fn validate_negotiated_body(raw: str, read: ProtobufRead, code: u64) fails { Error } {
+    let valid: Option<()> = try check_protobuf_payload(raw, read, code)
+    if valid.is_none() { fail invalid_protobuf() }
+}

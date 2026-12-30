@@ -1,0 +1,105 @@
+namespace controller_runtime.protobuf
+
+priv fn envelope(version: str, kind: str, body: [u8]) -> proto.Writer from {} {
+    let meta = proto.Writer.new()
+    meta.present_string(1, version)
+    meta.present_string(2, kind)
+    let w = proto.Writer.new()
+    w.raw([107, 56, 115, 0])
+    w.present_bytes(1, meta.view_of())
+    w.present_bytes(2, body)
+    move w
+}
+
+test "protobuf only negotiates registered external versions" {
+    assert supports("v1", "ConfigMap")
+    assert supports("apps/v1", "DeploymentList")
+    assert supports("coordination.k8s.io/v1", "Lease")
+    assert supports("meta.k8s.io/v1", "PartialObjectMetadata")
+    assert !supports("example.com/v1", "ConfigMap")
+    assert !supports("v1", "configmap")
+    assert !supports("v1", "Greeting")
+}
+
+test "protobuf envelope requires prefix type raw and exact expected GVK" {
+    let w = envelope("v1", "ConfigMap", [])
+    let full = decode(w.view_of(), "v1", "ConfigMap", 256)?
+    assert full == r#"{"apiVersion":"v1","kind":"ConfigMap"}"#
+    for i in 0..w.len() { assert (try decode(w.view_of()[0..i], "v1", "ConfigMap", 256)).is_err() }
+    assert (try decode(w.view_of()[4..], "v1", "ConfigMap", 256)).is_err()
+    assert (try decode(w.view_of(), "v1", "Secret", 256)).is_err()
+    assert (try decode(w.view_of(), "v2", "ConfigMap", 256)).is_err()
+    assert (try decode(w.view_of(), "v1", "ConfigMap", w.len()-1)).is_err()
+    assert (try decode(w.view_of(), "v1", "ConfigMap", full.len()-1)).is_err()
+    assert decode(w.view_of(), "v1", "ConfigMap", full.len())? == full
+    let bad = envelope("custom/v1", "Secret", [])
+    assert (try decode(bad.view_of(), "custom/v1", "Secret", 256)).is_err()
+}
+
+test "protobuf rejects unknown encoding repeated raw and invalid text or wire type" {
+    let w = envelope("v1", "ConfigMap", [])
+    w.present_string(3, "gzip")
+    assert (try decode(w.view_of(), "v1", "ConfigMap", 256)).is_err()
+    let x = envelope("v1", "ConfigMap", [])
+    x.present_string(4, "application/json")
+    assert (try decode(x.view_of(), "v1", "ConfigMap", 256)).is_err()
+    let duplicate = envelope("v1", "ConfigMap", [])
+    duplicate.present_bytes(2, [])
+    assert (try decode(duplicate.view_of(), "v1", "ConfigMap", 256)).is_err()
+    let y = envelope("v1", "ConfigMap", [10, 3, 10, 1, 255])
+    assert (try decode(y.view_of(), "v1", "ConfigMap", 256)).is_err()
+    let z = envelope("v1", "ConfigMap", [8, 1])
+    assert (try decode(z.view_of(), "v1", "ConfigMap", 256)).is_err()
+    let unknown = envelope("v1", "ConfigMap", [40, 1])
+    assert (try decode(unknown.view_of(), "v1", "ConfigMap", 256)).is_err()
+}
+
+test "protobuf map keys are unique and binary values are base64" {
+    let e = proto.Writer.new()
+    e.present_string(1, "key")
+    e.present_bytes(2, [0, 254, 255])
+    let body = proto.Writer.new()
+    body.present_bytes(3, e.view_of())
+    let a = envelope("v1", "ConfigMap", body.view_of())
+    let raw = decode(a.view_of(), "v1", "ConfigMap", 512)?
+    assert raw.contains(r#""binaryData":{"key":"AP7/"}"#)
+    body.present_bytes(3, e.view_of())
+    let b = envelope("v1", "ConfigMap", body.view_of())
+    assert (try decode(b.view_of(), "v1", "ConfigMap", 512)).is_err()
+}
+
+test "protobuf FieldsV1 and RawExtension accept only self-contained JSON" {
+    let budget = Budget {}
+    let f = proto.Writer.new()
+    f.present_string(1, r#"{"a":1},"other":false"#)
+    assert (try embedded(mut budget, f.view_of(), "f", 100)).is_err()
+    assert (try embedded(mut budget, f.view_of(), "r", 100)).is_err()
+    let item = proto.Writer.new()
+    item.present_string(1, r#"{"a":9007199254740993}"#)
+    assert embedded(mut budget, item.view_of(), "f", 100)? == r#"{"a":9007199254740993}"#
+}
+
+test "protobuf timestamp conversion handles the full civil range without integer overflow" {
+    let budget = Budget {}
+    let first = proto.Writer.new()
+    first.present_int64(1, -62135596800)
+    assert iso_time(mut budget, first.view_of(), false)? == "\"0001-01-01T00:00:00Z\""
+    let last = proto.Writer.new()
+    last.present_int64(1, 253402300799)
+    last.present_int32(2, 999999999)
+    assert iso_time(mut budget, last.view_of(), true)? == "\"9999-12-31T23:59:59.999999Z\""
+    let wrong = proto.Writer.new()
+    wrong.present_int64(1, 253402300800)
+    assert (try iso_time(mut budget, wrong.view_of(), false)).is_err()
+}
+
+test "protobuf budgets bound depth field count and JSON escaping" {
+    let budget = Budget { fields: 1 }
+    let raw = proto.Writer.new()
+    raw.present_string(1, "ok")
+    raw.present_string(2, "excess")
+    assert (try type_meta(mut budget, raw.view_of())).is_err()
+    assert (try message(mut budget, [], root_id("v1", "Pod"), 100, MAX_DEPTH, "")).is_err()
+    assert (try quoted("\n\r\t", 7)).is_err()
+    assert quoted("\n\r\t", 8)? == "\"\\n\\r\\t\""
+}

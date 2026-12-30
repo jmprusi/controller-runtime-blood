@@ -64,6 +64,8 @@ pub struct Registration {
     pub client_cert_file: str = "",
     pub client_key_file: str = "",
     pub kubeconfig: Kubeconfig = Kubeconfig {},
+    /// Negotiate Protobuf for supported ordinary object and collection reads.
+    pub protobuf: bool = false,
     // Require verified TLS and negotiated h2 on every API connection.
     pub http2: bool = false,
     pub watching: bool = false,

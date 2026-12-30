@@ -11,13 +11,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 | Check | Result | What the check covers |
 | --- | ---: | --- |
 | [Shared contract](../test/conformance/) | 4,273 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 840 | Native tests with the verdict cache disabled |
+| Blood workspace | 854 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 28 | Offline application, manager configuration and test fixture checks |
+| [Extracted SDK](../scripts/test-package.sh) | 42 | Offline application, manager configuration, test fixture and protobuf checks |
 | [Go reference](../test/reference/) | 593 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 204 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Local API server suite | 472 | 469 Kubernetes cases, two queue checks and a certificate check |
+| Local API server tests | 484 | 469 Kubernetes cases plus 12 protobuf cases, two queue checks and a certificate check |
+| [Protobuf wire comparisons](../test/wirecontract/) | 640 | Empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
 | [Linux image checks](../scripts/build-operator-image.sh) | 2 | Static amd64 and arm64 binaries and image archive structure |
@@ -88,7 +89,7 @@ disposable API server. The [comparison harness](../test/) is separate.
 Run `make test` with Go 1.26 or newer, Make and a native linker.
 The first build uses curl, tar, patch and a SHA-256 utility to install the pinned
 [Blood 0.0.25 compiler](../scripts/setup-blood.sh) and the matching
-[native TLS, HTTP and YAML sources](../scripts/setup-packages.sh) under `.tools/`. Both archives
+[native TLS, HTTP, YAML and protobuf sources](../scripts/setup-packages.sh) under `.tools/`. Both archives
 are checksum verified. The [TLS extension](../scripts/blood-tls-client/README.md)
 is applied to a separate copy of the verified sources. Set `BLOOD_COMPILER_ARCHIVE` for the compiler or `BLOOD_SOURCE_ARCHIVE` to an existing v0.0.25
 source tarball to reuse it for package setup. The compiler installer covers

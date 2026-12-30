@@ -513,6 +513,10 @@ priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget
     if op.metadata_only && op.verb == "get" {
         return api_request(mut api, WireRequest { method: "GET", path, accept: METADATA_ACCEPT })?
     }
+    if api.connection.endpoint.protobuf && !op.metadata_only && !op.status &&
+        op.subresource.is_empty() && (op.verb == "get" || op.verb == "list") {
+        return read_object_request(mut api, op, path, op.list_kind)?
+    }
     if op.patch_type == "json" {
         return api_request(mut api, WireRequest { method: "PATCH", path, media: "application/json-patch+json", body })?
     }
@@ -555,9 +559,10 @@ priv fn bounded_api_request(mut api: ApiClient, req: WireRequest, policy: Respon
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     if api.script is .Some(script) {
         let reply = scripted_reply(script, req)?
-        if !(policy is .API) && reply.body.len() > response_limit(policy) {
+        if (!(policy is .API) || req.protobuf.is_some()) && reply.body.len() > response_limit(policy) {
             fail Error { message: "oversized API response" }
         }
+        if req.protobuf is .Some(read) { validate_negotiated_body(reply.body, read, reply.http_code)? }
         return move reply
     }
     bounded_request(mut api.connection, req, policy)?

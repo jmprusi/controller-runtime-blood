@@ -1,0 +1,53 @@
+namespace bloodclient
+
+// Paired serializer fixtures, independent of discovery or a running cluster.
+@derive(std.Json)
+priv struct EncodedObject { version: str, kind: str, data: str }
+
+priv fn decode_protobuf(body: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<EncodedObject>>(body)?
+    std.sys.Stdio.write_out("[")?
+    let comma = false
+    for row in rows {
+        if comma { std.sys.Stdio.write_out(",")? }
+        comma = true
+        let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(row.data, .Standard)
+        let result = if move decoded is .Some(bytes) {
+            controller_runtime.protobuf.decode(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+        } else { "null" }
+        std.sys.Stdio.write_out(result)?
+    }
+    std.sys.Stdio.write_out("]")?
+}
+
+@derive(std.Json)
+priv struct ProtobufReadIntent {
+    version: str, kind: str, ns: str, name: str, limit: u64,
+}
+
+priv fn read_protobuf(flag: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let q = std.json.decode<ProtobufReadIntent>(body)?
+    let config = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig(config)?
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf(true)
+    let target = controller_runtime.Resource { version: q.version.clone(), kind: q.kind.clone(), ns: q.ns.clone() }
+    if !q.name.is_empty() {
+        let row = api.get_object(target, q.name)?
+        if row is .Some(obj) { std.sys.Stdio.write_out("{\"code\":200,\"body\":${obj.raw}}")? }
+        else { std.sys.Stdio.write_out("{\"code\":404,\"body\":{}}")? }
+        return
+    }
+    let page = api.list_objects(target, controller_runtime.ListOptions { limit: q.limit })?
+    let version = std.json.encode(page.api_version)
+    let kind = std.json.encode(page.kind)
+    let rv = std.json.encode(page.resource_version)
+    std.sys.Stdio.write_out("{\"code\":200,\"body\":{\"apiVersion\":$version,\"kind\":$kind,\"metadata\":{\"resourceVersion\":$rv},\"items\":[")?
+    for i in 0..page.items.len() {
+        if i > 0 { std.sys.Stdio.write_out(",")? }
+        std.sys.Stdio.write_out(page.items[i].raw)?
+    }
+    std.sys.Stdio.write_out("]}}")?
+}

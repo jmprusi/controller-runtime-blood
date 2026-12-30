@@ -21,10 +21,12 @@ priv fn run(args: Vec<str>)
     if args.len() < 1 || args.len() > 2 { fail controller_runtime.Error { message: "expected a test mode and optional endpoint" } }
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
+    if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body)? }
     if args.len() == 2 {
         if args[0] == "--typed-merge" { return edit_deployment(args[1], body)? }
         if args[0] == "--typed-create" { return create_config_map(args[1], body)? }
         if args[1].starts_with("--kubeconfig=") {
+            if args[0] == "--protobuf" { return read_protobuf(args[1], body)? }
             if args[0] == "--cluster-link" { return serve_cluster_link(args[1], body)? }
             if args[0] == "--lock-provider" { return serve_lock_provider(args[1], body)? }
             if args[0] == "--fleet-enabled" || args[0] == "--fleet-disabled" {

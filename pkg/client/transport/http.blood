@@ -99,6 +99,9 @@ priv fn bounded_attempt(mut client: Client, req: WireRequest, policy: ResponsePo
         std.sys.Net.close_quiet(move fd)
         return .Wait { seconds }
     }
+    // Only the final attempt supplies a body. The retry decision above
+    // remains independent of the media type on the discarded response.
+    let binary = req.protobuf.is_some() && protobuf_media(t.headers)?
     if policy is .Review {
         if (t.headers.code != 200 && t.headers.code != 201) || std.text.lower(t.headers.media.split(";")[0].trim()) != "application/json" {
             fail review_failure()
@@ -118,7 +121,9 @@ priv fn bounded_attempt(mut client: Client, req: WireRequest, policy: ResponsePo
     if measure_size && (!bytes.is_empty() || (t.headers.code >= 200 && t.headers.code < 300)) {
         response_size = .Some(bytes.len())
     }
-    let payload = std.bytes.Bytes.into_str(move bytes) ?? fail Error { message: "invalid UTF-8 response" }
+    let payload = if req.protobuf is .Some(read) {
+        negotiated_payload(move bytes, read, binary, t.headers.code, limit)?
+    } else { std.bytes.Bytes.into_str(move bytes) ?? fail Error { message: "invalid UTF-8 response" } }
     if t.headers.close || (client.endpoint.http2 && (!client.rx.is_empty() || !client.tunnel.rx.is_empty())) {
         std.sys.Net.close_quiet(move fd)
     } else {
