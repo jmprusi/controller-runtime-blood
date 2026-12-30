@@ -1,0 +1,102 @@
+namespace controller_runtime.envtest
+
+priv const CONVERTIBLE_CRD: str = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"notes.lab.example"},"spec":{"group":"lab.example","names":{"kind":"Note","plural":"notes"},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true},{"name":"v1beta1","served":true,"storage":false}],"conversion":{"strategy":"Webhook","webhook":{"clientConfig":{"service":{"name":"unused","namespace":"default"}}}}}}"#
+
+priv fn convert_unchanged(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    Result.Ok(item.raw.clone())
+}
+
+priv fn fixture_scheme(ns: bool) -> controller_runtime.Scheme from {} fails { controller_runtime.Error } {
+    let scheme = controller_runtime.Scheme.new()
+    scheme.register_hub(controller_runtime.SchemeType { version: "lab.example/v1", kind: "Note", namespaced: ns }, .None)?
+    scheme.register_spoke(controller_runtime.SchemeType { version: "lab.example/v1beta1", kind: "Note", namespaced: ns },
+        .None, convert_unchanged, convert_unchanged)?
+    move scheme
+}
+
+test "native fixture conversion uses exact registered versions, group, scope and storage" {
+    let body = conversion_body(TEST_ENDPOINT, "Y2E=")
+    let scheme = fixture_scheme(true)?
+    let sample = rewrite_conversion(CONVERTIBLE_CRD, body, .Some(scheme))?
+    assert sample.contains(r#""url":"https://127.0.0.1:12345/convert""#) && sample.contains(r#""caBundle":"Y2E=""#)
+    assert sample.contains(r#""conversionReviewVersions":["v1"]"#) && !sample.contains("service")
+    let empty = controller_runtime.Scheme.new()
+    let unavailable = rewrite_conversion(CONVERTIBLE_CRD, body, .Some(empty))?
+    assert !unavailable.contains("conversion")
+    assert rewrite_conversion(unavailable, body, .None)? == sample
+    let cluster = fixture_scheme(false)?
+    assert !rewrite_conversion(CONVERTIBLE_CRD, body, .Some(cluster))?.contains("conversion")
+    empty.register_hub(controller_runtime.SchemeType { version: "lab.example/v1", kind: "Note", namespaced: true }, .None)?
+    assert !rewrite_conversion(CONVERTIBLE_CRD, body, .Some(empty))?.contains("conversion")
+    for raw in [
+        CONVERTIBLE_CRD.replace("lab.example", "other.example"),
+        CONVERTIBLE_CRD.replace("Note", "Other"),
+        CONVERTIBLE_CRD.replace("v1beta1", "v2"),
+        CONVERTIBLE_CRD.replace(r#""versions":["#, r#""versions":[{"name":"missing","served":true,"storage":false},"#),
+        CONVERTIBLE_CRD.replace(r#""storage":true"#, r#""storage":false"#).replace(r#""versions":["#, r#""versions":[{"name":"missing","served":false,"storage":true},"#),
+    ] {
+        assert !rewrite_conversion(raw, body, .Some(scheme))?.contains("conversion")
+    }
+    let preserved = CONVERTIBLE_CRD.replace(r#""spec":{"#, r#""spec":{"preserveUnknownFields":true,"#)
+    assert rewrite_conversion(preserved, body, .None)? == preserved
+    assert rewrite_conversion(preserved, body, .Some(empty))? == preserved
+}
+
+// Synthetic listener identity for the scripted installer. No directory,
+// socket, TLS credentials or fallback network client exist in these tests.
+priv fn synthetic_hooks() -> PreparedWebhooks {
+    PreparedWebhooks { directory: "", identity: std.sys.FileId { dev: 0, low: 0 }, address: TEST_ENDPOINT,
+        bundle: "Y2E=", plan: HookPlan { timeout_ms: 100, interval_ms: 10 } }
+}
+
+priv fn release_synthetic(move prepared: PreparedWebhooks) {
+    let PreparedWebhooks { .. } = move prepared
+}
+
+test "native fixture conversion preflights every rewrite before any API operation" {
+    let script = controller_runtime.ApiScript.new([])?
+    defer controller_runtime.ApiScript.close(move script)
+    let hooks = synthetic_hooks()
+    defer release_synthetic(move hooks)
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer controller_runtime.ApiClient.close(move api)
+        save_manifest("a.json", CONVERTIBLE_CRD)?
+        let bad = CONVERTIBLE_CRD.replace("notes", "tags").replace(r#""conversion":"#, r#""Conversion":{},"conversion":"#)
+        save_manifest("b.json", bad)?
+        let options = CRDInstallOptions { paths: ["a.json", "b.json"], conversion: .Some(hooks.conversion_all()) }
+        let raw = read_crd_files(options)?
+        assert raw.len() == 2 && raw[0] == CONVERTIBLE_CRD
+        let result: Option<Vec<controller_runtime.Object>> = try install_crds(mut api, options)
+        assert result.is_none()
+        let scoped: Option<bool> = try with_crds<bool>(mut api, options) { mut _api, move _fixtures => Result.Ok(true) }
+        assert scoped.is_none()
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "native fixture conversion is opt-in and scheme-bound on CRD writes" {
+    let script = controller_runtime.ApiScript.new([
+        discover_crds(), missing_note(), posted_note(), read_note("fixture", "2"), served_note("v1"), served_note("v1beta1"),
+        read_note("fixture", "2"),
+        controller_runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", reply: note_observed("fixture", "3") },
+        read_note("fixture", "3"), served_note("v1"), served_note("v1beta1"),
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    let hooks = synthetic_hooks()
+    defer release_synthetic(move hooks)
+    let scheme = fixture_scheme(true)?
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer controller_runtime.ApiClient.close(move api)
+        save_manifest("a.json", CONVERTIBLE_CRD)?
+        let options = CRDInstallOptions { paths: ["a.json"] }
+        let _ = install_crds(mut api, options)?
+        options.conversion = .Some(hooks.conversion_for(scheme))
+        let _ = install_crds(mut api, options)?
+    }
+    let requests = script.verify()?
+    assert requests[2].body == CONVERTIBLE_CRD
+    assert requests[7].body.contains(r#""resourceVersion":"2""#)
+    assert requests[7].body.contains("https://127.0.0.1:12345/convert") && !requests[7].body.contains("service")
+}

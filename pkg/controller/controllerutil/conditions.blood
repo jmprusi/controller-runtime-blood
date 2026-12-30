@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Kubernetes metav1.Condition.status is a string enum, not a JSON boolean.
 @derive(Copy, Eq)

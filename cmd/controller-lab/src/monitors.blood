@@ -1,39 +1,39 @@
 namespace controllerlab
 
-priv struct Monitor { resource: mirror.runtime.Resource, name: str, interval_ms: u64, parent: str, mode: str, shutdown: bool = false }
+priv struct Monitor { resource: controller_runtime.Resource, name: str, interval_ms: u64, parent: str, mode: str, shutdown: bool = false }
 
-priv fn add_stop_monitor(mut manager: mirror.runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, spec: str)
-    fails { mirror.runtime.Error } {
+priv fn add_stop_monitor(mut manager: controller_runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, spec: str)
+    fails { controller_runtime.Error } {
     let parts = spec.split(",")
     if parts.len() != 6 || (parts[1] != "all" && parts[1] != "leader") {
-        fail mirror.runtime.Error { message: "expected --monitor-on-stop=NAME,all|leader,API_VERSION,KIND,NAMESPACE,OBJECT" }
+        fail controller_runtime.Error { message: "expected --monitor-on-stop=NAME,all|leader,API_VERSION,KIND,NAMESPACE,OBJECT" }
     }
     parse_monitor(mut manager, mut monitors, "", "$spec,0", true)?
 }
 
-priv fn add_monitor(mut manager: mirror.runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, parent: str, spec: str)
-    fails { mirror.runtime.Error } {
+priv fn add_monitor(mut manager: controller_runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, parent: str, spec: str)
+    fails { controller_runtime.Error } {
     parse_monitor(mut manager, mut monitors, parent, spec, false)?
 }
 
-priv fn parse_monitor(mut manager: mirror.runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, parent: str, spec: str,
-    shutdown: bool) fails { mirror.runtime.Error } {
+priv fn parse_monitor(mut manager: controller_runtime.Manager<Mirror>, mut monitors: Map<str, Monitor>, parent: str, spec: str,
+    shutdown: bool) fails { controller_runtime.Error } {
     let parts = spec.split(",")
     if parts.len() != 7 || (parts[1] != "all" && parts[1] != "leader" && parts[1] != "elected") || parts[4].is_empty() {
-        fail mirror.runtime.Error { message: "expected --monitor-object=NAME,all|leader|elected,API_VERSION,KIND,NAMESPACE,OBJECT,INTERVAL_MS" }
+        fail controller_runtime.Error { message: "expected --monitor-object=NAME,all|leader|elected,API_VERSION,KIND,NAMESPACE,OBJECT,INTERVAL_MS" }
     }
-    let resource = mirror.runtime.Resource {
+    let resource = controller_runtime.Resource {
         version: parts[2].clone(), kind: parts[3].clone(),
         ns: if parts[4] == "-" { "" } else { parts[4].clone() },
     }
     resource.validate_key(parts[5])?
-    let interval_ms = std.num.parse_u64(parts[6]) ?? fail mirror.runtime.Error { message: "invalid monitor interval" }
+    let interval_ms = std.num.parse_u64(parts[6]) ?? fail controller_runtime.Error { message: "invalid monitor interval" }
     if parts[6].starts_with("+") || interval_ms > 86400000 {
-        fail mirror.runtime.Error { message: "invalid monitor interval" }
+        fail controller_runtime.Error { message: "invalid monitor interval" }
     }
-    mirror.runtime.ManagerHandle.validate_name(parts[0])?
+    controller_runtime.ManagerHandle.validate_name(parts[0])?
     if monitors.len() >= 32 || monitors.contains(parts[0]) {
-        fail mirror.runtime.Error { message: "duplicate monitor name or manager runnable limit reached" }
+        fail controller_runtime.Error { message: "duplicate monitor name or manager runnable limit reached" }
     }
     if shutdown { manager.add_shutdown_hook(parts[0], parts[1] == "leader")? }
     else if parent.is_empty() { manager.add_runnable(parts[0], parts[1] == "leader")? }
@@ -42,19 +42,19 @@ priv fn parse_monitor(mut manager: mirror.runtime.Manager<Mirror>, mut monitors:
 
 // All dependencies must reach a static parent. The manager bounds this
 // graph to 32 names, so walking each chain is cheap and order independent.
-priv fn monitor_slots(items: Map<str, Monitor>) -> (u64, bool) fails { mirror.runtime.Error } {
+priv fn monitor_slots(items: Map<str, Monitor>) -> (u64, bool) fails { controller_runtime.Error } {
     let count = 0u64
     let election = false
     for name in items.keys_view() {
         let current = name.clone()
         let depth = 0u64
         loop {
-            let .Some(item) = items.get_view(current) else { fail mirror.runtime.Error { message: "unknown parent monitor" } }
-            if depth != 0 && item.shutdown { fail mirror.runtime.Error { message: "invalid parent monitor" } }
+            let .Some(item) = items.get_view(current) else { fail controller_runtime.Error { message: "unknown parent monitor" } }
+            if depth != 0 && item.shutdown { fail controller_runtime.Error { message: "invalid parent monitor" } }
             if item.mode == "elected" { election = true }
             if item.parent.is_empty() { break }
             if depth == 0 { count += 1 }
-            if depth >= items.len() { fail mirror.runtime.Error { message: "monitor dependency cycle" } }
+            if depth >= items.len() { fail controller_runtime.Error { message: "monitor dependency cycle" } }
             current = item.parent.clone()
             depth += 1
         }
@@ -63,33 +63,33 @@ priv fn monitor_slots(items: Map<str, Monitor>) -> (u64, bool) fails { mirror.ru
 }
 
 // These example runnables check for a dependency without logging its contents.
-priv layer Monitors(items: Map<str, Monitor>): mirror.runtime.Runnables
+priv layer Monitors(items: Map<str, Monitor>): controller_runtime.Runnables
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    fn run(name: str, mut api: mirror.runtime.ApiClient) fails { mirror.runtime.Error } {
-        let .Some(m) = items.get_view(name) else { fail mirror.runtime.Error { message: "unknown monitor" } }
+    fn run(name: str, mut api: controller_runtime.ApiClient) fails { controller_runtime.Error } {
+        let .Some(m) = items.get_view(name) else { fail controller_runtime.Error { message: "unknown monitor" } }
         if m.mode == "elected" {
-            let .Some(handle) = api.manager_handle() else { fail mirror.runtime.Error { message: "missing election handle" } }
+            let .Some(handle) = api.manager_handle() else { fail controller_runtime.Error { message: "missing election handle" } }
             if !handle.wait_elected() { return }
         }
         let first = true
         loop {
             let present = try { api.get_object(m.resource, m.name)?.is_some() } catch {
-                mirror.runtime.Error { code, reason, .. } => {
-                    let err = mirror.runtime.Error { code, reason, message: "" }
+                controller_runtime.Error { code, reason, .. } => {
+                    let err = controller_runtime.Error { code, reason, message: "" }
                     let safe = err.safe_reason()
-                    fail mirror.runtime.Error { code, reason: safe, message: "API error $code $safe: monitor request failed" }
+                    fail controller_runtime.Error { code, reason: safe, message: "API error $code $safe: monitor request failed" }
                 },
-                _ => fail mirror.runtime.Error { message: "monitor request failed" },
+                _ => fail controller_runtime.Error { message: "monitor request failed" },
             }
             if !present {
-                fail mirror.runtime.Error { code: 404, reason: "NotFound", message: "API error 404 NotFound: required object missing" }
+                fail controller_runtime.Error { code: 404, reason: "NotFound", message: "API error 404 NotFound: required object missing" }
             }
             if first {
                 first = false
                 for key in items.keys_view() {
                     let .Some(child) = items.get_view(key) else { continue }
                     if child.parent == name {
-                        let .Some(handle) = api.manager_handle() else { fail mirror.runtime.Error { message: "missing manager handle" } }
+                        let .Some(handle) = api.manager_handle() else { fail controller_runtime.Error { message: "missing manager handle" } }
                         handle.add_runnable(key, child.mode == "leader")?
                     }
                 }

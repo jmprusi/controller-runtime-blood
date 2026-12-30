@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "request identities scope dynamic reads to the selected root and reject replacement UIDs" {
     let dev = reader_item("same", "1", "null")

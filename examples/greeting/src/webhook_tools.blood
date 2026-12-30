@@ -1,48 +1,62 @@
 namespace greeting
 
 /// Keep example-only flags and routes outside the HTTPS listener.
-pub fn webhook_options(flags: Vec<str>, mut remaining: Vec<str>) -> Option<mirror.runtime.WebhookServer> from {}
-    fails { mirror.runtime.Error } {
+pub fn webhook_options(flags: Vec<str>, mut remaining: Vec<str>) -> Option<controller_runtime.WebhookServer> from {}
+    fails { controller_runtime.Error } {
     let args = Vec.new<str>()
     let enabled = false
+    let files = false
     for flag in flags {
         if flag == "--webhook-tools" {
-            if enabled { fail mirror.runtime.Error { message: "duplicate --webhook-tools" } }
+            if enabled { fail controller_runtime.Error { message: "duplicate --webhook-tools" } }
             enabled = true
+        } else if flag == "--webhook-files" {
+            if files { fail controller_runtime.Error { message: "duplicate --webhook-files" } }
+            files = true
         } else { args.push(flag.clone()) }
     }
-    let .Some(cfg) = move mirror.runtime.WebhookServer.options(args, mut remaining)? else {
-        if enabled { fail mirror.runtime.Error { message: "--webhook-tools requires webhook TLS options" } }
+    let .Some(cfg) = move controller_runtime.WebhookServer.options(args, mut remaining)? else {
+        if enabled || files { fail controller_runtime.Error { message: "webhook routes require TLS options" } }
         return .None
     }
-    if enabled {
+    if enabled || files {
         for path in webhook_paths() { cfg.mux.register("POST", path, "review")? }
+    } else { cfg.metric_paths = webhook_paths() }
+    if files {
+        let tail = "/webhook/files/{path...}"
+        cfg.mux.register("", tail, "fallback")?
+        cfg.mux.register("GET", tail, "get")?
+        cfg.mux.register("HEAD", "/webhook/files/{name}", "head")?
+        cfg.mux.register("OPTIONS", tail, "options")?
+        cfg.mux.register("PROPFIND", tail, "propfind")?
+    }
+    if enabled {
         cfg.mux.register("GET", "/webhook/started", "started")?
         cfg.mux.register("POST", "/webhook/check-message", "check-message")?
         for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
             cfg.mux.register(method, "/webhook/items/{name}", "item")?
         }
         cfg.mux.register("GET", "/webhook/items/current", "current")?
-    } else { cfg.metric_paths = webhook_paths() }
+    }
     .Some(move cfg)
 }
 
 // Wrap the application handler. This gate follows the listener rather than
 // the controller cache or election, so standby replicas can still serve.
-pub layer GreetingStarted: mirror.runtime.WebhookHTTP
-    needs { mirror.runtime.WebhookHTTP } {
-    fn review(request: mirror.runtime.WebhookRequest, body: str) -> mirror.runtime.WebhookResponse
-        fails { mirror.runtime.Error, std.json.Bad } {
+pub layer GreetingStarted: controller_runtime.WebhookHTTP
+    needs { controller_runtime.WebhookHTTP } {
+    fn review(request: controller_runtime.WebhookRequest, body: str) -> controller_runtime.WebhookResponse
+        fails { controller_runtime.Error, std.json.Bad } {
         if !request.route.is_empty() && !request.started {
-            return mirror.runtime.WebhookResponse { code: 503, body: "" }
+            return controller_runtime.WebhookResponse { code: 503, body: "" }
         }
-        mirror.runtime.WebhookHTTP.review(request, body)?
+        controller_runtime.WebhookHTTP.review(request, body)?
     }
 }
 
 priv fn valid_tool_message(body: str) -> bool
-    fails { mirror.runtime.Error, std.json.Bad } {
-    let doc = mirror.runtime.webhook_json_object(body)?
+    fails { controller_runtime.Error, std.json.Bad } {
+    let doc = controller_runtime.webhook_json_object(body)?
     let valid = false
     if doc.opt_field("message")? is .Some(field) && field.kind()? is .Str {
         let text = field.as_str()?
@@ -51,20 +65,32 @@ priv fn valid_tool_message(body: str) -> bool
     valid
 }
 
-priv fn check_message(body: str) -> mirror.runtime.WebhookResponse from {}
-    fails { mirror.runtime.Error, std.json.Bad } {
+priv fn check_message(body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
     let valid = valid_tool_message(body)?
-    mirror.runtime.WebhookResponse { code: 200, body: if valid { r#"{"valid":true}"# } else { r#"{"valid":false}"# } }
+    controller_runtime.WebhookResponse { code: 200, body: if valid { r#"{"valid":true}"# } else { r#"{"valid":false}"# } }
 }
 
 
 // Only segments accepted by the mux and the registered methods appear in
 // the response. Ignore similarly named query and JSON fields.
-priv fn item_response(request: mirror.runtime.WebhookRequest, body: str) -> mirror.runtime.WebhookResponse from {}
-    fails { mirror.runtime.Error, std.json.Bad } {
+priv fn item_response(request: controller_runtime.WebhookRequest, body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
     let name = request.path_value("name")
     let method = if request.method == "HEAD" { "GET" } else { request.method.clone() }
     let valid = if method == "GET" || method == "DELETE" { "" }
         else if valid_tool_message(body)? { r#","valid":true"# } else { r#","valid":false"# }
-    mirror.runtime.WebhookResponse { code: 200, body: "{\"name\":\"$name\",\"method\":\"$method\"$valid}" }
+    controller_runtime.WebhookResponse { code: 200, body: "{\"name\":\"$name\",\"method\":\"$method\"$valid}" }
+}
+
+// Echo matched route metadata only. Never access the filesystem.
+priv fn file_response(request: controller_runtime.WebhookRequest, body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let path = request.path_value("path")
+    let method = if request.method == "HEAD" { "GET" } else { request.method.clone() }
+    if method == "POST" || method == "PUT" || method == "PATCH" {
+        let _ = controller_runtime.webhook_json_object(body)?
+    }
+    let route = request.route
+    controller_runtime.WebhookResponse { code: 200, body: "{\"path\":\"$path\",\"method\":\"$method\",\"route\":\"$route\"}" }
 }

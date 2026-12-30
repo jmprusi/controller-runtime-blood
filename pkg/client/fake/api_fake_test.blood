@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn fake_node() -> FakeResource {
     FakeResource { descriptor: SchemeType { version: "v1", kind: "Node", list_kind: "Roster", namespaced: false },

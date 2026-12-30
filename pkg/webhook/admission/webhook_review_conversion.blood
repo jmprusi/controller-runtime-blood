@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A conversion callback receives the original JSON and versions. Return an
 /// object with any transformed fields. The framework updates apiVersion and

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Explicit offline CRD defaults rooted at spec. Use one literal segment
 /// per property, with "[]" reserved for every element of an array. A child

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn consistent_dynamic_feeds(lifecycle: Lifecycle, root: Object) -> SharedFeeds from { lifecycle } fails { Error } {
     let feeds = cache_test_feeds(lifecycle, root)?

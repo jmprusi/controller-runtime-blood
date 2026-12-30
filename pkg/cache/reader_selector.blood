@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A parsed, nonempty Kubernetes label selector. Parsing is independent of
 /// informer state, so a controller can reuse one selector for every query.

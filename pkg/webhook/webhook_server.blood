@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A review response sent as JSON. Policy errors are converted into 400.
 pub struct WebhookResponse { pub code: u64, pub body: str }

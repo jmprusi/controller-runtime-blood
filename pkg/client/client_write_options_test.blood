@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "dry-run and field validation use query options only for document writes" {
     for verb in ["create", "patch", "apply", "update"] {

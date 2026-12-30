@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn test_drain(feeds: SharedFeeds, id: u64, dynamic: bool) -> Vec<DynamicTrigger> from {} {
     let updates = feed_channel(feeds, id)

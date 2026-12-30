@@ -1,7 +1,7 @@
 namespace rollout
 
 test "the rollout reads only ConfigMap references under a Pod template" {
-    let root = mirror.runtime.Object { data: .None }
+    let root = controller_runtime.Object { data: .None }
     root.raw = r#"{
         "metadata":{"annotations":{"reload.lab.example/configmaps":"unrelated"}},
         "spec":{"template":{
@@ -27,10 +27,10 @@ test "the rollout reads only ConfigMap references under a Pod template" {
 }
 
 test "the rollout encodes missing names, opaque revisions and a one-key merge patch" {
-    let rows = Map.new<str, mirror.runtime.ObjectRevision>()
-    rows.insert("z", mirror.runtime.ObjectRevision { uid: "uid-z", version: "44" })
-    rows.insert("b", mirror.runtime.ObjectRevision { uid: "uid-b", version: "opaque/\"&" })
-    rows.insert("other", mirror.runtime.ObjectRevision { uid: "hidden", version: "45" })
+    let rows = Map.new<str, controller_runtime.ObjectRevision>()
+    rows.insert("z", controller_runtime.ObjectRevision { uid: "uid-z", version: "44" })
+    rows.insert("b", controller_runtime.ObjectRevision { uid: "uid-b", version: "opaque/\"&" })
+    rows.insert("other", controller_runtime.ObjectRevision { uid: "hidden", version: "45" })
     let encoded = snapshot(["a", "b", "z"], rows)
     assert encoded == r#"{"a":null,"b":{"uid":"uid-b","resourceVersion":"opaque/\"&"},"z":{"uid":"uid-z","resourceVersion":"44"}}"#
     let removed = template_patch(.None)

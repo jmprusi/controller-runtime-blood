@@ -53,7 +53,7 @@ test "crdgen OpenAPI resolves shared components once per graph and preserves rec
     assert code.contains("pub other: Option<Vec<ExampleV1ApplySpec>> = .None")
     assert code.contains("pub lower: Option<i32> = .None")
     assert code.contains("pub fn example_v1(ns: str)") && code.contains("namespaced: true")
-    assert code.contains("pub status: Option<ExampleV1Status>") && !code.contains("impl mirror.runtime.StatusApplyConfiguration")
+    assert code.contains("pub status: Option<ExampleV1Status>") && !code.contains("impl controller_runtime.StatusApplyConfiguration")
     let cluster = source.replace("namespaces/{namespace}/", "")
     let text = generate_mode(cluster, "model", "", "Core", "", mode)?
     assert text.contains("pub fn core_example_v1()") && text.contains("namespaced: false")

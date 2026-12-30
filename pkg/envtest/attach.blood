@@ -1,0 +1,79 @@
+namespace controller_runtime.envtest
+
+/// Cleanup only concerns CRDs in this installation. Deleting a definition
+/// also deletes every custom resource of that type, in every namespace.
+@derive(Copy, std.Eq)
+pub enum AttachCleanup {
+    Keep,
+    CreatedOnly,
+    /// Includes CRDs that predated attachment, after successful setup.
+    AllInstalled,
+}
+
+pub struct AttachOptions {
+    pub crds: CRDInstallOptions = CRDInstallOptions {},
+    pub cleanup: AttachCleanup = .Keep,
+}
+
+// A callback bound to this process's loopback interface cannot be assumed
+// reachable by another control plane. Keep this installer webhook-free.
+// Read and validate once, then use exactly these files for the writes.
+priv fn attachment_files(options: CRDInstallOptions) -> Vec<str> from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "attached CRD installation does not provision conversion webhooks" }
+    if options.conversion.is_some() { fail bad }
+    let files = prepare_definitions(options)?
+    for raw in files {
+        exact_fields(raw, ["spec"])?
+        let spec = std.json.Cursor.new(raw).field("spec")?
+        let body = std.bytes.to_str(spec.raw()?) ?? fail bad
+        exact_fields(body, ["conversion"])?
+        if spec.opt_field("conversion")? is .Some(conversion) {
+            let item = std.bytes.to_str(conversion.raw()?) ?? fail bad
+            exact_fields(item, ["strategy", "webhook"])?
+            if conversion.field("strategy")?.as_str()? != "None" || conversion.opt_field("webhook")?.is_some() { fail bad }
+        }
+    }
+    move files
+}
+
+priv fn attached_session<T>(mut api: controller_runtime.ApiClient, files: Vec<str>, options: AttachOptions,
+    run: (mut controller_runtime.ApiClient, move Vec<controller_runtime.Object>) -> Result<T, controller_runtime.Error> from {}) -> T from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    // Even an empty installation must confirm a usable API before the test.
+    let core = api.resolve_kind("", "Namespace", "v1")?
+    if core.namespaced || core.resource != "namespaces" {
+        fail controller_runtime.Error { message: "expected Kubernetes core/v1 discovery" }
+    }
+    let tracked = Vec.new<CRDIdentity>()
+    defer {
+        if options.cleanup != .Keep { remove_crds(mut api, tracked)? }
+    }
+    let installed = install_definitions(mut api, files, options.crds, mut tracked)?
+    // Until *all* CRDs have been observed, cleanup can only target newly
+    // created definitions, even if a later definition fails to establish.
+    if options.cleanup == .AllInstalled {
+        let all = Vec.new<CRDIdentity>()
+        for obj in installed { all.push(crd_identity(obj)?) }
+        tracked = move all
+    }
+    run(mut api, move installed)?
+}
+
+/// Borrow an explicit verified configuration for an existing test cluster.
+/// Own only the client for this scope. No server, credentials or user
+/// identities are created, selected implicitly, or stopped here. The
+/// callback receives a normal client and its writes reach the supplied API.
+/// Opt in to CRD installation via crds.paths and to deletion via cleanup.
+/// Updates are never rolled back. Cleanup requests UID-guarded deletion on
+/// ordinary return or error and does not wait for finalizers.
+pub fn with_attached<T>(config: ctrl.Config, options: AttachOptions,
+    run: (mut controller_runtime.ApiClient, move Vec<controller_runtime.Object>) -> Result<T, controller_runtime.Error> from {}) -> T from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let files = attachment_files(options.crds)?
+    let api = config.client()?
+    defer controller_runtime.ApiClient.close(move api)
+    attached_session<T>(mut api, files, options, run)?
+}

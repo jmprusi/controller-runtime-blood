@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "reconcile log channels correlate typed application messages with scoped attempts and never expose errors" {
     let sink = std.sync.Channel.new<ReconcileLog>(4)

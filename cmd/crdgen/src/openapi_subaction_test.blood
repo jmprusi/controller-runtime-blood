@@ -11,12 +11,12 @@ test "crdgen OpenAPI resolves a named subresource under its own parent collectio
     let mode = GenerateMode { openapi: "lab/v1,Example,check" }
     let source = subaction_doc()
     let code = generate_mode(source, "model", "", "", "", mode)?
-    assert code.contains("pub fn example_check_v1(ns: str) -> mirror.runtime.TypedAction<ExampleCheckV1Request, ExampleCheckV1>")
+    assert code.contains("pub fn example_check_v1(ns: str) -> controller_runtime.TypedAction<ExampleCheckV1Request, ExampleCheckV1>")
     assert code.contains(r#">("examples", "check", "lab/v1", "Check", true)"#)
     assert code.contains("pub spec: ExampleCheckV1RequestSpec,") && code.contains("pub allowed: bool,")
     let global = source.replace("namespaces/{namespace}/", "")
     let named = generate_mode(global, "model", "", "Core", "", mode)?
-    assert named.contains("pub fn core_example_check_v1() -> mirror.runtime.TypedAction")
+    assert named.contains("pub fn core_example_check_v1() -> controller_runtime.TypedAction")
     assert named.contains(r#">("examples", "check", "lab/v1", "Check", false)"#)
     mode.apply = true
     assert (try generate_mode(source, "model", "", "", "", mode)).is_err()

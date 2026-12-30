@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "collection reads share name and field watches, including old matches and removals" {
     let root = reader_item("root", "1", "null")

@@ -1,0 +1,112 @@
+namespace controller_runtime.envtest
+
+/// Private test-only TLS material is valid until cleanup. The returned
+/// WebhookServer borrows the caller's started marker, never the key bytes.
+pub linear struct PreparedWebhooks {
+    priv directory: str,
+    priv identity: std.sys.FileId,
+    priv address: str,
+    priv bundle: str,
+    priv plan: HookPlan,
+}
+
+priv fn webhook_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+priv fn local_address() -> str from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+    defer std.sys.Net.close_quiet(move socket)
+    let port = std.sys.Net.local_port(socket)?
+    "127.0.0.1:$port"
+}
+
+priv fn remove_webhook_files(directory: str, identity: std.sys.FileId)
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
+    let info = std.sys.Fs.stat(directory)?
+    if info.kind != .Dir || info.file_id() != .Some(identity) || std.sys.Fs.resolve(directory)? != directory {
+        fail controller_runtime.Error { message: "refusing to clean up a replaced webhook directory" }
+    }
+    std.sys.Fs.remove_tree(directory)?
+}
+
+/// Preflight local files and provision an independent loopback-only
+/// certificate in a fresh private directory under the fixture's cwd.
+/// Start the returned server promptly. Selecting the port and binding
+/// it are separate operations, and a competing bind can fail startup.
+pub fn prepare_webhooks(options: WebhookInstallOptions) -> PreparedWebhooks from {}
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "cannot prepare disposable webhook identity" }
+    let entropy = std.sys.Random.bytes(128) ?? fail bad
+    defer entropy.zeroize()
+    let ca_key: [u8; 32] = [0; 32]
+    let key: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut ca_key)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let serial: [u8; 16] = [0; 16]
+    let root_serial: [u8; 16] = [0; 16]
+    for i in 0..32 {
+        ca_key[i] = entropy[i]
+        key[i] = entropy[i+32]
+    }
+    for i in 0..16 {
+        root_serial[i] = entropy[i+64]
+        serial[i] = entropy[i+80]
+    }
+    if key == ca_key || serial == root_serial { fail bad }
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-300)) ?? fail bad,
+        not_after: std.time.add(now, std.time.seconds(3600)) ?? fail bad,
+    }
+    let authority = tls.CertAuthority { common_name: "Blood fixture webhook CA", key: ca_key, serial: root_serial, validity }
+    let ca = tls.cert_ca_p256(authority) ?? fail bad
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), ca_key, key, serial) ?? fail bad
+    let root = tls.cert_pem(ca.view_of())
+    let encoded = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(root.len(), .Standard))
+    let _ = std.enc.base64_encode_into(root.view_of(), .Standard, mut encoded)
+    let bundle = std.bytes.Bytes.into_str(move encoded) ?? fail bad
+    let address = local_address()?
+    let plan = webhook_plan(options, address, bundle)?
+    let name = std.enc.hex_32(std.crypto.sha256(entropy[96..]))
+    let directory = std.path.join(std.sys.Fs.resolve(".")?, ".envtest-webhook-$name")
+    let pem = tls.p256_pkcs8_pem(key) ?? fail bad
+    defer std.crypto.Wipe.wipe_in_place(mut pem)
+    std.sys.Fs.create_dir_mode(directory, 0o700)?
+    let info = std.sys.Fs.stat(directory)?
+    let identity = info.file_id() ?? fail bad
+    errdefer { remove_webhook_files(directory, identity) ?? () }
+    if info.kind != .Dir || info.mode & 0o077 != 0 { fail bad }
+    webhook_file("$directory/tls.crt", tls.cert_pem(leaf.view_of()).view_of())?
+    webhook_file("$directory/tls.key", pem.view_of())?
+    PreparedWebhooks { directory, identity, address, bundle, plan }
+}
+
+/// The certificate issuer is encoded exactly as a clientConfig.caBundle.
+pub fn PreparedWebhooks.ca_bundle(hooks: PreparedWebhooks) -> str from {} { hooks.bundle.clone() }
+
+pub fn PreparedWebhooks.server(hooks: PreparedWebhooks, started: controller_runtime.WebhookStarted)
+    -> controller_runtime.WebhookServer from { started } {
+    controller_runtime.WebhookServer {
+        address: hooks.address.clone(), cert_file: "${hooks.directory}/tls.crt",
+        key_file: "${hooks.directory}/tls.key", started: .Some(started),
+    }
+}
+
+/// Re-read configuration for the same running server. A malformed file
+/// leaves the previous plan intact. This does not write to the API.
+pub fn PreparedWebhooks.reload(mut hooks: PreparedWebhooks, options: WebhookInstallOptions)
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    hooks.plan = webhook_plan(options, hooks.address, hooks.bundle)?
+}
+
+/// Call this after the serving tasks have joined. As in Go envtest, this
+/// removes certificate files only. It never deletes API objects.
+pub fn PreparedWebhooks.cleanup(move hooks: PreparedWebhooks)
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
+    let PreparedWebhooks { directory, identity, .. } = move hooks
+    remove_webhook_files(directory, identity)?
+}

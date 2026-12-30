@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Share endpoint settings across workers, never a socket or live TLS session.
 priv struct Endpoint {

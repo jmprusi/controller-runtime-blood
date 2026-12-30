@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// An exact HTTP expectation for a scripted client. Include discovery
 /// requests in order. A watch body contains a finite sequence of events.

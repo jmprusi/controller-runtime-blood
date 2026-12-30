@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn check_client_refresh(ms: u64, reload: bool) fails { Error } {
     if ms != 0 && (!reload || ms < 50 || ms > 3600000) {

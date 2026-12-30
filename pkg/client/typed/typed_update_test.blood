@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const PUT_ITEM: str = "/apis/lab.example/v1/namespaces/dev/items/demo"
 

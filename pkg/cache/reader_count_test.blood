@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "count a union once and filter named and indexed matches alike" {
     let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }

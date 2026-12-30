@@ -1,9 +1,9 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "keyed dispatch retains a removed wildcard key without a snapshot or UID" {
     let target = Resource { version: "v1", kind: "Pod", ns: "*" }
     let src = Source {
-        queue: mirror.workqueue.Queue.new(), cached: true, keyed: true, store: ObjectStore.new("*", false),
+        queue: controller_runtime.workqueue.Queue.new(), cached: true, keyed: true, store: ObjectStore.new("*", false),
         live: Map.new<str, str>(), policy: Predicate.operator(|_obj| true),
     }
     src.live.insert("dev/gone", "previous")
@@ -18,7 +18,7 @@ test "request registrations default to unlimited capped backoff and accept an ex
     let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
     let config = Registration.requests("8001", target, "app=test")
     config.options(["--retry-base-ms=1", "--retry-max-ms=4"])?
-    let q = mirror.workqueue.Queue.with_policy(config.retry)
+    let q = controller_runtime.workqueue.Queue.with_policy(config.retry)
     let now = 0u64
     q.add("work")
     for n in 0..80 {

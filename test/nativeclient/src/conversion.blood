@@ -1,0 +1,106 @@
+namespace nativeclient
+
+priv const EXAMPLE_MANIFEST: str = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: examples.lab.example
+spec:
+  group: lab.example
+  names:
+    kind: Example
+    plural: examples
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [message]
+            properties:
+              message: {type: string}
+  - name: v1beta1
+    served: true
+    storage: false
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [text]
+            properties:
+              text: {type: string}
+"#
+
+priv fn convert_example(item: controller_runtime.ConversionItem) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    if item.source == item.target { return item.raw.clone() }
+    let from = if item.source == "lab.example/v1" { "message" } else { "text" }
+    let to = if item.target == "lab.example/v1" { "message" } else { "text" }
+    let spec = std.json.Cursor.new(item.raw).field("spec")?
+    let value = spec.field(from)?.as_str()?
+    let raw = std.bytes.to_str(spec.raw()?) ?? fail controller_runtime.Error { message: "invalid Example" }
+    let edited = controller_runtime.replace_review_field(raw, from, to, std.json.encode(value))?
+    controller_runtime.set_review_field(item.raw, "spec", edited)?
+}
+
+priv fn example_review(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    try { Result.Ok(convert_example(item)?) } catch {
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error { message: "invalid Example spec" }),
+        err => Result.Err(err),
+    }
+}
+
+priv fn exercise_example(mut api: controller_runtime.ApiClient, fixtures: Vec<controller_runtime.Object>, url: str, ca: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected installed conversion" }
+    if fixtures.len() != 1 { fail bad }
+    let conversion = std.json.Cursor.new(fixtures[0].raw).field("spec")?.field("conversion")?
+    let hook = conversion.field("webhook")?
+    let target = hook.field("clientConfig")?
+    let versions = hook.field("conversionReviewVersions")?
+    let first = versions.next_elem()? ?? fail bad
+    if conversion.field("strategy")?.as_str()? != "Webhook" || first.as_str()? != "v1" ||
+       versions.next_elem()?.is_some() || target.get_field("service")?.is_some() ||
+       target.field("url")?.as_str()? != url || target.field("caBundle")?.as_str()? != ca { fail bad }
+    let create = controller_runtime.Operation {
+        verb: "create", version: "lab.example/v1beta1", kind: "Example", ns: "default",
+    }
+    let raw = r#"{"apiVersion":"lab.example/v1beta1","kind":"Example","metadata":{"name":"check"},"spec":{"text":"converted"}}"#
+    let saved = controller_runtime.Object.from_json(api.execute(create, raw)?)?
+    for version in ["v1", "v1beta1"] {
+        let target = controller_runtime.Resource { version: "lab.example/$version", kind: "Example", ns: "default" }
+        let found = api.get_object(target, "check")? ?? fail bad
+        let key = if version == "v1" { "message" } else { "text" }
+        let spec = std.json.Cursor.new(found.raw).field("spec")?
+        let field = spec.next_field()? ?? fail bad
+        if found.version != target.version || found.metadata.uid != saved.metadata.uid || field.key_str()? != key ||
+            field.value.as_str()? != "converted" || spec.next_field()?.is_some() { fail bad }
+    }
+}
+
+priv fn check_conversion(mut api: controller_runtime.ApiClient, prepared: controller_runtime.envtest.PreparedWebhooks, address: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    fixture_file("example.yaml", EXAMPLE_MANIFEST)?
+    let options = controller_runtime.envtest.CRDInstallOptions {
+        paths: ["example.yaml"], error_if_path_missing: true, conversion: .Some(prepared.conversion_all()),
+    }
+    let url = "https://$address/convert"
+    let ca = prepared.ca_bundle()
+    controller_runtime.envtest.with_crds<()>(mut api, options) { mut client, move fixtures =>
+        try {
+            exercise_example(mut client, fixtures, url, ca)?
+            Result.Ok(())
+        } catch {
+            std.json.Bad { .. } | std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "conversion request failed" }),
+            err => Result.Err(err),
+        }
+    }?
+}

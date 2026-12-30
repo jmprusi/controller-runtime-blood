@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only the parent controls the URL. A subresource can declare its own GVK
 // for the JSON body, including a different group, e.g. autoscaling/v1 Scale.

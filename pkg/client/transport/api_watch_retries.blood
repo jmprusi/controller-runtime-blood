@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only this opener can retry. Once it hands ownership to the decoder,
 // neither a malformed successful response nor a stream ERROR can reenter it.

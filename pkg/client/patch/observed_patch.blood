@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Check decoded keys so a Unicode escape cannot hide a duplicate member.
 // Values stay in their original wire representation, including large numbers.

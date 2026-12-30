@@ -8,9 +8,9 @@ For example, the [listener application](../test/bloodclient/src/listener.blood)
 uses an annotation on a secondary ServiceAccount to name a root ConfigMap.
 
 ```blood
-let config = mirror.runtime.Registration.requests("8001", root, "watched=yes")
+let config = controller_runtime.Registration.requests("8001", root, "watched=yes")
 config.options(["--watch"])?
-let builder = mirror.runtime.ControllerBuilder.new(move config)
+let builder = controller_runtime.ControllerBuilder.new(move config)
 builder.name = "observe"
 builder.config.workers = 2
 builder.cache_sync_timeout_ms = 30_000
@@ -42,10 +42,10 @@ type per manager. Each instance can carry a different policy. The sample
 for each controller, the sample can start both like this.
 
 ```blood
-let manager = mirror.runtime.Manager.new<Mirror>()
+let manager = controller_runtime.Manager.new<Mirror>()
 manager.register("messages", move configMaps, Mirror { registry: messages })?
 manager.register("owners", move people, Mirror { registry: owners })?
-mirror.runtime.Manager.run(move manager)?
+controller_runtime.Manager.run(move manager)?
 ```
 
 To enable election in Blood, set `watching = true` on all registrations
@@ -53,7 +53,7 @@ and add this call before running the manager. All controllers must share
 an endpoint. The first registration supplies the Lease credentials.
 
 ```blood
-manager.elect(mirror.runtime.LeaderElection {
+manager.elect(controller_runtime.LeaderElection {
     ns: "locks", id: "mirror", identity: "replica-a",
 })?
 ```
@@ -67,7 +67,7 @@ For election, enable `Options.Watch` and set `Manager.Election` to a
 timing fields explicitly populated in seconds.
 
 For signal handling in Blood, replace the last line of the example with
-`mirror.runtime.Manager.serve(move manager, "127.0.0.1:8081")?`.
+`controller_runtime.Manager.serve(move manager, "127.0.0.1:8081")?`.
 The [CLI](../cmd/controller-lab/src/main.blood) supplies `std.sys.Signals.Live` and
 `std.sys.SystemProcess`. Blood 0.0.25 groups OS signal handling under the
 `.Process` capability. Neither manager launches a helper process.

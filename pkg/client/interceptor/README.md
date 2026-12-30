@@ -1,6 +1,6 @@
 # Scoped client interceptors
 
-Use `mirror.runtime.ApiClient` to apply policies to one unit of work. The
+Use `controller_runtime.ApiClient` to apply policies to one unit of work. The
 object hooks need `std.tasks.Tasks` with a concurrent scheduler such as
 `std.tasks.PoolTasks`. The client removes each hook and joins its task at
 scope exit. Keep values captured by policy callbacks shareable. Treat
@@ -19,7 +19,7 @@ let accepted = api.with_request_transform<bool>({ operation, body =>
     if operation.status && operation.patch_type == "json" && body == "[]" {
         return Result.Ok(patch.clone())
     }
-    Result.Err(mirror.runtime.Error { message: "unexpected patch" })
+    Result.Err(controller_runtime.Error { message: "unexpected patch" })
 }) { mut scoped =>
     let reply: Option<str> = try scoped.execute(op, "[]")
     reply.is_some()
@@ -47,8 +47,8 @@ request prevents delegation. Discovery can already have happened.
 ```blood
 let result = api.with_reply_transform<bool>({ operation, reply =>
     if reply.http_code == 409 && reply.code == 409 {
-        let masked = mirror.runtime.set_review_field(reply.body, "message", r#""conflict""#)
-            ?? return Result.Err(mirror.runtime.Error { message: "invalid conflict" })
+        let masked = controller_runtime.set_review_field(reply.body, "message", r#""conflict""#)
+            ?? return Result.Err(controller_runtime.Error { message: "invalid conflict" })
         return Result.Ok(move masked)
     }
     Result.Ok(reply.body.clone())
@@ -89,8 +89,8 @@ sees arbitrary bytes. This example suppresses the entire payload.
 ```blood
 struct SuppressLogs {}
 
-impl mirror.runtime.PodLogInterceptor for SuppressLogs {
-    fn chunk(h: SuppressLogs, data: [u8]) -> mirror.runtime.LogDecision {
+impl controller_runtime.PodLogInterceptor for SuppressLogs {
+    fn chunk(h: SuppressLogs, data: [u8]) -> controller_runtime.LogDecision {
         .Drop
     }
 }
@@ -98,7 +98,7 @@ impl mirror.runtime.PodLogInterceptor for SuppressLogs {
 
 ```blood
 let stream = api.stream_pod_logs_with("dev", "worker", options, SuppressLogs {})?
-defer mirror.runtime.InterceptedPodLogStream.close(move stream)
+defer controller_runtime.InterceptedPodLogStream.close(move stream)
 loop {
     let .Some(chunk) = stream.next()? else { break }
     std.sys.Stdio.write_out(chunk)?

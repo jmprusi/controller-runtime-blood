@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Subscribe to every member of a filtered dynamic feed. An empty slot
 /// selects the unnamed dependency. Detach with unwatch_slot or an empty

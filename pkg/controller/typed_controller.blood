@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A standalone, single-dispatcher controller for application-defined keys.
 /// Max pending includes running keys and timers. When full, input pauses.
@@ -10,7 +10,7 @@ pub struct TypedController {
     /// Cooperative deadline per callback, independent of projection and queue wait.
     /// Zero leaves the callback unbounded.
     pub reconcile_timeout_ms: u64 = 0,
-    pub retry: mirror.workqueue.RetryPolicy = mirror.workqueue.RetryPolicy {},
+    pub retry: controller_runtime.workqueue.RetryPolicy = controller_runtime.workqueue.RetryPolicy {},
 }
 
 pub struct TypedRequest<K> {
@@ -41,7 +41,7 @@ priv enum TypedOutcome {
 }
 
 priv struct TypedCompletion<K> {
-    item: mirror.workqueue.TypedItem<K>,
+    item: controller_runtime.workqueue.TypedItem<K>,
     outcome: TypedOutcome,
 }
 
@@ -55,7 +55,7 @@ priv fn typed_outcome(result: Result<ReconcileResult, Error>) -> TypedOutcome {
     }
 }
 
-priv fn complete_typed<K: Eq + std.Hash>(mut q: mirror.workqueue.TypedQueue<K>, mut report: TypedReport,
+priv fn complete_typed<K: Eq + std.Hash>(mut q: controller_runtime.workqueue.TypedQueue<K>, mut report: TypedReport,
     done: TypedCompletion<K>, now: u64) fails { Error } {
     report.attempts += 1
     match done.outcome {
@@ -108,10 +108,10 @@ priv fn forward_typed<K: std.Portable>(input: std.sync.Channel<TypedRequest<K>>,
 
 priv fn dispatch_typed<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController, workers: u64,
     credits: std.sync.Channel<()>, incoming: std.sync.Channel<Option<TypedRequest<K>>>,
-    jobs: std.sync.Channel<mirror.workqueue.TypedItem<K>>,
+    jobs: std.sync.Channel<controller_runtime.workqueue.TypedItem<K>>,
     completions: std.sync.Channel<TypedCompletion<K>>, observer: Option<view Observer>) -> TypedReport
     needs { std.sys.Clock, std.sys.Poll } fails { Error } {
-    let q = mirror.workqueue.TypedQueue.with_policy<K>(config.retry)
+    let q = controller_runtime.workqueue.TypedQueue.with_policy<K>(config.retry)
     if observer is .Some(o) && o.lifecycle.queues is .Some(meters) {
         q.set_metrics(meters[o.id])
     }
@@ -238,7 +238,7 @@ priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: T
     with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
     -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     let workers = typed_workers(config)?
-    let jobs = std.sync.Channel.new<mirror.workqueue.TypedItem<K>>(workers)
+    let jobs = std.sync.Channel.new<controller_runtime.workqueue.TypedItem<K>>(workers)
     defer std.sync.Channel.release(move jobs)
     let completions = std.sync.Channel.new<TypedCompletion<K>>(workers)
     defer std.sync.Channel.release(move completions)

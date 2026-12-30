@@ -97,7 +97,7 @@ priv fn emit_struct(doc: yaml.Doc, node: yaml.NodeId, name: str, root: bool, mut
     buf.push_str("@derive(std.Json)\npub struct $name {\n")
     if root && out.applying && !out.subresource {
         seen.insert("metadata", true)
-        buf.push_str("    @std.Json(omit_empty)\n    pub metadata: Option<mirror.runtime.ApplyMetadata> = .None,\n")
+        buf.push_str("    @std.Json(omit_empty)\n    pub metadata: Option<controller_runtime.ApplyMetadata> = .None,\n")
     }
     while next is .Some(id) {
         let wire = text(doc, id)?
@@ -186,11 +186,11 @@ priv fn generate_mode(raw: [u8], pkg: str, version: str, prefix: str, crd: str, 
     let arg = if target.namespaced { "ns: str" } else { "" }
     let ns = if target.namespaced { "ns" } else { "\"\"" }
     let scope = if target.namespaced { "true" } else { "false" }
-    code.push_str("pub fn ${fn_name}_type() -> mirror.runtime.SchemeType {\n")
-    code.push_str("    mirror.runtime.SchemeType {\n")
+    code.push_str("pub fn ${fn_name}_type() -> controller_runtime.SchemeType {\n")
+    code.push_str("    controller_runtime.SchemeType {\n")
     code.push_str("        version: \"$api_version\", kind: \"${target.kind}\",\n")
     code.push_str("        list_kind: ${std.text.upper(fn_name)}_LIST_KIND, namespaced: $scope,\n    }\n}\n\n")
-    code.push_str("pub fn $fn_name($arg) -> mirror.runtime.TypedResource<$name> from {} fails { mirror.runtime.Error } {\n")
+    code.push_str("pub fn $fn_name($arg) -> controller_runtime.TypedResource<$name> from {} fails { controller_runtime.Error } {\n")
     code.push_str("    ${fn_name}_type().typed<$name>($ns)?\n}\n")
     if mode.apply {
         code.push_str(implementation(fn_name, "${name}Apply", "ApplyConfiguration", "apply_target"))

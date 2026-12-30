@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Register the event callback supplied by Managed.request_handler. It runs
 /// once per accepted static notification, even when the target root is

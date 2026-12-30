@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A validated admission request. Options and both object versions remain
 /// raw JSON so policies can project arbitrary Kubernetes types without loss.

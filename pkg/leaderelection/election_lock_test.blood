@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A small application-owned CAS store exercises the public service. The
 // underlying store belongs to the provider, outside the manager's lifetime.

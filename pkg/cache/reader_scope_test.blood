@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "wildcard readers narrow a shared index and retain equal names across namespaces" {
     let dev = reader_item("same", "1", r#""red""#)

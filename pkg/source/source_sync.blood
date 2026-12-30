@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Consume the same FIFO that carries watch and external key updates. Simply
 // waiting on a flag could strand the source behind a full dispatcher channel.

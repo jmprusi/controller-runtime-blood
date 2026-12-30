@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only the handle crosses the network call. No mutex is held during I/O.
 @derive(Copy)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -160,6 +162,105 @@ func TestWebhookMuxPatternOrder(t *testing.T) {
 			if got := mux.match("GET", "/v1/dev/items/"+invalid); got.status != 404 || got.pattern != "" {
 				t.Fatal(got)
 			}
+		}
+	}
+}
+
+// Register the same patterns with the standard library, independently of
+// the limited-path matcher's representation or conflict algorithm.
+func bindStandardRoute(mux *http.ServeMux, route webhookRoute) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	pattern := route.path
+	if route.method != "" {
+		pattern = route.method + " " + pattern
+	}
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Route", route.name)
+		w.Header().Set("Tail", r.PathValue("tail"))
+		w.Header().Set("Item", r.PathValue("item"))
+	})
+	return true
+}
+
+func TestWebhookMuxServeMuxParity(t *testing.T) {
+	paths := []string{"/v1", "/v1/fixed", "/v1/{item}", "/v1/{tail...}", "/{item}/fixed", "/v1/{item}/fixed", "/v1/{item}/{tail...}", "/v1/files/{tail...}", "/v1/files/{item}", "/v1/{other...}"}
+	methods := []string{"", "GET", "HEAD", "OPTIONS", "PROPFIND"}
+	for _, a := range paths {
+		for _, b := range paths {
+			for _, x := range methods {
+				for _, y := range methods {
+					var mux WebhookMux
+					standard := http.NewServeMux()
+					for _, r := range []webhookRoute{{x, a, "a"}, {y, b, "b"}} {
+						ok := bindStandardRoute(standard, r)
+						if err := mux.Register(r.method, r.path, r.name); (err == nil) != ok {
+							t.Fatalf("%s %s, %s %s conflict: standard accepted=%t registration=%v", x, a, y, b, ok, err)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, reverse := range []bool{false, true} {
+		routes := []webhookRoute{
+			{"", "/v1/{tail...}", "fallback"},
+			{"GET", "/v1/{tail...}", "get"},
+			{"HEAD", "/v1/{item}", "head"},
+			{"OPTIONS", "/v1/{tail...}", "options"},
+			{"PROPFIND", "/v1/files/{tail...}", "propfind"},
+			{"GET", "/v1/files/{tail...}", "files"},
+			{"GET", "/v1/files/{item}", "item"},
+		}
+		if reverse {
+			slices.Reverse(routes)
+		}
+		var mux WebhookMux
+		standard := http.NewServeMux()
+		for _, r := range routes {
+			if !bindStandardRoute(standard, r) {
+				t.Fatal(r)
+			}
+			if err := mux.Register(r.method, r.path, r.name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, path := range []string{"/v1/", "/v1/abc", "/v1/docs/a", "/v1/files/", "/v1/files/foo", "/v1/files/a/b/"} {
+			for _, method := range []string{"GET", "HEAD", "POST", "OPTIONS", "PROPFIND", "X-SYNC"} {
+				recorder := httptest.NewRecorder()
+				standard.ServeHTTP(recorder, httptest.NewRequest(method, path+"?item=ignored", nil))
+				match := mux.match(method, path)
+				req := WebhookRequest{Path: path, Pattern: match.pattern}
+				h := recorder.Header()
+				if match.status != 0 || req.PathValue("tail...") != "" || h.Get("Route") != match.name || h.Get("Tail") != req.PathValue("tail") || h.Get("Item") != req.PathValue("item") {
+					t.Fatalf("%s %s: got %+v standard %v", method, path, match, h)
+				}
+			}
+		}
+	}
+}
+
+func TestWebhookMuxRejectsUnsafeRemainders(t *testing.T) {
+	var m WebhookMux
+	for _, path := range []string{"/{all...}", "/v1/{bad...}/x", "/v1/{...}", "/v1/{a.b...}", "/v1/{a}/{a...}", "/v1/{tail....}", "/v1/{1...}"} {
+		if m.Register("", path, "bad") == nil {
+			t.Fatalf("accepted %q", path)
+		}
+	}
+	for _, method := range []string{"TRACE", "CONNECT", "proxy", "1FOO", "A B", strings.Repeat("X", 33)} {
+		if m.Register(method, "/v1/{path...}", "bad") == nil {
+			t.Fatalf("accepted %q", method)
+		}
+	}
+	if err := m.Register("", "/v1/{path...}", "endpoint"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1", "/v1//", "/v1/../", "/v1/./x", "/v1/a%2Fb", "/v1/a//b", "/v1/a//b/"} {
+		if match := m.match("GET", path); match.status != 404 || match.pattern != "" {
+			t.Fatal(path, match)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn linked_source(port: str) -> Registration from {} {
     let source = Registration.requests(port, Resource { version: "v1", kind: "Pod", ns: "dev" }, "")

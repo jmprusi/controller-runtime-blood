@@ -1,23 +1,23 @@
 namespace requests
 
 test "a keyed dependency ignores a live replacement and makes exactly one live root GET" {
-    let script = mirror.runtime.ApiScript.new([
-        mirror.runtime.ApiStep { method: "GET", path: "/api/v1",
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1",
             reply: r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get"]}]}"# },
-        mirror.runtime.ApiStep { method: "GET", path: "/api/v1/namespaces/dev/pods/demo",
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1/namespaces/dev/pods/demo",
             reply: r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"replacement","resourceVersion":"4"}}"# },
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
-    let req = mirror.runtime.Request {
+    defer controller_runtime.ApiScript.close(move script)
+    let req = controller_runtime.Request {
         controller: "test", name: "demo", observed_uid: "old",
-        resource: mirror.runtime.Resource { version: "v1", kind: "Pod", ns: "dev" },
+        resource: controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" },
     }
-    let dep = Dependency { resource: mirror.runtime.Resource { version: "v1", kind: "ConfigMap" }, name: "settings" }
+    let dep = Dependency { resource: controller_runtime.Resource { version: "v1", kind: "ConfigMap" }, name: "settings" }
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         provide { ReadWithDependency(25, .Some(dep), .None) } {
-            let result = mirror.runtime.Requests.reconcile(req, mut api, .None)?
+            let result = controller_runtime.Requests.reconcile(req, mut api, .None)?
             assert result.changes.is_empty() && result.requeue_after_ms == 25
         }
     }

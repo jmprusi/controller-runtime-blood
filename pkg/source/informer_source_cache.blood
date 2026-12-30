@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Consume a dedicated cache listener as a typed informer. The adapter
 /// stops the listener on exit. The caller still owns CacheListener.close.

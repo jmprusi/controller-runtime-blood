@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct WebhookField { key: str, value: str }
 
@@ -17,13 +17,23 @@ pub struct WebhookRequest {
     priv admissions: Option<AdmissionLogger> = .None,
 }
 
-/// Return the raw segment captured by this parameter, or "" if absent.
+/// Return a raw segment or the entire suffix for a terminal wildcard.
+/// An empty suffix and an absent parameter both return an empty string.
 pub fn WebhookRequest.path_value(req: WebhookRequest, name: str) -> str from {} {
+    // The ellipsis belongs to the pattern, never to the capture name.
+    if name.contains(".") { return "" }
     let path = req.path.split("/")
     let pattern = req.pattern.split("/")
     let key = "{$name}"
+    let tail = "{${name}...}"
     for i in 0..pattern.len() {
-        if i < path.len() && pattern[i] == key { return path[i].clone() }
+        if i >= path.len() { break }
+        if pattern[i] == key { return path[i].clone() }
+        if pattern[i] == tail {
+            let suffix = Vec.new<str>()
+            for j in i..path.len() { suffix.push(path[j].clone()) }
+            return std.text.join(suffix, "/")
+        }
     }
     ""
 }

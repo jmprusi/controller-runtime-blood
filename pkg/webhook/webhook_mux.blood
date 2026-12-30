@@ -1,6 +1,6 @@
-namespace mirror.runtime
+namespace controller_runtime
 
-priv struct WebhookRoute { method: str, path: str, name: str }
+priv struct WebhookRoute { method: str, path: str, name: str, parts: Vec<str> }
 
 /// Register routes before starting the server. An empty table preserves
 /// path-based review dispatch. Each configured route supplies its trusted
@@ -11,65 +11,94 @@ pub fn WebhookMux.new() -> WebhookMux { WebhookMux {} }
 
 priv const WEBHOOK_PARAMETERS: u64 = 8
 
-/// Bind a bodyless GET (also HEAD) or DELETE, or a JSON POST, PUT or PATCH.
-/// A {parameter} captures exactly one unescaped, unreserved ASCII segment.
-/// The most specific matching pattern wins independently for each method.
+/// Register a safe uppercase method or "" for a fallback. GET includes
+/// HEAD. POST, PUT and PATCH accept JSON. All other methods are bodyless.
+/// {name} captures one unescaped ASCII segment. A terminal {path...}
+/// captures everything following its slash, including an empty suffix.
+/// No path cleaning, decoding or redirects. A more specific method must
+/// not broaden an overlapping path. Ambiguous registrations fail.
 pub fn WebhookMux.register(mut mux: WebhookMux, method: str, path: str, name: str) fails { Error } {
-    match method {
-        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" => {},
-        _ => fail Error { message: "invalid webhook method" },
+    if !method.is_empty() && !safe_webhook_method(method) {
+        fail Error { message: "invalid webhook method" }
     }
     if !valid_webhook_pattern(path) || !valid_dns_label(name) {
         fail Error { message: "invalid webhook pattern or route name" }
     }
     if mux.routes.len() >= 32 { fail Error { message: "at most 32 webhook routes are supported" } }
+    let parts = path.split("/")
     for route in mux.routes {
-        if route.method == method && ambiguous_webhook_patterns(route.path, path) {
+        if conflicting_webhook_routes(route, method, parts) {
             fail Error { message: "duplicate or ambiguous webhook route" }
         }
     }
-    mux.routes.push(WebhookRoute { method: method.clone(), path: path.clone(), name: name.clone() })
+    mux.routes.push(WebhookRoute { method: method.clone(), path: path.clone(), name: name.clone(), parts })
+}
+
+priv fn safe_webhook_method(method: str) -> bool {
+    if method.is_empty() || method.len() > 32 || method == "TRACE" || method == "CONNECT" { return false }
+    for i in 0..method.len() {
+        let c = method.byte(i)
+        if c >= 'A' && c <= 'Z' { continue }
+        if i == 0 || (c != '-' && !std.text.is_ascii_digit(c)) { return false }
+    }
+    true
 }
 
 priv fn valid_webhook_pattern(path: str) -> bool {
     if path.len() > 256 || path == "/healthz" || !path.starts_with("/") { return false }
     let params = Vec.new<str>()
-    let rest = path[1..].clone()
-    for part in rest.split("/") {
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let part = parts[i]
         if !part.starts_with("{") {
             if !valid_literal_segment(part) { return false }
             continue
         }
-        // A top-level wildcard would include the reserved /healthz.
-        if part.len() < 3 || !part.ends_with("}") || params.len() >= WEBHOOK_PARAMETERS || part.len() == rest.len() {
-            return false
-        }
-        for previous in params { if previous == part { return false } }
-        for i in 1..part.len() - 1 {
-            let b = part.byte(i)
+        // An unprefixed wildcard would include the reserved /healthz.
+        if parts.len() == 2 || !part.ends_with("}") || params.len() >= WEBHOOK_PARAMETERS { return false }
+        let multi = part.ends_with("...}")
+        if multi && i + 1 != parts.len() { return false }
+        let end = if multi { part.len() - 4 } else { part.len() - 1 }
+        if end <= 1 { return false }
+        for j in 1..end {
+            let b = part.byte(j)
             if b != '_' && !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') &&
-                !(i > 1 && b >= '0' && b <= '9') { return false }
+                !(j > 1 && std.text.is_ascii_digit(b)) { return false }
         }
-        params.push(part.clone())
+        let name = part[1..end].clone()
+        for previous in params { if previous == name { return false } }
+        params.push(move name)
     }
     true
 }
 
-// Overlapping patterns for one method must be strictly ordered by inclusion.
-priv fn ambiguous_webhook_patterns(left: str, right: str) -> bool {
-    let a = left.split("/")
-    let b = right.split("/")
-    if a.len() != b.len() { return false }
+// A literal outranks a single capture, which outranks a terminal tail.
+priv fn webhook_segment(part: str) -> u64 {
+    if part.ends_with("...}") { return 0 }
+    if part.starts_with("{") { return 1 }
+    2
+}
+
+// Compare sets of matching requests, including method specificity. If
+// they overlap, exactly one registration must be strictly more specific.
+priv fn conflicting_webhook_routes(route: WebhookRoute, method: str, parts: Vec<str>) -> bool {
     let more = false
     let less = false
-    for i in 0..a.len() {
-        let x = a[i].starts_with("{")
-        let y = b[i].starts_with("{")
-        if x && !y { less = true }
-        else if !x && y { more = true }
-        else if !x && a[i] != b[i] { return false }
+    if route.method != method {
+        more = method.is_empty() || (route.method == "HEAD" && method == "GET")
+        less = route.method.is_empty() || (method == "HEAD" && route.method == "GET")
+        if !more && !less { return false }
     }
-    more == less
+    for i in 0..parts.len() {
+        if i >= route.parts.len() { return false }
+        let a = webhook_segment(route.parts[i])
+        let b = webhook_segment(parts[i])
+        if a > b { more = true }
+        if a < b { less = true }
+        if a == 0 || b == 0 { return more == less }
+        if a == 2 && b == 2 && route.parts[i] != parts[i] { return false }
+    }
+    route.parts.len() == parts.len() && more == less
 }
 
 /// Distinct paths in registration order for bounded webhook metrics.
@@ -84,35 +113,53 @@ pub fn WebhookMux.paths(mux: WebhookMux) -> Vec<str> from {} {
 
 priv struct WebhookMatch { name: str = "", pattern: str = "", status: u64 = 404 }
 
-priv fn webhook_captures(pattern: str, parts: Vec<str>) -> Option<u64> {
-    let segments = pattern.split("/")
-    if segments.len() != parts.len() { return .None }
-    let count: u64 = 0
-    for i in 0..segments.len() {
-        if segments[i].starts_with("{") { count += 1 }
-        else if segments[i] != parts[i] { return .None }
+priv fn webhook_path_matches(pattern: Vec<str>, parts: Vec<str>) -> bool {
+    for i in 0..pattern.len() {
+        if i >= parts.len() { return false }
+        let kind = webhook_segment(pattern[i])
+        if kind == 0 { return true }
+        if kind == 1 && parts[i].is_empty() { return false }
+        if kind == 2 && pattern[i] != parts[i] { return false }
     }
-    .Some(count)
+    pattern.len() == parts.len()
+}
+
+priv fn prefer_webhook_path(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() { break }
+        let x = webhook_segment(a[i])
+        let y = webhook_segment(b[i])
+        if x != y { return x > y }
+    }
+    false
 }
 
 priv fn match_webhook(mux: WebhookMux, method: str, path: str) -> WebhookMatch from {} {
-    let best = WebhookMatch {}
-    if path.len() > 256 || !valid_literal_path(path) { return best }
+    if path.len() > 256 || !path.starts_with("/") { return WebhookMatch {} }
     let parts = path.split("/")
-    // Only strictly ordered patterns can overlap within one method.
-    // The fewest captures gives the most specific matching pattern.
-    let limit = WEBHOOK_PARAMETERS + 1
-    for route in mux.routes {
-        let same = route.method == method || (method == "HEAD" && route.method == "GET")
-        if !same && best.status == 0 { continue }
-        let .Some(count) = webhook_captures(route.path, parts) else { continue }
-        if count >= limit && (!same || best.status == 0) { continue }
-        limit = count
-        best = if same {
-            WebhookMatch { name: route.name.clone(), pattern: route.path.clone(), status: 0 }
-        } else { WebhookMatch { pattern: route.path.clone(), status: 405 } }
+    for i in 1..parts.len() {
+        if i + 1 == parts.len() && parts[i].is_empty() { break }
+        if !valid_literal_segment(parts[i]) { return WebhookMatch {} }
     }
-    best
+    let allowed = safe_webhook_method(method)
+    let score = 0u64
+    let selected = mux.routes.len()
+    for i in 0..mux.routes.len() {
+        let route = mux.routes[i]
+        let rank = if !allowed { 0u64 } else if route.method == method { 3u64 }
+            else if method == "HEAD" && route.method == "GET" { 2u64 }
+            else if route.method.is_empty() { 1u64 } else { 0u64 }
+        if rank < score || !webhook_path_matches(route.parts, parts) { continue }
+        if rank == score && selected < mux.routes.len() && !prefer_webhook_path(route.parts, mux.routes[selected].parts) {
+            continue
+        }
+        score = rank
+        selected = i
+    }
+    if selected == mux.routes.len() { return WebhookMatch {} }
+    let route = mux.routes[selected]
+    if score == 0 { return WebhookMatch { pattern: route.path.clone(), status: 405 } }
+    WebhookMatch { name: route.name.clone(), pattern: route.path.clone(), status: 0 }
 }
 
 /// Per-listener lifecycle check. Allocate one per server, lend it to

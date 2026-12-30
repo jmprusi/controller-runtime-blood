@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Allocate once at startup. The registration list is immutable while
 // workers update counters and the HTTP tasks take snapshots.

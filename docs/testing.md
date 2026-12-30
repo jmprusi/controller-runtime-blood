@@ -10,14 +10,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,246 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 817 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,273 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 840 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 16 | Offline application, manager configuration and test fixture checks |
-| [Go reference](../test/reference/) | 591 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 28 | Offline application, manager configuration and test fixture checks |
+| [Go reference](../test/reference/) | 593 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 190 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Local API server suite | 469 | 466 Kubernetes cases, two queue checks and a certificate check |
+| Examples and offline integration | 204 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Local API server suite | 472 | 469 Kubernetes cases, two queue checks and a certificate check |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
 | [Linux image checks](../scripts/build-operator-image.sh) | 2 | Static amd64 and arm64 binaries and image archive structure |

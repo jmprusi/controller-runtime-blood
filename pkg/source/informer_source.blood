@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A typed notification from an application-owned informer. A tombstone
 /// carries the last known image when an actual delete was missed.

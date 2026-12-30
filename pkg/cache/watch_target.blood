@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Validate a known dynamic target while parsing configuration. This
 /// neither registers a source nor performs discovery. A reconciler can

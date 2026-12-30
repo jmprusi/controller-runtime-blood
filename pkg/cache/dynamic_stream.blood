@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Reuse the root's endpoint, token and CA. Discovery is scoped to the new
 // resource, and each dynamic source owns its connection and watch cursor.

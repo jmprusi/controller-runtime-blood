@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One active exchange per socket, just like the HTTP/1 transport. The codec
 // retains HPACK, stream IDs and connection credit across sequential requests.

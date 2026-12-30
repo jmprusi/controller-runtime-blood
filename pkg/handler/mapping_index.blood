@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A callback can compute zero, one or many join keys per object. Both
 /// callbacks run on the controller's dispatcher and cannot perform I/O.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One bit per registration. A probe reads all 64 possible states in one load.
 priv struct Lifecycle {
@@ -12,7 +12,7 @@ priv struct Lifecycle {
     consistency: Option<view WaitMetrics> = .None,
     activation: Option<view std.sync.Channel<()>> = .None,
     warming: u64 = 0,
-    queues: Option<view Vec<std.sync.Mutex<mirror.workqueue.QueueMetrics>>> = .None,
+    queues: Option<view Vec<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>> = .None,
     measures: Option<view Vec<std.sync.Mutex<AttemptMetrics>>> = .None,
     checks: ProbeChecks = ProbeChecks {},
     probe_compat: bool = false,
@@ -221,7 +221,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     if m.metrics_auth_filter && (config.is_none() || m.entries.is_empty()) {
         fail Error { message: "metrics authorization requires TLS metrics and a controller" }
     }
-    let queues = Vec.new_linear<std.sync.Mutex<mirror.workqueue.QueueMetrics>>()
+    let queues = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>()
     defer close_queue_measures(move queues)
     let measures = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
     defer close_measures(move measures)
@@ -253,7 +253,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     lifecycle.drain = drain
     if metrics != 0 {
         for entry in m.entries {
-            queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+            queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))
             measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: entry.config.workers }))
         }
     }
@@ -263,7 +263,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
             lifecycle.controllers.push(controller_metrics("${task.name}/typed"))
             lifecycle.typed_stages += 1
             if metrics == 0 { continue }
-            queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+            queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))
             measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: task.typed_workers }))
         }
     }

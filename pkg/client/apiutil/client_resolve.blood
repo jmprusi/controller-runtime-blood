@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A root resource's concrete GVK, plural REST resource and namespace scope.
 @derive(std.Json)

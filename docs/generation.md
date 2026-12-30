@@ -139,7 +139,7 @@ let request = SelfSubjectAccessReviewV1Request {
     spec: SelfSubjectAccessReviewV1Spec { resource_attributes: .Some(move attr) },
 }
 let review = api.submit_typed(self_subject_access_review_v1()?, request,
-    mirror.runtime.ActionOptions { field_validation: "Strict" })?
+    controller_runtime.ActionOptions { field_validation: "Strict" })?
 let allowed = review.status.allowed
 ```
 
@@ -172,7 +172,7 @@ document, including the ones with a different request group.
 ```blood
 let eviction = PodEvictionV1Request {}
 let preview = api.submit_typed(pod_eviction_v1("dev")?, eviction,
-    mirror.runtime.ActionOptions { name: "worker", dry_run: true })?
+    controller_runtime.ActionOptions { name: "worker", dry_run: true })?
 ```
 
 Set `ActionOptions.name` to the parent name. Discovery verifies the
@@ -201,10 +201,10 @@ by `.None` on the respective operations.
 
 ```blood
 let item = api.get_subresource_typed(deployment_scale_v1("dev")?, "demo")? ??
-    fail mirror.runtime.Error { message: "missing deployment" }
+    fail controller_runtime.Error { message: "missing deployment" }
 let desired = item.value.clone()
 desired.spec = .Some(DeploymentScaleV1Spec { replicas: .Some(4) })
-let preview = api.update_subresource_typed(item, desired, mirror.runtime.UpdateOptions { dry_run: true })?
+let preview = api.update_subresource_typed(item, desired, controller_runtime.UpdateOptions { dry_run: true })?
 ```
 
 A PUT preserves original fields outside the typed edit. Use
@@ -240,10 +240,10 @@ result. A partial create can still fail if a required value is missing.
 let binding = greeting_v1("dev")?
 let desired = GreetingV1Apply { spec: .Some(GreetingV1ApplySpec { message: .Some("written") }) }
 let item = api.apply_typed(binding, "sample", desired,
-    mirror.runtime.ApplyOptions { field_manager: "writer" })?
+    controller_runtime.ApplyOptions { field_manager: "writer" })?
 let status = GreetingV1ApplyStatus { ready: .Some(false), reason: .Some("Waiting") }
 let saved = api.apply_typed_status(item, status,
-    mirror.runtime.ApplyOptions { field_manager: "observer" })?
+    controller_runtime.ApplyOptions { field_manager: "observer" })?
 ```
 
 `ApplyMetadata` accepts labels and annotations. The binding and name supply
@@ -254,7 +254,7 @@ as a precondition. A stale status write fails even when forced. See the
 [complete example](../test/bloodclient/src/generated_apply.blood)
 and the [six-request comparison](../test/integration/envtest_generated_apply_test.go).
 
-Use `mirror.runtime.ApiFake.new([greeting_v1_fake_resource()?])?` for
+Use `controller_runtime.ApiFake.new([greeting_v1_fake_resource()?])?` for
 the generated fake. It registers the declared scope, plural, list kind,
 status endpoint and apply ownership, including the condition list's `type`
 key. [EndpointPool](../cmd/crdgen/testdata/endpoint-pool.yaml) demonstrates

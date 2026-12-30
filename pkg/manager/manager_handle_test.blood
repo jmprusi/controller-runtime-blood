@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "manager handle reserves each name and capacity exactly once" {
     let owner = ManagerControl.new(2)?

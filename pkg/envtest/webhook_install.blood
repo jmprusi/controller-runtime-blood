@@ -1,0 +1,68 @@
+namespace controller_runtime.envtest
+
+priv fn put_hook(mut api: controller_runtime.ApiClient, hook: HookConfig) -> controller_runtime.Object from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = controller_runtime.Resource { version: WEBHOOK_VERSION, kind: hook.kind.clone() }
+    let previous = api.get_object(target, hook.name)?
+    let reply = if previous is .Some(before) {
+        let doc = controller_runtime.Unstructured.new(hook.raw)?
+        doc.set_nested_json(["metadata", "resourceVersion"], std.json.encode(before.metadata.version))?
+        let op = before.operation("update")
+        op.field_validation = "Strict"
+        api.execute(op, doc.raw())?
+    } else {
+        let op = controller_runtime.Operation {
+            verb: "create", version: WEBHOOK_VERSION, kind: hook.kind.clone(), field_validation: "Strict",
+        }
+        api.execute(op, hook.raw)?
+    }
+    let result = controller_runtime.Object.from_json(reply)?
+    if result.version != WEBHOOK_VERSION || result.kind != hook.kind || result.metadata.name != hook.name ||
+        !result.metadata.ns.is_empty() || result.metadata.deleting.is_some() ||
+        (previous is .Some(old) && old.metadata.uid != result.metadata.uid) {
+        fail controller_runtime.Error { message: "unexpected webhook configuration acknowledgement" }
+    }
+    move result
+}
+
+priv fn observed_hook(mut api: controller_runtime.ApiClient, ack: controller_runtime.Object, deadline: u64, interval_ms: u64)
+    -> controller_runtime.Object from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = controller_runtime.Resource { version: WEBHOOK_VERSION, kind: ack.kind.clone() }
+    loop {
+        let current = api.get_object(target, ack.metadata.name)?
+        if move current is .Some(found) {
+            if found.metadata.uid != ack.metadata.uid || found.metadata.deleting.is_some() {
+                fail controller_runtime.Error { message: "webhook configuration changed identity during installation" }
+            }
+            return move found
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail controller_runtime.Error { message: "webhook configuration did not appear" } }
+        let delay = std.num.min<u64>(deadline - now, interval_ms * 1_000_000)
+        std.tasks.sleep(std.time.nanos(delay)) ?? fail controller_runtime.Error { message: "webhook installation cancelled" }
+    }
+}
+
+priv fn install_hooks(mut api: controller_runtime.ApiClient, plan: HookPlan) -> Vec<controller_runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let installed = Vec.new<controller_runtime.Object>()
+    for hook in plan.mutating { installed.push(put_hook(mut api, hook)?) }
+    for hook in plan.validating { installed.push(put_hook(mut api, hook)?) }
+    let ready = Vec.new<controller_runtime.Object>()
+    let deadline = std.sys.Clock.now() + plan.timeout_ms * 1_000_000
+    for i in 0..installed.len() { ready.push(observed_hook(mut api, installed[i], deadline, plan.interval_ms)?) }
+    move ready
+}
+
+/// Create or update each prepared configuration, mutators before validators.
+/// Returns the observed configurations. Visibility by GET is not a guarantee
+/// that admission caches have propagated. Use a dry-run request to check.
+pub fn PreparedWebhooks.install(hooks: PreparedWebhooks, mut api: controller_runtime.ApiClient) -> Vec<controller_runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    install_hooks(mut api, hooks.plan)?
+}

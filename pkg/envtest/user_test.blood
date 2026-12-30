@@ -1,4 +1,4 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 test "native fixture users select distinct private credentials with no administrator fallback" {
     provide { std.sys.MemFs() } {
@@ -13,7 +13,7 @@ test "native fixture users select distinct private credentials with no administr
         save_manifest("$users/short/token", "short")?
         std.sys.Fs.symlink("$users/reader/token", "$users/linked/token")?
         std.sys.Fs.symlink("$users/reader", "$users/alias")?
-        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }
+        let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }
         let user = env.user_config("reader")?.registration(resource, "")
         let root = env.config()?.registration(resource, "")
         assert user.endpoint == endpoint && user.ca_file == root.ca_file && user.http2

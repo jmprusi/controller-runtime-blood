@@ -8,27 +8,27 @@ priv struct ScaleSummary {
 
 priv fn scale_deployment(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig {
         path: endpoint[13..].clone(), server_options: true,
     })?
-    defer mirror.runtime.ApiClient.close(move api)
-    let parent = mirror.runtime.Resource { version: "apps/v1", kind: "Deployment", ns: ns.clone() }
-    let initial = api.get_scale(parent, "demo")? ?? fail mirror.runtime.Error { message: "no initial scale" }
+    defer controller_runtime.ApiClient.close(move api)
+    let parent = controller_runtime.Resource { version: "apps/v1", kind: "Deployment", ns: ns.clone() }
+    let initial = api.get_scale(parent, "demo")? ?? fail controller_runtime.Error { message: "no initial scale" }
     let preview = api.update_scale(initial, 4, true)?
     let written = api.update_scale(initial, 0, false)?
     let conflict = try {
         let _ = api.update_scale(initial, 8, false)?
         false
     } catch {
-        mirror.runtime.Error { code: 409, .. } => true,
+        controller_runtime.Error { code: 409, .. } => true,
         err => fail err,
     }
-    if !conflict { fail mirror.runtime.Error { message: "expected a scale conflict" } }
-    let applied = api.apply_scale(parent, "demo", 7, mirror.runtime.ApplyOptions { field_manager: "scaler", force: true })?
-    let last = api.get_scale(parent, "demo")? ?? fail mirror.runtime.Error { message: "missing scaled deployment" }
+    if !conflict { fail controller_runtime.Error { message: "expected a scale conflict" } }
+    let applied = api.apply_scale(parent, "demo", 7, controller_runtime.ApplyOptions { field_manager: "scaler", force: true })?
+    let last = api.get_scale(parent, "demo")? ?? fail controller_runtime.Error { message: "missing scaled deployment" }
     if applied.uid != initial.uid || last.uid != initial.uid || last.version != applied.version || applied.desired != 7 {
-        fail mirror.runtime.Error { message: "unexpected scale after apply" }
+        fail controller_runtime.Error { message: "unexpected scale after apply" }
     }
     std.sys.Stdio.write_out(std.json.encode(ScaleSummary {
         uid: initial.uid.clone(), initial: initial.version.clone(), preview: preview.version.clone(),

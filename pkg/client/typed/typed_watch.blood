@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A typed stream always requests full objects. The caller decides how
 /// to reconnect on EOF and how to handle expired versions.

@@ -1,12 +1,12 @@
 namespace stream
 
-priv fn assignment_request() -> mirror.runtime.Request from {} {
-    let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "ShardAssignment", ns: "dev" }
-    mirror.runtime.Request { resource, name: "source", controller: "assignments", observed_uid: "uid-1" }
+priv fn assignment_request() -> controller_runtime.Request from {} {
+    let resource = controller_runtime.Resource { version: "lab.example/v1", kind: "ShardAssignment", ns: "dev" }
+    controller_runtime.Request { resource, name: "source", controller: "assignments", observed_uid: "uid-1" }
 }
 
-priv fn assignment_row(raw: str) -> mirror.runtime.Object from {} {
-    let obj = mirror.runtime.Object { version: "lab.example/v1", kind: "ShardAssignment", data: .None, raw: raw.clone() }
+priv fn assignment_row(raw: str) -> controller_runtime.Object from {} {
+    let obj = controller_runtime.Object { version: "lab.example/v1", kind: "ShardAssignment", data: .None, raw: raw.clone() }
     obj.metadata.name = "source"
     obj.metadata.ns = "dev"
     obj.metadata.uid = "uid-1"

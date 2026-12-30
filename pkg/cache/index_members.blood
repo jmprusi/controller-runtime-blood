@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Most field values or subscription targets have only a few members.
 // Keep those groups contiguous. Use a hash map once a hot target would

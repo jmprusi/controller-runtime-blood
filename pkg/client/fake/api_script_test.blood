@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "offline API script retains a mismatched request even if a callback catches it" {
     let script = ApiScript.new([ApiStep { method: "POST", path: "/expected", reply: "{}" }])?

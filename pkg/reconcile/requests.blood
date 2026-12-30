@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A queue key, independent of any object incarnation. Even a wildcard
 /// registration delivers a concrete namespace in resource.ns.

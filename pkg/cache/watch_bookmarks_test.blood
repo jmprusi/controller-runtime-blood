@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "watch bookmarks inherit independently across static, namespace and dynamic watches" {
     let m = Manager.operators()

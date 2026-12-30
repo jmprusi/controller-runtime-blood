@@ -1,0 +1,91 @@
+namespace nativeclient
+
+priv const ATTACHED_NOTE: str = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: notes.attach.example
+  labels:
+    stage: initial
+spec:
+  group: attach.example
+  names: {kind: Note, plural: notes}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          message: {type: string}
+"#
+
+priv fn sample_note(mut api: controller_runtime.ApiClient, uid: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "attachment lost the sample Note" }
+    let notes = controller_runtime.Resource { version: "attach.example/v1", kind: "Note", ns: "default" }
+    let current = api.get_object(notes, "sample") ?? fail bad
+    let row = current ?? fail bad
+    let message = std.json.Cursor.new(row.raw).field("message") ?? fail bad
+    if row.metadata.uid != uid || (message.as_str() ?? fail bad) != "persist" { fail bad }
+}
+
+priv fn check_attached(config: ctrl.Config, mut owner: controller_runtime.ApiClient, mut stage: u8)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected attachment state" }
+    let crd = controller_runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
+    let namespaces = controller_runtime.Resource { version: "v1", kind: "Namespace" }
+    let tag = owner.get_object(crd, "tags.lab.example")? ?? fail bad
+    let ns = owner.get_object(namespaces, "default")? ?? fail bad
+
+    fixture_file("attached-first.yaml", ATTACHED_NOTE)?
+    let options = controller_runtime.envtest.AttachOptions {
+        crds: controller_runtime.envtest.CRDInstallOptions { paths: ["attached-first.yaml"], error_if_path_missing: true },
+    }
+    let uid = controller_runtime.envtest.with_attached<str>(config, options) { mut client, move fixtures =>
+        let issue = controller_runtime.Error { message: "attached Note creation failed" }
+        if fixtures.len() != 1 || controller_runtime.lookup(fixtures[0].metadata.labels, "stage") != .Some("initial") {
+            return Result.Err(issue)
+        }
+        let create = controller_runtime.Operation { verb: "create", version: "attach.example/v1", kind: "Note", ns: "default" }
+        let body = r#"{"apiVersion":"attach.example/v1","kind":"Note","metadata":{"name":"sample"},"message":"persist"}"#
+        let raw = client.execute(create, body) ?? return Result.Err(issue)
+        let note = controller_runtime.Object.from_json(raw) ?? return Result.Err(issue)
+        Result.Ok(note.metadata.uid.clone())
+    }?
+    stage = 59
+    let first = owner.get_object(crd, "notes.attach.example")? ?? fail bad
+    if uid.is_empty() || first.metadata.uid.is_empty() { fail bad }
+    sample_note(mut owner, uid)?
+
+    let next = ATTACHED_NOTE.replace("initial", "updated")
+    let extra = ATTACHED_NOTE.replace("initial", "new").replace("notes", "tags").replace("Note", "Tag")
+    fixture_file("attached-second.yaml", "$next---\n$extra")?
+    options.crds.paths = ["attached-second.yaml"]
+    options.cleanup = .AllInstalled
+    controller_runtime.envtest.with_attached<()>(config, options) { mut client, move fixtures =>
+        if fixtures.len() != 2 || fixtures[0].metadata.uid != first.metadata.uid ||
+           fixtures[0].metadata.version == first.metadata.version ||
+           controller_runtime.lookup(fixtures[0].metadata.labels, "stage") != .Some("updated") ||
+           fixtures[1].metadata.name != "tags.attach.example" || fixtures[1].metadata.uid.is_empty() ||
+           controller_runtime.lookup(fixtures[1].metadata.labels, "stage") != .Some("new") {
+            return Result.Err(controller_runtime.Error { message: "expected two installed definitions" })
+        }
+        try sample_note(mut client, uid)
+    }?
+    stage = 60
+    wait_absent(mut owner, crd, "notes.attach.example")?
+    wait_absent(mut owner, crd, "tags.attach.example")?
+    options.crds.paths = ["missing-attachment.yaml"]
+    let missing: Option<bool> = try controller_runtime.envtest.with_attached<bool>(config, options) { mut _client, move _fixtures =>
+        Result.Ok(true)
+    }
+    if missing.is_some() { fail bad }
+    let current = owner.get_object(crd, "tags.lab.example")? ?? fail bad
+    let same = owner.get_object(namespaces, "default")? ?? fail bad
+    if current.metadata.uid != tag.metadata.uid || current.metadata.deleting.is_some() ||
+       same.metadata.uid != ns.metadata.uid || same.metadata.deleting.is_some() { fail bad }
+}

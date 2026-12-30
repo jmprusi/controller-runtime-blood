@@ -2,5 +2,5 @@ Package {
     name: "rollout",
     entry: "rollout.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
-    deps: [Dep { name: "mirror", caps: [.Fs] }],
+    deps: [Dep { name: "controller_runtime", caps: [.Fs] }],
 }

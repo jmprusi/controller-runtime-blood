@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Edit a complete copy of one live object or a named creation scaffold.
 /// Omitted fields are removals. On create, status is ignored. For a live

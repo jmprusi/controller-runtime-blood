@@ -293,19 +293,19 @@ func TestKubernetesGeneratedInventory(t *testing.T) {
 					}
 				}
 				canApply := slices.Contains(r.Verbs, "patch")
-				if strings.Contains(model, "_LIST_KIND") || strings.Contains(model, "impl mirror.runtime.ApplyConfiguration for ") ||
-					strings.Contains(model, "impl mirror.runtime.SubresourceApplyConfiguration<"+id) != canApply {
+				if strings.Contains(model, "_LIST_KIND") || strings.Contains(model, "impl controller_runtime.ApplyConfiguration for ") ||
+					strings.Contains(model, "impl controller_runtime.SubresourceApplyConfiguration<"+id) != canApply {
 					t.Fatalf("%s generated incompatible subresource collection or apply methods", target)
 				}
 				if action {
 					subactions++
-					if !strings.Contains(model, "mirror.runtime.TypedAction<"+id) ||
+					if !strings.Contains(model, "controller_runtime.TypedAction<"+id) ||
 						!strings.Contains(model, fmt.Sprintf(">(%q, %q, %q, %q, %t)", plural, sub, payloadVersion, r.Kind, r.Namespaced)) {
 						t.Fatalf("%s has incompatible action type, name or scope", target)
 					}
 				} else {
 					subobjects++
-					if !strings.Contains(model, "mirror.runtime.TypedSubresource<"+id) ||
+					if !strings.Contains(model, "controller_runtime.TypedSubresource<"+id) ||
 						!strings.Contains(model, fmt.Sprintf("collection: %q, version: %q, kind: %q", plural, payloadVersion, r.Kind)) ||
 						!strings.Contains(model, fmt.Sprintf(">(%q, body, %t, verbs)", sub, r.Namespaced)) ||
 						!strings.Contains(model, fmt.Sprintf("get: %t, update: %t, patch: %t", slices.Contains(r.Verbs, "get"), slices.Contains(r.Verbs, "update"), slices.Contains(r.Verbs, "patch"))) {
@@ -315,19 +315,19 @@ func TestKubernetesGeneratedInventory(t *testing.T) {
 			} else if action {
 				actions++
 				if !strings.Contains(model, fmt.Sprintf(">(%q, %t)", r.Name, r.Namespaced)) ||
-					!strings.Contains(model, "mirror.runtime.TypedAction<"+id) ||
+					!strings.Contains(model, "controller_runtime.TypedAction<"+id) ||
 					strings.Contains(model, "_LIST_KIND") || strings.Contains(model, "ApplyConfiguration") {
 					t.Fatalf("%s generated incompatible create-only action", target)
 				}
 			} else {
 				if !strings.Contains(model, fmt.Sprintf("namespaced: %t,", r.Namespaced)) ||
-					!strings.Contains(model, fmt.Sprintf("_LIST_KIND: str = %q", r.Kind+"List")) || !strings.Contains(model, "impl mirror.runtime.ApplyConfiguration for "+id) {
+					!strings.Contains(model, fmt.Sprintf("_LIST_KIND: str = %q", r.Kind+"List")) || !strings.Contains(model, "impl controller_runtime.ApplyConfiguration for "+id) {
 					t.Fatalf("%s generated incompatible identity, scope, list kind or apply type", target)
 				}
 				hasStatus := slices.ContainsFunc(list.APIResources, func(other metav1.APIResource) bool {
 					return other.Name == r.Name+"/status" && slices.Contains(other.Verbs, "patch")
 				})
-				if strings.Contains(model, "impl mirror.runtime.StatusApplyConfiguration") != hasStatus {
+				if strings.Contains(model, "impl controller_runtime.StatusApplyConfiguration") != hasStatus {
 					t.Fatalf("%s status apply surface disagrees with discovery", target)
 				}
 			}

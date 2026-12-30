@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct FakeField { path: FieldPath, value: str }
 priv struct FakeSelector {

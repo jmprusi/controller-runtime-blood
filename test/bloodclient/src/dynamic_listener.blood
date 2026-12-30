@@ -5,29 +5,29 @@ namespace bloodclient
 @derive(Copy)
 priv struct DynamicListener { start: view std.sync.Channel<()> }
 
-impl mirror.runtime.Reconciler for DynamicListener {}
-impl mirror.runtime.Managed for DynamicListener {
-    fn predicate(r: DynamicListener) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
+impl controller_runtime.Reconciler for DynamicListener {}
+impl controller_runtime.Managed for DynamicListener {
+    fn predicate(r: DynamicListener) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
 
-    fn source(r: DynamicListener, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
-        let reader = emitter.cache_reader() ?? fail mirror.runtime.Error { message: "no source cache" }
+    fn source(r: DynamicListener, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
+        let reader = emitter.cache_reader() ?? fail controller_runtime.Error { message: "no source cache" }
         let ns = emitter.resource().ns
-        let target = mirror.runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
+        let target = controller_runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
         emitter.emit(ns, "started", 0)?
         loop {
             let _ = r.start.recv() ?? break
             let listener = reader.listen_dynamic(target, 16)?
-            defer mirror.runtime.CacheListener.close(move listener)
+            defer controller_runtime.CacheListener.close(move listener)
             while !listener.has_synced() {
-                let item = listener.next()? ?? fail mirror.runtime.Error { message: "incomplete initial snapshot" }
-                if !item.initial { fail mirror.runtime.Error { message: "unexpected live notification" } }
+                let item = listener.next()? ?? fail controller_runtime.Error { message: "incomplete initial snapshot" }
+                if !item.initial { fail controller_runtime.Error { message: "unexpected live notification" } }
                 let key = marker(item)?
                 if !key.is_empty() { emitter.emit(ns, key, 0)? }
             }
             emitter.emit(ns, "ready", 0)?
             loop {
                 let item = listener.next()? ?? break
-                if item.initial { fail mirror.runtime.Error { message: "snapshot replayed" } }
+                if item.initial { fail controller_runtime.Error { message: "snapshot replayed" } }
                 let key = marker(item)?
                 if !key.is_empty() { emitter.emit(ns, key, 0)? }
             }
@@ -36,19 +36,19 @@ impl mirror.runtime.Managed for DynamicListener {
     }
 }
 
-priv layer DynamicSubscription(start: std.sync.Channel<()>, subscribed: std.sync.Atomic<u64>): mirror.runtime.Requests
+priv layer DynamicSubscription(start: std.sync.Channel<()>, subscribed: std.sync.Atomic<u64>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-        let done = mirror.runtime.ReconcileResult {}
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let done = controller_runtime.ReconcileResult {}
         if req.name != "subscription" {
             let _ = api.get_object(req.resource, req.name)?
             return done
         }
-        let cache = reader ?? fail mirror.runtime.Error { message: "no worker cache" }
+        let cache = reader ?? fail controller_runtime.Error { message: "no worker cache" }
         let .Some(obj) = cache.get(req.resource, req.name)? else { return done }
-        let account = mirror.runtime.Resource { version: "v1", kind: "ServiceAccount", ns: req.resource.ns.clone() }
-        let config = mirror.runtime.Unstructured.new(obj.raw)?
+        let account = controller_runtime.Resource { version: "v1", kind: "ServiceAccount", ns: req.resource.ns.clone() }
+        let config = controller_runtime.Unstructured.new(obj.raw)?
         let state = config.nested_string(["data", "state"])? ?? ""
         if state == "off" {
             let _ = cache.unwatch_slot(account, "accounts", obj)?
@@ -64,16 +64,16 @@ priv layer DynamicSubscription(start: std.sync.Channel<()>, subscribed: std.sync
 
 priv fn serve_dynamic_listener(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let start = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move start)
-    let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-    let reg = mirror.runtime.Registration.requests("kubeconfig", target, "watched=yes")
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let reg = controller_runtime.Registration.requests("kubeconfig", target, "watched=yes")
     reg.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
-    let manager = mirror.runtime.Manager.new<DynamicListener>()
+    let manager = controller_runtime.Manager.new<DynamicListener>()
     manager.share_informers = true
     manager.register("dynamic-listener", move reg, DynamicListener { start })?
     provide { DynamicSubscription(start, std.sync.Atomic.new(0u64)) } {
-        mirror.runtime.Manager.serve_requests(move manager, "0")?
+        controller_runtime.Manager.serve_requests(move manager, "0")?
     }
 }

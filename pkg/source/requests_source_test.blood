@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy)
 priv struct ChannelSource { inbox: view std.sync.Channel<str> }

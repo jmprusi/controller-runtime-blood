@@ -52,8 +52,8 @@ type WebhookServer struct {
 type WebhookHandler func(path string, body []byte) (int, []byte)
 
 func runWebhook(ctx context.Context, args []string) error {
-	if len(args) < 3 || len(args) > 8 {
-		return fmt.Errorf("usage: webhook IP:PORT --tls-cert-file=PATH --tls-key-file=PATH [--tls-reload-ms=N] [--webhook-service-name=NAME.NAMESPACE.svc --webhook-ca-file=PATH] [--webhook-client-ca-file=PATH] [--webhook-tools] [--log-admission]")
+	if len(args) < 3 || len(args) > 9 {
+		return fmt.Errorf("usage: webhook IP:PORT --tls-cert-file=PATH --tls-key-file=PATH [--tls-reload-ms=N] [--webhook-service-name=NAME.NAMESPACE.svc --webhook-ca-file=PATH] [--webhook-client-ca-file=PATH] [--webhook-tools] [--webhook-files] [--log-admission]")
 	}
 	opts := append([]string{"--webhook-bind-address=" + args[0]}, args[1:]...)
 	cfg, rest, err := operatorWebhookFlags(opts)
@@ -224,8 +224,12 @@ func (match webhookMatch) handleWebhook(req *http.Request, peer io.Writer, revie
 	if match.name == "" && req.Method != http.MethodPost {
 		return http.StatusMethodNotAllowed, plain, nil
 	}
+	if match.name != "" && len(req.Header.Values("Upgrade")) != 0 {
+		return http.StatusMethodNotAllowed, plain, nil
+	}
 	switch req.Method {
-	case http.MethodGet, http.MethodHead, http.MethodDelete:
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+	default:
 		if req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
 			return http.StatusBadRequest, plain, nil
 		}

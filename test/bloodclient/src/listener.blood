@@ -2,27 +2,27 @@ namespace bloodclient
 
 // Application notifications share the request queue with the original
 // annotation mapper. A GET for a missing ConfigMap makes each key observable.
-priv layer ObserveKey: mirror.runtime.Requests
+priv layer ObserveKey: controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         let _ = api.get_object(req.resource, req.name)?
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
-priv fn stage(obj: mirror.runtime.Object) -> str from {} {
+priv fn stage(obj: controller_runtime.Object) -> str from {} {
     if obj.metadata.labels is .Some(labels) && labels.get_view("stage") is .Some(value) { return value.to_owned() }
     ""
 }
 
-priv fn marker(event: mirror.runtime.CacheNotice) -> str from {} fails { mirror.runtime.Error } {
+priv fn marker(event: controller_runtime.CacheNotice) -> str from {} fails { controller_runtime.Error } {
     if event.event_type == "DELETED" && event.previous is .Some(prev) && event.current.is_none() {
         let label = stage(prev)
         if label.is_empty() { return "" }
         return if event.tombstone { "lost-$label" } else { "delete-$label" }
     }
-    let .Some(curr) = event.current else { fail mirror.runtime.Error { message: "missing current object" } }
+    let .Some(curr) = event.current else { fail controller_runtime.Error { message: "missing current object" } }
     let label = stage(curr)
     if label.is_empty() { return "" }
     if event.event_type == "ADDED" && event.previous.is_none() {
@@ -32,41 +32,41 @@ priv fn marker(event: mirror.runtime.CacheNotice) -> str from {} fails { mirror.
         let before = stage(prev)
         return "update-$before-$label"
     }
-    fail mirror.runtime.Error { message: "invalid listener notification" }
+    fail controller_runtime.Error { message: "invalid listener notification" }
 }
 
-priv struct ObserveAccount { account: mirror.runtime.Resource }
-impl mirror.runtime.Reconciler for ObserveAccount {}
-impl mirror.runtime.Managed for ObserveAccount {
-    fn predicate(r: ObserveAccount) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
+priv struct ObserveAccount { account: controller_runtime.Resource }
+impl controller_runtime.Reconciler for ObserveAccount {}
+impl controller_runtime.Managed for ObserveAccount {
+    fn predicate(r: ObserveAccount) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
 
-    fn source(r: ObserveAccount, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
-        let reader = emitter.cache_reader() ?? fail mirror.runtime.Error { message: "missing static feeds" }
-        let query = mirror.runtime.CacheQuery {}
+    fn source(r: ObserveAccount, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
+        let reader = emitter.cache_reader() ?? fail controller_runtime.Error { message: "missing static feeds" }
+        let query = controller_runtime.CacheQuery {}
         query.fields.insert("metadata.name", "seed")
         let seeds = reader.list(r.account, query)?
         if seeds.len() != 1 || stage(seeds[0]) != "alpha" {
-            fail mirror.runtime.Error { message: "source did not see the indexed initial row" }
+            fail controller_runtime.Error { message: "source did not see the indexed initial row" }
         }
         let sub = reader.listen(r.account, 16)?
-        defer mirror.runtime.CacheListener.close(move sub)
+        defer controller_runtime.CacheListener.close(move sub)
         let ns = r.account.ns
         while !sub.has_synced() {
-            let item = sub.next()? ?? fail mirror.runtime.Error { message: "listener closed before sync" }
-            if !item.initial { fail mirror.runtime.Error { message: "live event delivered before snapshot ended" } }
+            let item = sub.next()? ?? fail controller_runtime.Error { message: "listener closed before sync" }
+            if !item.initial { fail controller_runtime.Error { message: "live event delivered before snapshot ended" } }
             let name = marker(item)?
             if !name.is_empty() { emitter.emit(ns, name, 0)? }
         }
         emitter.emit(ns, "ready", 0)?
         loop {
             let item = sub.next()? ?? break
-            if item.initial { fail mirror.runtime.Error { message: "unexpected snapshot replay" } }
+            if item.initial { fail controller_runtime.Error { message: "unexpected snapshot replay" } }
             let name = marker(item)?
             if name.is_empty() { continue }
             emitter.emit(ns, name, 0)?
             if name == "add-after" {
                 sub.stop()
-                if sub.next()?.is_some() { fail mirror.runtime.Error { message: "unexpected pending event" } }
+                if sub.next()?.is_some() { fail controller_runtime.Error { message: "unexpected pending event" } }
                 emitter.emit(ns, "stopped", 0)?
                 break
             }
@@ -76,18 +76,18 @@ impl mirror.runtime.Managed for ObserveAccount {
 
 priv fn serve_listener(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-    let account = mirror.runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
-    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let account = controller_runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
-    let manager = mirror.runtime.Manager.new<ObserveAccount>()
+    let manager = controller_runtime.Manager.new<ObserveAccount>()
     manager.share_informers = true
-    let builder = mirror.runtime.ControllerBuilder.new(move config)
+    let builder = controller_runtime.ControllerBuilder.new(move config)
     builder.name = "observe"
     builder.watches(account, .RequestField { path: r#"metadata.annotations["lab.example/request"]"# })
     builder.strip_managed_fields(account)
     builder.index_field(account, "metadata.name")
     builder.complete(mut manager, ObserveAccount { account: account.clone() })?
-    provide { ObserveKey } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+    provide { ObserveKey } { controller_runtime.Manager.serve_requests(move manager, "0")? }
 }

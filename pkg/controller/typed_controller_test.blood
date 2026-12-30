@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv shareable service TypedSideEffect {
     fn record(key: str) -> Result<ReconcileResult, Error>;
@@ -19,7 +19,7 @@ test "typed controller drains delayed retries and successful polls on a closed s
         assert source.send(TypedRequest { key: k.clone() }).is_ok()
     }
     std.sync.Channel.close(source)
-    let config = TypedController { retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 } }
+    let config = TypedController { retry: controller_runtime.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 } }
     let later = std.sync.Atomic.new<u64>(0)
     let poll = std.sync.Atomic.new<u64>(0)
     let transient = std.sync.Atomic.new<u64>(0)
@@ -118,8 +118,8 @@ test "typed controller rejects invalid settings and implicit annotation writes" 
     provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
         for config in [TypedController { workers: 0 }, TypedController { workers: 33 },
             TypedController { max_pending: 0 },
-            TypedController { retry: mirror.workqueue.RetryPolicy { qps: 1 } },
-            TypedController { retry: mirror.workqueue.RetryPolicy { attempts: 33 } }] {
+            TypedController { retry: controller_runtime.workqueue.RetryPolicy { qps: 1 } },
+            TypedController { retry: controller_runtime.workqueue.RetryPolicy { attempts: 33 } }] {
             let result = try config.run(source) { _key => Result.Ok(ReconcileResult {}) }
             assert result.is_err()
         }
@@ -187,16 +187,16 @@ test "typed deadlines keep handled results and measure independent attempts" {
     let retry = std.sync.Atomic.new<u64>(0)
     let config = TypedController {
         reconcile_timeout_ms: 20,
-        retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 },
+        retry: controller_runtime.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 },
     }
     let meters = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
     defer close_measures(move meters)
-    let queues = Vec.new_linear<std.sync.Mutex<mirror.workqueue.QueueMetrics>>()
+    let queues = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>()
     defer close_queue_measures(move queues)
     let lifecycle = new_lifecycle(1)
     for name in ["source", "source/typed"] {
         meters.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: 1 }))
-        queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+        queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))
         lifecycle.controllers.push(controller_metrics(name))
     }
     lifecycle.measures = .Some(meters)

@@ -1,10 +1,10 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "relisting a selected namespace retires only its own keys" {
     let policy = Predicate.operator(|_obj| true)
     policy.filter = .Some(only_added_or_lost)
     let src = Source {
-        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
         store: ObjectStore.new("dev+dev-blue", false), cached: true, keyed: true, initial: true, policy,
     }
     let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }

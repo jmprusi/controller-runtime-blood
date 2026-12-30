@@ -1,0 +1,302 @@
+namespace controller_runtime
+
+priv const PROVIDER_ROW: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"stream","namespace":"dev","uid":"external-id","resourceVersion":"42"},"spec":{"data":"private","id":9007199254740993}}"#
+priv const PROVIDER_BOOKMARK: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"resourceVersion":"43"}}"#
+priv const PROVIDER_ERROR: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":410,"reason":"Expired","message":"private","details":{"retryAfterSeconds":2}}"#
+
+priv fn provider_pod() -> FakeResource from {} fails { Error } {
+    let entry = tracked_pod()?
+    entry.watch_mode = .Provider
+    move entry
+}
+
+priv fn check_watch_provider(fake: ApiFake, opened: std.sync.Channel<TrackerRequest>) fails { Error } {
+    let tracker = fake.tracker()
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let denied = try pod_stream(fake, "blocked")
+    match move denied {
+        .Ok(w) => { FakeWatch.close(move w); assert false; return },
+        .Err(err) => assert err.code == 403,
+    }
+    assert subscribers(fake) == 0 && opened.try_recv().is_err()
+    let first = tracker.watch(target)?
+    defer FakeWatch.close(move first)
+    let second = pod_stream(fake, "")?
+    defer FakeWatch.close(move second)
+    let .Ok(one) = move opened.try_recv() else { assert false; return }
+    let .Ok(two) = move opened.try_recv() else { assert false; return }
+    assert one.watch_id == first.subscription_id() && two.watch_id == second.subscription_id()
+    assert one.watch_id != two.watch_id && one.key.ns == "dev" && two.key.ns.is_empty()
+    assert one.key.name.is_empty() && one.key.kind == "Pod" && one.key.version == "v1" && one.watch_plural == "pods"
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    assert first.try_next()?.is_none() && second.try_next()?.is_none()
+    let local = tracker.watch_source(one.watch_id)?
+    let all = fake.watch_source(two.watch_id)?
+    for action in ["ADDED", "MODIFIED", "DELETED"] {
+        local.send(action, PROVIDER_ROW)?
+        assert expect_fake_event(first, action, "dev", "stream")?.raw == PROVIDER_ROW
+        assert second.try_next()?.is_none()
+    }
+    assert fake_exchange(fake, "GET", "$POD_PATH/stream", "")?.code == 404
+    assert tracker.storage_snapshot()?.rows.len() == 1
+    all.send("ADDED", PROVIDER_ROW.replace("dev", "other"))?
+    local.send("BOOKMARK", PROVIDER_BOOKMARK)?
+    local.send("ERROR", PROVIDER_ERROR)?
+    assert subscribers(fake) == 1 && (try tracker.watch_source(one.watch_id)).is_err()
+    let .Some(bookmark) = first.next()? else { assert false; return }
+    assert bookmark.event_type == "BOOKMARK" && bookmark.object.raw == PROVIDER_BOOKMARK
+    assert bookmark.object.metadata.name.is_empty() && bookmark.object.metadata.version == "43"
+    try {
+        let _ = first.next()?
+        assert false
+    } catch { Error { code, reason, retry_after_ms, .. } =>
+        assert code == 410 && reason == "Expired" && retry_after_ms == 2000
+    }
+    assert first.next()?.is_none()
+    first.stop()
+    local.stop()
+    let _ = expect_fake_event(second, "ADDED", "other", "stream")?
+    assert second.try_next()?.is_none()
+    all.stop()
+    all.stop()
+    assert second.next()?.is_none() && subscribers(fake) == 0
+}
+
+test "custom tracker watch provider authorizes independent opens with no commit fallback and a terminal status" {
+    let opened = std.sync.Channel.new<TrackerRequest>(2)
+    defer std.sync.Channel.release(move opened)
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([provider_pod()?], FakeRows {}, { mut storage, req =>
+            if req.verb is .Watch {
+                if req.key.ns == "blocked" { return .Err(Error { code: 403, message: "provider denied watch" }) }
+                if opened.try_send(req.clone()).is_err() { return .Err(Error { message: "no handoff capacity" }) }
+            }
+            storage.delegate(req)
+        }) { fake =>
+            let code: Option<()> = try check_watch_provider(fake, opened)
+            code.is_some()
+        }?
+        assert ok
+    }
+}
+
+priv fn retire_provider(fake: ApiFake) -> FakeWatchSource from { fake } fails { Error } {
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let old = fake.watch_source(stream.subscription_id())?
+    for raw in [PROVIDER_ROW.replace("dev", "other"), PROVIDER_ROW.replace("Pod", "Node"),
+                PROVIDER_ROW.replace("v1", "v2"), PROVIDER_ROW.replace("42", ""),
+                PROVIDER_ROW.replace("external-id", ""), PROVIDER_BOOKMARK, "{}", "{"] {
+        assert (try old.send("ADDED", raw)).is_err()
+    }
+    assert (try old.send("UNKNOWN", PROVIDER_ROW)).is_err()
+    assert (try old.send("BOOKMARK", PROVIDER_BOOKMARK.replace("43", ""))).is_err()
+    assert (try old.send("BOOKMARK", PROVIDER_ROW.replace("dev", "other"))).is_err()
+    assert (try old.send("ERROR", PROVIDER_ERROR.replace("Status", "Pod"))).is_err()
+    assert (try old.send("ERROR", PROVIDER_ERROR.replace("410", "200"))).is_err()
+    assert stream.try_next()?.is_none()
+    old.send("ADDED", PROVIDER_ROW)?
+    move old
+}
+
+test "custom tracker watch validates before publishing and never reuses a stale source" {
+    let cluster = fake_node()
+    cluster.watch_mode = .Provider
+    let fake = ApiFake.new([provider_pod()?, move cluster])?
+    defer ApiFake.close(move fake)
+    let old = retire_provider(fake)?
+    let fresh = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move fresh)
+    let writer = fake.watch_source(fresh.subscription_id())?
+    old.stop()
+    assert (try old.send("ADDED", PROVIDER_ROW)) is .Err(err) && err.reason == "WatchClosed"
+    assert fresh.try_next()?.is_none()
+    writer.send("MODIFIED", PROVIDER_ROW)?
+    let _ = expect_fake_event(fresh, "MODIFIED", "dev", "stream")?
+    let nodes = fake.watch(Resource { version: "v1", kind: "Node" })?
+    defer FakeWatch.close(move nodes)
+    let node_writer = fake.watch_source(nodes.subscription_id())?
+    let node = PROVIDER_ROW.replace("Pod", "Node")
+    assert (try node_writer.send("ADDED", node)).is_err()
+    node_writer.send("ADDED", node.replace(r#""namespace":"dev","#, ""))?
+    let _ = expect_fake_event(nodes, "ADDED", "", "stream")?
+}
+
+test "custom tracker watch opt in to combined delivery preserves queue order and overflow is local" {
+    let entry = provider_pod()?
+    entry.watch_mode = .Combined
+    let fake = ApiFake.new([move entry, fake_node()])?
+    defer ApiFake.close(move fake)
+    let nodes = fake.watch(Resource { version: "v1", kind: "Node" })?
+    defer FakeWatch.close(move nodes)
+    assert (try fake.watch_source(nodes.subscription_id())).is_err()
+    let first = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move first)
+    let other = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move other)
+    let source = fake.watch_source(first.subscription_id())?
+    source.send("ADDED", PROVIDER_ROW)?
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    let _ = expect_fake_event(other, "ADDED", "dev", "a")?
+    for i in 0..98 { source.send("MODIFIED", PROVIDER_ROW)? }
+    assert (try source.send("MODIFIED", PROVIDER_ROW)) is .Err(err) && err.reason == "WatchOverflow"
+    source.stop()
+    assert subscribers(fake) == 2 && other.try_next()?.is_none()
+    let _ = expect_fake_event(first, "ADDED", "dev", "stream")?
+    let _ = expect_fake_event(first, "ADDED", "dev", "a")?
+    for i in 0..98 { let _ = expect_fake_event(first, "MODIFIED", "dev", "stream")? }
+    assert (try first.next()) is .Err(err) && err.reason == "WatchOverflow"
+    assert fake_exchange(fake, "DELETE", "$POD_PATH/a", "")?.code == 200
+    let _ = expect_fake_event(other, "DELETED", "dev", "a")?
+}
+
+@derive(Copy)
+priv struct ProviderMask {
+    visits: view std.sync.Atomic<u64>,
+    reject_bookmark: bool = false,
+}
+
+impl WatchInterceptor for ProviderMask {
+    fn event(h: ProviderMask, action: str, obj: Object) -> WatchDecision {
+        count_watch_visit(h.visits)
+        .Replace { raw: obj.raw.replace("private", "filtered") }
+    }
+    fn bookmark(h: ProviderMask, raw: str) -> ClientDecision {
+        count_watch_visit(h.visits)
+        if h.reject_bookmark || raw != PROVIDER_BOOKMARK {
+            return .Reject { error: Error { message: "private rejection", code: 403 } }
+        }
+        .Proceed
+    }
+    fn failure_message(h: ProviderMask, err: Error) -> Option<str> {
+        count_watch_visit(h.visits)
+        .Some("masked failure")
+    }
+}
+
+test "custom tracker watch interceptor distinguishes progress data and sticky failures" {
+    let fake = ApiFake.new([provider_pod()?])?
+    defer ApiFake.close(move fake)
+    let tracker = fake.tracker()
+    let target = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    for reject in [false, true] {
+        let visits = std.sync.Atomic.new<u64>(0)
+        let stream = tracker.watch_with(target, ProviderMask { visits, reject_bookmark: reject })?
+        defer InterceptedFakeWatch.close(move stream)
+        let producer = tracker.watch_source(stream.subscription_id())?
+        producer.send("ADDED", PROVIDER_ROW)?
+        producer.send("BOOKMARK", PROVIDER_BOOKMARK)?
+        if !reject { producer.send("ERROR", PROVIDER_ERROR)? }
+        assert stream.next()? is .Some(e) && e.object.raw == PROVIDER_ROW.replace("private", "filtered")
+        if !reject { assert stream.next()? is .Some(e) && e.event_type == "BOOKMARK" && e.object.raw == PROVIDER_BOOKMARK }
+        let expected = if reject { 403u64 } else { 410u64 }
+        for i in 0..2 {
+            let .Err(err) = try stream.try_next() else { assert false; return }
+            assert err.code == expected && err.message == "masked failure"
+            if !reject { assert err.status_message == .Some("masked failure") }
+        }
+        assert visits.load(.Acquire) == 3 && subscribers(fake) == 0
+        assert (try producer.send("ADDED", PROVIDER_ROW)).is_err()
+    }
+}
+
+test "custom tracker watch consumer and producer can interrupt each other and cancel only their own waits" {
+    let fake = ApiFake.new([provider_pod()?])?
+    defer ApiFake.close(move fake)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks } {
+        let first = pod_stream(fake, "dev")?
+        defer FakeWatch.close(move first)
+        let consumer = first.reader()
+        let producer = fake.watch_source(first.subscription_id())?
+        let cancelled = std.sync.Atomic.new<u64>(0)
+        scope {
+            let writer = fork {
+                let _ = started.send(())
+                if (try producer.wait_stopped()).is_err() { cancelled.store(1, .SeqCst) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move writer)
+        }
+        assert cancelled.load(.SeqCst) == 1
+        producer.send("ADDED", PROVIDER_ROW)?
+        assert consumer.next()? is .Some(item) && item.event_type == "ADDED"
+        scope {
+            let writer = fork {
+                let _ = started.send(())
+                let _ = done.send((try producer.wait_stopped()).is_ok())
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            first.stop()
+            first.stop()
+            let success = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move writer)
+            assert success == .Ok(true)
+        }
+        let second = pod_stream(fake, "dev")?
+        defer FakeWatch.close(move second)
+        let reader = second.reader()
+        let source = fake.watch_source(second.subscription_id())?
+        scope {
+            let worker = fork {
+                let _ = started.send(())
+                let _ = done.send((try reader.next()) is .Ok(.None))
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            source.stop()
+            source.stop()
+            let success = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move worker)
+            assert success == .Ok(true)
+        }
+        assert subscribers(fake) == 0
+    }
+}
+
+// Exercise the application handoff while the storage callback is still
+// running. The producer waits for publication outside the tracker lock.
+priv fn serve_watch_open(tracker: ApiFakeTracker, opens: std.sync.Channel<u64>) -> bool {
+    let .Ok(id) = opens.recv_timeout(2_000_000_000) else { return false }
+    let source = tracker.watch_source(id) ?? return false
+    defer source.stop()
+    source.send("ADDED", PROVIDER_ROW) ?? return false
+    source.send("BOOKMARK", PROVIDER_BOOKMARK) ?? return false
+    true
+}
+
+priv fn check_watch_open(fake: ApiFake, opens: std.sync.Channel<u64>) -> bool needs { std.tasks.Tasks } {
+    let tracker = fake.tracker()
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    let ok = scope {
+        let task = fork {
+            let _ = done.send(serve_watch_open(tracker, opens))
+        }
+        defer std.tasks.Task.cancel(move task)
+        let stream = pod_stream(fake, "dev") ?? return false
+        defer FakeWatch.close(move stream)
+        if done.recv_timeout(2_000_000_000) != .Ok(true) { return false }
+        let first = stream.try_next() ?? return false
+        let last = stream.try_next() ?? return false
+        first is .Some(added) && added.object.raw == PROVIDER_ROW &&
+            last is .Some(mark) && mark.event_type == "BOOKMARK"
+    }
+    ok && subscribers(fake) == 0
+}
+
+test "custom tracker watch hands an opening subscription to a concurrent provider without lock reentry" {
+    let opens = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move opens)
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([provider_pod()?], FakeRows {}, { mut storage, req =>
+            if req.verb is .Watch && opens.try_send(req.watch_id).is_err() {
+                return .Err(Error { code: 503, message: "provider full" })
+            }
+            storage.delegate(req)
+        }) { fake => check_watch_open(fake, opens) }?
+        assert ok
+    }
+}

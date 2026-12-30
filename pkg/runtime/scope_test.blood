@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "controller wildcard scopes still require a discovered namespaced resource" {
     let people = Resource { version: "lab.example/v1", kind: "Person", ns: "*" }

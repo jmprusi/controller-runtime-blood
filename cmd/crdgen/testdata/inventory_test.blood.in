@@ -5,7 +5,7 @@ test "generated cluster binding exposes maps, arrays, nullable fields and lossle
     assert v1.resource().ns == "" && v1.resource().kind == "Inventory"
     assert INVENTORY_V1_LIST_KIND == "Registry"
     let raw = r#"{"apiVersion":"lab.example/v1","kind":"Inventory","metadata":{"name":"pool","uid":"p","resourceVersion":"23"},"spec":{"ready":true,"endpoints":{"west":[{"endpointURL":"https://west","node-id":"one"},{"endpointURL":"https://backup"}]},"targetPort":"web","weight":1.2300000000000000000001,"timeoutSecs":30,"order":null,"vendor":{"id":9007199254740993123,"future":[]},"metadata":{"f":"v"},"tags":["api",null],"zero-false":false,"count":0}}"#
-    let item = v1.observe(mirror.runtime.Object.from_json(raw)?)?
+    let item = v1.observe(controller_runtime.Object.from_json(raw)?)?
     assert item.observed.raw == raw
     let spec = item.value.spec
     assert spec.timeout_secs == 30 && spec.ready && spec.order.is_none()
@@ -21,14 +21,14 @@ test "generated cluster binding exposes maps, arrays, nullable fields and lossle
     let encoded = std.json.encode(item.value)
     assert encoded.contains("\"count\":0") && encoded.contains("\"zero-false\":false")
     assert !encoded.contains("\"order\"") && encoded.contains("\"timeoutSecs\":30")
-    let numeric = v1.decode(mirror.runtime.Object.from_json(raw.replace("\"web\"", "8080"))?)?
+    let numeric = v1.decode(controller_runtime.Object.from_json(raw.replace("\"web\"", "8080"))?)?
     assert std.json.encode(numeric.spec.target_port) == "8080"
     for bad in [
         raw.replace("timeoutSecs", "missing"), raw.replace("\"ready\":true", "\"ready\":1"),
         raw.replace(":30,", ":2147483648,"), raw.replace("v1\"", "v1alpha1\""),
         raw.replace("\"name\":", "\"namespace\":\"dev\",\"name\":"),
     ] {
-        let obj = mirror.runtime.Object.from_json(bad)?
+        let obj = controller_runtime.Object.from_json(bad)?
         let invalid: Option<InventoryV1> = try v1.decode(obj)
         assert invalid.is_none()
     }
@@ -38,38 +38,38 @@ test "generated cluster binding selects a served non-storage version" {
     let target = legacy_inventory_v1alpha1()?
     assert target.resource().version == "lab.example/v1alpha1"
     let raw = r#"{"apiVersion":"lab.example/v1alpha1","kind":"Inventory","metadata":{"name":"x","uid":"uid-1","resourceVersion":"1"},"spec":{"legacyName":"old"}}"#
-    let item = target.decode(mirror.runtime.Object.from_json(raw)?)?
+    let item = target.decode(controller_runtime.Object.from_json(raw)?)?
     assert item.spec.legacy_name == "old"
 }
 
 test "generated cluster binding validates the CRD-specific list kind before I/O" {
     let v1 = inventory_v1()?
-    let steps: Vec<mirror.runtime.ApiStep> = [
-        mirror.runtime.ApiStep {
+    let steps: Vec<controller_runtime.ApiStep> = [
+        controller_runtime.ApiStep {
             method: "GET", path: "/apis/lab.example/v1",
             reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"inventories","kind":"Inventory","namespaced":false}]}"#,
         },
-        mirror.runtime.ApiStep {
+        controller_runtime.ApiStep {
             method: "GET", path: "/apis/lab.example/v1/inventories",
             reply: r#"{"apiVersion":"lab.example/v1","kind":"Registry","metadata":{"resourceVersion":"41"},"items":[]}"#,
         },
     ]
-    let script = mirror.runtime.ApiScript.new(move steps)?
-    defer mirror.runtime.ApiScript.close(move script)
+    let script = controller_runtime.ApiScript.new(move steps)?
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
-        let bad = mirror.runtime.ListOptions { list_kind: "InventoryList" }
-        let rejected: Option<mirror.runtime.TypedList<InventoryV1>> = try api.list_typed(v1, bad)
+        defer controller_runtime.ApiClient.close(move api)
+        let bad = controller_runtime.ListOptions { list_kind: "InventoryList" }
+        let rejected: Option<controller_runtime.TypedList<InventoryV1>> = try api.list_typed(v1, bad)
         assert rejected.is_none()
-        let list = api.list_typed(v1, mirror.runtime.ListOptions {})?
+        let list = api.list_typed(v1, controller_runtime.ListOptions {})?
         assert list.kind == "Registry" && list.resource_version == "41" && list.items.is_empty()
     }
     assert script.verify()?.len() == 2
 }
 
 test "generated cluster binding registers both descriptors while preserving list kind and scope" {
-    let registry = mirror.runtime.Scheme.new()
+    let registry = controller_runtime.Scheme.new()
     let current = inventory_v1_type()
     let legacy = legacy_inventory_v1alpha1_type()
     assert !current.namespaced && !legacy.namespaced

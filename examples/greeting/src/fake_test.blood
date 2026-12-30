@@ -1,11 +1,11 @@
 namespace greeting
 
-priv fn greeting_fake() -> mirror.runtime.ApiFake fails { mirror.runtime.Error } {
-    let root = mirror.runtime.SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
-    let child = mirror.runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }
-    mirror.runtime.ApiFake.new([
-        mirror.runtime.FakeResource { descriptor: root, plural: "greetings", status: true },
-        mirror.runtime.FakeResource { descriptor: child, plural: "configmaps" },
+priv fn greeting_fake() -> controller_runtime.ApiFake fails { controller_runtime.Error } {
+    let root = controller_runtime.SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
+    let child = controller_runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }
+    controller_runtime.ApiFake.new([
+        controller_runtime.FakeResource { descriptor: root, plural: "greetings", status: true },
+        controller_runtime.FakeResource { descriptor: child, plural: "configmaps" },
     ])?
 }
 
@@ -13,20 +13,20 @@ priv const FAKE_GREETING: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeti
 
 test "offline Greeting reconciles a stateful fake through conflict, revision and cleanup" {
     let fake = greeting_fake()?
-    defer mirror.runtime.ApiFake.close(move fake)
+    defer controller_runtime.ApiFake.close(move fake)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
               std.sys.Random.Fixed, GreetingOperator(false, false) } {
         let api = fake.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         let editor = fake.client()
-        defer mirror.runtime.ApiClient.close(move editor)
-        let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
-        let child = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
-        let create = mirror.runtime.Operation { verb: "create", version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+        defer controller_runtime.ApiClient.close(move editor)
+        let resource = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+        let child = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+        let create = controller_runtime.Operation { verb: "create", version: "lab.example/v1", kind: "Greeting", ns: "dev" }
         let _ = editor.execute(create, FAKE_GREETING)?
         let .Some(first) = api.get_object(resource, "hello")? else { assert false; return }
         assert std.json.Cursor.new(first.raw).get_field("status")?.is_none()
-        let added = mirror.runtime.Operator.reconcile("greetings", first, mut api, .None)?
+        let added = controller_runtime.Operator.reconcile("greetings", first, mut api, .None)?
         assert added.requeue_after_ms == 1
         let .Some(held) = editor.get_object(resource, "hello")? else { assert false; return }
         assert held.has_finalizer(FINALIZER) && held.metadata.version != first.metadata.version
@@ -34,10 +34,10 @@ test "offline Greeting reconciles a stateful fake through conflict, revision and
             editor.patch_observed(first, r#"{"spec":{"message":"stale"}}"#)?
             assert false
         } catch {
-            mirror.runtime.Error { code, .. } => assert code == 409,
+            controller_runtime.Error { code, .. } => assert code == 409,
             err => fail err,
         }
-        let _ = mirror.runtime.Operator.reconcile("greetings", held, mut api, .None)?
+        let _ = controller_runtime.Operator.reconcile("greetings", held, mut api, .None)?
         let .Some(ready) = editor.get_object(resource, "hello")? else { assert false; return }
         assert std.json.Cursor.new(ready.raw).field("status")?.field("ready")?.as_bool()?
         let .Some(created) = editor.get_object(child, "hello")? else { assert false; return }
@@ -47,21 +47,21 @@ test "offline Greeting reconciles a stateful fake through conflict, revision and
         let .Some(next) = api.get_object(resource, "hello")? else { assert false; return }
         assert next.metadata.generation == ready.metadata.generation + 1
         assert next.raw.contains("9007199254740993123")
-        let _ = mirror.runtime.Operator.reconcile("greetings", next, mut api, .None)?
+        let _ = controller_runtime.Operator.reconcile("greetings", next, mut api, .None)?
         let .Some(updated) = editor.get_object(child, "hello")? else { assert false; return }
         assert updated.metadata.uid == created.metadata.uid
         assert std.json.Cursor.new(updated.raw).field("data")?.field("message")?.as_str()? == "second"
         let .Some(stable) = editor.get_object(resource, "hello")? else { assert false; return }
-        let _ = mirror.runtime.Operator.reconcile("greetings", stable, mut api, .None)?
+        let _ = controller_runtime.Operator.reconcile("greetings", stable, mut api, .None)?
         let .Some(unchanged) = editor.get_object(resource, "hello")? else { assert false; return }
         assert stable.metadata.version == unchanged.metadata.version
         editor.delete_observed(stable)?
         let .Some(terminating) = api.get_object(resource, "hello")? else { assert false; return }
         assert terminating.metadata.deleting.is_some()
-        let waiting = mirror.runtime.Operator.reconcile("greetings", terminating, mut api, .None)?
+        let waiting = controller_runtime.Operator.reconcile("greetings", terminating, mut api, .None)?
         assert waiting.requeue_after_ms == 100
         assert editor.get_object(child, "hello")?.is_none()
-        let _ = mirror.runtime.Operator.reconcile("greetings", terminating, mut api, .None)?
+        let _ = controller_runtime.Operator.reconcile("greetings", terminating, mut api, .None)?
         assert editor.get_object(resource, "hello")?.is_none()
     }
 }

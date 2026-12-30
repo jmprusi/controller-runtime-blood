@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const MERGE_INPUT: str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"app","namespace":"dev","uid":"original","resourceVersion":"rv/\"\\3","finalizers":["keep"],"generation":2},"spec":{"large":900719925474099312345,"unchanged":1.2300000000000045,"remove":true,"items":[{"x":1,"y":null}],"nested":{"keep":null,"edit":3},"unknown":false},"status":{"ready":true}}"#
 

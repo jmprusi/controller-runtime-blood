@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // The registry lock protects slot assignment. A generation travels with
 // every reservation and read, so no registry lock crosses network I/O or

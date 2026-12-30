@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // The one-shot queue and informer path must project the same fields before
 // any policy sees an item, including after a continuation expires.

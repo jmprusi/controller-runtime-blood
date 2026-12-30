@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Like the shared producer, make one physical store per concrete namespace
 // and retain a single logical registration for queue and dynamic identities.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the raw HTTP status alongside the controller's effective Status code.
 // Only an actual HTTP 404 can prove that a dependent is absent.

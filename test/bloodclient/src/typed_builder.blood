@@ -6,65 +6,65 @@ namespace bloodclient
 @derive(Eq, Hash)
 priv struct Delivery { name: str, shard: i64 }
 
-priv fn delivery(name: str, shard: i64) -> mirror.runtime.TypedRequest<Delivery> from {} {
-    mirror.runtime.TypedRequest { key: Delivery { name: name.clone(), shard } }
+priv fn delivery(name: str, shard: i64) -> controller_runtime.TypedRequest<Delivery> from {} {
+    controller_runtime.TypedRequest { key: Delivery { name: name.clone(), shard } }
 }
 
-priv fn deliveries(req: mirror.runtime.Request, obj: Option<mirror.runtime.Object>)
-    -> Result<Vec<mirror.runtime.TypedRequest<Delivery>>, mirror.runtime.Error> from {} {
+priv fn deliveries(req: controller_runtime.Request, obj: Option<controller_runtime.Object>)
+    -> Result<Vec<controller_runtime.TypedRequest<Delivery>>, controller_runtime.Error> from {} {
     if req.name == "filtered" { return .Ok([]) }
     if obj.is_none() { return .Ok([delivery(req.name, -1)]) }
     .Ok([delivery(req.name, 0), delivery(req.name, 1)])
 }
 
 priv fn external_deliveries(event: Wake)
-    -> Result<Vec<mirror.runtime.TypedRequest<Delivery>>, mirror.runtime.Error> from {} {
-    let requests = Vec.new<mirror.runtime.TypedRequest<Delivery>>()
+    -> Result<Vec<controller_runtime.TypedRequest<Delivery>>, controller_runtime.Error> from {} {
+    let requests = Vec.new<controller_runtime.TypedRequest<Delivery>>()
     for i in 0..event.keys.len() { requests.push(delivery(event.keys[i], i.to_i64())) }
     .Ok(move requests)
 }
 
-priv layer DeliveryInputs(route: mirror.runtime.TypedRoute<Delivery>,
-    input: std.sync.Channel<mirror.runtime.TypedRequest<Delivery>>, release: std.sync.Channel<()>): mirror.runtime.Requests
+priv layer DeliveryInputs(route: controller_runtime.TypedRoute<Delivery>,
+    input: std.sync.Channel<controller_runtime.TypedRequest<Delivery>>, release: std.sync.Channel<()>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         if req.controller == "gated" { return route.project_many(input, req, reader, deliveries)? }
         let name = req.name
         read_marker(mut api, "free-$name")?
         if name == "release" { let _ = release.send(()) }
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
-priv fn observe_delivery(mut api: mirror.runtime.ApiClient, ns: str, key: Delivery)
-    -> Result<mirror.runtime.ReconcileResult, mirror.runtime.Error> from {}
+priv fn observe_delivery(mut api: controller_runtime.ApiClient, ns: str, key: Delivery)
+    -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
     let name = key.name
     let index = key.shard
     let tag = if index < 0 { "gone" } else { "$index" }
     try {
         let _ = api.get_object(root, "gated-$name-$tag")?
-        Result.Ok(mirror.runtime.ReconcileResult {})
+        Result.Ok(controller_runtime.ReconcileResult {})
     } catch {
-        std.sys.IoError { .. } => Result.Err(mirror.runtime.Error { message: "I/O interrupted" }),
-        std.json.Bad { .. } => Result.Err(mirror.runtime.Error.terminal("invalid marker")),
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "I/O interrupted" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid marker")),
         err => Result.Err(err),
     }
 }
 
-priv layer DeliveryWorkers(route: mirror.runtime.TypedRoute<Delivery>,
-    input: std.sync.Channel<mirror.runtime.TypedRequest<Delivery>>): mirror.runtime.Runnables
+priv layer DeliveryWorkers(route: controller_runtime.TypedRoute<Delivery>,
+    input: std.sync.Channel<controller_runtime.TypedRequest<Delivery>>): controller_runtime.Runnables
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    fn run(name: str, mut api: mirror.runtime.ApiClient) fails { mirror.runtime.Error } {
+    fn run(name: str, mut api: controller_runtime.ApiClient) fails { controller_runtime.Error } {
         let pool = route.pool(api)?
-        defer mirror.runtime.ApiClientPool.close(move pool)
+        defer controller_runtime.ApiClientPool.close(move pool)
         let clients = pool.borrow()
         route.run_managed_with_context(api, input, name) { key, logger =>
             try {
-                let ns = logger.context_value("namespace") ?? fail mirror.runtime.Error.terminal("missing typed manager context")
-                clients.with_client<Result<mirror.runtime.ReconcileResult, mirror.runtime.Error>> { mut session =>
+                let ns = logger.context_value("namespace") ?? fail controller_runtime.Error.terminal("missing typed manager context")
+                clients.with_client<Result<controller_runtime.ReconcileResult, controller_runtime.Error>> { mut session =>
                     observe_delivery(mut session, ns, key)
                 }?
             } catch {
@@ -76,23 +76,23 @@ priv layer DeliveryWorkers(route: mirror.runtime.TypedRoute<Delivery>,
 
 priv fn serve_typed_builder(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let queued = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move queued)
     let release = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move release)
-    let manager = mirror.runtime.Manager.new<SyncFeed>()
+    let manager = controller_runtime.Manager.new<SyncFeed>()
     manager.share_informers = true
     manager.context_values.insert("namespace", ns.clone())
-    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
     manager.register("free", config.clone(), SyncFeed { queued, release })?
     config.sync_source = true
-    let plan = mirror.runtime.ControllerBuilder.new(move config)
+    let plan = controller_runtime.ControllerBuilder.new(move config)
     plan.name = "gated"
     let route = plan.complete_typed_with<SyncFeed, Delivery>(mut manager, SyncFeed { queued, release },
-        mirror.runtime.TypedController { workers: 1, max_pending: 4 })?
+        controller_runtime.TypedController { workers: 1, max_pending: 4 })?
     let input = route.input()
     defer std.sync.Channel.release(move input)
     let events = std.sync.Channel.new<Wake>(2)
@@ -100,15 +100,15 @@ priv fn serve_typed_builder(endpoint: str, ns: str)
     let _ = events.send(Wake { enabled: false, keys: ["ignored"] })
     let _ = events.send(Wake { keys: ["external", "external"] })
     std.sync.Channel.close(events)
-    let hub = mirror.runtime.ChannelFanout.new<Wake>(1, 1)?
-    defer mirror.runtime.ChannelFanout.release(move hub)
+    let hub = controller_runtime.ChannelFanout.new<Wake>(1, 1)?
+    defer controller_runtime.ChannelFanout.release(move hub)
     provide { DeliveryInputs(route, input, release), DeliveryWorkers(route, input) } {
         scope {
             let distributor = fork { try hub.run(events) }
             defer std.tasks.Task.cancel(move distributor)
             let producer = fork { try hub.listen_typed(0, input, |e| e.enabled, external_deliveries) }
             defer std.tasks.Task.cancel(move producer)
-            mirror.runtime.Manager.serve_requests_with_runnables(move manager, "0")?
+            controller_runtime.Manager.serve_requests_with_runnables(move manager, "0")?
         }
     }
 }

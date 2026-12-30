@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A discovered Kubernetes operation. Empty namespace means all namespaces
 /// for a namespaced list or watch. Named operations require an exact scope.

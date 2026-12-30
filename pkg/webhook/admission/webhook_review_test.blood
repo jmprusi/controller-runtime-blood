@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "admission responses preserve UID, dry run and apply a validated JSON patch" {
     let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"opaque/1","operation":"UPDATE","kind":{"version":"v1","kind":"Pod"},"resource":{"version":"v1","resource":"pods"},"dryRun":true,"object":{"apiVersion":"v1","kind":"Pod"},"oldObject":{"apiVersion":"v1","kind":"Pod"}}}"#

@@ -16,36 +16,36 @@ priv struct ConfigData {
     data: Option<Map<str, str>>,
 }
 
-priv fn target(key: Assignment) -> mirror.runtime.Resource from {} {
-    mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: key.ns.clone() }
+priv fn target(key: Assignment) -> controller_runtime.Resource from {} {
+    controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: key.ns.clone() }
 }
 
-priv fn reconcile(key: Assignment, mut api: mirror.runtime.ApiClient)
-    -> Result<mirror.runtime.ReconcileResult, mirror.runtime.Error> from {}
+priv fn reconcile(key: Assignment, mut api: controller_runtime.ApiClient)
+    -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     try {
         let binding = target(key).typed<ConfigData>()?
         if move api.get_typed(binding, key.name)? is .Some(item) {
-            if item.observed.metadata.deleting.is_some() { return Result.Ok(mirror.runtime.ReconcileResult {}) }
+            if item.observed.metadata.deleting.is_some() { return Result.Ok(controller_runtime.ReconcileResult {}) }
             let data = item.value.data.take() ?? Map.new<str, str>()
             data.insert("shard-${key.shard}", "ready")
             item.value.data = .Some(move data)
             let _ = api.merge_typed(binding, item.observed, item.value)?
         }
-        Result.Ok(mirror.runtime.ReconcileResult {})
+        Result.Ok(controller_runtime.ReconcileResult {})
     } catch {
-        std.sys.IoError { .. } => Result.Err(mirror.runtime.Error { message: "I/O interrupted" }),
-        std.json.Bad { .. } => Result.Err(mirror.runtime.Error.terminal("invalid ConfigMap")),
-        mirror.runtime.Error { http_code: 403, .. } | mirror.runtime.Error { code: 403, .. } => Result.Err(mirror.runtime.Error.terminal("forbidden")),
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "I/O interrupted" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid ConfigMap")),
+        controller_runtime.Error { http_code: 403, .. } | controller_runtime.Error { code: 403, .. } => Result.Err(controller_runtime.Error.terminal("forbidden")),
         err => Result.Err(err),
     }
 }
 
-priv fn assign(pool: mirror.runtime.PooledClients, key: Assignment)
-    -> Result<mirror.runtime.ReconcileResult, mirror.runtime.Error> from {}
+priv fn assign(pool: controller_runtime.PooledClients, key: Assignment)
+    -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     try {
-        pool.with_client<Result<mirror.runtime.ReconcileResult, mirror.runtime.Error>> { mut session =>
+        pool.with_client<Result<controller_runtime.ReconcileResult, controller_runtime.Error>> { mut session =>
             reconcile(key, mut session)
         }?
     } catch {
@@ -53,16 +53,16 @@ priv fn assign(pool: mirror.runtime.PooledClients, key: Assignment)
     }
 }
 
-priv fn process(pool: mirror.runtime.PooledClients, controller: mirror.runtime.TypedController,
-    assignments: Vec<Assignment>) -> mirror.runtime.TypedReport from {}
+priv fn process(pool: controller_runtime.PooledClients, controller: controller_runtime.TypedController,
+    assignments: Vec<Assignment>) -> controller_runtime.TypedReport from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error } {
-    let input = std.sync.Channel.new<mirror.runtime.TypedRequest<Assignment>>(8)
+    fails { controller_runtime.Error } {
+    let input = std.sync.Channel.new<controller_runtime.TypedRequest<Assignment>>(8)
     defer std.sync.Channel.release(move input)
     scope {
         let sender = fork {
             for key in assignments {
-                if input.send(mirror.runtime.TypedRequest { key: key.clone() }).is_err() { break }
+                if input.send(controller_runtime.TypedRequest { key: key.clone() }).is_err() { break }
             }
             std.sync.Channel.close(input)
         }
@@ -77,7 +77,7 @@ priv fn process(pool: mirror.runtime.PooledClients, controller: mirror.runtime.T
 priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
             std.sys.Stdio, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let gateway = false
     let proxy = false
     let proxy_auth = false
@@ -97,23 +97,23 @@ priv fn run(args: Vec<str>) -> u8
         index += 1
     }
     if args.len() != index + 1 || !args[index].starts_with("--kubeconfig=") || args[index].len() <= 13 {
-        fail mirror.runtime.Error { message: "expected [--kubeconfig-server-options] [--kubeconfig-proxy [--kubeconfig-proxy-auth] [--kubeconfig-proxy-ca-file=FILE [--kubeconfig-proxy-server-name=NAME]]] --kubeconfig=FILE" }
+        fail controller_runtime.Error { message: "expected [--kubeconfig-server-options] [--kubeconfig-proxy [--kubeconfig-proxy-auth] [--kubeconfig-proxy-ca-file=FILE [--kubeconfig-proxy-server-name=NAME]]] --kubeconfig=FILE" }
     }
     let bytes = std.sys.Stdio.read_all_bytes(1048576)?
-    let body = std.bytes.Bytes.into_str(move bytes) ?? fail mirror.runtime.Error { message: "expected UTF-8" }
+    let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
     let assignments = std.json.decode<Vec<Assignment>>(body)?
-    if assignments.len() > 4096 { fail mirror.runtime.Error { message: "too many assignments" } }
+    if assignments.len() > 4096 { fail controller_runtime.Error { message: "too many assignments" } }
     for key in assignments {
-        if key.ns.is_empty() { fail mirror.runtime.Error { message: "expected a namespace" } }
+        if key.ns.is_empty() { fail controller_runtime.Error { message: "expected a namespace" } }
         target(key).validate_key(key.name)?
     }
-    let settings = mirror.runtime.Kubeconfig { path: args[index][13..].clone(), server_options: gateway, proxy, proxy_auth,
+    let settings = controller_runtime.Kubeconfig { path: args[index][13..].clone(), server_options: gateway, proxy, proxy_auth,
         proxy_ca_file, proxy_server_name }
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(settings)?
-    defer mirror.runtime.ApiClient.close(move api)
-    let controller = mirror.runtime.TypedController { workers: 2, max_pending: 32 }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(settings)?
+    defer controller_runtime.ApiClient.close(move api)
+    let controller = controller_runtime.TypedController { workers: 2, max_pending: 32 }
     let pool = api.pool(controller.workers)?
-    defer mirror.runtime.ApiClientPool.close(move pool)
+    defer controller_runtime.ApiClientPool.close(move pool)
     let report = process(pool.borrow(), controller, assignments)?
     std.sys.Stdio.write_out(std.json.encode(report))?
     if report.terminal + report.exhausted > 0 { 1 } else { 0 }
@@ -127,18 +127,18 @@ pub fn main() -> u8 {
         try {
             let args = std.os.args()
             if !args.is_empty() && args[0] == "assignments" {
-                logging = mirror.runtime.log_requested(args)
-                managed_cli(mirror.runtime.cluster_args(args, 1)?, 1)?
+                logging = controller_runtime.log_requested(args)
+                managed_cli(controller_runtime.cluster_args(args, 1)?, 1)?
                 return 0
             }
             run(args)?
         } catch {
-            mirror.runtime.Error { message, .. } => {
-                if logging { mirror.runtime.log_failure() } else { std.sys.Stdio.eprintln("stream: $message") }
+            controller_runtime.Error { message, .. } => {
+                if logging { controller_runtime.log_failure() } else { std.sys.Stdio.eprintln("stream: $message") }
                 1
             },
             std.sys.IoError { .. } => {
-                if logging { mirror.runtime.log_failure() } else { std.sys.Stdio.eprintln("stream: I/O failed") }
+                if logging { controller_runtime.log_failure() } else { std.sys.Stdio.eprintln("stream: I/O failed") }
                 1
             },
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("stream: invalid assignments"); 1 },

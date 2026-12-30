@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "full object edit creates without status then patches status only and skips unchanged rows" {
     let desired = EDIT_STORED.replace("false", "true")

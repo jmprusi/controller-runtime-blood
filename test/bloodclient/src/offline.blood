@@ -9,11 +9,11 @@ priv struct FakeStep { verb: str, ns: str, status: bool, body: str, labels: str,
 @derive(std.Json)
 priv struct FakeResult { code: u64 = 0, raw: str = "" }
 
-priv fn offline_step(mut api: mirror.runtime.ApiClient, step: FakeStep, mut revision: str) -> FakeResult from {}
+priv fn offline_step(mut api: controller_runtime.ApiClient, step: FakeStep, mut revision: str) -> FakeResult from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let name = if step.verb == "list" || step.verb == "create" || step.verb == "delete-collection" { "" } else { "hello" }
-    let op = mirror.runtime.Operation {
+    let op = controller_runtime.Operation {
         verb: if step.verb == "jsonpatch" { "patch" } else { step.verb.clone() },
         version: "lab.example/v1", kind: "Greeting", ns: step.ns.clone(),
         name, status: step.status, dry_run: step.dry, label_selector: step.labels.clone(), field_selector: step.fields.clone(),
@@ -22,14 +22,14 @@ priv fn offline_step(mut api: mirror.runtime.ApiClient, step: FakeStep, mut revi
     if step.verb == "jsonpatch" { op.patch_type = "json" }
     let body = step.body.replace("@rv", revision)
     let reply = try { api.execute(op, body)? } catch {
-        mirror.runtime.Error { code, message, .. } => {
-            if code == 0 { fail mirror.runtime.Error { message } }
+        controller_runtime.Error { code, message, .. } => {
+            if code == 0 { fail controller_runtime.Error { message } }
             return FakeResult { code }
         },
         e => fail e,
     }
     if step.verb == "get" {
-        let obj = mirror.runtime.Object.from_json(reply)?
+        let obj = controller_runtime.Object.from_json(reply)?
         revision = obj.metadata.version.clone()
     }
     if step.verb == "get" || step.verb == "list" { return FakeResult { raw: reply } }
@@ -38,17 +38,17 @@ priv fn offline_step(mut api: mirror.runtime.ApiClient, step: FakeStep, mut revi
 
 priv fn offline(input: str)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let steps = std.json.decode<Vec<FakeStep>>(input)?
-    let descriptor = mirror.runtime.SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
-    let fake = mirror.runtime.ApiFake.new([mirror.runtime.FakeResource { descriptor, plural: "greetings", status: true,
+    let descriptor = controller_runtime.SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
+    let fake = controller_runtime.ApiFake.new([controller_runtime.FakeResource { descriptor, plural: "greetings", status: true,
         index_fields: ["spec.message", "metadata.namespace"] }])?
-    defer mirror.runtime.ApiFake.close(move fake)
+    defer controller_runtime.ApiFake.close(move fake)
     let output = Vec.new<FakeResult>()
     let revision = ""
     for step in steps {
         let api = fake.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         output.push(offline_step(mut api, step, mut revision)?)
     }
     std.sys.Stdio.write_out(std.json.encode(output))?

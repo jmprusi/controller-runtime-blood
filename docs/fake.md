@@ -35,19 +35,19 @@ resources explicitly. Each client opened from one fake has its own
 discovery cache and the same underlying objects.
 
 ```blood
-let fake = mirror.runtime.ApiFake.new([
-    mirror.runtime.FakeResource {
+let fake = controller_runtime.ApiFake.new([
+    controller_runtime.FakeResource {
         descriptor: greeting_v1_type(), plural: "greetings", status: true,
         index_fields: ["spec.message", "metadata.namespace"],
     },
-    mirror.runtime.FakeResource {
-        descriptor: mirror.runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true },
+    controller_runtime.FakeResource {
+        descriptor: controller_runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true },
         plural: "configmaps",
     },
 ])?
-defer mirror.runtime.ApiFake.close(move fake)
+defer controller_runtime.ApiFake.close(move fake)
 let api = fake.client()
-defer mirror.runtime.ApiClient.close(move api)
+defer controller_runtime.ApiClient.close(move api)
 ```
 
 Populate it with regular create operations. It supports GET, LIST by
@@ -84,13 +84,27 @@ A failed operation discards the candidate row. Collection deletion
 commits one row at a time. Avoid calling the client recursively from the
 callback. The fake copies the store for each operation, so use small
 fixtures. Cancellation during an exchange closes that backend. Custom
-stores exclude apply ownership and the built-in subresources below.
+stores also support apply ownership and the built-in subresources below.
 See the [shared-session tests](../pkg/client/fake/api_fake_custom_test.blood)
 and [upstream comparison](../test/integration/fake_custom_tracker_test.go).
 
+For [apply](../pkg/client/fake/api_fake_custom_apply_test.blood), inspect
+`TrackerRequest.apply` on a persistent Create or Patch to accept or reject
+the field manager and force setting. The fake computes ownership and
+conflicts before calling the writer. It commits ownership, revision and
+event only after reading back the proposed image. A failed write, failed
+verification or dry run leaves all three unchanged. Seeded objects use the
+fake's ordinary writer rules and ignore supplied `managedFields`. The
+[upstream tests](../test/integration/fake_custom_apply_test.go) use a
+field-managed tracker.
+
 Register [built-in subresources](../pkg/client/fake/api_fake_subresource.blood)
 explicitly with `FakeResource.subresources`. The [upstream comparison](../test/integration/fake_subresources_test.go)
-covers all three endpoints.
+covers all three endpoints. Two differences matter for [custom storage](../test/integration/fake_custom_subresources_test.go).
+The pinned Go fake can delete a Pod on dry-run eviction and can apply a
+patch with an explicit scale body to a separate Scale row. Blood preserves
+the Pod on dry run and always writes replica changes through the parent.
+See the [native cases](../pkg/client/fake/api_fake_custom_endpoints_test.blood).
 
 - `["scale"]` on a Deployment, ReplicaSet, StatefulSet or
   ReplicationController supports Get, Update, JSON or merge patch and
@@ -119,7 +133,7 @@ rules create a missing spec, default its replicas, keep a nullable mode
 and enable each worker that omits its flag.
 
 ```blood
-let defaults = mirror.runtime.FakeDefaults.new()
+let defaults = controller_runtime.FakeDefaults.new()
 defaults.set(["spec"], "{}")?
 defaults.set(["spec", "replicas"], "3")?
 defaults.set_nullable(["spec", "mode"], "\"auto\"")?
@@ -162,10 +176,10 @@ For a list of objects with stable identities, declare its merge key. A
 nested rule descends through the matching row in the parent list.
 
 ```blood
-let rules = mirror.runtime.FakeApplyLists.new()
+let rules = controller_runtime.FakeApplyLists.new()
 rules.merge_list("spec.template.spec.containers", "name")?
 rules.merge_list("spec.template.spec.containers.env", "name")?
-let fake = mirror.runtime.ApiFake.new([mirror.runtime.FakeResource {
+let fake = controller_runtime.ApiFake.new([controller_runtime.FakeResource {
     descriptor, plural: "deployments", apply: true, apply_lists: rules,
     return_managed_fields: true, status: true,
 }])?
@@ -227,7 +241,7 @@ resource. The subscription starts empty and has no selectors or history.
 
 ```blood
 let events = fake.watch(resource)?
-defer mirror.runtime.FakeWatch.close(move events)
+defer controller_runtime.FakeWatch.close(move events)
 let _ = api.execute(op, body)?
 let notice = events.try_next()?
 ```
@@ -239,6 +253,41 @@ owner to wake it. Buffered events remain readable after stop. Cancelling
 a pending read leaves the subscription open. A subscriber that falls
 more than 100 events behind detaches and reports `WatchOverflow` after
 draining its buffer. Other subscribers and writes continue.
+
+### Supply watch events from a test
+
+Set `FakeResource.watch_mode` to `.Provider` to replace delivery from
+storage, or `.Combined` to receive both sources. The default `.Commits`
+follows stored changes only. A [provider](../pkg/client/fake/api_fake_watch_source.blood)
+can produce events without creating rows or updating the fake's revisions.
+
+```blood
+let events = fake.watch(resource)?
+defer controller_runtime.FakeWatch.close(move events)
+let source = fake.watch_source(events.subscription_id())?
+source.send("ADDED", object_json)?
+source.stop()
+let notice = events.next()?
+```
+
+To drive another client's watch, forward `TrackerRequest.watch_id` from
+the tracker callback to a task using a nonblocking send. The task calls
+`tracker.watch_source(id)?` outside the callback. Use `watch_plural` and
+the resource key to route the request. The source borrows the tracker.
+Either end can stop the subscription. Use `source.wait_stopped()?` to
+interrupt upstream work and join the task before closing the fake.
+A valid send to a retired ID fails with `WatchClosed`.
+
+ADDED, MODIFIED and DELETED require the matching kind, version,
+namespace, name, UID and resource version. A BOOKMARK needs the type
+and resource version. ERROR takes a v1 failure Status with a code from
+400 through 599. After earlier events drain, a plain reader raises the
+error once, then reaches EOF. An intercepted watch retains the failure.
+The [native tests](../pkg/client/fake/api_fake_watch_source_test.blood)
+and [upstream cases](../test/integration/fake_custom_watch_test.go)
+cover independent streams, rejected opens, delivery and stop.
+
+### Modify stored objects
 
 [JSON Patch](../pkg/client/fake/api_fake_patch.blood) supports `add`, `remove`,
 `replace`, `test`, `move` and `copy` on a named object or its status.

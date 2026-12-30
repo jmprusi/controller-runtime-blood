@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "manager context values are isolated per run, preserve missing vs empty and stay out of public logs" {
     let sink = std.sync.Channel.new<ReconcileLog>(2)

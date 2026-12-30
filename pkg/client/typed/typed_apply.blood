@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Only user-managed name/value maps belong to an apply configuration.
 /// The binding and object name determine the target. An observation supplies

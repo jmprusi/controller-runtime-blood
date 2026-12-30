@@ -12,9 +12,9 @@ priv struct EditIntent {
     reason: str = "",
 }
 
-priv fn edit_fields(obj: mirror.runtime.Object, input: EditIntent) -> str from {}
-    fails { mirror.runtime.Error, std.json.Bad } {
-    let doc = mirror.runtime.Unstructured.new(obj.raw)?
+priv fn edit_fields(obj: controller_runtime.Object, input: EditIntent) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let doc = controller_runtime.Unstructured.new(obj.raw)?
     if input.kind == "Greeting" {
         doc.set_nested_json(["spec", "message"], std.json.encode(input.message))?
         if input.reason.is_empty() {
@@ -32,7 +32,7 @@ priv fn edit_fields(obj: mirror.runtime.Object, input: EditIntent) -> str from {
         },
         "promote" => {
             let .Some(origin) = doc.nested_string(["data", "origin"])? else {
-                fail mirror.runtime.Error { message: "expected a provider" }
+                fail controller_runtime.Error { message: "expected a provider" }
             }
             let _ = doc.remove_nested(["data", "obsolete"])?
             let _ = doc.remove_nested(["metadata", "annotations", "lab.example/old"])?
@@ -42,20 +42,20 @@ priv fn edit_fields(obj: mirror.runtime.Object, input: EditIntent) -> str from {
             doc.set_nested_json(["metadata", "ownerReferences"], input.owners)?
         },
         "rename" => doc.set_nested_json(["metadata", "name"], r#""other""#)?,
-        _ => fail mirror.runtime.Error { message: "stop before write" },
+        _ => fail controller_runtime.Error { message: "stop before write" },
     }
     doc.raw()
 }
 
 priv fn edit_object(endpoint: str, body: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let input = std.json.decode<EditIntent>(body)?
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig {
         path: endpoint[13..].clone(), server_options: true,
     })?
-    defer mirror.runtime.ApiClient.close(move api)
-    let target = mirror.runtime.Resource {
+    defer controller_runtime.ApiClient.close(move api)
+    let target = controller_runtime.Resource {
         version: if input.kind == "Greeting" { "lab.example/v1" } else { "v1" },
         kind: input.kind.clone(), ns: input.ns.clone(),
     }

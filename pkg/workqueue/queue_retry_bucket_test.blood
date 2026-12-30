@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 test "retry bucket retains fractional tokens and refills after idle" {
     let bucket = RetryBucket {}

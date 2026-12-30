@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A specific incarnation and version of a cached object. No annotations
 /// or resource payloads are copied to the worker.

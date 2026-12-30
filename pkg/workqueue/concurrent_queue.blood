@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 /// Copy an application key out of a locked queue or a producer's borrow.
 /// The result must own all nested data. Implement this with key.clone()

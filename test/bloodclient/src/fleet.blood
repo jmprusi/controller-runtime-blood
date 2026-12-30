@@ -1,21 +1,21 @@
 namespace bloodclient
 
-priv fn fleet_size(obj: mirror.runtime.Object) -> i64 fails { std.json.Bad, mirror.runtime.Error } {
-    let doc = mirror.runtime.Unstructured.new(obj.raw)?
-    doc.nested_i64(["spec", "workers", "desired"])? ?? fail mirror.runtime.Error { message: "no fleet size" }
+priv fn fleet_size(obj: controller_runtime.Object) -> i64 fails { std.json.Bad, controller_runtime.Error } {
+    let doc = controller_runtime.Unstructured.new(obj.raw)?
+    doc.nested_i64(["spec", "workers", "desired"])? ?? fail controller_runtime.Error { message: "no fleet size" }
 }
 
-priv layer ScaleFleet: mirror.runtime.Requests
+priv layer ScaleFleet: controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-        let cache = reader ?? fail mirror.runtime.Error { message: "no fleet cache" }
-        let done = mirror.runtime.ReconcileResult {}
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let cache = reader ?? fail controller_runtime.Error { message: "no fleet cache" }
+        let done = controller_runtime.ReconcileResult {}
         let .Some(before) = cache.get(req.resource, req.name)? else { return done }
         if fleet_size(before)? != 2 { return done }
         let .Some(scale) = api.get_scale(req.resource, req.name)? else { return done }
         if scale.uid != before.metadata.uid || scale.current != 1 || scale.desired != 2 || scale.selector != "app=blue" {
-            fail mirror.runtime.Error { message: "wrong scale projection" }
+            fail controller_runtime.Error { message: "wrong scale projection" }
         }
         let saved = api.patch_scale(scale, 5, false)?
         let .Some(parent) = cache.get(req.resource, req.name)? else { return done }
@@ -27,14 +27,14 @@ priv layer ScaleFleet: mirror.runtime.Requests
 
 priv fn serve_fleet(endpoint: str, ns: str, enabled: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let manager = mirror.runtime.Manager.requests()
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let manager = controller_runtime.Manager.requests()
     manager.share_informers = true
     manager.read_your_writes = enabled
     manager.context_values.insert("namespace", ns.clone())
-    let parent = mirror.runtime.Resource { version: "scaling.example/v1", kind: "Fleet", ns: ns.clone() }
-    let config = mirror.runtime.Registration.requests("kubeconfig", parent, "")
+    let parent = controller_runtime.Resource { version: "scaling.example/v1", kind: "Fleet", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", parent, "")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
     manager.register_request("fleet", move config)?
-    provide { ScaleFleet } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+    provide { ScaleFleet } { controller_runtime.Manager.serve_requests(move manager, "0")? }
 }

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "field paths expand selected arrays and literal qualified keys in encounter order" {
     let obj = reader_item("app", "1", "null")

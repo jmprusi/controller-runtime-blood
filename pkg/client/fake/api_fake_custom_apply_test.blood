@@ -1,0 +1,106 @@
+namespace controller_runtime
+
+priv fn check_custom_apply(fake: ApiFake, expose: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.json.Bad, std.sys.IoError } {
+    let sibling = fake.tracker().session()
+    defer ApiFake.close(move sibling)
+    let watch = sibling.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let api = fake.client()
+    defer ApiClient.close(move api)
+    let other = sibling.client()
+    defer ApiClient.close(move other)
+    let widget = apply_widget()
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let doc = r#"{"apiVersion":"lab.example/v1","kind":"Widget","metadata":{"name":"sample","namespace":"dev"},"spec":{"color":"red"}}"#
+    let valid = "?fieldManager=alpha"
+    let force = "?fieldManager=beta&force=true"
+    let desired = r#"{"spec":{"color":"red"}}"#
+    let change = r#"{"spec":{"color":"blue"}}"#
+    let path = "/apis/lab.example/v1/namespaces/dev/widgets/denied$valid"
+    let rejected = doc.replace("sample", "denied")
+    let denied = scripted_reply(fake.script, WireRequest { method: "PATCH", media: "application/apply-patch+yaml",
+        path, body: rejected })?
+    assert denied.code == 403
+    assert widget_wire(fake, "", doc)?.code == 400
+    assert widget_wire(fake, valid, doc.replace("red", "deny-write"))?.code == 403
+    assert widget_wire(fake, valid, doc.replace("red", "corrupt-write"))?.code == 500
+    assert widget_wire(fake, "$valid&dryRun=All", doc)?.code == 201
+    assert watch.try_next()?.is_none() && fake.tracker().storage_snapshot()?.rows.is_empty()
+    assert fake.tracker().storage_snapshot()?.extra.is_empty()
+    assert fake.script.state.with { mut state => state.fake.revision == 0 && state.fake.owners.is_empty() }
+
+    let made = api.apply_object(widget, "sample", desired, alpha)?
+    assert made.metadata.version == "1" && expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == made.raw
+    check_audited_write(fake, "create", "", made.raw)?
+    assert fake.tracker().storage_snapshot()?.extra.get_cloned("apply") == .Some("alpha/false")
+    let repeated = other.apply_object(widget, "sample", desired, alpha)?
+    assert repeated.raw == made.raw && watch.try_next()?.is_none()
+    let together = other.apply_object(widget, "sample", desired, beta)?
+    assert together.metadata.version == "2" && expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == together.raw
+    check_audited_write(fake, "patch", made.raw, together.raw)?
+    let tree = r#"{"f:spec":{".":{},"f:color":{}}}"#
+    let owners = Vec.new<str>()
+    if expose {
+        owners.push(managed_entry("alpha", tree, false, false))
+        owners.push(managed_entry("beta", tree, false, false))
+    }
+    expected_owners(together.raw, owners)?
+    let listed = api.list_objects(widget, ListOptions {})?
+    assert listed.items.len() == 1 && listed.items[0].raw == together.raw
+    assert widget_conflict(mut api, change, alpha) && widget_conflict(mut other, change, beta)
+    let stale = doc.replace(r#""namespace":"dev""#, r#""namespace":"dev","resourceVersion":"1""#)
+    assert widget_wire(fake, force, stale)?.code == 409
+    assert widget_wire(fake, force, doc.replace("red", "deny-write"))?.code == 403
+    assert widget_wire(fake, force, doc.replace("red", "corrupt-write"))?.code == 500
+    let preview = widget_wire(fake, "$force&dryRun=All", doc.replace("red", "blue"))?
+    assert preview.code == 200 && preview.body.contains("blue")
+    assert widget_conflict(mut api, change, alpha) && widget_conflict(mut other, change, beta)
+    assert api.get_object(widget, "sample")? is .Some(saved) && saved.raw == together.raw
+    check_audited_write(fake, "patch", made.raw, together.raw)?
+    assert watch.try_next()?.is_none()
+
+    beta.force = true
+    let forced = other.apply_object(widget, "sample", change, beta)?
+    assert forced.metadata.version == "3" && expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == forced.raw
+    check_audited_write(fake, "patch", together.raw, forced.raw)?
+    assert fake.tracker().storage_snapshot()?.extra.get_cloned("apply") == .Some("beta/true")
+    assert widget_conflict(mut api, desired, alpha)
+    let ready = api.apply_status(forced, r#"{"phase":"Ready"}"#, alpha)?
+    assert ready.metadata.version == "4" && expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == ready.raw
+    check_audited_write(fake, "patch", forced.raw, ready.raw)?
+    assert status_conflict(mut other, forced, r#"{"phase":"old"}"#, beta)
+    let denied_status: Option<Object> = try other.apply_status(ready, r#"{"phase":"deny-write"}"#, beta)
+    assert denied_status.is_none()
+    beta.force = false
+    assert status_conflict(mut other, ready, r#"{"phase":"different"}"#, beta)
+    assert api.get_object(widget, "sample")? is .Some(saved) && saved.raw == ready.raw
+    assert watch.try_next()?.is_none()
+    let pruned = other.apply_object(widget, "sample", "{}", beta)?
+    assert pruned.metadata.version == "5" && pruned.raw.contains("Ready") && !pruned.raw.contains("blue")
+    assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == pruned.raw
+    api.delete_observed(pruned)?
+    assert expect_fake_event(watch, "DELETED", "dev", "sample")?.raw == pruned.raw
+    assert fake.script.state.with { mut state => state.fake.owners.is_empty() && state.fake.revision == 6 }
+    let fresh = other.apply_object(widget, "sample", desired, beta)?
+    assert fresh.metadata.uid != made.metadata.uid && fresh.metadata.version == "7"
+    assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == fresh.raw
+    assert !fresh.raw.contains("Ready") && watch.try_next()?.is_none()
+}
+
+test "custom tracker apply delegates complete parent changes and rolls back revisions ownership and events" {
+    let desc = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for expose in [true, false] {
+            let resource = FakeResource { descriptor: desc.clone(), plural: "widgets", status: true,
+                apply: true, return_managed_fields: expose }
+            let ok = ApiFake.with_object_tracker<bool>([move resource], FakeRows {}, audited_tracker) { fake =>
+                let code: Option<()> = try check_custom_apply(fake, expose)
+                code.is_some()
+            }?
+            assert ok
+        }
+    }
+}

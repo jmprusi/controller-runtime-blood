@@ -1,5 +1,5 @@
 Package {
     name: "ctrl",
     caps: [.Fs],
-    deps: [Dep { name: "mirror", caps: [.Fs] }],
+    deps: [Dep { name: "controller_runtime", caps: [.Fs] }],
 }

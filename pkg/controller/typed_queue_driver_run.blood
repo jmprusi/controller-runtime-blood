@@ -1,11 +1,11 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Construct a replacement scheduler exactly once after validating config.
 /// Only the dispatcher touches it. Closing input drains the queue as in run.
 /// The factory receives the controller name and validated retry policy.
 pub fn TypedController.run_with_queue<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
     config: TypedController, name: str, input: std.sync.Channel<TypedRequest<K>>,
-    factory: (str, mirror.workqueue.RetryPolicy) -> Result<mirror.workqueue.QueueDriver<K, Q>, Error> from { factory },
+    factory: (str, controller_runtime.workqueue.RetryPolicy) -> Result<controller_runtime.workqueue.QueueDriver<K, Q>, Error> from { factory },
     callback: K -> Result<ReconcileResult, Error>) -> TypedReport
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     run_driver(config, name, input, .None, factory, callback)?
@@ -15,7 +15,7 @@ pub fn TypedController.run_with_queue<K: Eq + std.Hash + std.Clone + std.Portabl
 /// Source closure while still running is an error, just as in run_managed.
 pub fn TypedRoute.run_managed_with_queue<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
     route: TypedRoute<K>, api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
-    factory: (str, mirror.workqueue.RetryPolicy) -> Result<mirror.workqueue.QueueDriver<K, Q>, Error> from { factory },
+    factory: (str, controller_runtime.workqueue.RetryPolicy) -> Result<controller_runtime.workqueue.QueueDriver<K, Q>, Error> from { factory },
     callback: K -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     if name != route.name { fail Error { message: "wrong typed runnable" } }
@@ -34,7 +34,7 @@ pub fn TypedRoute.run_managed_with_queue<K: Eq + std.Hash + std.Clone + std.Port
 /// In the factory, pass the returned meter to the queue's set_metrics.
 /// Use only for the lifetime of the matching managed client.
 pub fn TypedRoute.queue_meter<K>(route: TypedRoute<K>, api: ApiClient)
-    -> Option<view std.sync.Mutex<mirror.workqueue.QueueMetrics>> from { api } {
+    -> Option<view std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>> from { api } {
     if api.typed_observer is .Some(o) && o.name == route.name && o.lifecycle.queues is .Some(meters) {
         return .Some(meters[o.id])
     }

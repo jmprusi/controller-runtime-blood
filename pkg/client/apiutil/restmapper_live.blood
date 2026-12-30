@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Unlike a detached mapper the live mapper always targets a single exact
 // group. A partial lookup may expand to that group's served versions only.

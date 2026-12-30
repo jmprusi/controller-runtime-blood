@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Default registration for an Operator layer. Route requests by the name
 /// passed to reconcile. Custom predicates and event mappers can instead

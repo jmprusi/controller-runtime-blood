@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const OPENAPI_BODY_LIMIT: u64 = 8 * 1024 * 1024
 

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "revisions read only requested names in one concrete namespace" {
     let dev = reader_item("same", "1", "null")

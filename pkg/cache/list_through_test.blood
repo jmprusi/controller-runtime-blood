@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn cached_collection(reader: CacheReader, resource: Resource, query: CacheQuery, root: Object)
     -> Option<Vec<Object>> from {} fails { Error } {

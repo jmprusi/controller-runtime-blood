@@ -339,7 +339,7 @@ to receive structured API failures on stderr. SIGINT or SIGTERM cancels a
 follow call, including while it waits for the response headers.
 
 ```blood
-let options = mirror.runtime.PodLogOptions { container: "app", tail_lines: .Some(50) }
+let options = controller_runtime.PodLogOptions { container: "app", tail_lines: .Some(50) }
 let snapshot = api.pod_logs("dev", "api-1", options, 1024 * 1024)?
 ```
 
@@ -348,7 +348,7 @@ It must be between 1 byte and 128 MiB. A larger response fails the call.
 This bound applies locally even if the server ignores `limit_bytes`.
 For an unbounded follow call or incremental reads, open
 `api.stream_pod_logs("dev", "api-1", options)?` with `follow: true` for
-live output. Use `defer mirror.runtime.PodLogStream.close(move stream)`
+live output. Use `defer controller_runtime.PodLogStream.close(move stream)`
 and call `stream.next()?` until `.None`. Each chunk may span partial or
 multiple lines.
 
@@ -387,10 +387,10 @@ document per version or import an entry already cached by the worker.
 The last argument marks the group's preferred version.
 
 ```blood
-let mapper = mirror.runtime.RESTMapper.new()
+let mapper = controller_runtime.RESTMapper.new()
 mapper.add_discovery(core_list_json, true)?
 mapper.add_cached(api, "apps/v1", true)?
-let query = mirror.runtime.RESTResource { group: "apps", resource: "deployment" }
+let query = controller_runtime.RESTResource { group: "apps", resource: "deployment" }
 let chosen = mapper.kind_for(query)?
 let candidates = mapper.rest_mappings("apps", "Deployment", [])?
 let singular = mapper.resource_singularizer("deployments")?
@@ -413,7 +413,7 @@ to query discovery and refresh cached misses in an operator.
 
 ```blood
 api.set_refresh_on_miss(true)
-let q = mirror.runtime.RESTResource { group: "apps", version: "v1", resource: "deployment" }
+let q = controller_runtime.RESTResource { group: "apps", version: "v1", resource: "deployment" }
 let chosen = api.kind_for(q)?
 let plural = api.resource_for(q)?.resource
 let singular = api.resource_singularizer(q)?
@@ -479,7 +479,7 @@ responses, including earlier watch events, stay on stdout. A malformed
 error payload gets a generic diagnostic with the HTTP code. A validated
 server message or cause can still contain object data.
 
-In Blood, catch `mirror.runtime.Error`. Use `http_code` for the HTTP
+In Blood, catch `controller_runtime.Error`. Use `http_code` for the HTTP
 response, `code` for the effective API code and `reason` for the Kubernetes
 reason. `status_message` and `details` are optional. Details include the
 object identity, ordered causes and `retry_after_seconds`. For example,
@@ -584,7 +584,7 @@ field removes it. Start from that copy to retain fields you do not own.
 
 ```blood
 let result = api.create_or_patch_edit(resource, name) { obj =>
-    let doc = mirror.runtime.Unstructured.new(obj.raw)?
+    let doc = controller_runtime.Unstructured.new(obj.raw)?
     doc.set_nested_json(["metadata", "labels", "app.kubernetes.io/name"], std.json.encode(app))?
     let _ = doc.remove_nested(["spec", "obsolete"])?
     doc.raw()
@@ -621,7 +621,7 @@ has verified that an existing dependent should belong to this root.
 observations with complete metadata and return `OwnerChange { changed, object }`.
 
 ```blood
-let options = mirror.runtime.OwnerOptions { controller: true, block_owner_deletion: .Some(false) }
+let options = controller_runtime.OwnerOptions { controller: true, block_owner_deletion: .Some(false) }
 let saved = api.set_owner_reference(root, child, options)?
 let detached = api.remove_owner_reference(root, saved.object, true)?
 ```
@@ -658,7 +658,7 @@ observation. `materialize()?` returns a new object with matching metadata
 and JSON. These calls perform no I/O.
 
 ```blood
-let refs = mirror.runtime.OwnerReferences.from_object(child)?
+let refs = controller_runtime.OwnerReferences.from_object(child)?
 refs.set_controller_reference(root, .Some(false))?
 let edited = refs.materialize()?
 ```
@@ -680,8 +680,8 @@ name and namespace. Optional metadata accepts string labels and annotations.
 The return value is the API server's object, including its revision.
 
 ```blood
-let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
-let options = mirror.runtime.ApplyOptions { field_manager: "settings", field_validation: "Strict" }
+let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+let options = controller_runtime.ApplyOptions { field_manager: "settings", field_validation: "Strict" }
 let saved = api.apply_object(target, "example", r#"{"data":{"mode":"active"}}"#, options)?
 ```
 
@@ -773,8 +773,8 @@ keys, a repeated cursor or an inconsistent revision. Use `list_page` with
 `options.continuation` for bounded page-by-page processing.
 
 ```blood
-let resource = mirror.runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
-let options = mirror.runtime.ListOptions { limit: 250, label_selector: "app=web" }
+let resource = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+let options = controller_runtime.ListOptions { limit: 250, label_selector: "app=web" }
 let snapshot = api.list_objects(resource, options)?
 ```
 
@@ -1003,9 +1003,9 @@ or an empty string. This example runs inside a function with the same
 providers and error handling as [main](../cmd/controller-lab/src/main.blood).
 
 ```blood
-let api = mirror.runtime.ApiClient.open("8001", "", "")?
-defer mirror.runtime.ApiClient.close(move api)
-let op = mirror.runtime.Operation { verb: "list", version: "v1", kind: "Pod", ns: "dev" }
+let api = controller_runtime.ApiClient.open("8001", "", "")?
+defer controller_runtime.ApiClient.close(move api)
+let op = controller_runtime.Operation { verb: "list", version: "v1", kind: "Pod", ns: "dev" }
 let pods = api.execute(op, "")?
 std.sys.Stdio.write_out(pods)?
 ```
@@ -1024,16 +1024,16 @@ disallowed verb do not trigger a refresh. The Go worker exposes
 allow the requested operation.
 
 
-`mirror.runtime.ApiClient.from_kubeconfig(config)?` and
-`mirror.runtime.Registration.from_kubeconfig(config, resource, labels)`
-take a `mirror.runtime.Kubeconfig { path: "./fixture.yaml", context: "lab" }`.
+`controller_runtime.ApiClient.from_kubeconfig(config)?` and
+`controller_runtime.Registration.from_kubeconfig(config, resource, labels)`
+take a `controller_runtime.Kubeconfig { path: "./fixture.yaml", context: "lab" }`.
 Open one client per concurrent worker. For a watch,
-`mirror.runtime.ApiClient.watch(move api, op)?` consumes the client.
-Use `defer mirror.runtime.ApiWatch.close(move stream)` on the returned
+`controller_runtime.ApiClient.watch(move api, op)?` consumes the client.
+Use `defer controller_runtime.ApiWatch.close(move stream)` on the returned
 [stream](../pkg/client/client_watch.blood) and call `stream.next()?` for each
 event. See the [CLI adapter](../pkg/client/client_cli.blood) for both lifetimes.
 
-Catch `mirror.runtime.Error { code, reason, .. }` to handle API failures
+Catch `controller_runtime.Error { code, reason, .. }` to handle API failures
 by their Kubernetes Status fields. For example, a conflict can trigger a
 fresh read and an expired watch can trigger a new list. If the server
 omits the Status code, the client uses the HTTP error code when available.

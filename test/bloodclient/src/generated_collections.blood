@@ -11,12 +11,12 @@ priv fn pool_intent(protocol: str, target: str, regions: Vec<str>) -> EndpointPo
 
 // Both backends receive identical sparse intents. Keep the whole reply so
 // the independent oracle can check FieldsV1 ownership after every step.
-priv fn share_pool(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
+priv fn share_pool(mut api: controller_runtime.ApiClient, ns: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let binding = endpoint_pool_v1(ns)?
-    let alpha = mirror.runtime.ApplyOptions { field_manager: "alpha" }
-    let beta = mirror.runtime.ApplyOptions { field_manager: "beta" }
+    let alpha = controller_runtime.ApplyOptions { field_manager: "alpha" }
+    let beta = controller_runtime.ApplyOptions { field_manager: "beta" }
     let rows = Vec.new<str>()
     let initial = api.apply_typed(binding, "pool", pool_intent("TCP", "web", ["west", "common"]), alpha)?
     rows.push(initial.observed.raw.clone())
@@ -29,15 +29,15 @@ priv fn share_pool(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
         let _ = api.apply_typed(binding, "pool", takeover, beta)?
         false
     } catch {
-        mirror.runtime.Error { code: 409, .. } => true,
+        controller_runtime.Error { code: 409, .. } => true,
         err => fail err,
     }
-    if !blocked { fail mirror.runtime.Error { message: "expected a field conflict" } }
+    if !blocked { fail controller_runtime.Error { message: "expected a field conflict" } }
     beta.force = true
     let final = api.apply_typed(binding, "pool", takeover, beta)?
     if !(final.value.spec.ports is .Some(ports) && ports.len() == 1 && ports[0].target == .Some("proxy")) ||
         !(final.value.spec.regions is .Some(regions) && regions.len() == 2) {
-        fail mirror.runtime.Error { message: "expected one port and two independently owned regions" }
+        fail controller_runtime.Error { message: "expected one port and two independently owned regions" }
     }
     rows.push(final.observed.raw.clone())
     rows
@@ -45,19 +45,19 @@ priv fn share_pool(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
 
 priv fn fake_collections(ns: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let fake = mirror.runtime.ApiFake.new([endpoint_pool_v1_fake_resource()?])?
-    defer mirror.runtime.ApiFake.close(move fake)
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let fake = controller_runtime.ApiFake.new([endpoint_pool_v1_fake_resource()?])?
+    defer controller_runtime.ApiFake.close(move fake)
     let api = fake.client()
-    defer mirror.runtime.ApiClient.close(move api)
+    defer controller_runtime.ApiClient.close(move api)
     share_pool(mut api, ns)?
 }
 
 priv fn apply_collections(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let api = mirror.runtime.ApiClient.from_kubeconfig(mirror.runtime.Kubeconfig { path: endpoint[13..].clone() })?
-    defer mirror.runtime.ApiClient.close(move api)
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = controller_runtime.ApiClient.from_kubeconfig(controller_runtime.Kubeconfig { path: endpoint[13..].clone() })?
+    defer controller_runtime.ApiClient.close(move api)
     let rows = share_pool(mut api, ns)?
     std.sys.Stdio.write_out(std.json.encode(rows))?
 }

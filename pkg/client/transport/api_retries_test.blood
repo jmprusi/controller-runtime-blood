@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "API read retries accept only one bounded integer header with an eligible status" {
     for value in ["", "+2", "-1", "61", "0, 0", "0.5", "Tue, 27 Dec 2022 03:00:00 GMT", "18446744073709551616"] {

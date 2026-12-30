@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const FAKE_POD_DEMO: str = "/api/v1/namespaces/dev/pods/demo"
 

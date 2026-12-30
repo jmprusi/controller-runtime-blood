@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A request rejection skips delegation. A response rejection reports an
 /// error after delegation, without undoing an already committed operation.

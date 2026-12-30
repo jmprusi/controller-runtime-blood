@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the full reference alongside its routing projection. The latter
 // cannot represent blockOwnerDeletion, absent controller or extra fields.

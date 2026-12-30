@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Stream recovery is independent of per-key work queue backoff. The cursor
 // and cache remain owned by this producer during each bounded retry.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the inflater across socket reads. A watch can run indefinitely, so
 // bound each expansion and let the JSON reader apply its per-event limit.

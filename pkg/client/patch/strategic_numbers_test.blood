@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // As in TestStrategicNumbers, weights is a synthetic field used to
 // exercise patch semantics, not an actual member of the Kubernetes Pod.

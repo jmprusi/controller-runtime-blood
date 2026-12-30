@@ -1,19 +1,19 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Example application queue. Retain the standard timer heap, dirty set,
 // receipts and retry budget but dispatch newer arrivals before older ones.
 // No thread shares the insertion counter or scheduler.
 priv struct RecentJobs {
-    queue: mirror.workqueue.TypedQueue<u64>,
+    queue: controller_runtime.workqueue.TypedQueue<u64>,
     sequence: i32 = 0,
     stopped: view std.sync.Atomic<u64>,
     offered: Option<view std.sync.Channel<()>> = .None,
 }
 
-priv fn recent_jobs(policy: mirror.workqueue.RetryPolicy, stopped: std.sync.Atomic<u64>)
-    -> mirror.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
-    mirror.workqueue.QueueDriver {
-        state: RecentJobs { queue: mirror.workqueue.TypedQueue.with_policy<u64>(policy), stopped },
+priv fn recent_jobs(policy: controller_runtime.workqueue.RetryPolicy, stopped: std.sync.Atomic<u64>)
+    -> controller_runtime.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
+    controller_runtime.workqueue.QueueDriver {
+        state: RecentJobs { queue: controller_runtime.workqueue.TypedQueue.with_policy<u64>(policy), stopped },
         offer: { mut q, move key, _priority =>
             q.sequence = q.sequence.saturating_add(1)
             q.queue.add_priority(key, q.sequence)
@@ -87,7 +87,7 @@ test "typed queue driver retries respect the policy and server floor through dra
     let after = std.sync.Atomic.new<u64>(0)
     let stopped = std.sync.Atomic.new<u64>(0)
     let config = TypedController { workers: 3, max_pending: 2,
-        retry: mirror.workqueue.RetryPolicy { attempts: 2, base_ms: 1, max_ms: 1 } }
+        retry: controller_runtime.workqueue.RetryPolicy { attempts: 2, base_ms: 1, max_ms: 1 } }
     provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
         let start = std.sys.Clock.now()
         let report = config.run_with_queue("drain", source, { _name, policy =>
@@ -161,10 +161,10 @@ test "typed queue driver managed cancellation joins the callback before shutdown
 }
 
 priv fn invalid_driver(mode: u64, stopped: std.sync.Atomic<u64>)
-    -> mirror.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
-    let driver = recent_jobs(mirror.workqueue.RetryPolicy {}, stopped)
-    if mode == 0 { driver.inspect = { _q => mirror.workqueue.QueueState { running: 1 } } }
-    if mode == 1 { driver.inspect = { _q => mirror.workqueue.QueueState { pending: 99 } } }
+    -> controller_runtime.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
+    let driver = recent_jobs(controller_runtime.workqueue.RetryPolicy {}, stopped)
+    if mode == 0 { driver.inspect = { _q => controller_runtime.workqueue.QueueState { running: 1 } } }
+    if mode == 1 { driver.inspect = { _q => controller_runtime.workqueue.QueueState { pending: 99 } } }
     if mode == 2 { driver.offer = { mut _q, move _key, _priority => () } }
     if mode == 3 || mode == 4 { driver.take = { mut _q, _now => .None } }
     if mode == 4 {
@@ -176,13 +176,13 @@ priv fn invalid_driver(mode: u64, stopped: std.sync.Atomic<u64>)
     }
     if mode == 5 {
         driver.take = { mut q, _now =>
-            if q.queue.pending() > 0 { .Some(mirror.workqueue.TypedItem.issue(17u64)) } else { .None }
+            if q.queue.pending() > 0 { .Some(controller_runtime.workqueue.TypedItem.issue(17u64)) } else { .None }
         }
     }
     if mode == 6 { driver.complete = { mut _q, move _item, _at, move _out => .Reject } }
     if mode == 7 {
         driver.take = { mut q, now =>
-            if q.queue.running() > 0 { .Some(mirror.workqueue.TypedItem.issue(1u64)) }
+            if q.queue.running() > 0 { .Some(controller_runtime.workqueue.TypedItem.issue(1u64)) }
             else { q.queue.take(now) }
         }
     }
@@ -218,15 +218,15 @@ priv struct SingleJob {
     receipt: Option<u64> = .None,
 }
 
-priv fn single_job(_name: str, _policy: mirror.workqueue.RetryPolicy)
-    -> Result<mirror.workqueue.QueueDriver<str, SingleJob>, Error> from {} {
-    .Ok(mirror.workqueue.QueueDriver {
+priv fn single_job(_name: str, _policy: controller_runtime.workqueue.RetryPolicy)
+    -> Result<controller_runtime.workqueue.QueueDriver<str, SingleJob>, Error> from {} {
+    .Ok(controller_runtime.workqueue.QueueDriver {
         state: SingleJob {},
         offer: { mut q, move key, _priority => q.ready = .Some(move key) },
         promote: { mut _q, _now => () },
         take: { mut q, _now =>
             if q.ready.take() is .Some(key) {
-                let item = mirror.workqueue.TypedItem.issue(move key)
+                let item = controller_runtime.workqueue.TypedItem.issue(move key)
                 q.receipt = .Some(item.receipt_id())
                 .Some(move item)
             } else { .None }
@@ -234,7 +234,7 @@ priv fn single_job(_name: str, _policy: mirror.workqueue.RetryPolicy)
         inspect: { q =>
             let active = if q.receipt.is_some() { 1u64 } else { 0u64 }
             let pending = if q.ready.is_some() { 1u64 } else { active }
-            mirror.workqueue.QueueState { pending, running: active }
+            controller_runtime.workqueue.QueueState { pending, running: active }
         },
         complete: { mut q, move item, _now, move outcome =>
             if q.receipt.take() == .Some(item.receipt_id()) && (outcome is .Success || outcome is .Terminal) {

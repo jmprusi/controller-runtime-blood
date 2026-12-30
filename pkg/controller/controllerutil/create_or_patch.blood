@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy, std.Eq)
 pub enum PatchOperation { Created, Updated, Unchanged, Terminating, UpdatedStatusOnly, UpdatedStatus }

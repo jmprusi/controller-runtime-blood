@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn tracked_pod() -> FakeResource from {} fails { Error } {
     let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
@@ -210,14 +210,16 @@ test "custom tracker can start from seeded rows and process collection deletes t
     }
 }
 
-test "custom tracker rejects unsupported ownership and built-in endpoints before running work" {
+test "custom tracker validates built-in registrations before starting work" {
     provide { std.tasks.PoolTasks } {
-        for mode in ["apply", "eviction"] {
-            let resource = tracked_pod()?
-            if mode == "apply" { resource.apply = true } else { resource.subresources = ["eviction"] }
-            let started = try ApiFake.with_object_tracker<bool>([move resource], FakeRows {}, FakeRows.delegate) { _fake => true }
-            assert started.is_err()
-        }
+        let resource = tracked_pod()?
+        resource.subresources = ["eviction"]
+        resource.apply = true
+        let started = ApiFake.with_object_tracker<bool>([resource.clone()], FakeRows {}, FakeRows.delegate) { _fake => true }?
+        assert started
+        resource.subresources = ["scale"]
+        let invalid = try ApiFake.with_object_tracker<bool>([move resource], FakeRows {}, FakeRows.delegate) { _fake => true }
+        assert invalid.is_err()
     }
 }
 

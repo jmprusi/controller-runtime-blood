@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A borrowed, registration-scoped handle passed to Managed.source. Its
 /// bounded channel is also the destination of the controller's watch events.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Projected service account tokens may change while a connection is idle.
 // Reopen the path so an atomic symlink replacement takes effect immediately.

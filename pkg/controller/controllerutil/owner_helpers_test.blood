@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const OWNER_DRAFT: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"child","namespace":"dev"}}"#
 

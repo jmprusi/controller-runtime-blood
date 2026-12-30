@@ -44,15 +44,15 @@ Package {
     name: "notifier",
     entry: "notifier.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
-    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] }],
+    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "controller_runtime", caps: [.Fs] }],
 }
 ```
 
 Use `namespace notifier` in the new source file. Each dependency names a
-workspace member. `mirror.runtime` is the public runtime namespace in the
-`mirror` package. Applications that use a custom work queue can add
-`Dep { name: "mirror.workqueue", caps: [] }`. Test programs that run under
-the Blood launcher can add `Dep { name: "mirror.envtest", caps: [.Fs] }`.
+workspace member. The runtime package and its namespace share the name
+`controller_runtime`. Applications that use a custom work queue can add
+`Dep { name: "controller_runtime.workqueue", caps: [] }`. Test programs that run under
+the Blood launcher can add `Dep { name: "controller_runtime.envtest", caps: [.Fs] }`.
 The launcher, generator, control-plane assets and Go harness belong to the
 development checkout.
 
@@ -64,3 +64,21 @@ namespace. Review `app/README.md` before connecting it to a cluster.
 The source archive includes `COMPATIBILITY.md` and benchmark reports.
 The project uses the Apache License 2.0. Keep `LICENSE`,
 `THIRD_PARTY_NOTICES.md` and the dependency licenses with distributions.
+
+## Upgrade an existing operator
+
+The package rename changes Blood source and manifests. Update the dependencies
+in `package.blood` and the qualified symbols in your application together.
+
+| Previous use | Current use |
+| --- | --- |
+| `Dep { name: "mirror", caps: [.Fs] }` | `Dep { name: "controller_runtime", caps: [.Fs] }` |
+| `mirror.runtime.ApiClient` | `controller_runtime.ApiClient` |
+| `mirror.workqueue` | `controller_runtime.workqueue` |
+| `mirror.envtest` | `controller_runtime.envtest` |
+
+The `ctrl` package keeps its name. Rebuild generated bindings with the
+updated `crdgen`, or apply the same namespace changes to their source.
+Fresh operator exports keep the runtime under `pkg/`. Existing workspaces
+can keep their directory names if the paths in `workspace.blood` still match.
+Preserve existing Kubernetes labels, finalizers, Lease IDs and metric names.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const MAX_API_READ_RETRIES: u64 = 10
 

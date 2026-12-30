@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const OLD_CONDITION: str = r#"{"type":"Ready","status":"Unknown","lastTransitionTime":"2026-02-01T04:05:06.123456789+01:00","reason":"Pending","message":"","custom":{"number":900719925474099312345}}"#
 priv const FOREIGN_CONDITION: str = r#"{"type":"demo.io/Started","status":"True","lastTransitionTime":"2026-01-01T00:00:00Z","reason":"Running","message":"ok","extension":1.230000000000000000000045}"#

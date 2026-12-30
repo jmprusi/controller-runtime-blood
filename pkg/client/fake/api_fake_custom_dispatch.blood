@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn tracker_key(store: FakeStore, key: FakeKey) -> TrackerKey from {} {
     let descriptor = store.resources[key.id].descriptor
@@ -67,20 +67,26 @@ priv fn load_tracker_rows(mut store: FakeStore, key: FakeKey) -> Option<Response
     .None
 }
 
-priv fn commit_tracker(mut store: FakeStore, key: FakeKey, current: str, creating: bool)
+priv fn commit_tracker(mut store: FakeStore, key: FakeKey, current: str, creating: bool, plan: Option<FakeApply>)
     -> Option<Response> from {} {
     if store.backend.is_empty() { return .None }
     let verb: TrackerVerb = if current.is_empty() { .Delete } else if creating { .Create }
         else if store.backend[0].patch { .Patch } else { .Update }
-    let req = TrackerRequest { verb, key: tracker_key(store, key),
+    // Ordinary writes can also stage owner updates. Only an apply has
+    // a nonempty plan manager. Never hand a provider the live owner map.
+    let apply: Option<ApplyOptions> = if plan is .Some(p) && !p.manager.is_empty() {
+        .Some(ApplyOptions { field_manager: p.manager.clone(), force: p.force })
+    } else { .None }
+    let req = TrackerRequest { verb, key: tracker_key(store, key), apply,
         previous: store.rows.get_cloned(key) ?? "", current: current.clone() }
     let outcome = try tracker_exchange(mut store.backend[0], move req)
     if outcome is .Err(err) { return .Some(tracker_failure(err)) }
     .None
 }
 
-priv fn admit_tracker_watch(mut store: FakeStore, key: FakeKey) fails { Error } {
+priv fn admit_tracker_watch(mut store: FakeStore, key: FakeKey, id: u64) fails { Error } {
     if store.backend.is_empty() { return }
-    let req = TrackerRequest { key: tracker_key(store, key), verb: .Watch }
+    let req = TrackerRequest { key: tracker_key(store, key), verb: .Watch, watch_id: id,
+        watch_plural: store.resources[key.id].plural.clone() }
     let _ = tracker_exchange(mut store.backend[0], move req)?
 }

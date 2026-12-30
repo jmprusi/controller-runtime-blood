@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "discovery only refreshes cached kind and subresource misses when enabled" {
     let cache = Map.new<str, Discovery>()

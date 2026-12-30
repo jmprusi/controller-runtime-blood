@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn compact_fixture() -> Source fails { Error } {
     let registry = Registry.new()
@@ -7,7 +7,7 @@ priv fn compact_fixture() -> Source fails { Error } {
         registry, eligible: |obj| !obj.metadata.uid.is_empty(),
         desired: |c, obj| .Ok(lookup(obj.data, c.name)),
     }
-    Source { queue: mirror.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
+    Source { queue: controller_runtime.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
         live: Map.new<str, str>(), policy }
 }
 

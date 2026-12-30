@@ -8,27 +8,27 @@ priv const CORE_API: str = r#"{"groupVersion":"v1","resources":[{"name":"configm
 priv const CM_PATH: str = "/api/v1/namespaces/dev/configmaps"
 priv const STATUS_PATH: str = "/apis/lab.example/v1/namespaces/dev/greetings/hello/status"
 
-priv fn greeting_steps() -> Vec<mirror.runtime.ApiStep> {
+priv fn greeting_steps() -> Vec<controller_runtime.ApiStep> {
     [
-        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
-        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
-        mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", status: 404,
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
+        controller_runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", status: 404,
             reply: r#"{"kind":"Status","apiVersion":"v1","code":404,"reason":"NotFound","status":"Failure"}"# },
     ]
 }
 
 test "offline Greeting creates a controlled child and patches the observed status" {
-    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let root = controller_runtime.Object.from_json(INPUT_ROOT)?
     let steps = greeting_steps()
-    steps.push(mirror.runtime.ApiStep { method: "POST", path: CM_PATH, status: 201, reply: "{}" })
-    steps.push(mirror.runtime.ApiStep { method: "PATCH", path: STATUS_PATH, reply: "{}" })
-    let script = mirror.runtime.ApiScript.new(move steps)?
-    defer mirror.runtime.ApiScript.close(move script)
+    steps.push(controller_runtime.ApiStep { method: "POST", path: CM_PATH, status: 201, reply: "{}" })
+    steps.push(controller_runtime.ApiStep { method: "PATCH", path: STATUS_PATH, reply: "{}" })
+    let script = controller_runtime.ApiScript.new(move steps)?
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
               std.sys.Random.Fixed, GreetingOperator(false, false) } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
-        let result = mirror.runtime.Operator.reconcile("greetings", root, mut api, .None)?
+        defer controller_runtime.ApiClient.close(move api)
+        let result = controller_runtime.Operator.reconcile("greetings", root, mut api, .None)?
         assert result.requeue_after_ms == 0
     }
     let calls = script.verify()?
@@ -48,21 +48,21 @@ test "offline Greeting creates a controlled child and patches the observed statu
 }
 
 test "offline Greeting returns a conflict to the queue without declaring readiness" {
-    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let root = controller_runtime.Object.from_json(INPUT_ROOT)?
     let steps = greeting_steps()
-    steps.push(mirror.runtime.ApiStep { method: "POST", path: CM_PATH, status: 409, reply:
+    steps.push(controller_runtime.ApiStep { method: "POST", path: CM_PATH, status: 409, reply:
         r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"AlreadyExists","code":409}"# })
-    let script = mirror.runtime.ApiScript.new(move steps)?
-    defer mirror.runtime.ApiScript.close(move script)
+    let script = controller_runtime.ApiScript.new(move steps)?
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
               std.sys.Random.Fixed, GreetingOperator(false, false) } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         try {
-            let _ = mirror.runtime.Operator.reconcile("greetings", root, mut api, .None)?
+            let _ = controller_runtime.Operator.reconcile("greetings", root, mut api, .None)?
             assert false
         } catch {
-            mirror.runtime.Error { code, reason, .. } => { assert code == 409 && reason == "AlreadyExists" },
+            controller_runtime.Error { code, reason, .. } => { assert code == 409 && reason == "AlreadyExists" },
             err => fail err,
         }
     }
@@ -70,27 +70,27 @@ test "offline Greeting returns a conflict to the queue without declaring readine
 }
 
 test "offline Greeting can read a paginated list and a finite metadata watch" {
-    let steps = Vec.new<mirror.runtime.ApiStep>()
-    steps.push(mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API })
-    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?limit=1",
+    let steps = Vec.new<controller_runtime.ApiStep>()
+    steps.push(controller_runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API })
+    steps.push(controller_runtime.ApiStep { method: "GET", path: "$CM_PATH?limit=1",
         reply: r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"7","continue":"two"},"items":[]}"# })
-    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?continue=two&limit=1",
+    steps.push(controller_runtime.ApiStep { method: "GET", path: "$CM_PATH?continue=two&limit=1",
         reply: r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"7"},"items":[{"metadata":{"namespace":"dev","name":"one","uid":"i","resourceVersion":"6"}}]}"# })
-    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?resourceVersion=7&watch=true",
+    steps.push(controller_runtime.ApiStep { method: "GET", path: "$CM_PATH?resourceVersion=7&watch=true",
         reply: r#"{"type":"MODIFIED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"one","namespace":"dev","uid":"i","resourceVersion":"8"},"data":{"irrelevant":"omit"}}}"# })
-    let script = mirror.runtime.ApiScript.new(move steps)?
-    defer mirror.runtime.ApiScript.close(move script)
+    let script = controller_runtime.ApiScript.new(move steps)?
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
-        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
-        let list = try { api.list_objects(resource, mirror.runtime.ListOptions { limit: 1 })? } catch {
-            err => { mirror.runtime.ApiClient.close(move api); fail err },
+        let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+        let list = try { api.list_objects(resource, controller_runtime.ListOptions { limit: 1 })? } catch {
+            err => { controller_runtime.ApiClient.close(move api); fail err },
         }
         assert list.items.len() == 1 && list.items[0].metadata.name == "one"
-        let stream = mirror.runtime.ApiClient.watch(move api, mirror.runtime.Operation {
+        let stream = controller_runtime.ApiClient.watch(move api, controller_runtime.Operation {
             verb: "watch", version: "v1", kind: "ConfigMap", ns: "dev", version_cursor: list.resource_version, metadata_only: true,
         })?
-        defer mirror.runtime.ApiWatch.close(move stream)
+        defer controller_runtime.ApiWatch.close(move stream)
         let .Some(event) = stream.next()? else { assert false; return }
         assert event.contains("PartialObjectMetadata") && !event.contains("irrelevant")
         assert stream.next()?.is_none()

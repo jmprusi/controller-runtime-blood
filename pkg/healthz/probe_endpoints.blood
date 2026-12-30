@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct ProbeEndpoints { live: str = "/healthz", ready: str = "/readyz" }
 priv struct ProbeRoute { ready: bool, name: str = "" }

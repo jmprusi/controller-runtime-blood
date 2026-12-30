@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Store declarations on the registration. Resolve callbacks only in the
 // dispatcher so shared producers and other registrations stay independent.

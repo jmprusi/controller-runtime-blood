@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn watch_store() -> ApiFake fails { Error } {
     let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }

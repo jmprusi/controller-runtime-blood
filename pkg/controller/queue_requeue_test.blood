@@ -1,11 +1,11 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "polls require a watch, pin object identity, and defer to a positive delay" {
     provide { std.sys.Clock.Test } {
         let lifecycle = new_lifecycle(0)
         let observer = Observer { lifecycle, id: 0 }
         let src = Source {
-            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
             store: ObjectStore.new("dev", false), cached: true, policy: Predicate.operator(|_obj| true),
         }
         let obj = Object { data: .None }

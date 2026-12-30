@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Reuse the nonblocking record buffers and I/O helpers of the API client.
 // The server path only reads authenticated application records.

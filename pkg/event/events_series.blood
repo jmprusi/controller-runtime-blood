@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn validate_event_series(recording: bool, window_ms: u64, batch_ms: u64) fails { Error } {
     if window_ms > 86400000 || (window_ms > 0 && !recording) {

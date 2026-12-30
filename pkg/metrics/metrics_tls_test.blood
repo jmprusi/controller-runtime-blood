@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "metrics TLS requires a dedicated loopback listener and both serving files" {
     assert metrics_tls_config(MetricsTLS {}, 8080, 8080)?.is_none()

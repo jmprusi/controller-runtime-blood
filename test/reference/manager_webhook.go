@@ -80,6 +80,7 @@ func (m Manager) runWebhookRequests(ctx context.Context, server WebhookServer, r
 
 func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 	var cfg WebhookServer
+	var tools, files bool
 	rest := make([]string, 0, len(args))
 	for _, arg := range args {
 		flag, value, _ := strings.Cut(arg, "=")
@@ -92,13 +93,15 @@ func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 			}
 			cfg.DrainTimeout = time.Duration(ms) * time.Millisecond
 			continue
-		case "--webhook-tools":
-			if arg != flag || len(cfg.Mux.routes) != 0 {
-				return nil, nil, fmt.Errorf("expected a single --webhook-tools flag")
+		case "--webhook-tools", "--webhook-files":
+			enabled := &tools
+			if flag == "--webhook-files" {
+				enabled = &files
 			}
-			if err := enableGreetingTools(&cfg); err != nil {
-				return nil, nil, err
+			if arg != flag || *enabled {
+				return nil, nil, fmt.Errorf("expected a single %s flag", flag)
 			}
+			*enabled = true
 			continue
 		case "--tls-reload-ms":
 			ms, err := strconv.ParseUint(value, 10, 32)
@@ -136,6 +139,11 @@ func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 	}
 	if err := cfg.validateService(); err != nil {
 		return nil, nil, err
+	}
+	if tools || files {
+		if err := enableGreetingRoutes(&cfg, tools, files); err != nil {
+			return nil, nil, err
+		}
 	}
 	return &cfg, rest, nil
 }

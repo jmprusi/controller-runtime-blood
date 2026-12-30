@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "client mutations encode only requested delete options including explicit zero grace" {
     let op = Operation { verb: "delete", version: "v1", kind: "Pod", ns: "dev", name: "demo" }

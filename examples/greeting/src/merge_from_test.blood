@@ -3,15 +3,15 @@ namespace greeting
 test "offline Greeting merge from emits just changed members and the observed revision" {
     let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev","uid":"original","resourceVersion":"18","labels":{"app":"demo","retire":"yes"},"annotations":{"remove":"all"}},"data":{"message":"hi","retire":"obsolete","keep":"unchanged"}}"#
     let desired = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev","uid":"original","resourceVersion":"18","labels":{"app":"demo","new":"ok"}},"data":{"message":"hello","keep":"unchanged"}}"#
-    let obj = mirror.runtime.Object.from_json(raw)?
-    let script = mirror.runtime.ApiScript.new([
-        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
-        mirror.runtime.ApiStep { method: "PATCH", path: "$CM_PATH/demo", status: 204 },
+    let obj = controller_runtime.Object.from_json(raw)?
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
+        controller_runtime.ApiStep { method: "PATCH", path: "$CM_PATH/demo", status: 204 },
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         assert !api.merge_from(obj, raw)?
         assert api.merge_from(obj, desired)?
     }
@@ -22,26 +22,26 @@ test "offline Greeting merge from emits just changed members and the observed re
 }
 
 test "offline Greeting merge from skips no-ops before discovery and reports optimistic conflicts once" {
-    let obj = mirror.runtime.Object.from_json(INPUT_ROOT)?
-    let empty = mirror.runtime.ApiScript.new(Vec.new<mirror.runtime.ApiStep>())?
-    defer mirror.runtime.ApiScript.close(move empty)
-    let script = mirror.runtime.ApiScript.new([
-        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
-        mirror.runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello",
+    let obj = controller_runtime.Object.from_json(INPUT_ROOT)?
+    let empty = controller_runtime.ApiScript.new(Vec.new<controller_runtime.ApiStep>())?
+    defer controller_runtime.ApiScript.close(move empty)
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        controller_runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello",
             status: 409, reply: r#"{"kind":"Status","reason":"Conflict","code":409}"# },
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let untouched = empty.client()
-        defer mirror.runtime.ApiClient.close(move untouched)
+        defer controller_runtime.ApiClient.close(move untouched)
         assert !untouched.merge_from(obj, obj.raw)?
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         try {
             let _ = api.merge_from(obj, obj.raw.replace("Hello from Blood", "changed"))?
             assert false
         } catch {
-            mirror.runtime.Error { code, reason, .. } => { assert code == 409 && reason == "Conflict" },
+            controller_runtime.Error { code, reason, .. } => { assert code == 409 && reason == "Conflict" },
             err => fail err,
         }
     }

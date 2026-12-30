@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A store for one resource and scope. Only LIST and watch events write it.
 /// Readers borrow the latest object or clone it to transfer to a worker.
@@ -35,7 +35,7 @@ pub fn ObjectStore.evict(mut store: ObjectStore, name: str) {
 }
 
 priv struct Source {
-    queue: mirror.workqueue.Queue,
+    queue: controller_runtime.workqueue.Queue,
     live: Map<str, str>,
     isolate: bool = false,
     priority_annotation: str = "",
@@ -212,7 +212,7 @@ test "a pending child read cannot suppress a replacement root's independent drif
         eligible: |item| !item.metadata.uid.is_empty(),
         desired: |c, item| Result.Ok(lookup(item.data, c.name)),
     }
-    let src = Source { queue: mirror.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
+    let src = Source { queue: controller_runtime.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
         live: Map.new<str, str>(), policy }
     let obj = Object { metadata: Metadata {
         name: "alex", ns: "dev", uid: "new", version: "2", annotations: .None, labels: .None, deleting: .None,

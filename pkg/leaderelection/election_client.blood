@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Explicit management cluster authentication for the Lease only. No
 /// credentials, TLS flags or contexts are inherited from the controller.

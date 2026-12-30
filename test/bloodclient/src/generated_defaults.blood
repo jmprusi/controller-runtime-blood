@@ -3,17 +3,17 @@ namespace bloodclient
 priv fn plan_label(key: str) -> WorkPlanV1Apply from {} {
     let labels = Map.new<str, str>()
     labels.insert(key.clone(), "yes")
-    WorkPlanV1Apply { metadata: .Some(mirror.runtime.ApplyMetadata { labels: .Some(move labels) }) }
+    WorkPlanV1Apply { metadata: .Some(controller_runtime.ApplyMetadata { labels: .Some(move labels) }) }
 }
 
 // An empty spec gets its own default. A nullable null differs from a
 // missing value, so the final full PUT uses explicit JSON null tokens.
-priv fn work_plan(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
+priv fn work_plan(mut api: controller_runtime.ApiClient, ns: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let binding = work_plan_v1(ns)?
-    let team = mirror.runtime.ApplyOptions { field_manager: "team" }
-    let scale = mirror.runtime.ApplyOptions { field_manager: "scale" }
+    let team = controller_runtime.ApplyOptions { field_manager: "team" }
+    let scale = controller_runtime.ApplyOptions { field_manager: "scale" }
     let saved = api.apply_typed(binding, "plan", plan_label("team"), team)?
     let workers: Vec<WorkPlanV1ApplySpecWorkersItem> = [
         WorkPlanV1ApplySpecWorkersItem { name: .Some("a") },
@@ -25,7 +25,7 @@ priv fn work_plan(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
     }) }
     let changed = api.apply_typed(binding, "plan", intent, scale)?
     let restored = api.apply_typed(binding, "plan", plan_label("other"), scale)?
-    let full = mirror.runtime.Unstructured.new(restored.observed.raw)?
+    let full = controller_runtime.Unstructured.new(restored.observed.raw)?
     let _ = full.set_nested_json(["spec"], r#"{"replicas":null,"mode":null,"note":"manual"}"#)?
     let op = restored.observed.operation("update")
     op.manager = "editor"
@@ -35,19 +35,19 @@ priv fn work_plan(mut api: mirror.runtime.ApiClient, ns: str) -> Vec<str>
 
 priv fn fake_work_plan(ns: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let fake = mirror.runtime.ApiFake.new([work_plan_v1_fake_resource()?])?
-    defer mirror.runtime.ApiFake.close(move fake)
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let fake = controller_runtime.ApiFake.new([work_plan_v1_fake_resource()?])?
+    defer controller_runtime.ApiFake.close(move fake)
     let api = fake.client()
-    defer mirror.runtime.ApiClient.close(move api)
+    defer controller_runtime.ApiClient.close(move api)
     work_plan(mut api, ns)?
 }
 
 priv fn apply_defaults(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let api = mirror.runtime.ApiClient.from_kubeconfig(mirror.runtime.Kubeconfig { path: endpoint[13..].clone() })?
-    defer mirror.runtime.ApiClient.close(move api)
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = controller_runtime.ApiClient.from_kubeconfig(controller_runtime.Kubeconfig { path: endpoint[13..].clone() })?
+    defer controller_runtime.ApiClient.close(move api)
     std.sys.Stdio.write_out(std.json.encode(work_plan(mut api, ns)?))?
 }
 
@@ -68,7 +68,7 @@ test "generated apply configurations populate missing spec paths and preserve de
         assert s.optional is .Some(extra) && extra.delay == .Some(15)
         assert s.workers is .Some(workers) && workers.len() == 2 &&
             workers[0].enabled == .Some(true) && workers[1].enabled == .Some(false)
-        let updated = mirror.runtime.Unstructured.new(rows[3])?
+        let updated = controller_runtime.Unstructured.new(rows[3])?
         assert updated.nested_json(["spec", "mode"])? == .Some("null")
         assert updated.nested_i64(["spec", "replicas"])? == .Some(3)
     }

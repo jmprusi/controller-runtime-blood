@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "metadata projection validates identity and preserves revision without the original payload" {
     let op = Operation { verb: "get", version: "v1", kind: "Secret", ns: "dev", name: "keys", metadata_only: true }

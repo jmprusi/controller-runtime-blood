@@ -5,11 +5,11 @@ test "offline Greeting generated CRD types decode spec, conditions and absent st
     assert kind.resource().kind == "Greeting" && GREETING_V1_LIST_KIND == "GreetingList"
     assert (try greeting_v1("")).is_err()
     let raw = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","uid":"uid-1","namespace":"dev","resourceVersion":"23"},"spec":{"message":"hello"}}"#
-    let item = kind.observe(mirror.runtime.Object.from_json(raw)?)?
+    let item = kind.observe(controller_runtime.Object.from_json(raw)?)?
     assert item.value.spec.message == "hello" && item.value.status.is_none()
     assert std.json.encode(item.value) == r#"{"spec":{"message":"hello"}}"#
     let with_status = raw.replace("\"spec\":", r#""status":{"observedGeneration":2,"ready":true,"conditions":[{"type":"Ready","status":"True","lastTransitionTime":"2026-03-01T10:00:00Z","reason":"Ready","message":"done"}]},"spec":"#)
-    let updated = kind.decode(mirror.runtime.Object.from_json(with_status)?)?
+    let updated = kind.decode(controller_runtime.Object.from_json(with_status)?)?
     let .Some(status) = updated.status else { assert false; return }
     assert status.observed_generation == .Some(2) && status.ready == .Some(true)
     let .Some(conditions) = status.conditions else { assert false; return }

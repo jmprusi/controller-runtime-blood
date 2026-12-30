@@ -1,10 +1,10 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 test "native fixture only accepts a canonical local HTTPS endpoint and a physical client path" {
     let dir = "/work/isolated/client"
     let host = "https://127.0.0.1:12345"
     let env = fixture_environment(host, dir)?
-    let opts = env.config()?.registration(mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }, "app=web")
+    let opts = env.config()?.registration(controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }, "app=web")
     assert opts.endpoint == host && opts.ca_file == "$dir/ca.crt" && opts.token_file == "$dir/token"
     assert opts.http2 && opts.selector == "app=web" && !opts.watching
     for bad in ["", "http://127.0.0.1:443", "https://127.0.0.1", "https://localhost:12345", "https://127.0.0.1:0",

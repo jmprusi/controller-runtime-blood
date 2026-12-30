@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Append a child under the last declared owned resource, or the root.
 pub fn Manager.owns<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str, version: str, kind: str)

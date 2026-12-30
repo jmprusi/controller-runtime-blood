@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn validate_fake_subresources(entry: FakeResource) fails { Error } {
     let t = entry.descriptor
@@ -49,6 +49,9 @@ priv fn fake_subresource(mut store: FakeStore, target: FakeTarget, req: WireRequ
         if req.method == "GET" { return fake_failure(405, "MethodNotAllowed") }
         fake_write_dry_run(query) ?? return fake_failure(405, "MethodNotAllowed")
     } else { false }
+    // A built-in endpoint addresses its parent row in the same store as
+    // normal GET. Keep the staged image until fake_store/fake_delete commits.
+    if load_tracker_rows(mut store, target.key) is .Some(err) { return move err }
     let .Some(raw) = store.rows.get_cloned(target.key) else { return fake_failure(404, "NotFound") }
     let old = Object.from_json(raw)?
     let body = req.body.to_owned()

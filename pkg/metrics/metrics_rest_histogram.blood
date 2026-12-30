@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Optional REST client histograms and retry counter for ordinary API operations.
 /// Initial watch attempts bypass the limiter. Additional watch handshakes

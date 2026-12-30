@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A one-run fan-out for application events shared by keyed controllers.
 /// Allocate one slot per Managed.source before starting the manager. A

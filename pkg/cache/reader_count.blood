@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Count each object once across names and indexed values, applying every
 /// filter to the same snapshot. No matching objects are copied out.

@@ -1,0 +1,124 @@
+namespace controller_runtime.envtest
+
+priv const TEST_ENDPOINT: str = "127.0.0.1:12345"
+priv const SAMPLE_HOOK: str = r#"{"apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingWebhookConfiguration","metadata":{"name":"fixture"},"webhooks":[{"name":"hook.lab.example","clientConfig":{"service":{"name":"example","namespace":"default","path":"mutate-fixture","port":9443},"caBundle":"old"},"objectSelector":{"matchLabels":{"select":"me"}},"sideEffects":"None","admissionReviewVersions":["v1"]}]}"#
+
+test "native fixture webhook service paths normalize and a prepared CA replaces old trust" {
+    let a = rewrite_config(SAMPLE_HOOK, TEST_ENDPOINT, "Y2E=")?
+    let b = rewrite_config(SAMPLE_HOOK.replace("mutate-fixture", "/mutate-fixture"), TEST_ENDPOINT, "Y2E=")?
+    assert a.raw == b.raw && a.name == "fixture" && a.kind == MUTATING
+    assert a.raw.contains(r#""url":"https://127.0.0.1:12345/mutate-fixture""#)
+    assert a.raw.contains(r#""caBundle":"Y2E=""#) && !a.raw.contains("service")
+    assert a.raw.contains(r#""matchLabels":{"select":"me"}"#)
+    let local = rewrite_config(a.raw, TEST_ENDPOINT, "new")?
+    assert local.raw.contains(r#""caBundle":"new""#)
+    assert webhook_path("fixtures/check_one")? == "/fixtures/check_one"
+    for bad in ["", "/", "//x", "x//y", "..", "x/.", "a/../b", "/a?b", "a#b", "/a%2fb", "https://example", "healthz"] {
+        assert (try webhook_path(bad)).is_err()
+    }
+    for raw in [
+        SAMPLE_HOOK.replace("v1", "v1beta1"),
+        SAMPLE_HOOK.replace("mutate-fixture", "/bad path"),
+        SAMPLE_HOOK.replace("service", "notService"),
+        SAMPLE_HOOK.replace(r#""service":"#, r#""url":"https://other.invalid","service":"#),
+        SAMPLE_HOOK.replace(r#""clientConfig":"#, r#""ClientConfig":{},"clientConfig":"#),
+        SAMPLE_HOOK.replace(r#""webhooks":"#, r#""Webhooks":[],"webhooks":"#),
+        a.raw.replace("127.0.0.1", "other.invalid"),
+        a.raw.replace("12345", "123456"),
+    ] {
+        let invalid: Option<HookConfig> = try rewrite_config(raw, TEST_ENDPOINT, "Y2E=")
+        assert invalid.is_none()
+    }
+}
+
+test "native fixture webhook manifests require explicit paths and preflight both kinds before installing" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("hooks", 0o700)?
+        save_manifest("hooks/ignored.txt", "invalid: [")?
+        let validator = SAMPLE_HOOK.replace("Mutating", "Validating").replace("mutate", "validate")
+        save_manifest("hooks/fixtures.yaml", "kind: ConfigMap\n---\n$validator\n---\n$SAMPLE_HOOK")?
+        let opts = WebhookInstallOptions { paths: ["absent", "hooks"] }
+        let missing: Option<HookPlan> = try webhook_plan(opts, TEST_ENDPOINT, "Y2E=")
+        assert missing.is_none()
+        opts.ignore_error_if_path_missing = true
+        let plan = webhook_plan(opts, TEST_ENDPOINT, "Y2E=")?
+        assert plan.timeout_ms == 10_000 && plan.interval_ms == 100
+        assert plan.mutating.len() == 1 && plan.validating.len() == 1
+        assert plan.validating[0].raw.contains("/validate-fixture")
+        save_manifest("hooks/dup.json", SAMPLE_HOOK)?
+        let duplicate: Option<HookPlan> = try webhook_plan(opts, TEST_ENDPOINT, "Y2E=")
+        assert duplicate.is_none()
+    }
+}
+
+test "native fixture localizes every webhook and preserves rule and selector content in order" {
+    let raw = r#"{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingWebhookConfiguration","metadata":{"name":"two"},"webhooks":[{"name":"first.lab.example","clientConfig":{"service":{"name":"demo","namespace":"default","path":"/first"}},"rules":[{"resources":["deployments"],"operations":["UPDATE"]}]},{"name":"second.lab.example","clientConfig":{"service":{"name":"demo","namespace":"default","path":"second"}},"namespaceSelector":{"matchLabels":{"app":"demo"}}}]}"#
+    let result = rewrite_config(raw, TEST_ENDPOINT, "Y2E=")?
+    let hooks = std.json.Cursor.new(result.raw).field("webhooks")?
+    let first = hooks.next_elem()? ?? fail controller_runtime.Error { message: "missing first webhook" }
+    let second = hooks.next_elem()? ?? fail controller_runtime.Error { message: "missing second webhook" }
+    assert first.field("clientConfig")?.field("url")?.as_str()? == "https://127.0.0.1:12345/first"
+    assert second.field("clientConfig")?.field("url")?.as_str()? == "https://127.0.0.1:12345/second"
+    assert first.field("clientConfig")?.field("caBundle")?.as_str()? == "Y2E="
+    assert second.field("clientConfig")?.field("caBundle")?.as_str()? == "Y2E="
+    assert result.raw.contains(r#""operations":["UPDATE"]"#) && !result.raw.contains("service")
+    assert second.field("namespaceSelector")?.field("matchLabels")?.field("app")?.as_str()? == "demo"
+}
+
+priv const HOOK_PATH: str = "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations"
+priv fn hook_discovery() -> controller_runtime.ApiStep {
+    controller_runtime.ApiStep { method: "GET", path: "/apis/admissionregistration.k8s.io/v1",
+        reply: r#"{"groupVersion":"admissionregistration.k8s.io/v1","resources":[{"name":"mutatingwebhookconfigurations","kind":"MutatingWebhookConfiguration","namespaced":false}]}"# }
+}
+
+priv fn observed_config(uid: str, rv: str) -> str from {} {
+    SAMPLE_HOOK.replace(r#""name":"fixture""#, "\"name\":\"fixture\",\"uid\":\"$uid\",\"resourceVersion\":\"$rv\"")
+}
+
+priv fn read_config(uid: str, rv: str) -> controller_runtime.ApiStep from {} {
+    controller_runtime.ApiStep { method: "GET", path: "$HOOK_PATH/fixture", reply: observed_config(uid, rv) }
+}
+
+test "native fixture webhook install retries absent visibility then updates at the current revision" {
+    let missing = controller_runtime.ApiStep { method: "GET", path: "$HOOK_PATH/fixture", status: 404 }
+    let script = controller_runtime.ApiScript.new([
+        hook_discovery(), missing.clone(),
+        controller_runtime.ApiStep { method: "POST", path: "$HOOK_PATH?fieldValidation=Strict", status: 201,
+            reply: observed_config("one", "1") },
+        missing.clone(), read_config("one", "1"), read_config("one", "3"),
+        controller_runtime.ApiStep { method: "PUT", path: "$HOOK_PATH/fixture?fieldValidation=Strict",
+            reply: observed_config("one", "4") },
+        read_config("one", "4"),
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer controller_runtime.ApiClient.close(move api)
+        save_manifest("config.json", SAMPLE_HOOK)?
+        let plan = webhook_plan(WebhookInstallOptions { paths: ["config.json"], poll_interval_ms: 1 }, TEST_ENDPOINT, "Y2E=")?
+        assert install_hooks(mut api, plan)?[0].metadata.version == "1"
+        assert install_hooks(mut api, plan)?[0].metadata.version == "4"
+    }
+    let calls = script.verify()?
+    assert calls[2].body.contains("https://127.0.0.1:12345/mutate-fixture") && !calls[2].body.contains("service")
+    assert calls[6].body.contains(r#""resourceVersion":"3""#) && calls[6].body.contains(r#""caBundle":"Y2E=""#)
+}
+
+test "native fixture webhook installation never accepts a different UID" {
+    let script = controller_runtime.ApiScript.new([
+        hook_discovery(), read_config("old", "1"),
+        controller_runtime.ApiStep { method: "PUT", path: "$HOOK_PATH/fixture?fieldValidation=Strict",
+            reply: observed_config("old", "2") },
+        read_config("new", "3"),
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer controller_runtime.ApiClient.close(move api)
+        save_manifest("config.json", SAMPLE_HOOK)?
+        let plan = webhook_plan(WebhookInstallOptions { paths: ["config.json"] }, TEST_ENDPOINT, "Y2E=")?
+        let failed: Option<Vec<controller_runtime.Object>> = try install_hooks(mut api, plan)
+        assert failed.is_none()
+    }
+    assert script.verify()?.len() == 4
+}

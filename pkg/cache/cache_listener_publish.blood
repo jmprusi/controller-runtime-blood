@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Called only with the store locked. try_send never waits for a consumer,
 // and no application code executes here. Overflow drops just that sink.

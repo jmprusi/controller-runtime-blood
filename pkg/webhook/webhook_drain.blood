@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the gate separate from route metrics. A registration can drain with no
 // diagnostics listener, and the final encrypted response is part of the wait.

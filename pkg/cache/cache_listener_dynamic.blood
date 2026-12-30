@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Registry -> listener hub, never the reverse. Removal runs under the same
 // lock as attach and publication. A reused slot cannot inherit old sinks.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "client certificate refresh requires a bounded interval and explicit file reload" {
     let scope = Resource { version: "v1", kind: "Pod", ns: "dev" }

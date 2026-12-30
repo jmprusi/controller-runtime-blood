@@ -33,5 +33,5 @@ It runs once unless you pass `--watch`.
 | [assignments](../../examples/stream/) | A typed controller for shard assignments |
 
 Earlier checkouts called this executable `mirror`. Use `controller-lab` for
-the Make target and binary. The `mirror.runtime` import and the existing
+the Make target and binary. The `controller_runtime` import and the existing
 Kubernetes labels, annotations and metric names are unchanged.

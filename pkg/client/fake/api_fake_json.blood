@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Store JSON members as raw fragments. Neither an unstructured GET nor a
 // merge of an unrelated property should round an integer through a float.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A callback can request both writes even when cleanup fails. An error
 /// leaves the key installed so that the next reconciliation can retry it.

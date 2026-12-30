@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "leader election metrics follow acquisition and loss with the Lease ID label alone" {
     let manager = Manager.operators()

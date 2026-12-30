@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Each registered name gets a single task with its own API client, using
 /// the first controller's endpoint and credentials. A normal return finishes

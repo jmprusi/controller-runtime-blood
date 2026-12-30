@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn fake_patch_request(fake: ApiFake, path: str, body: str) -> Response from {} fails { Error } {
     scripted_reply(fake.script, WireRequest { method: "PATCH", path, media: "application/json-patch+json", body })?

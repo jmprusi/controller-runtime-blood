@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn scalable_fake(kind: str) -> FakeResource from {} {
     let name = std.text.lower(kind)

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "decoded pages use discovery scope, preserve omitted item types and keep raw numbers" {
     let discovery = Discovery { version: "v1", resources: [

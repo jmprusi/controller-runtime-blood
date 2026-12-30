@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "probe endpoint names require disjoint segment paths and preserve sibling prefixes" {
     let m = Manager.operators()

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Assemble all policies on one fake type to check directive isolation. The
 // strategicpatch fixtures use Deployments, Pods and Nodes respectively.

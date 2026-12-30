@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "metadata sources are explicit and cannot hide an object root" {
     let m = Manager.operators()

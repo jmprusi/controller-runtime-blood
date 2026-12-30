@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Enqueue concrete keys from Managed.request_mapping even if the primary
 /// object is missing or filtered. Only keys in the event namespace are valid.

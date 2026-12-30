@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "static bypass rejects filters and projections in either configuration order" {
     let pods = Resource { version: "v1", kind: "Pod", ns: "dev+qa" }

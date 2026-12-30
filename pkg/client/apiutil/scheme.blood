@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A resource and its collection type. Register one hub per API group and
 /// kind. Additional served versions provide both conversion directions.

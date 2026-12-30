@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A completed list (even an empty one) wakes every subscriber. Expiry keeps
 // the last complete view readable until all replacement pages have arrived.

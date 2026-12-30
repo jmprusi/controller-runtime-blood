@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const WATCH_TEST_ROW: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"u","resourceVersion":"17","labels":{"tier":"test"}},"spec":{"groups":"private","unprojected":9007199254740993},"status":{"ready":true}}"#
 priv const WATCH_TEST_MARK: str = r#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"Pod","metadata":{"resourceVersion":"23","annotations":{"k8s.io/initial-events-end":"true"}}}}"#

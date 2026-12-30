@@ -1,7 +1,7 @@
 Package {
-    name: "mirror.envtest",
+    name: "controller_runtime.envtest",
     caps: [.Fs],
     test_caps: [.Clock, .Scheduler, .Net],
-    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] },
-           Dep { name: "yaml", caps: [] }],
+    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "controller_runtime", caps: [.Fs] },
+           Dep { name: "yaml", caps: [] }, Dep { name: "tls", caps: [.Fs] }],
 }

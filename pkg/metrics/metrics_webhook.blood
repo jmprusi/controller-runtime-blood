@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only fixed, trusted routes become label values. The untrusted request
 // path is used for exact lookup and never retained.
@@ -11,7 +11,7 @@ priv struct WebhookMetrics {
 priv struct WebhookSample {
     active: u64 = 0,
     requests: Map<u64, u64>,
-    latency: mirror.workqueue.QueueDuration = mirror.workqueue.QueueDuration {},
+    latency: controller_runtime.workqueue.QueueDuration = controller_runtime.workqueue.QueueDuration {},
     observed: bool = false,
 }
 
@@ -79,7 +79,7 @@ priv fn finish_webhook(metrics: Option<view WebhookMetrics>, obs: Option<Webhook
         let count = sample.requests.get_cloned(status) ?? 0
         sample.requests.insert(status, count + 1)
         sample.observed = true
-        mirror.workqueue.duration_observe(mut sample.latency, elapsed)
+        controller_runtime.workqueue.duration_observe(mut sample.latency, elapsed)
     }
 }
 

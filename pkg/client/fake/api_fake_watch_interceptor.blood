@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A consumer-side view over the same bounded fake subscription. Data is
 /// detached before the policy runs. No hook runs under the tracker lock.
@@ -31,11 +31,20 @@ pub fn ApiFakeTracker.watch_with<H: WatchInterceptor>(handle: ApiFakeTracker, re
     intercept_fake_watch(handle.state, resource, move hook)?
 }
 
+priv fn fake_watch_diagnostic<H: WatchInterceptor>(hook: H, move err: Error) -> Error from {} {
+    let message = hook.failure_message(err)
+    stream_diagnostic(move err, move message)
+}
+
 priv fn intercept_fake_watch<H: WatchInterceptor>(tracker: std.sync.Mutex<ScriptState>, resource: Resource, move hook: H)
     -> InterceptedFakeWatch<H> from { tracker, hook } fails { Error } {
     let op = Operation { verb: "watch", version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone() }
     watch_preflight(hook, op)?
-    let stream = subscribe_fake(tracker, resource)?
+    let subscription = try subscribe_fake(tracker, resource)
+    let stream = match move subscription {
+        .Ok(open) => move open,
+        .Err(err) => fail fake_watch_diagnostic<H>(hook, move err),
+    }
     InterceptedFakeWatch {
         stream, hook, failed: std.sync.Mutex.new(Option.None<Error>), reading: std.sync.Atomic.new(false),
     }
@@ -82,6 +91,10 @@ pub fn InterceptedFakeWatchReader.try_next<H: WatchInterceptor>(reader: Intercep
 priv fn filter_fake_commit<H: WatchInterceptor>(hook: H, move item: FakeWatchEvent)
     -> Option<FakeWatchEvent> from {} fails { Error } {
     try {
+        if item.event_type == "BOOKMARK" {
+            if move hook.bookmark(item.object.raw) is .Reject { error } { fail error }
+            return .Some(move item)
+        }
         match move decide_watch_event(hook, item.event_type, item.object, false)? {
             .Drop => .None,
             .Keep => .Some(move item),
@@ -114,14 +127,23 @@ priv fn read_fake_intercepted<H: WatchInterceptor>(watch: InterceptedFakeWatchRe
     // terminal for this subscription, even if a different task reads next.
     let skipped = 0u64
     loop {
-        let next = if nonblocking { watch.stream.try_next()? } else { watch.stream.next()? }
-        let .Some(item) = move next else { return .None }
-        let outcome = try filter_fake_commit<H>(watch.hook, move item)
+        let next = try {
+            if nonblocking { watch.stream.try_next()? } else { watch.stream.next()? }
+        }
+        let outcome: Result<Option<FakeWatchEvent>, Error> = match move next {
+            .Ok(.None) => return .None,
+            .Ok(.Some(item)) => try filter_fake_commit<H>(watch.hook, move item),
+            .Err(err) => {
+                if err.reason == "Cancelled" && err.code == 0 { fail err }
+                .Err(move err)
+            },
+        }
         match move outcome {
             .Err(err) => {
-                watch.failed.with { mut last => last = .Some(err.clone()) }
-                stop_fake_watch(watch.tracker, watch.id, watch.stream.stopped)
-                fail err
+                let failure = fake_watch_diagnostic<H>(watch.hook, move err)
+                watch.failed.with { mut last => last = .Some(failure.clone()) }
+                stop_fake_watch(watch.tracker, watch.id)
+                fail failure
             },
             .Ok(.Some(accepted)) => return .Some(move accepted),
             .Ok(.None) => {

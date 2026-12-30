@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "election client configuration stays isolated from the workload credentials and label options" {
     let manager = Manager.operators()

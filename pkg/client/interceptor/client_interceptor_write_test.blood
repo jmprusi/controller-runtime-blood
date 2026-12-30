@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const WRITE_VIEW: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"original","resourceVersion":"41","labels":{"example.com/a":"blue"}},"spec":{"value":"draft"},"status":{"seen":9007199254740993}}"#
 

@@ -1,0 +1,142 @@
+namespace controller_runtime
+
+/// Commits follows normal storage changes, Provider receives external
+/// events only, and Combined accepts both in tracker delivery order.
+@derive(Eq, Copy)
+pub enum FakeWatchMode { Commits, Provider, Combined }
+
+/// A producer for one specific subscription. It borrows the tracker, never
+/// the consumer, and becomes permanently inactive when either end stops.
+/// Pass it to scoped tasks and join them before closing the fake.
+pub struct FakeWatchSource {
+    priv tracker: view std.sync.Mutex<ScriptState>,
+    priv id: u64,
+    priv resource: Resource,
+    priv namespaced: bool,
+}
+
+pub fn FakeWatch.subscription_id(watch: FakeWatch) -> u64 { watch.id }
+
+pub fn InterceptedFakeWatch.subscription_id<H: WatchInterceptor>(watch: InterceptedFakeWatch<H>) -> u64 {
+    watch.stream.id
+}
+
+/// Get a sender by FakeWatch.subscription_id() or TrackerRequest.watch_id.
+/// This lookup must happen outside the storage callback. The ID is unique
+/// to the open watch and cannot target a later watch on the same resource.
+///
+///     let watch = fake.watch(pods)?
+///     defer FakeWatch.close(move watch)
+///     let source = fake.watch_source(watch.subscription_id())?
+///     source.send("ADDED", pod_json)?
+///     source.stop()
+pub fn ApiFake.watch_source(fake: ApiFake, id: u64) -> FakeWatchSource from { fake } fails { Error } {
+    lookup_fake_source(script_state(fake.script), id)?
+}
+
+pub fn ApiFakeTracker.watch_source(handle: ApiFakeTracker, id: u64) -> FakeWatchSource from { handle } fails { Error } {
+    lookup_fake_source(handle.state, id)?
+}
+
+priv fn inactive_source() -> Error from {} {
+    Error { message: "no active provider watch for this subscription", reason: "WatchClosed" }
+}
+
+priv fn lookup_fake_source(tracker: std.sync.Mutex<ScriptState>, id: u64)
+    -> FakeWatchSource from { tracker } fails { Error } {
+    let selected: Option<(Resource, bool)> = tracker.with { mut state =>
+        for i in 0..state.fake.watchers.len() {
+            let sub = state.fake.watchers[i]
+            if sub.id != id { continue }
+            let entry = state.fake.resources[sub.resource]
+            if entry.watch_mode is .Commits { break }
+            let t = entry.descriptor
+            return .Some((Resource { version: t.version.clone(), kind: t.kind.clone(), ns: sub.ns.clone() }, t.namespaced))
+        }
+        .None
+    }
+    let (resource, namespaced) = move selected ?? fail inactive_source()
+    FakeWatchSource { tracker, id, resource, namespaced }
+}
+
+priv fn fake_bookmark(raw: str) -> Object from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let resource = Resource { version: doc.field("apiVersion")?.as_str()?, kind: doc.field("kind")?.as_str()? }
+    decode_event(doc, resource, false, true)?
+}
+
+priv fn validate_provider_event(source: FakeWatchSource, action: str, raw: str) fails { Error, std.json.Bad } {
+    if raw.len() > MAX_FRAME { fail Error { message: "oversized provider event" } }
+    if action == "ERROR" {
+        let doc = document(raw)?
+        check_watch_status(doc)?
+        let diagnostic = decode_api_status(raw)?
+        if diagnostic.code < 400 || diagnostic.code > 599 { fail Error { message: "invalid watch error code" } }
+        return
+    }
+    let obj = match action {
+        "ADDED" | "MODIFIED" | "DELETED" => Object.from_json(raw)?,
+        "BOOKMARK" => fake_bookmark(raw)?,
+        _ => fail Error { message: "unsupported provider event" },
+    }
+    let r = source.resource
+    let ns = obj.metadata.ns
+    if obj.version != r.version || obj.kind != r.kind ||
+        (!ns.is_empty() && (!source.namespaced || !valid_name(ns, false) || (!r.ns.is_empty() && r.ns != ns))) ||
+        (ns.is_empty() && source.namespaced && action != "BOOKMARK") {
+        fail Error { message: "event outside provider watch scope" }
+    }
+}
+
+/// Supply ADDED, MODIFIED or DELETED with a complete versioned object.
+/// BOOKMARK needs the target GVK and a resourceVersion. ERROR takes a v1
+/// failure Status with code 400..599, ends this stream and is raised by
+/// the next read after earlier events drain. No event changes storage.
+/// The producer never waits for a consumer. A full buffer retires this
+/// subscription with WatchOverflow. Invalid events leave it open.
+/// Sending a valid event after stop fails with WatchClosed. An old source
+/// can never send to a new subscription to the same GVK and namespace.
+pub fn FakeWatchSource.send(source: FakeWatchSource, action: str, raw: str) fails { Error } {
+    let valid: Option<()> = try validate_provider_event(source, action, raw)
+    if valid.is_none() { fail Error { message: "invalid provider watch event" } }
+    let failure: Option<Error> = source.tracker.with { mut state =>
+        for i in 0..state.fake.watchers.len() {
+            if state.fake.watchers[i].id != source.id { continue }
+            let notice = FakeNotice { event_type: action.clone(), raw: raw.clone() }
+            let sent = state.fake.watchers[i].sink.try_send(move notice).is_ok()
+            if sent && action != "ERROR" { return .None }
+            let retired = state.fake.watchers.swap_remove(i) ?? break
+            if !sent {
+                overflow_fake_sink(move retired)
+                return .Some(fake_overflow())
+            }
+            release_fake_sink(move retired)
+            return .None
+        }
+        .Some(inactive_source())
+    }
+    if move failure is .Some(err) { fail err }
+}
+
+/// Stop just this producer and wake blocked consumers. Buffered events
+/// remain available. No close is required for a borrowed source.
+pub fn FakeWatchSource.stop(source: FakeWatchSource) {
+    stop_fake_watch(source.tracker, source.id)
+}
+
+/// Wait outside the tracker lock for consumer stop, provider EOF, terminal
+/// failure, or overflow. Cancellation interrupts only this task's wait.
+pub fn FakeWatchSource.wait_stopped(source: FakeWatchSource) fails { std.tasks.Cancelled } {
+    let signal: Option<std.sync.Shared<std.sync.WaitFlag>> = source.tracker.with { mut state =>
+        for i in 0..state.fake.watchers.len() {
+            let sub = state.fake.watchers[i]
+            if sub.id == source.id && sub.end is .Some(flag) { return .Some(flag.share()) }
+        }
+        Option.None<std.sync.Shared<std.sync.WaitFlag>>
+    }
+    let .Some(end) = move signal else { return }
+    let woke = end.with { flag => flag.wait_cancel(.None) }
+    release_fake_end(move end)
+    if !woke { fail std.tasks.Cancelled {} }
+}

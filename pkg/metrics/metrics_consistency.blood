@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One manager-wide row per operation/result. No resource names, versions
 // or transient feed IDs become labels. The final bucket is +Inf.

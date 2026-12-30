@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Defaults for a borrowed client. Empty strings inherit the enclosing scope.
 /// An operation's explicit field manager takes precedence. Dry run is sticky.

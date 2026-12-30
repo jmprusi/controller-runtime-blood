@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "ordered shutdown hooks share task validation and require an overall deadline" {
     let m = Manager.operators()

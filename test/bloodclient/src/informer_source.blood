@@ -6,7 +6,7 @@ priv struct ExternalJob { version: str }
 @derive(Copy)
 priv struct JobFeed {}
 
-priv fn job_selected(event: mirror.runtime.InformerEvent<ExternalJob>) -> bool {
+priv fn job_selected(event: controller_runtime.InformerEvent<ExternalJob>) -> bool {
     match event {
         .Create { item, .. } => item.version != "hidden",
         .Update { previous, current } => previous.version != current.version,
@@ -14,8 +14,8 @@ priv fn job_selected(event: mirror.runtime.InformerEvent<ExternalJob>) -> bool {
     }
 }
 
-priv fn route_job(event: mirror.runtime.InformerEvent<ExternalJob>, out: mirror.runtime.RequestEmitter)
-    -> Result<(), mirror.runtime.Error> from {} {
+priv fn route_job(event: controller_runtime.InformerEvent<ExternalJob>, out: controller_runtime.RequestEmitter)
+    -> Result<(), controller_runtime.Error> from {} {
     try {
         let ns = out.resource().ns
         match event {
@@ -36,18 +36,18 @@ priv fn route_job(event: mirror.runtime.InformerEvent<ExternalJob>, out: mirror.
     }
 }
 
-impl mirror.runtime.InformerHandler<ExternalJob> for JobFeed {
-    fn accept(h: JobFeed, event: mirror.runtime.InformerEvent<ExternalJob>) -> bool { job_selected(event) }
-    fn handle(h: JobFeed, event: mirror.runtime.InformerEvent<ExternalJob>, out: mirror.runtime.RequestEmitter)
-        fails { mirror.runtime.Error } {
+impl controller_runtime.InformerHandler<ExternalJob> for JobFeed {
+    fn accept(h: JobFeed, event: controller_runtime.InformerEvent<ExternalJob>) -> bool { job_selected(event) }
+    fn handle(h: JobFeed, event: controller_runtime.InformerEvent<ExternalJob>, out: controller_runtime.RequestEmitter)
+        fails { controller_runtime.Error } {
         route_job(event, out)?
     }
 }
 
-priv layer PublishJobs(input: mirror.runtime.InformerChannel<ExternalJob>): mirror.runtime.Requests
+priv layer PublishJobs(input: controller_runtime.InformerChannel<ExternalJob>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         if req.controller == "main" && req.name == "activate" {
             input.publish(.Create { item: ExternalJob { version: "visible" }, initial: false })?
             input.publish(.Update { previous: ExternalJob { version: "same" }, current: ExternalJob { version: "same" } })?
@@ -57,38 +57,38 @@ priv layer PublishJobs(input: mirror.runtime.InformerChannel<ExternalJob>): mirr
             input.publish(.Delete { item: ExternalJob { version: "protected" }, tombstone: true })?
         }
         read_marker(mut api, "${req.controller}-${req.name}")?
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
 priv fn serve_external_jobs(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let input = mirror.runtime.InformerChannel.new<ExternalJob>(8)?
-    defer mirror.runtime.InformerChannel.release(move input)
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let input = controller_runtime.InformerChannel.new<ExternalJob>(8)?
+    defer controller_runtime.InformerChannel.release(move input)
     defer input.close()
     input.publish(.Create { item: ExternalJob { version: "hidden" }, initial: true })?
     input.publish(.Create { item: ExternalJob { version: "seed" }, initial: true })?
     run_job_feed(input, endpoint, ns)?
 }
 
-priv fn run_job_feed(input: mirror.runtime.InformerChannel<ExternalJob>, endpoint: str, ns: str)
+priv fn run_job_feed(input: controller_runtime.InformerChannel<ExternalJob>, endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let manager = mirror.runtime.Manager.new<mirror.runtime.InformerController<ExternalJob, mirror.runtime.InformerChannel<ExternalJob>, JobFeed>>()
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let manager = controller_runtime.Manager.new<controller_runtime.InformerController<ExternalJob, controller_runtime.InformerChannel<ExternalJob>, JobFeed>>()
     manager.share_informers = true
     manager.context_values.insert("namespace", ns.clone())
     for name in ["main", "peer"] {
-        let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-        let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+        let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
         config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
-        let plan = mirror.runtime.ControllerBuilder.new(move config)
+        let plan = controller_runtime.ControllerBuilder.new(move config)
         plan.name = name.clone()
         if name == "main" {
-            plan.complete_informer(mut manager, mirror.runtime.InformerBinding { source: input, handler: JobFeed {} })?
+            plan.complete_informer(mut manager, controller_runtime.InformerBinding { source: input, handler: JobFeed {} })?
         } else {
-            plan.complete(mut manager, mirror.runtime.InformerController.plain())?
+            plan.complete(mut manager, controller_runtime.InformerController.plain())?
         }
     }
-    provide { PublishJobs(input) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+    provide { PublishJobs(input) } { controller_runtime.Manager.serve_requests(move manager, "0")? }
 }

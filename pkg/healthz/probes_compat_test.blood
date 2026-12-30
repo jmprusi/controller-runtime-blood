@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "probe compatibility keeps exclusions request-local and cannot bypass cache synchronization" {
     let manager = Manager.operators()

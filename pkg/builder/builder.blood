@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// How a secondary event reaches this controller's queue. Requests and
 /// Handler resolve Managed.request_mapping and Managed.request_handler.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const NESTED_SAMPLE: str = r#"{"metadata":{"labels":{"app.kubernetes.io/name":"controller"}},"spec":{"id":9007199254740993,"ratio":1.0,"active":false,"empty":"","absent":null,"array":[{"name":"first"}]}}"#
 

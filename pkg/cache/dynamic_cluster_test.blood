@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "cluster watches require an explicit registration grant and an active subscription to read" {
     let root = reader_item("root", "1", "null")

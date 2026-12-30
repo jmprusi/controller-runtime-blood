@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const CACHE_FIXTURE: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x","namespace":"dev","uid":"original","generation":1,"resourceVersion":"23","labels":{"source":"old"},"managedFields":[{"manager":"writer"}],"finalizers":["keep"],"ownerReferences":[{"apiVersion":"v1","kind":"Pod","name":"parent","uid":"pod","blockOwnerDeletion":true}]},"data":{"status":"nested","fraction":1.23000000000000000001,"large":1234567890123456789012345},"status":{"value":"discard"}}"#
 

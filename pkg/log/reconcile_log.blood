@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Identifies one callback attempt. A retry or delayed check gets a fresh ID.
 pub struct ReconcileContext {

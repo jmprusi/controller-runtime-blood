@@ -11,10 +11,31 @@ import (
 // Keep application routes out of the transport. Each registration binds
 // a trusted dispatch name. The incoming path never becomes a metric label.
 func enableGreetingTools(s *WebhookServer) error {
+	return enableGreetingRoutes(s, true, false)
+}
+
+func enableGreetingRoutes(s *WebhookServer, tools, files bool) error {
 	for _, path := range greetingWebhookPaths() {
 		if err := s.Mux.Register("POST", path, "review"); err != nil {
 			return err
 		}
+	}
+	s.Started = new(WebhookStarted)
+	if files {
+		for _, route := range []webhookRoute{
+			{"", "/webhook/files/{path...}", "fallback"},
+			{"GET", "/webhook/files/{path...}", "get"},
+			{"HEAD", "/webhook/files/{name}", "head"},
+			{"OPTIONS", "/webhook/files/{path...}", "options"},
+			{"PROPFIND", "/webhook/files/{path...}", "propfind"},
+		} {
+			if err := s.Mux.Register(route.method, route.path, route.name); err != nil {
+				return err
+			}
+		}
+	}
+	if !tools {
+		return nil
 	}
 	if err := s.Mux.Register("GET", "/webhook/started", "started"); err != nil {
 		return err
@@ -30,7 +51,6 @@ func enableGreetingTools(s *WebhookServer) error {
 	if err := s.Mux.Register("GET", "/webhook/items/current", "current"); err != nil {
 		return err
 	}
-	s.Started = new(WebhookStarted)
 	return nil
 }
 
@@ -57,6 +77,21 @@ func greetingTool(ctx context.Context, req WebhookRequest, body []byte) (int, []
 		return reviewHTTPWebhook(ctx, req, body)
 	case "started":
 		return http.StatusOK, []byte(`{"started":true}`)
+	case "head":
+		return http.StatusOK, []byte(`{"head":true}`)
+	case "get", "options", "propfind", "fallback":
+		method := req.Method
+		switch method {
+		case "HEAD":
+			method = "GET"
+		case "POST", "PUT", "PATCH":
+			var fields map[string]json.RawMessage
+			if !decodeReview(body, &fields) || fields == nil {
+				return http.StatusBadRequest, nil
+			}
+		}
+		// Diagnostic only. No filesystem reads or other side effects.
+		return http.StatusOK, []byte(`{"path":"` + req.PathValue("path") + `","method":"` + method + `","route":"` + req.Route + `"}`)
 	case "current":
 		return http.StatusOK, []byte(`{"current":true}`)
 	case "item", "check-message":

@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 test "object queue driver enforces one receipt per key including dirty, delayed and active work" {
     let q = Queue.with_policy(RetryPolicy { base_ms: 10, attempts: 2 })

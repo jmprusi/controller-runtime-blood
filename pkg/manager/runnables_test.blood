@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "runnable registrations have unique, bounded names and require a layer" {
     let m = Manager.operators()

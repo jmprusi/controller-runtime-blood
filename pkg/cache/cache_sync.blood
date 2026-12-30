@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const CACHE_SYNC_DEFAULT_MS: u64 = 120000
 priv const CACHE_SYNC_MAX_MS: u64 = 86400000

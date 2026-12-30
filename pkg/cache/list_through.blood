@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Read a complete collection in lexical key order. Static entries use
 /// their registered indexes. Otherwise the first read subscribes to all

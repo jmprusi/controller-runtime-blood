@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Explicit interest in one on-demand informer, independent of any root.
 /// Retain the handle while reading or listening. Close every acquisition,

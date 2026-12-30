@@ -18,18 +18,18 @@ priv struct GreetingInput { spec: GreetingV1Spec }
 @derive(std.Json)
 priv struct ChildFields { data: Data }
 
-priv fn current(root: mirror.runtime.Object, want: Status) -> bool {
+priv fn current(root: controller_runtime.Object, want: Status) -> bool {
     let status = std.json.Cursor.new(root.raw).field("status") ?? return false
     let bytes = status.raw() ?? return false
     let have = std.json.decode_bytes<Status>(bytes) ?? return false
     have.generation == want.generation && have.ready == want.ready && have.reason == want.reason
 }
 
-priv fn report(mut api: mirror.runtime.ApiClient, root: mirror.runtime.Object, move conditions: Option<mirror.runtime.Conditions>,
+priv fn report(mut api: controller_runtime.ApiClient, root: controller_runtime.Object, move conditions: Option<controller_runtime.Conditions>,
     ready: bool, reason: str)
-    -> mirror.runtime.ReconcileResult
+    -> controller_runtime.ReconcileResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let want = Status { generation: root.metadata.generation, ready, reason: reason.clone() }
     let note = match reason {
         "InvalidSpec" => "Greeting requires spec.message",
@@ -39,7 +39,7 @@ priv fn report(mut api: mirror.runtime.ApiClient, root: mirror.runtime.Object, m
     let status = std.json.encode(want)
     let changed = !current(root, want)
     if move conditions is .Some(list) {
-        let condition = mirror.runtime.Condition {
+        let condition = controller_runtime.Condition {
             kind: "Ready", status: if ready { .True } else { .False },
             observed_generation: root.metadata.generation, reason: reason.clone(), message: note.clone(),
         }
@@ -48,35 +48,35 @@ priv fn report(mut api: mirror.runtime.ApiClient, root: mirror.runtime.Object, m
             status = list.status_with(status)?
         }
     }
-    if !changed { return mirror.runtime.ReconcileResult {} }
+    if !changed { return controller_runtime.ReconcileResult {} }
     try {
         api.patch_status(root, status)?
         api.record_event(root, if ready { "Normal" } else { "Warning" }, reason, "Reconcile", note)
     } catch {
-        mirror.runtime.Error { code: 404, .. } => return mirror.runtime.ReconcileResult {},
+        controller_runtime.Error { code: 404, .. } => return controller_runtime.ReconcileResult {},
         err => fail err,
     }
-    mirror.runtime.ReconcileResult {}
+    controller_runtime.ReconcileResult {}
 }
 
-priv fn cleanup(mut api: mirror.runtime.ApiClient, root: mirror.runtime.Object, target: mirror.runtime.Resource)
-    -> mirror.runtime.ReconcileResult
+priv fn cleanup(mut api: controller_runtime.ApiClient, root: controller_runtime.Object, target: controller_runtime.Resource)
+    -> controller_runtime.ReconcileResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    if !root.has_finalizer(FINALIZER) { return mirror.runtime.ReconcileResult {} }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    if !root.has_finalizer(FINALIZER) { return controller_runtime.ReconcileResult {} }
     if api.get_object(target, root.metadata.name)? is .Some(child) && api.controlled_by(child, root) {
         if child.metadata.deleting.is_none() { api.delete_observed(child)? }
         // A 202 can leave a terminating child. Confirm absence with a live read.
-        return mirror.runtime.ReconcileResult { requeue_after_ms: 100 }
+        return controller_runtime.ReconcileResult { requeue_after_ms: 100 }
     }
     try { let _ = api.set_finalizer(root, FINALIZER, false)? } catch {
-        mirror.runtime.Error { code: 404, .. } => return mirror.runtime.ReconcileResult {},
+        controller_runtime.Error { code: 404, .. } => return controller_runtime.ReconcileResult {},
         err => fail err,
     }
-    mirror.runtime.ReconcileResult {}
+    controller_runtime.ReconcileResult {}
 }
 
-priv fn desired(root: mirror.runtime.Object) -> Option<str> from {} {
+priv fn desired(root: controller_runtime.Object) -> Option<str> from {} {
     // A malformed status can still be repaired from a valid spec.
     let target = greeting_v1(root.metadata.ns) ?? return .None
     let resource = target.resource()
@@ -85,16 +85,16 @@ priv fn desired(root: mirror.runtime.Object) -> Option<str> from {} {
     .Some(move input.spec.message)
 }
 
-pub layer GreetingOperator(conditions: bool, refresh_discovery: bool): mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+pub layer GreetingOperator(conditions: bool, refresh_discovery: bool): controller_runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: controller_runtime.Object, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         reconcile_greeting(conditions, refresh_discovery, "", root, mut api, reader)?
     }
 }
 
-priv layer ConfirmingGreetingOperator(conditions: bool, refresh_discovery: bool, confirm_child: str): mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+priv layer ConfirmingGreetingOperator(conditions: bool, refresh_discovery: bool, confirm_child: str): controller_runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: controller_runtime.Object, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         reconcile_greeting(conditions, refresh_discovery, confirm_child, root, mut api, reader)?
     }
 }
@@ -106,17 +106,17 @@ priv fn valid_confirmation(mode: str) -> bool {
     }
 }
 
-priv fn cached_child(reader: mirror.runtime.CacheReader, mode: str, target: mirror.runtime.Resource, name: str)
-    -> Option<mirror.runtime.Object> from {} fails { mirror.runtime.Error } {
+priv fn cached_child(reader: controller_runtime.CacheReader, mode: str, target: controller_runtime.Resource, name: str)
+    -> Option<controller_runtime.Object> from {} fails { controller_runtime.Error } {
     if mode.ends_with("get") { return reader.get(target, name)? }
-    let items = reader.list(target, mirror.runtime.CacheQuery {})?
+    let items = reader.list(target, controller_runtime.CacheQuery {})?
     for child in move items {
         if child.metadata.name == name { return .Some(move child) }
     }
     .None
 }
 
-priv fn matches_message(child: mirror.runtime.Object, message: str) -> bool {
+priv fn matches_message(child: controller_runtime.Object, message: str) -> bool {
     let data = std.json.Cursor.new(child.raw).field("data") ?? return false
     let value = data.field("message") ?? return false
     (value.as_str() ?? return false) == message
@@ -124,7 +124,7 @@ priv fn matches_message(child: mirror.runtime.Object, message: str) -> bool {
 
 // Metadata can confirm only the exact incarnation and revision whose
 // complete live body carried the requested message.
-priv fn confirmed_child(child: mirror.runtime.Object, observed: Option<mirror.runtime.Object>,
+priv fn confirmed_child(child: controller_runtime.Object, observed: Option<controller_runtime.Object>,
     metadata_only: bool, message: str) -> bool {
     if !metadata_only { return matches_message(child, message) }
     let .Some(live) = observed else { return false }
@@ -134,55 +134,55 @@ priv fn confirmed_child(child: mirror.runtime.Object, observed: Option<mirror.ru
 }
 
 priv fn reconcile_greeting(conditions: bool, refresh_discovery: bool, confirm_child: str,
-    root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-    -> mirror.runtime.ReconcileResult from {}
+    root: controller_runtime.Object, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+    -> controller_runtime.ReconcileResult from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let _ = api.log_reconcile("greeting-reconcile", Map.new<str, str>())
     api.set_refresh_on_miss(refresh_discovery)
     if root.metadata.uid.is_empty() || root.metadata.version.is_empty() {
-        fail mirror.runtime.Error { message: "Greeting requires UID and resourceVersion" }
+        fail controller_runtime.Error { message: "Greeting requires UID and resourceVersion" }
     }
-    let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone() }
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone() }
     if root.metadata.deleting.is_some() { return cleanup(mut api, root, target)? }
 
     api.require_status(root)?
-    let list: Option<mirror.runtime.Conditions> = if conditions {
-        Option.Some(mirror.runtime.conditions_for(root)?)
+    let list: Option<controller_runtime.Conditions> = if conditions {
+        Option.Some(controller_runtime.conditions_for(root)?)
     } else { Option.None }
     let .Some(message) = desired(root) else { return report(mut api, root, move list, false, "InvalidSpec")? }
     let changed = try { api.set_finalizer(root, FINALIZER, true)? } catch {
-        mirror.runtime.Error { code: 404, .. } => return mirror.runtime.ReconcileResult {},
+        controller_runtime.Error { code: 404, .. } => return controller_runtime.ReconcileResult {},
         err => fail err,
     }
     // A fresh read picks up the finalizer's revision and intervening edits.
-    if changed { return mirror.runtime.ReconcileResult { requeue_after_ms: 1 } }
+    if changed { return controller_runtime.ReconcileResult { requeue_after_ms: 1 } }
     if confirm_child.starts_with("dynamic-") {
-        let .Some(cache) = reader else { fail mirror.runtime.Error { message: "confirmation requires a shared reader" } }
+        let .Some(cache) = reader else { fail controller_runtime.Error { message: "confirmation requires a shared reader" } }
         // The first complete snapshot wakes this root for a fresh attempt.
-        if !cache.watch_object(target, root.metadata.name, root)? { return mirror.runtime.ReconcileResult {} }
+        if !cache.watch_object(target, root.metadata.name, root)? { return controller_runtime.ReconcileResult {} }
     }
     let fields = std.json.encode(ChildFields { data: Data { message: message.clone() } })
     let metadata_only = confirm_child.starts_with("metadata-")
     let (outcome, observed) = if metadata_only {
         api.ensure_controlled_object(root, target, root.metadata.name, fields)?
     } else {
-        (api.ensure_controlled(root, target, root.metadata.name, fields)?, Option.None<mirror.runtime.Object>)
+        (api.ensure_controlled(root, target, root.metadata.name, fields)?, Option.None<controller_runtime.Object>)
     }
     match outcome {
         .Conflict => return report(mut api, root, move list, false, "NameConflict")?,
-        .Terminating => return mirror.runtime.ReconcileResult { requeue_after_ms: 100 },
-        .Gone => return mirror.runtime.ReconcileResult { requeue_after_ms: 1 },
+        .Terminating => return controller_runtime.ReconcileResult { requeue_after_ms: 100 },
+        .Gone => return controller_runtime.ReconcileResult { requeue_after_ms: 1 },
         .Created | .Updated | .Unchanged => {},
     }
     if !confirm_child.is_empty() {
-        let .Some(cache) = reader else { fail mirror.runtime.Error { message: "confirmation requires a shared reader" } }
+        let .Some(cache) = reader else { fail controller_runtime.Error { message: "confirmation requires a shared reader" } }
         let .Some(child) = cached_child(cache, confirm_child, target, root.metadata.name)? else {
-            return mirror.runtime.ReconcileResult { requeue_after_ms: 100 }
+            return controller_runtime.ReconcileResult { requeue_after_ms: 100 }
         }
         if child.metadata.deleting.is_some() || !api.controlled_by(child, root) ||
             !confirmed_child(child, observed, metadata_only, message) {
-            return mirror.runtime.ReconcileResult { requeue_after_ms: 100 }
+            return controller_runtime.ReconcileResult { requeue_after_ms: 100 }
         }
     }
     report(mut api, root, move list, true, "Reconciled")?

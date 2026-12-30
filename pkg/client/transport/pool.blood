@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Workers exchange owned messages with a single queue owner. Only that owner
 // mutates key states, dispatches jobs, or advances retry deadlines.
@@ -35,7 +35,7 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
     }
     // The dispatcher may exit before a worker finishes. Preserve queue
     // ownership here until the entire worker scope has joined.
-    let retired: Option<Box<mirror.workqueue.ObjectQueueStorage>> = .None
+    let retired: Option<Box<controller_runtime.workqueue.ObjectQueueStorage>> = .None
     let failure: Option<Error> = scope {
         let tasks = fork {
             // The leadership signal is channel closure. A canceled receiver
@@ -85,7 +85,7 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
         else { std.tasks.Task.join_ok(move tasks) }
         error
     }
-    mirror.workqueue.close_queue_driver(policy.queue_driver, move retired)
+    controller_runtime.workqueue.close_queue_driver(policy.queue_driver, move retired)
     std.sync.Channel.release(move pool.jobs)
     std.sync.Channel.release(move pool.results)
     if failure is .Some(err) { fail err }
@@ -222,7 +222,7 @@ test "due retries claim their FIFO position while the worker is busy" {
             jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(0),
         }
         let src = Source {
-            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
             store: ObjectStore.new("dev", false), cached: false, policy: Predicate.operator(|_obj| true),
         }
         enqueue(mut src, "retry")
@@ -251,7 +251,7 @@ test "terminal errors retire only their key and no-op results can schedule live 
         let lifecycle = new_lifecycle(0)
         let observer = Observer { lifecycle, id: 0 }
         let src = Source {
-            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
             store: ObjectStore.new("dev", false), cached: false,
             policy: Predicate {
                 registry: Registry.new(), eligible: |item| !item.metadata.name.is_empty(),
@@ -289,7 +289,7 @@ test "the dispatcher calls a controller delay with its scoped key, except on exh
     config.options(["--max-attempts=2"])?
     validate_retry_delay(config, policy)?
     let src = Source {
-        queue: mirror.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
         store: ObjectStore.new("*", false), cached: true, keyed: true, isolate: true, policy,
     }
     provide { std.sys.Clock.Test } {

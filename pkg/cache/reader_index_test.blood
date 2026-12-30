@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "supplemental indexes support pending and pinned sources and reject unrelated registrations" {
     let root = reader_item("root", "1", "null")

@@ -93,8 +93,8 @@ Both have `get`, `list`, `watch` and `patch` on Pods, and just `list` and
 `watch` on ConfigMaps.
 
 ```blood
-let pods = mirror.runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
-let config = mirror.runtime.Registration.new("8001", pods, "mirror.blood.dev/enabled=true")
+let pods = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+let config = controller_runtime.Registration.new("8001", pods, "mirror.blood.dev/enabled=true")
 config.cached = true
 config.workers = 4
 ```
@@ -110,24 +110,24 @@ collection. The [example's integration test](../test/integration/podnode_test.go
 checks the exact request path, selector, annotation and resourceVersion.
 
 The Blood `Reconciler.reconcile` method now returns
-`mirror.runtime.ReconcileResult`. To migrate a policy that returned a
+`controller_runtime.ReconcileResult`. To migrate a policy that returned a
 vector of annotation changes, wrap that vector in
-`mirror.runtime.ReconcileResult { changes }`. A policy can also request a
+`controller_runtime.ReconcileResult { changes }`. A policy can also request a
 fresh read without writing anything. For example, return this result when
 an external operation is still pending.
 
 ```blood
-return mirror.runtime.ReconcileResult {
-    changes: Vec.new<mirror.runtime.Annotation>(),
+return controller_runtime.ReconcileResult {
+    changes: Vec.new<controller_runtime.Annotation>(),
     requeue_after_ms: 500,
 }
 ```
 
 Return zero delay once the operation finishes. Use
-`fail mirror.runtime.Error.terminal("invalid configuration")` to retire
+`fail controller_runtime.Error.terminal("invalid configuration")` to retire
 the current key without retrying it. Future notifications can still
 schedule that key. Set `config.retry` to a
-`mirror.workqueue.RetryPolicy { base_ms: 100, max_ms: 2000, attempts: 6 }`
+`controller_runtime.workqueue.RetryPolicy { base_ms: 100, max_ms: 2000, attempts: 6 }`
 to customize backoff for that registration.
 
 In the [Go reference](../test/reference/controllers.go), the optional
@@ -485,7 +485,7 @@ during a running attempt and promotes due deadlines even while every
 worker is busy. An incompatible priority or storage policy fails startup.
 
 Set `Predicate.queue_driver` to
-`.Some(mirror.workqueue.ObjectQueueDriver.bounded_fifo(1024))`, or supply
+`.Some(controller_runtime.workqueue.ObjectQueueDriver.bounded_fifo(1024))`, or supply
 the callbacks in [ObjectQueueDriver](../pkg/workqueue/queue_driver.blood).
 The dispatcher serializes offers, takes, completions, timer promotion
 and inspection. Each controller owns its storage. The shutdown callback
@@ -503,7 +503,7 @@ Workers may schedule future offers while a key is in flight. They must call
 `done` once per successful `get`. See the [client-go comparison](../test/integration/concurrent_workqueue_test.go).
 The manager's custom dispatcher callbacks still run serially.
 
-[`mirror.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
+[`controller_runtime.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
 has no Kubernetes or HTTP dependencies. One dispatcher owns its state.
 Create it with `Queue.new()` or `Queue.with_policy(policy)`. Call `add(key)`
 on each notification, then `take(now)` as workers become available.

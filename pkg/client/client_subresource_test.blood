@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "client resolves cross-group subresource body type independently of the parent path" {
     let op = Operation {

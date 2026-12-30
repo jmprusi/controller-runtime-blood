@@ -263,7 +263,7 @@ Blood or `manager.ShareInformers = true` in Go to enable sharing. For
 the field mapping above, the Blood registration looks like this.
 
 ```blood
-let paths = mirror.runtime.FieldPaths { event: "metadata.name", root: "spec.configName" }
+let paths = controller_runtime.FieldPaths { event: "metadata.name", root: "spec.configName" }
 manager.map_fields("messages", "v1", "ConfigMap", paths)?
 ```
 
@@ -390,7 +390,7 @@ lookup returns a map with missing names omitted and copies no payloads.
 dynamic count policy. Quote selectors containing spaces or parentheses,
 for example `'--cache-selector=counts,env in (dev,test),!paused'`. It
 combines with exact filters. In Blood set
-`query.selector = .Some(mirror.runtime.LabelSelector.parse(text)?)`.
+`query.selector = .Some(controller_runtime.LabelSelector.parse(text)?)`.
 Selectors support existence, absence, equality, inequality, set membership
 and integer comparisons.
 
@@ -596,11 +596,11 @@ For example, inside a Blood `reconcile_cached` callback with a nonempty
 occupying a worker during discovery.
 
 ```blood
-let resource = mirror.runtime.Resource {
+let resource = controller_runtime.Resource {
     version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone(),
 }
 if !reader.watch_object(resource, config_name, root)? {
-    return mirror.runtime.ReconcileResult { changes: Vec.new<mirror.runtime.Annotation>() }
+    return controller_runtime.ReconcileResult { changes: Vec.new<controller_runtime.Annotation>() }
 }
 let config = reader.get(resource, config_name)?
 ```
@@ -732,10 +732,10 @@ and lists only its production ConfigMaps.
 
 ```blood
 if !reader.watch_field(resource, "data.team", ["blue"], root)? {
-    return mirror.runtime.ReconcileResult { changes: Vec.new<mirror.runtime.Annotation>() }
+    return controller_runtime.ReconcileResult { changes: Vec.new<controller_runtime.Annotation>() }
 }
 reader.index_field(resource, "data.stage")?
-let query = mirror.runtime.CacheQuery {}
+let query = controller_runtime.CacheQuery {}
 query.fields.insert("data.team", "blue")
 query.fields.insert("data.stage", "prod")
 let matches = reader.list(resource, query)?
@@ -773,13 +773,13 @@ resource in one call. In Blood, the equivalent of a two-name watch with
 two field queries looks like this.
 
 ```blood
-let set = mirror.runtime.WatchSet { names: ["defaults", "overrides"] }
+let set = controller_runtime.WatchSet { names: ["defaults", "overrides"] }
 set.fields.insert("data.team", ["blue", "green"])
 set.fields.insert("data.region", ["west"])
 if !reader.watch_set(resource, set, root)? {
-    return mirror.runtime.ReconcileResult { changes: Vec.new<mirror.runtime.Annotation>() }
+    return controller_runtime.ReconcileResult { changes: Vec.new<controller_runtime.Annotation>() }
 }
-let count = reader.count_matches(resource, set, mirror.runtime.CacheQuery {})?
+let count = reader.count_matches(resource, set, controller_runtime.CacheQuery {})?
 ```
 
 Go exposes `WatchSet{Names: []string{...}, Fields: map[string][]string{...}}`,

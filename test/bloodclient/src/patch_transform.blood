@@ -1,42 +1,42 @@
 namespace bloodclient
 
-priv fn rewrite_patch(op: mirror.runtime.Operation, body: str) -> Result<str, mirror.runtime.Error> from {} {
-    if body.contains(r#""forbidden""#) { return .Err(mirror.runtime.Error { message: "patch rejected" }) }
+priv fn rewrite_patch(op: controller_runtime.Operation, body: str) -> Result<str, controller_runtime.Error> from {} {
+    if body.contains(r#""forbidden""#) { return .Err(controller_runtime.Error { message: "patch rejected" }) }
     let value = if op.verb == "apply" { "applied" } else { "merged" }
     let replacement = if op.status || op.subresource == "status" { "$value-status" } else { value.clone() }
     .Ok(body.replace(r#""draft""#, std.json.encode(replacement)))
 }
 
-priv fn patch_steps(mut api: mirror.runtime.ApiClient, ns: str)
-    -> mirror.runtime.TypedObject<GreetingV1> from {}
+priv fn patch_steps(mut api: controller_runtime.ApiClient, ns: str)
+    -> controller_runtime.TypedObject<GreetingV1> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let binding = greeting_v1(ns)?
     let desired = GreetingV1Apply { spec: .Some(GreetingV1ApplySpec { message: .Some("draft") }) }
-    let _ = api.apply_typed(binding, "sample", desired, mirror.runtime.ApplyOptions { field_manager: "writer" })?
-    let missing = mirror.runtime.Error { message: "missing patched greeting" }
+    let _ = api.apply_typed(binding, "sample", desired, controller_runtime.ApplyOptions { field_manager: "writer" })?
+    let missing = controller_runtime.Error { message: "missing patched greeting" }
     let current = api.get_typed(binding, "sample")? ?? fail missing.clone()
-    if current.value.spec.message != "applied" { fail mirror.runtime.Error { message: "expected rewritten apply" } }
+    if current.value.spec.message != "applied" { fail controller_runtime.Error { message: "expected rewritten apply" } }
     let next = current.value.clone()
     next.spec.message = "forbidden"
     let rejected = try {
         let _ = api.merge_typed(binding, current.observed, next)?
         false
     } catch {
-        mirror.runtime.Error { message: "patch rejected", .. } => true,
+        controller_runtime.Error { message: "patch rejected", .. } => true,
         err => fail err,
     }
-    if !rejected { fail mirror.runtime.Error { message: "expected local rejection" } }
+    if !rejected { fail controller_runtime.Error { message: "expected local rejection" } }
     next.spec.message = "draft"
     let _ = api.merge_typed(binding, current.observed, next)?
     let latest = api.get_typed(binding, "sample")? ?? fail missing.clone()
-    if latest.value.spec.message != "merged" { fail mirror.runtime.Error { message: "expected rewritten merge" } }
+    if latest.value.spec.message != "merged" { fail controller_runtime.Error { message: "expected rewritten merge" } }
     let status = GreetingV1ApplyStatus { reason: .Some("draft"), ready: .Some(true) }
-    let _ = api.apply_typed_status(latest, status, mirror.runtime.ApplyOptions { field_manager: "observer" })?
+    let _ = api.apply_typed_status(latest, status, controller_runtime.ApplyOptions { field_manager: "observer" })?
     let saved = api.get_typed(binding, "sample")? ?? fail missing.clone()
     let edit = saved.value.clone()
-    let .Some(s) = edit.status else { fail mirror.runtime.Error { message: "missing applied status" } }
-    if s.reason != .Some("applied-status") { fail mirror.runtime.Error { message: "expected rewritten status" } }
+    let .Some(s) = edit.status else { fail controller_runtime.Error { message: "missing applied status" } }
+    if s.reason != .Some("applied-status") { fail controller_runtime.Error { message: "expected rewritten status" } }
     s.reason = .Some("draft")
     edit.status = .Some(move s)
     let _ = api.merge_status_typed(binding, saved.observed, edit)?
@@ -46,16 +46,16 @@ priv fn patch_steps(mut api: mirror.runtime.ApiClient, ns: str)
 
 priv fn patch_hook(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let config = mirror.runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true }
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
-    defer mirror.runtime.ApiClient.close(move api)
-    let written = api.with_patch_transform<Result<mirror.runtime.TypedObject<GreetingV1>, mirror.runtime.Error>>(rewrite_patch) { mut scoped =>
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = controller_runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer controller_runtime.ApiClient.close(move api)
+    let written = api.with_patch_transform<Result<controller_runtime.TypedObject<GreetingV1>, controller_runtime.Error>>(rewrite_patch) { mut scoped =>
         try {
             Result.Ok(patch_steps(mut scoped, ns)?)
         } catch {
-            mirror.runtime.Error { message, code, .. } => .Err(mirror.runtime.Error { message, code }),
-            _ => .Err(mirror.runtime.Error { message: "typed patch response failed" }),
+            controller_runtime.Error { message, code, .. } => .Err(controller_runtime.Error { message, code }),
+            _ => .Err(controller_runtime.Error { message: "typed patch response failed" }),
         }
     }?
     let latest = written?

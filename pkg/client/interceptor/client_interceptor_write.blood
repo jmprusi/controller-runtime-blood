@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Transform the prepared JSON of parent resource POST and PUT only.
 /// The callback sees effective defaults and may reject before delegation.

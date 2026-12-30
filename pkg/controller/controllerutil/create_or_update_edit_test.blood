@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const EDIT_STORED: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"u","resourceVersion":"3","generation":1,"managedFields":[{"manager":"other","operation":"Update"}],"annotations":{"other":"keep","obsolete":"yes"},"finalizers":["example.org/hold"]},"spec":{"n":9007199254740993,"message":"first","remove":true},"status":{"ready":false,"drop":true}}"#
 priv const EDIT_AFTER: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"u","resourceVersion":"3","generation":1,"managedFields":[{"manager":"other","operation":"Update"}],"annotations":{"other":"keep"},"finalizers":["example.org/replacement"],"ownerReferences":[{"apiVersion":"v1","kind":"ConfigMap","name":"parent","uid":"parent-uid"}]},"spec":{"n":9007199254740993,"message":"second"},"status":{"ready":false,"drop":true}}"#

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const MAX_API_RATE: u64 = 100000
 

@@ -12,19 +12,19 @@ test "offline Greeting scheme defaults unpersisted input, converts via the hub, 
     let beta = scheme.convert(alpha, "lab.example/v1beta1")?
     assert alpha.contains(r#""greeting":"Hello""#)
     assert beta.contains(r#""text":"Hello""#) && beta.contains("9007199254740993")
-    let source = mirror.runtime.Object.from_json(beta)?
+    let source = controller_runtime.Object.from_json(beta)?
     let stable = scheme.typed<GreetingV1>(HUB, "Greeting", "dev")?
     let projected = scheme.observe(stable, source.clone())?
     assert projected.value.spec.message == "Hello"
     assert projected.observed.version == "lab.example/v1beta1" && projected.observed.raw == beta
     assert projected.observed.metadata.uid == "uid-1" && projected.observed.metadata.version == "104"
     let elsewhere = greeting_v1("qa")?
-    let refused1: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(elsewhere, source.clone())
+    let refused1: Option<controller_runtime.TypedObject<GreetingV1>> = try scheme.observe(elsewhere, source.clone())
     assert refused1.is_none()
     source.metadata.uid = "stale"
-    let refused2: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, source.clone())
+    let refused2: Option<controller_runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, source.clone())
     assert refused2.is_none()
     source.version = HUB
-    let refused3: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, move source)
+    let refused3: Option<controller_runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, move source)
     assert refused3.is_none()
 }

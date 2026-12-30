@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Application event selection and routing. A handler can own configuration
 /// or borrow shared state. Its predicate is independent of root predicates.

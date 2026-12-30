@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn has_delete_options(op: Operation) -> bool {
     op.verb == "delete-collection" || (op.verb == "delete" && op.dry_run) ||

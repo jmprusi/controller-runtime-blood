@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Serve metrics over TLS 1.3 on a dedicated loopback listener. Leaving all
 /// fields empty preserves plaintext serving, including a shared probe socket.

@@ -2,16 +2,16 @@ namespace rollout
 
 priv const ENABLED: str = "reload.lab.example/enabled"
 
-priv fn selected(obj: mirror.runtime.Object) -> bool {
+priv fn selected(obj: controller_runtime.Object) -> bool {
     !obj.metadata.uid.is_empty() && obj.metadata.deleting.is_none() &&
-        mirror.runtime.lookup(obj.metadata.labels, ENABLED) == .Some("true")
+        controller_runtime.lookup(obj.metadata.labels, ENABLED) == .Some("true")
 }
 
 priv struct Workloads {}
-impl mirror.runtime.Reconciler for Workloads {}
-impl mirror.runtime.Managed for Workloads {
-    fn predicate(r: Workloads) -> mirror.runtime.Predicate {
-        mirror.runtime.Predicate.operator(selected)
+impl controller_runtime.Reconciler for Workloads {}
+impl controller_runtime.Managed for Workloads {
+    fn predicate(r: Workloads) -> controller_runtime.Predicate {
+        controller_runtime.Predicate.operator(selected)
     }
 }
 
@@ -19,36 +19,36 @@ impl mirror.runtime.Managed for Workloads {
 /// can share the same namespace's dynamic ConfigMap feed.
 pub fn run(args: Vec<str>, start: u64)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 2 || args[start + 1].is_empty() {
-        fail mirror.runtime.Error { message: "usage: rollout ENDPOINT NAMESPACE --watch [--workload=KIND ...] [--metadata-only]" }
+        fail controller_runtime.Error { message: "usage: rollout ENDPOINT NAMESPACE --watch [--workload=KIND ...] [--metadata-only]" }
     }
     let kinds = Vec.new<str>()
     let metadata_only = false
     let flags = Vec.new<str>()
     for i in start + 2..args.len() {
         if args[i] == "--metadata-only" {
-            if metadata_only { fail mirror.runtime.Error { message: "duplicate --metadata-only" } }
+            if metadata_only { fail controller_runtime.Error { message: "duplicate --metadata-only" } }
             metadata_only = true
         } else if args[i].starts_with("--workload=") {
             let kind = args[i][11..].clone()
             if kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet" {
-                fail mirror.runtime.Error { message: "expected Deployment, StatefulSet or DaemonSet" }
+                fail controller_runtime.Error { message: "expected Deployment, StatefulSet or DaemonSet" }
             }
             kinds.push(move kind)
         } else { flags.push(args[i].clone()) }
     }
     if kinds.is_empty() { kinds.push("Deployment") }
-    let manager = mirror.runtime.Manager.new<Workloads>()
+    let manager = controller_runtime.Manager.new<Workloads>()
     let options = Vec.new<str>()
     let address = manager.options(flags, mut options)?
     manager.share_informers = true
     for kind in kinds {
-        let resource = mirror.runtime.Resource { version: "apps/v1", kind: kind.clone(), ns: args[start + 1].clone() }
-        let config = mirror.runtime.Registration.new(args[start], resource, "$ENABLED=true")
+        let resource = controller_runtime.Resource { version: "apps/v1", kind: kind.clone(), ns: args[start + 1].clone() }
+        let config = controller_runtime.Registration.new(args[start], resource, "$ENABLED=true")
         config.options(options)?
         if !config.watching || config.verify_after_ms > 0 {
-            fail mirror.runtime.Error { message: "rollout requires --watch and does not support --verify-after-ms" }
+            fail controller_runtime.Error { message: "rollout requires --watch and does not support --verify-after-ms" }
         }
         config.cached = true
         let name = "${std.text.lower(kind)}s"
@@ -56,7 +56,7 @@ pub fn run(args: Vec<str>, start: u64)
         if metadata_only { manager.watch_dynamic_metadata(name, "v1", "ConfigMap")? }
     }
     provide { RolloutOperator } {
-        mirror.runtime.Manager.serve_operators(move manager, address)?
+        controller_runtime.Manager.serve_operators(move manager, address)?
     }
 }
 
@@ -65,10 +65,10 @@ pub fn main() -> u8 {
               std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
               std.sys.SystemProcess, std.sys.Signals.Live } {
         try {
-            run(mirror.runtime.cluster_args(std.os.args(), 0)?, 0)?
+            run(controller_runtime.cluster_args(std.os.args(), 0)?, 0)?
             0
         } catch {
-            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln("rollout: $message"); 1 },
+            controller_runtime.Error { message, .. } => { std.sys.Stdio.eprintln("rollout: $message"); 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("rollout: $path: $kind"); 1 },
         }
     }

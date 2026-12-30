@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One producer owns each watch cursor. A blocked send applies backpressure
 // to this stream, and task cancellation wakes both sends and socket reads.

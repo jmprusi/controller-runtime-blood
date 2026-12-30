@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "a cluster owner can watch children in selected scopes and a separate cluster branch" {
     let root = Resource { version: "v1", kind: "Node" }

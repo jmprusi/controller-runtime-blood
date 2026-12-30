@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "API watch retries are independent of ordinary GET retries and propagate into pooled sessions" {
     let manager = Manager.operators()

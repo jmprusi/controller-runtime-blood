@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "create or patch rejects empty and protected intent without weakening array replacement" {
     for raw in ["{}", r#"{"spec":{"nested":{}}}"#, r#"{"metadata":{"labels":{}}}"#] {

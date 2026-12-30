@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Conflict is an existing object without the expected controlling owner.
 /// A write conflict remains an API error for the caller's retry policy.

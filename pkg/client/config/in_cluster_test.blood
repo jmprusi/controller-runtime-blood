@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "bearer tokens trim ASCII whitespace and reject embedded whitespace, VT and NBSP" {
     assert parse_bearer_token(" \tfixture\r\n")? == "fixture"

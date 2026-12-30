@@ -2,22 +2,22 @@ namespace bloodclient
 
 // Application-owned transport, persistence and optimistic concurrency. The
 // runtime decides when the holder can run and when to retry a conflicting CAS.
-priv layer ConfigMapStore(state: std.sync.Mutex<Option<mirror.runtime.ApiClientPool>>): mirror.runtime.ElectionLocks
+priv layer ConfigMapStore(state: std.sync.Mutex<Option<controller_runtime.ApiClientPool>>): controller_runtime.ElectionLocks
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn read(ns: str, name: str) -> Option<mirror.runtime.ElectionRecord> fails { mirror.runtime.Error } {
+    fn read(ns: str, name: str) -> Option<controller_runtime.ElectionRecord> fails { controller_runtime.Error } {
         let clients = take_pool(state)?
         defer park_pool(state, move clients)
-        let reply = clients.with_client<Result<Option<mirror.runtime.ElectionRecord>, mirror.runtime.Error>> { mut api =>
+        let reply = clients.with_client<Result<Option<controller_runtime.ElectionRecord>, controller_runtime.Error>> { mut api =>
             read_lock(mut api, ns, name)
         }?
         reply?
     }
 
-    fn write(ns: str, name: str, record: mirror.runtime.ElectionRecord, labels: Map<str, str>)
-        -> mirror.runtime.ElectionRecord fails { mirror.runtime.Error } {
+    fn write(ns: str, name: str, record: controller_runtime.ElectionRecord, labels: Map<str, str>)
+        -> controller_runtime.ElectionRecord fails { controller_runtime.Error } {
         let clients = take_pool(state)?
         defer park_pool(state, move clients)
-        let reply = clients.with_client<Result<mirror.runtime.ElectionRecord, mirror.runtime.Error>> { mut api =>
+        let reply = clients.with_client<Result<controller_runtime.ElectionRecord, controller_runtime.Error>> { mut api =>
             commit_lock(mut api, ns, name, record, labels)
         }?
         reply?
@@ -25,83 +25,83 @@ priv layer ConfigMapStore(state: std.sync.Mutex<Option<mirror.runtime.ApiClientP
 }
 
 // Election operations are serialized. Release the mutex before starting I/O.
-priv fn take_pool(state: std.sync.Mutex<Option<mirror.runtime.ApiClientPool>>) -> mirror.runtime.ApiClientPool from {}
-    fails { mirror.runtime.Error } {
+priv fn take_pool(state: std.sync.Mutex<Option<controller_runtime.ApiClientPool>>) -> controller_runtime.ApiClientPool from {}
+    fails { controller_runtime.Error } {
     let .Some(pool) = move state.with { mut item => item.take() }
-        else { fail mirror.runtime.Error { message: "concurrent election operations" } }
+        else { fail controller_runtime.Error { message: "concurrent election operations" } }
     move pool
 }
 
-priv fn park_pool(state: std.sync.Mutex<Option<mirror.runtime.ApiClientPool>>, move pool: mirror.runtime.ApiClientPool)
+priv fn park_pool(state: std.sync.Mutex<Option<controller_runtime.ApiClientPool>>, move pool: controller_runtime.ApiClientPool)
     needs { std.sys.Net, std.sys.Poll } {
     let old = state.with { mut item => std.mem.replace(mut item, .Some(move pool)) }
-    if move old is .Some(stale) { mirror.runtime.ApiClientPool.close(move stale) }
+    if move old is .Some(stale) { controller_runtime.ApiClientPool.close(move stale) }
 }
 
-priv fn read_lock(mut api: mirror.runtime.ApiClient, ns: str, name: str)
-    -> Result<Option<mirror.runtime.ElectionRecord>, mirror.runtime.Error> from {}
+priv fn read_lock(mut api: controller_runtime.ApiClient, ns: str, name: str)
+    -> Result<Option<controller_runtime.ElectionRecord>, controller_runtime.Error> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     try {
-        let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
         let .Some(obj) = api.get_object(target, name)? else { return .Ok(.None) }
-        Result.Ok(Option.Some(mirror.runtime.ElectionRecord.from_configmap(obj.raw, ns, name)?))
+        Result.Ok(Option.Some(controller_runtime.ElectionRecord.from_configmap(obj.raw, ns, name)?))
     } catch {
-        std.sys.IoError { .. } => Result.Err(mirror.runtime.Error { message: "lock read interrupted" }),
-        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "invalid lock read" }),
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "lock read interrupted" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error { message: "invalid lock read" }),
         err => Result.Err(err),
     }
 }
 
-priv fn commit_lock(mut api: mirror.runtime.ApiClient, ns: str, name: str, record: mirror.runtime.ElectionRecord,
-    labels: Map<str, str>) -> Result<mirror.runtime.ElectionRecord, mirror.runtime.Error> from {}
+priv fn commit_lock(mut api: controller_runtime.ApiClient, ns: str, name: str, record: controller_runtime.ElectionRecord,
+    labels: Map<str, str>) -> Result<controller_runtime.ElectionRecord, controller_runtime.Error> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     try {
         let create = record.version.is_empty()
-        let op = mirror.runtime.Operation {
+        let op = controller_runtime.Operation {
             verb: if create { "create" } else { "patch" }, version: "v1", kind: "ConfigMap",
             ns: ns.clone(), name: if create { "" } else { name.clone() },
         }
         let body = record.configmap_body(ns, name, labels)?
         let saved = api.execute(op, body)?
-        Result.Ok(mirror.runtime.ElectionRecord.from_configmap(saved, ns, name)?)
+        Result.Ok(controller_runtime.ElectionRecord.from_configmap(saved, ns, name)?)
     } catch {
-        std.sys.IoError { .. } => Result.Err(mirror.runtime.Error { message: "lock write interrupted" }),
-        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "invalid lock acknowledgement" }),
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "lock write interrupted" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error { message: "invalid lock acknowledgement" }),
         err => Result.Err(err),
     }
 }
 
 priv fn serve_lock_provider(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig {
         path: endpoint[13..].clone(), server_options: true,
     })?
-    defer mirror.runtime.ApiClient.close(move api)
+    defer controller_runtime.ApiClient.close(move api)
     let pool = api.pool(1)?
     let sessions = std.sync.Mutex.new(Option.Some(move pool))
     defer {
-        if move std.sync.Mutex.into_inner(move sessions) is .Some(active) { mirror.runtime.ApiClientPool.close(move active) }
+        if move std.sync.Mutex.into_inner(move sessions) is .Some(active) { controller_runtime.ApiClientPool.close(move active) }
     }
     run_lock_manager(endpoint, ns, sessions)?
 }
 
-priv fn run_lock_manager(endpoint: str, ns: str, sessions: std.sync.Mutex<Option<mirror.runtime.ApiClientPool>>)
+priv fn run_lock_manager(endpoint: str, ns: str, sessions: std.sync.Mutex<Option<controller_runtime.ApiClientPool>>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    let manager = mirror.runtime.Manager.requests()
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let manager = controller_runtime.Manager.requests()
     manager.share_informers = true
-    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
     manager.register_request("provider", move config)?
-    let election = mirror.runtime.LeaderElection {
+    let election = controller_runtime.LeaderElection {
         ns: ns.clone(), id: "election", identity: "worker", duration: 30, deadline: 15,
         retry: 1, release_on_cancel: true, lock: .Custom,
     }
     election.labels.insert("worker", "worker")
     manager.elect(move election)?
     provide { ObserveKey, ConfigMapStore(sessions) } {
-        mirror.runtime.Manager.serve_requests_with_lock(move manager, "0")?
+        controller_runtime.Manager.serve_requests_with_lock(move manager, "0")?
     }
 }

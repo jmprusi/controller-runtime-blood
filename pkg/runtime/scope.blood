@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A selected scope belongs only to a shared manager registration. The
 // order determines the order of its physical informer subscriptions.

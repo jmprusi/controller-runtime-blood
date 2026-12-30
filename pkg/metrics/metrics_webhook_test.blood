@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn accepts_webhook_metrics(paths: Vec<str>) -> bool {
     let metrics = new_webhook_metrics(paths, true) ?? return false

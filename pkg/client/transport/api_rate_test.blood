@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "API rate validates options and keeps queue limits separate" {
     let m = Manager.operators()

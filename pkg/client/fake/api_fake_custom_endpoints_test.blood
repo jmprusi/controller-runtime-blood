@@ -1,0 +1,157 @@
+namespace controller_runtime
+
+// Validate the full preimage before accepting writes. Change the candidate
+// before rejecting selected writes so a provider rollback is observable.
+priv fn audited_tracker(mut state: FakeRows, req: TrackerRequest) -> Result<Vec<str>, Error> from {} {
+    if req.verb is .Get && req.key.name == "denied" {
+        return .Err(Error { code: 403, message: "denied parent read" })
+    }
+    if !tracker_write(req.verb) { return state.delegate(req) }
+    let prior = state.rows.get_cloned(req.key) ?? ""
+    if prior != req.previous { return .Err(Error { message: "wrong prior image" }) }
+    let write = match req.verb {
+        .Create => "create", .Update => "update", .Patch => "patch", .Delete => "delete",
+        _ => return .Err(Error { message: "unexpected storage operation" }),
+    }
+    if req.apply is .Some(policy) {
+        if policy.dry_run { return .Err(Error { message: "unexpected storage dry run" }) }
+        state.extra.insert("apply", "${policy.field_manager}/${policy.force}")
+    } else { let _ = state.extra.remove("apply") }
+    state.extra.insert("verb", write)
+    state.extra.insert("previous", req.previous.clone())
+    state.extra.insert("current", req.current.clone())
+    let result = state.delegate(req)
+    if req.key.name == "protected" || req.current.contains(r#""replicas":91"#) || req.current.contains("deny-write") {
+        return .Err(Error { code: 403, message: "provider rejected the write" })
+    }
+    if req.current.contains("corrupt-write") { state.rows.insert(req.key.clone(), "{}") }
+    move result
+}
+
+priv fn check_audited_write(fake: ApiFake, verb: str, previous: str, current: str) fails { Error } {
+    let saved = fake.tracker().storage_snapshot()?
+    assert saved.extra.get_cloned("verb") == .Some(verb.clone())
+    assert saved.extra.get_cloned("previous") == .Some(previous.clone())
+    assert saved.extra.get_cloned("current") == .Some(current.clone())
+}
+
+priv fn check_custom_scale(fake: ApiFake)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.json.Bad, std.sys.IoError } {
+    let resource = Resource { ns: "dev", kind: "Deployment", version: "apps/v1" }
+    let base = "/apis/apps/v1/namespaces/dev/deployments"
+    let path = "$base/demo/scale"
+    let sibling = fake.tracker().session()
+    defer ApiFake.close(move sibling)
+    let stream = sibling.watch(resource)?
+    defer FakeWatch.close(move stream)
+    let api = fake.client()
+    defer ApiClient.close(move api)
+    let .Some(before) = api.get_scale(resource, "demo")? else { assert false; return }
+    assert before.desired == 1 && before.current == 2 && before.uid == "instance" && before.version == "1"
+    assert api.get_scale(resource, "missing")?.is_none()
+    let patch = r#"{"spec":{"replicas":7},"status":{"replicas":99}}"#
+    for method in ["GET", "PUT", "PATCH"] {
+        assert fake_exchange(fake, method, "$base/denied/scale", "")?.code == 403
+        assert fake_exchange(fake, method, "$base/missing/scale", "")?.code == 404
+        if method == "GET" { continue }
+        assert fake_exchange(fake, method, path, r#"{"spec":{"replicas":91}}"#)?.code == 403
+        assert fake_exchange(fake, method, "$path?dryRun=All", patch)?.code == 200
+        assert fake_exchange(fake, method, path, r#"{"metadata":{"uid":"replaced"},"spec":{"replicas":7}}"#)?.code == 409
+        assert fake_exchange(fake, method, path, r#"{"kind":"Pod","spec":{"replicas":7}}"#)?.code == 422
+    }
+    assert stream.try_next()?.is_none() && fake.tracker().storage_snapshot()?.extra.is_empty()
+    let initial = fake_exchange(sibling, "GET", "$base/demo", "")?.body
+    let updated = api.update_scale(before, 4, false)?
+    assert updated.desired == 4 && updated.current == 2 && updated.version == "2"
+    let image = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    check_audited_write(fake, "update", initial, image.raw)?
+    for method in ["PUT", "PATCH"] {
+        assert fake_exchange(fake, method, path, r#"{"metadata":{"resourceVersion":"1"},"spec":{"replicas":9}}"#)?.code == 409
+    }
+    assert fake_exchange(fake, "PATCH", path, patch)?.code == 200
+    let saved = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    check_audited_write(fake, "patch", image.raw, saved.raw)?
+    assert saved.kind == "Deployment" && saved.metadata.uid == "instance" && saved.metadata.version == "3"
+    assert saved.raw.contains("9007199254740993") && saved.raw == fake_exchange(sibling, "GET", "$base/demo", "")?.body
+    let .Some(after) = api.get_scale(resource, "demo")? else { assert false; return }
+    assert after.current == 2 && after.desired == 7 && after.version == "3" && stream.try_next()?.is_none()
+}
+
+test "custom tracker delegates scale through the exact parent and preserves the row on stale denied or dry writes" {
+    let initial = FakeRows {}
+    let key = TrackerKey { version: "apps/v1", kind: "Deployment", ns: "dev", name: "demo" }
+    let raw = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"demo","namespace":"dev","uid":"instance","resourceVersion":"1"},"spec":{"other":9007199254740993},"status":{"replicas":2}}"#
+    initial.rows.insert(key, raw)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ok = ApiFake.with_object_tracker<bool>([scalable_fake("Deployment")], move initial, audited_tracker) { fake =>
+            let code: Option<()> = try check_custom_scale(fake)
+            code.is_some()
+        }?
+        assert ok
+    }
+}
+
+priv fn check_custom_virtuals(fake: ApiFake) fails { Error, std.json.Bad } {
+    let accounts = "/api/v1/namespaces/dev/serviceaccounts"
+    let sibling = fake.tracker().session()
+    defer ApiFake.close(move sibling)
+    let pods = pod_stream(sibling, "dev")?
+    defer FakeWatch.close(move pods)
+    let tokens = sibling.watch(Resource { ns: "dev", version: "v1", kind: "ServiceAccount" })?
+    defer FakeWatch.close(move tokens)
+    let body = r#"{"spec":{"audiences":["test"]},"status":{"token":"supplied"}}"#
+    for suffix in ["", "?dryRun=All"] {
+        assert fake_exchange(fake, "POST", "$accounts/denied/token$suffix", body)?.code == 403
+        assert fake_exchange(fake, "POST", "$accounts/missing/token$suffix", body)?.code == 404
+        let issued = fake_exchange(fake, "POST", "$accounts/demo/token$suffix", body)?
+        assert issued.code == 201 && issued.body.contains("6041-01-01") && !issued.body.contains("supplied")
+        assert document(issued.body)?.field("status")?.field("token")?.as_str()? == "fake-token"
+        assert fake_exchange(fake, "POST", "$POD_PATH/denied/eviction$suffix", "{}")?.code == 403
+        assert fake_exchange(fake, "POST", "$POD_PATH/missing/eviction$suffix", "{}")?.code == 404
+    }
+    let path = "$POD_PATH/free/eviction"
+    assert fake_exchange(fake, "POST", "$path?dryRun=All", "{}")?.code == 201
+    assert fake_exchange(fake, "POST", path, r#"{"deleteOptions":{"preconditions":{"uid":"replaced"}}}"#)?.code == 409
+    assert fake_exchange(fake, "POST", "$POD_PATH/protected/eviction", "{}")?.code == 403
+    assert fake_exchange(sibling, "GET", "$POD_PATH/protected", "")?.code == 200
+    assert fake_exchange(sibling, "GET", "$accounts/demo", "")?.body.contains("account-id")
+    let state = fake.tracker().storage_snapshot()?
+    assert state.rows.len() == 4 && state.extra.is_empty()
+    assert tokens.try_next()?.is_none() && pods.try_next()?.is_none()
+    let old = fake_exchange(sibling, "GET", "$POD_PATH/free", "")?.body
+    assert fake_exchange(fake, "POST", path, "{}")?.code == 201
+    check_audited_write(fake, "delete", old, "")?
+    assert expect_fake_event(pods, "DELETED", "dev", "free")?.raw == old
+    assert fake_exchange(sibling, "GET", "$POD_PATH/free", "")?.code == 404
+    let before = fake_exchange(sibling, "GET", "$POD_PATH/held", "")?.body
+    assert fake_exchange(fake, "POST", "$POD_PATH/held/eviction", "{}")?.code == 201
+    let terminating = expect_fake_event(pods, "MODIFIED", "dev", "held")?
+    check_audited_write(fake, "update", before, terminating.raw)?
+    assert terminating.metadata.deleting.is_some() && terminating.metadata.version == "2"
+    assert fake_exchange(sibling, "GET", "$POD_PATH/held", "")?.body == terminating.raw
+    assert tokens.try_next()?.is_none() && pods.try_next()?.is_none()
+}
+
+test "custom tracker token requests read the account and eviction deletes or updates only the target pod" {
+    let account = FakeResource { descriptor: SchemeType { version: "v1", kind: "ServiceAccount", namespaced: true },
+        plural: "serviceaccounts", subresources: ["token"] }
+    let pod = tracked_pod()?
+    pod.subresources = ["eviction"]
+    let initial = FakeRows {}
+    let key = TrackerKey { version: "v1", kind: "ServiceAccount", ns: "dev", name: "demo" }
+    initial.rows.insert(key, r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"demo","namespace":"dev","uid":"account-id","resourceVersion":"41"}}"#)
+    for name in ["held", "free", "protected"] {
+        let pod_key = TrackerKey { version: "v1", kind: "Pod", ns: "dev", name: name.clone() }
+        let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"NAME","namespace":"dev","uid":"NAME-id","resourceVersion":"42"}}"#
+        if name == "held" { raw = raw.replace("}}", r#","finalizers":["example.org/hold"]}}"#) }
+        initial.rows.insert(pod_key, raw.replace("NAME", name))
+    }
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([move account, move pod], move initial, audited_tracker) { fake =>
+            let code: Option<()> = try check_custom_virtuals(fake)
+            code.is_some()
+        }?
+        assert ok
+    }
+}

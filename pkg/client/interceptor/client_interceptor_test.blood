@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn reject_call(_op: Operation, _body: str) -> ClientDecision from {} {
     .Reject { error: Error { code: 429, message: "pause", retry_after_ms: 75, is_terminal: true } }

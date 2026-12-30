@@ -18,9 +18,9 @@ priv struct Data { message: str }
 @derive(std.Json)
 priv struct GreetingInput { spec: Data }
 
-priv fn message(root: mirror.runtime.Object) -> str from {}
-    fails { mirror.runtime.Error, std.json.Bad } {
-    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+priv fn message(root: controller_runtime.Object) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let target = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
     let kind = target.typed<GreetingInput>()?
     let input = kind.decode(root)?
     input.spec.message
@@ -42,7 +42,7 @@ entire object with a partial view would discard fields.
 | Read one page | `api.list_typed_page(kind, options)?` returns items, a revision and a continuation |
 | Read a complete snapshot | `api.list_typed(kind, options)?` fails the whole result on a decoding error |
 | Query a cache | `reader.list_typed(kind, query)?` uses registered feeds and indexes |
-| Open a [typed stream](../pkg/client/typed/typed_watch.blood) | `mirror.runtime.ApiClient.watch_typed(move api, kind, query)?` |
+| Open a [typed stream](../pkg/client/typed/typed_watch.blood) | `controller_runtime.ApiClient.watch_typed(move api, kind, query)?` |
 
 [Typed create](../pkg/client/typed/typed_create.blood) takes a projection such as
 `GreetingInput`. It supplies the type and scope from the binding. Use an
@@ -63,7 +63,7 @@ For live lists and watches, use `ns: "*"` for all namespaces and `ns: ""`
 for cluster-scoped resources. A selected set such as `dev+staging` is
 available to cache queries. Use one concrete scope for GET. A typed
 watch takes a `WatchQuery`, including `send_initial_events`. Defer
-`mirror.runtime.TypedWatch.close(move stream)` after opening it.
+`controller_runtime.TypedWatch.close(move stream)` after opening it.
 `stream.next()?` yields an optional `Added`, `Modified` or `Deleted` item,
 or a `Bookmark` with `resource_version` and `initial_end`. The
 [offline tests](../examples/greeting/src/typed_resource_test.blood) show
@@ -131,7 +131,7 @@ Use a patch when only a partial observation is available.
 let binding = greeting_v1("dev")?
 let .Some(item) = api.get_typed(binding, "sample")? else { return }
 item.value.spec.message = "new message"
-let options = mirror.runtime.UpdateOptions { field_manager: "writer", field_validation: "Strict" }
+let options = controller_runtime.UpdateOptions { field_manager: "writer", field_validation: "Strict" }
 let .Some(saved) = api.update_typed(binding, item.observed, item.value, options)? else { return }
 ```
 
@@ -167,7 +167,7 @@ let changed = api.strategic_merge_from(observed, desired_json, schema, true)?
 Keep the returned schema to reuse it across edits. Loading it performs
 one authenticated GET at `/openapi/v3/apis/apps/v1` for this example,
 or `/openapi/v3/api/v1` for core types. For a saved document use
-`mirror.runtime.StrategicSchema.from_openapi_v3(version, kind, json)?`.
+`controller_runtime.StrategicSchema.from_openapi_v3(version, kind, json)?`.
 The loader matches the group, version and kind, follows local component
 references and reads the strategic patch extensions for keyed lists.
 Ordinary arrays are replaced. Structural list metadata alone does not
@@ -179,7 +179,7 @@ that field fails locally.
 Alternatively, supply the specific policies your controller needs.
 
 ```blood
-let schema = mirror.runtime.StrategicSchema.new("apps/v1", "Deployment")?
+let schema = controller_runtime.StrategicSchema.new("apps/v1", "Deployment")?
 schema.retain_keys("spec.strategy")?
 schema.merge_list("spec.template.spec.containers", "name")?
 schema.merge_list("spec.template.spec.containers.env", "name")?

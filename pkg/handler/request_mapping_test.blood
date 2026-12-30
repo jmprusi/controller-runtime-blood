@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy)
 priv struct TestRequestMapping {}
@@ -36,7 +36,7 @@ test "direct request mappings skip out-of-scope targets and coalesce updates wit
     let mappings = prepare_mappings(m.entries[0].mappings, TestRequestMapping {})?
     assert mappings.pairs.len() == 1
     let src = Source {
-        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
         store: ObjectStore.new("dev+prod", false), cached: true, keyed: true,
         policy: Predicate.operator(|_obj| true),
     }

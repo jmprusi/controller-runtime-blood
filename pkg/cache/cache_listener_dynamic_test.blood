@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn dynamic_listen_refused(reader: CacheReader, resource: Resource, capacity: u64) -> bool {
     let stream = reader.listen_dynamic(resource, capacity) ?? return true

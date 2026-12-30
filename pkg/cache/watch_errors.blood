@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A physical watch attempt and its recovery decision. No opaque cursor,
 /// selector, URL, upstream diagnostic or object data is included. Code zero

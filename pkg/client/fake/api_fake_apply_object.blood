@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the same metadata edit surface as apply_object. ResourceVersion
 // and UID can guard a write, but neither can be acquired by a manager.
@@ -58,6 +58,9 @@ priv fn fake_apply(mut store: FakeStore, target: FakeTarget, body: str, move pla
     let supplied = fake_apply_metadata(input, key)?
     let identity = input.field("metadata")?
     let desired = fake_fields(body)?
+    // Build the detached ownership plan against the same parent image
+    // that commit_tracker will pass to the storage provider.
+    if load_tracker_rows(mut store, key) is .Some(err) { return move err }
     let previous = store.rows.get_cloned(key) ?? ""
     let creating = previous.is_empty()
     let fields = if creating { Map.new<str, str>() } else { fake_fields(previous)? }

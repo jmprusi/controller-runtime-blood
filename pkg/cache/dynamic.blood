@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct DynamicRequest { index: u64, id: u64, generation: u64, resource: Resource }
 priv struct DynamicTrigger {

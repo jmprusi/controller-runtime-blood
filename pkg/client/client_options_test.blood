@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "watch collection options apply initial bookmark defaults only when requested" {
     let op = Operation { verb: "watch", version: "v1", kind: "Pod" }

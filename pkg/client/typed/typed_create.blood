@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Choose a generate_name prefix instead of the name argument. The 58-byte
 /// limit avoids truncation by Kubernetes' default name generator.

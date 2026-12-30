@@ -1,0 +1,113 @@
+namespace controller_runtime.envtest
+
+priv fn attachment_discovery() -> controller_runtime.ApiStep {
+    controller_runtime.ApiStep { method: "GET", path: "/api/v1",
+        reply: r#"{"groupVersion":"v1","resources":[{"name":"namespaces","kind":"Namespace","namespaced":false}]}"# }
+}
+
+test "native fixture attachment requires explicit trusted configuration and rejects webhook provisioning" {
+    assert (try ctrl.Config.bearer("http://127.0.0.1:8080", "ca", "token")).is_err()
+    let hooks = synthetic_hooks()
+    defer release_synthetic(move hooks)
+    provide { std.sys.MemFs(), std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed,
+              std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let config = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig {})
+        let denied: Option<bool> = try with_attached<bool>(config, AttachOptions {}) { mut _client, move _fixtures =>
+            Result.Ok(true)
+        }
+        assert denied.is_none()
+        let settings = CRDInstallOptions { conversion: .Some(hooks.conversion_all()) }
+        let no_listener: Option<Vec<str>> = try attachment_files(settings)
+        assert no_listener.is_none()
+        save_manifest("bad.json", CONVERTIBLE_CRD)?
+        save_manifest("none.yaml", SAMPLE_CRD.replace("  group:", "  conversion: {strategy: None}\n  group:"))?
+        let safe = attachment_files(CRDInstallOptions { paths: ["none.yaml"] })?
+        assert safe.len() == 1
+        let rejected: Option<Vec<str>> = try attachment_files(CRDInstallOptions { paths: ["none.yaml", "bad.json"] })
+        assert rejected.is_none()
+    }
+}
+
+test "native fixture empty attachment requires a usable core API before handing over the client" {
+    let bad = attachment_discovery()
+    bad.reply = bad.reply.replace("false", "true")
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1", status: 403 }, bad, attachment_discovery(),
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for i in 0..3 {
+            let api = script.client()
+            defer controller_runtime.ApiClient.close(move api)
+            let accepted: Option<bool> = try attached_session<bool>(mut api, [], AttachOptions {}) { mut _client, move fixtures =>
+                Result.Ok(fixtures.is_empty())
+            }
+            if i == 2 { assert accepted == .Some(true) } else { assert accepted.is_none() }
+        }
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "native fixture attachment keeps by default and deletes only confirmed owned identities on callback failure" {
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        for i in 0..4 {
+            let mode = if i == 0 { AttachCleanup.Keep } else if i == 3 { AttachCleanup.AllInstalled } else { AttachCleanup.CreatedOnly }
+            let options = AttachOptions { cleanup: mode, crds: CRDInstallOptions { paths: ["notes.yml"] } }
+            let files = attachment_files(options.crds)?
+            let steps: Vec<controller_runtime.ApiStep> = [attachment_discovery(), discover_crds()]
+            if i == 0 || i == 2 {
+                steps.push(missing_note())
+                steps.push(posted_note())
+            } else {
+                steps.push(read_note("fixture", "1"))
+                steps.push(controller_runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict",
+                    reply: note_observed("fixture", "2") })
+            }
+            steps.push(read_note("fixture", "2"))
+            steps.push(served_note("v1"))
+            steps.push(served_note("v1beta1"))
+            if i >= 2 {
+                steps.push(read_note("fixture", "3"))
+                steps.push(delete_note())
+            }
+            let script = controller_runtime.ApiScript.new(move steps)?
+            defer controller_runtime.ApiScript.close(move script)
+            let api = script.client()
+            defer controller_runtime.ApiClient.close(move api)
+            let failed = try {
+                attached_session<bool>(mut api, files, options) { mut _client, move fixtures =>
+                    if fixtures.len() != 1 { return Result.Ok(false) }
+                    Result.Err(controller_runtime.Error { message: "user failure" })
+                }?
+            } catch { controller_runtime.Error { message, .. } => message == "user failure", err => fail err }
+            assert failed
+            let calls = script.verify()?
+            if i >= 2 {
+                let opts = controller_runtime.Unstructured.new(calls[8].body)?
+                assert opts.nested_string(["preconditions", "uid"])? == .Some("fixture")
+                assert opts.nested_string(["preconditions", "resourceVersion"])? == .Some("3")
+            }
+        }
+    }
+}
+
+test "native fixture attachment never deletes a replaced UID under AllInstalled" {
+    let script = controller_runtime.ApiScript.new([
+        attachment_discovery(), discover_crds(), missing_note(), posted_note(),
+        read_note("fixture", "2"), served_note("v1"), served_note("v1beta1"), read_note("new", "3"),
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        save_manifest("notes.yml", SAMPLE_CRD)?
+        let options = AttachOptions { cleanup: .AllInstalled, crds: CRDInstallOptions { paths: ["notes.yml"] } }
+        let files = attachment_files(options.crds)?
+        let api = script.client()
+        defer controller_runtime.ApiClient.close(move api)
+        let result: Option<bool> = try attached_session<bool>(mut api, files, options) { mut _client, move _fixtures =>
+            Result.Ok(true)
+        }
+        assert result.is_none()
+    }
+    assert script.verify()?.len() == 8
+}

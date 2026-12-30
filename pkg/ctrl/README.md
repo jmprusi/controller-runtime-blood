@@ -1,7 +1,7 @@
 # ctrl
 
 Use `ctrl` to choose a cluster and register one or more reconcilers with
-a manager. Applications normally depend on `ctrl` and `mirror` with the
+a manager. Applications normally depend on `ctrl` and `controller_runtime` with the
 `.Fs` capability. The [manifest](package.blood) declares the dependency
 on the [runtime](../).
 
@@ -9,7 +9,7 @@ on the [runtime](../).
 
 | Constructor | Inputs |
 | --- | --- |
-| `ctrl.Config.kubeconfig(selector)` | Explicit `mirror.runtime.Kubeconfig` with a file path or a list of paths and an optional context |
+| `ctrl.Config.kubeconfig(selector)` | Explicit `controller_runtime.Kubeconfig` with a file path or a list of paths and an optional context |
 | `ctrl.Config.bearer(endpoint, ca_file, token_file)?` | HTTPS URL and paths to the CA and bearer token |
 | `ctrl.Config.in_cluster()?` | Kubernetes service environment and the Pod's mounted service account |
 
@@ -24,15 +24,15 @@ This excerpt configures a manager for an operator layer called `Notes`.
 Use disposable credentials when testing.
 
 ```blood
-let cluster = ctrl.Config.kubeconfig(mirror.runtime.Kubeconfig { path: "lab.kubeconfig" })
+let cluster = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig { path: "lab.kubeconfig" })
 let manager = ctrl.new_manager(ctrl.Options { cache_sync_timeout_ms: 10000 })?
-let notes = mirror.runtime.Resource { version: "lab.example/v1", kind: "Note", ns: "dev" }
+let notes = controller_runtime.Resource { version: "lab.example/v1", kind: "Note", ns: "dev" }
 let controller = cluster.controller(manager, notes, ctrl.ControllerOptions {
     name: "notes", labels: "managed=true", workers: 4, reconcile_timeout_ms: 3000,
 })
-controller.owns(mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
-controller.complete(mut manager, mirror.runtime.OperatorController {})?
-provide { Notes } { mirror.runtime.Manager.serve_operators(move manager, "0")? }
+controller.owns(controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
+controller.complete(mut manager, controller_runtime.OperatorController {})?
+provide { Notes } { controller_runtime.Manager.serve_operators(move manager, "0")? }
 ```
 
 [Manager options](manager.blood) default to `.Watch` with shared informers.

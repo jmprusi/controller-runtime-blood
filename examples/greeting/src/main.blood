@@ -8,43 +8,43 @@ pub fn webhook_paths() -> Vec<str> {
 /// Both the standalone binary and the conformance host use this manager.
 pub fn run(args: Vec<str>, start: u64)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     run_with_logs(args, start, .None)?
 }
 
 /// The executable host may additionally direct structured attempt logs to stderr.
 pub fn run_cli(args: Vec<str>, start: u64)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let webhook = start == 0 && !args.is_empty() && args[0] == "webhook"
     if webhook {
-        if !mirror.runtime.admission_log_requested(args) { return serve(args)? }
+        if !controller_runtime.admission_log_requested(args) { return serve(args)? }
         for arg in args {
             if arg.starts_with("--log-") && arg != "--log-admission" {
-                fail mirror.runtime.Error { message: "unexpected webhook log option" }
+                fail controller_runtime.Error { message: "unexpected webhook log option" }
             }
         }
-    } else if !mirror.runtime.log_requested(args) { return run(args, start)? }
+    } else if !controller_runtime.log_requested(args) { return run(args, start)? }
     let remaining = Vec.new<str>()
-    let logs = std.sync.Channel.new<mirror.runtime.ManagerLog>(256)
+    let logs = std.sync.Channel.new<controller_runtime.ManagerLog>(256)
     defer std.sync.Channel.release(move logs)
-    let options = mirror.runtime.manager_log_options(args, mut remaining, logs)?
+    let options = controller_runtime.manager_log_options(args, mut remaining, logs)?
     scope {
-        let writer = fork { mirror.runtime.write_manager_logs(logs) }
+        let writer = fork { controller_runtime.write_manager_logs(logs) }
         defer { std.sync.Channel.close(logs); std.tasks.Task.join_ok(move writer) }
         if webhook { serve_with_logs(remaining, .Some(options))? }
         else { run_with_logs(remaining, start, .Some(options))? }
     }
 }
 
-priv fn run_with_logs(args: Vec<str>, start: u64, logs: Option<view mirror.runtime.ManagerLogs>)
+priv fn run_with_logs(args: Vec<str>, start: u64, logs: Option<view controller_runtime.ManagerLogs>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 2 || args[start + 1].is_empty() {
-        fail mirror.runtime.Error { message: "usage: greeting ENDPOINT NAMESPACE [--watch] [--workers=N]" }
+        fail controller_runtime.Error { message: "usage: greeting ENDPOINT NAMESPACE [--watch] [--workers=N]" }
     }
     let resource = greeting_v1(args[start + 1])?.resource()
-    let config = mirror.runtime.Registration.new(args[start], resource, "")
+    let config = controller_runtime.Registration.new(args[start], resource, "")
     let flags = Vec.new<str>()
     let owner_versions = Vec.new<str>()
     let conditions = false
@@ -56,24 +56,24 @@ priv fn run_with_logs(args: Vec<str>, start: u64, logs: Option<view mirror.runti
         else if args[i].starts_with("--confirm-child=") {
             let mode = args[i][16..]
             if !confirm_child.is_empty() || !valid_confirmation(mode) {
-                fail mirror.runtime.Error { message: "expected one --confirm-child=[metadata-|transform-|dynamic-]get|list" }
+                fail controller_runtime.Error { message: "expected one --confirm-child=[metadata-|transform-|dynamic-]get|list" }
             }
             confirm_child = mode.clone()
         }
         else if args[i].starts_with("--owner-version=") { owner_versions.push(args[i][16..].clone()) }
         else { flags.push(args[i].clone()) }
     }
-    let manager = mirror.runtime.Manager.operators()
+    let manager = controller_runtime.Manager.operators()
     manager.cli_logs = logs
     let options = Vec.new<str>()
     let rest = Vec.new<str>()
     let webhook = webhook_options(flags, mut rest)?
     let address = manager.options(rest, mut options)?
     config.options(options)?
-    if config.verify_after_ms > 0 { fail mirror.runtime.Error { message: "unexpected --verify-after-ms" } }
+    if config.verify_after_ms > 0 { fail controller_runtime.Error { message: "unexpected --verify-after-ms" } }
     config.cached = true
     let watch = config.watching
-    if !confirm_child.is_empty() && !watch { fail mirror.runtime.Error { message: "--confirm-child requires --watch" } }
+    if !confirm_child.is_empty() && !watch { fail controller_runtime.Error { message: "--confirm-child requires --watch" } }
     if watch { manager.share_informers = true }
     manager.register_operator("greetings", move config)?
     for version in owner_versions {
@@ -82,41 +82,41 @@ priv fn run_with_logs(args: Vec<str>, start: u64, logs: Option<view mirror.runti
     if watch && !confirm_child.starts_with("dynamic-") {
         // A foreign ConfigMap's deletion can unblock a Greeting too. The
         // callback verifies the live child's controller before writing.
-        let names = mirror.runtime.FieldPaths { event: "metadata.name", root: "metadata.name" }
+        let names = controller_runtime.FieldPaths { event: "metadata.name", root: "metadata.name" }
         manager.map_fields("greetings", "v1", "ConfigMap", names)?
         if confirm_child.starts_with("metadata-") { manager.watch_metadata("greetings", "v1", "ConfigMap")? }
         else if confirm_child.starts_with("transform-") { manager.strip_status("greetings", "v1", "ConfigMap")? }
     }
     provide { ConfirmingGreetingOperator(conditions, refresh_discovery, confirm_child) } {
         if move webhook is .Some(cfg) {
-            let state = mirror.runtime.WebhookStarted.new()
+            let state = controller_runtime.WebhookStarted.new()
             cfg.started = .Some(state)
             cfg.cli_logs = logs
             provide { GreetingWebhookHTTP, GreetingStarted } {
-                mirror.runtime.Manager.serve_operators_with_webhook_requests(move manager, address, cfg)?
+                controller_runtime.Manager.serve_operators_with_webhook_requests(move manager, address, cfg)?
             }
-        } else { mirror.runtime.Manager.serve_operators(move manager, address)? }
+        } else { controller_runtime.Manager.serve_operators(move manager, address)? }
     }
 }
 
 pub fn serve(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     serve_with_logs(args, .None)?
 }
 
-priv fn serve_with_logs(args: Vec<str>, logs: Option<view mirror.runtime.ManagerLogs>)
+priv fn serve_with_logs(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
-    if args.len() < 2 { fail mirror.runtime.Error { message: "expected webhook bind address" } }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    if args.len() < 2 { fail controller_runtime.Error { message: "expected webhook bind address" } }
     let flags: Vec<str> = ["--webhook-bind-address=${args[1]}"]
     for i in 2..args.len() { flags.push(args[i].clone()) }
     let rest = Vec.new<str>()
     let .Some(cfg) = move webhook_options(flags, mut rest)? else {
-        fail mirror.runtime.Error { message: "expected webhook TLS options" }
+        fail controller_runtime.Error { message: "expected webhook TLS options" }
     }
-    if !rest.is_empty() { fail mirror.runtime.Error { message: "invalid webhook option" } }
-    let state = mirror.runtime.WebhookStarted.new()
+    if !rest.is_empty() { fail controller_runtime.Error { message: "invalid webhook option" } }
+    let state = controller_runtime.WebhookStarted.new()
     cfg.started = .Some(state)
     cfg.cli_logs = logs
     provide { GreetingWebhookHTTP, GreetingStarted } { cfg.serve_requests()? }
@@ -130,20 +130,20 @@ pub fn main() -> u8 {
         try {
             let args = std.os.args()
             if !args.is_empty() && args[0] == "webhook" {
-                logging = mirror.runtime.admission_log_requested(args)
+                logging = controller_runtime.admission_log_requested(args)
                 run_cli(args, 0)?
             } else {
-                logging = mirror.runtime.log_requested(args)
-                run_cli(mirror.runtime.cluster_args(args, 0)?, 0)?
+                logging = controller_runtime.log_requested(args)
+                run_cli(controller_runtime.cluster_args(args, 0)?, 0)?
             }
             0
         } catch {
-            mirror.runtime.Error { message, .. } => {
-                if logging { mirror.runtime.log_failure() } else { std.sys.Stdio.eprintln("greeting: $message") }
+            controller_runtime.Error { message, .. } => {
+                if logging { controller_runtime.log_failure() } else { std.sys.Stdio.eprintln("greeting: $message") }
                 1
             },
             std.sys.IoError { path, kind } => {
-                if logging { mirror.runtime.log_failure() } else { std.sys.Stdio.eprintln("greeting: $path: $kind") }
+                if logging { controller_runtime.log_failure() } else { std.sys.Stdio.eprintln("greeting: $path: $kind") }
                 1
             },
         }

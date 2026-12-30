@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,246 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,273 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -191,7 +191,8 @@ Compare [webhook servers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Route literal GET and JSON POST endpoints through composable HTTP handlers and check TLS listener startup. [Upstream](test/integration/envtest_webhook_tools_test.go) · [Shared](test/conformance/webhook_tools_test.go) · [Native](pkg/webhook/webhook_mux_test.blood)
 - [x] Access admission identity, original and converted types, options, old object, dry-run presence and selected HTTP headers. Return audit annotations and warnings. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_context_test.go)
 - [x] Route GET, HEAD, DELETE and JSON POST, PUT and PATCH by literal or parameterized path. Preserve literal precedence and bounded metrics. [Shared](test/conformance/webhook_routes_test.go) · [Upstream](test/integration/envtest_webhook_tools_test.go)
-- [ ] Support unrestricted HTTP methods, catch-all patterns, streaming responses and arbitrary HTTP handlers.
+- [x] Route terminal `{path...}` captures, method fallbacks and explicit HEAD overrides. Support bounded extension methods such as PROPFIND. [Shared](test/conformance/webhook_files_test.go) · [Go mux comparison](test/reference/webhook_mux_test.go) · [Native](pkg/webhook/webhook_mux_test.blood)
+- [ ] Support unrestricted HTTP methods, escaped paths, streaming responses and arbitrary HTTP handlers.
 - [x] Log per-request admission decisions through a bounded structured sink, without payloads or free-form status text. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_logs_test.go)
 - [ ] Recover callbacks after a native panic and inject arbitrary request loggers.
 - [ ] Expose the same TLS option hooks and protocol choices. The current native webhook transport uses TLS 1.3 and HTTP/1.1.
@@ -243,11 +244,15 @@ Compare the [fake client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Share a tracker across independent fake-client sessions and tasks, including revisions, watches and isolated client wrappers. [Upstream](test/integration/fake_tracker_test.go) · [Native](pkg/client/fake/api_fake_tracker_test.blood)
 - [x] Inject scoped fake responses for typed objects, writes, status, subresources and paginated lists without changing the tracker. [Upstream](test/integration/fake_interceptor_test.go) · [Native](pkg/client/fake/api_fake_interceptor_test.blood)
 - [x] Supply an authoritative object store for fake CRUD, status changes and watch admission. Validate commits and publish watch events across client sessions. [Upstream](test/integration/fake_custom_tracker_test.go) · [Blood](pkg/client/fake/api_fake_custom.blood) · [Tests](pkg/client/fake/api_fake_custom_test.blood)
-- [ ] Replace the fake watch transport or combine custom storage with apply ownership, scale, eviction and token subresources.
+- [x] Combine custom storage with field ownership, forced apply, status, scale, eviction and token requests. A rejected write leaves the original owners and watch stream intact. [Upstream apply](test/integration/fake_custom_apply_test.go) · [Upstream subresources](test/integration/fake_custom_subresources_test.go) · [Native apply](pkg/client/fake/api_fake_custom_apply_test.blood) · [Native subresources](pkg/client/fake/api_fake_custom_endpoints_test.blood)
+- [x] Replace fake watch delivery with a provider per subscription or combine supplied events with storage changes. Route by resource and scope, propagate bookmarks and failures and interrupt readers on stop. [Upstream](test/integration/fake_custom_watch_test.go) · [Native](pkg/client/fake/api_fake_watch_source_test.blood) · [Guide](docs/fake.md#supply-watch-events-from-a-test)
 - [x] Start a disposable API server and etcd with the native Blood test launcher. Install a multi-version CRD, start a manager, verify writes and clean up on normal exit, timeout or interruption. [Launcher](cmd/blood-envtest/) · [Package](pkg/envtest/) · [Test program](test/nativeclient/) · [Process tests](test/integration/native_envtest_test.go)
 - [x] Install, update and remove CRDs from files or directories, wait for served versions and scope cleanup to newly created definitions. [Upstream](test/integration/envtest_manifest_install_test.go) · [Native](test/nativeclient/src/manifests.blood)
 - [x] Provision separate test identities and groups before startup and verify allowed and forbidden actions with RBAC. [Common checks](test/integration/envtest_users_test.go) · [Native](test/nativeclient/src/users.blood)
-- [ ] Attach envtest to an existing cluster, manage webhook installations and issue additional user certificates after startup.
+- [x] Install and update local mutating and validating webhooks, rewrite Service targets and prove dry-run mutation and rejection. [Upstream](test/integration/envtest_webhook_install_test.go) · [Native](test/nativeclient/src/webhooks.blood)
+- [x] Configure CRD conversion with the same test listener and CA. Round-trip a v1beta1 resource through v1 storage with v1 ConversionReview. [Upstream](test/integration/envtest_webhook_conversion_install_test.go) · [Native](test/nativeclient/src/conversion.blood)
+- [x] Attach to a caller-supplied test API. Keep definitions, remove only newly created ones or explicitly clean up all installed definitions. Leaving the scope keeps the API running. [Upstream](test/integration/envtest_attach_test.go) · [Native](test/nativeclient/src/attach.blood) · [Guide](pkg/envtest/README.md#attach-to-an-existing-test-control-plane)
+- [ ] Issue additional user certificates after startup.
 
 The offline collection test uses indexed lists and individual deletes as its oracle when selecting by field. The pinned upstream fake ignores field selectors on `DeleteAllOf`. The test documents this difference.
 

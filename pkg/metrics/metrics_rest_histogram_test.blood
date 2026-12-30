@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "REST histogram subsets are explicit, bounded and unique" {
     let manager = Manager.operators()

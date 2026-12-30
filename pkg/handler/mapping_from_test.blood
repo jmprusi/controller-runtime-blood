@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy)
 priv struct ExplicitMapper {}
@@ -89,7 +89,7 @@ test "explicit wildcard joins fan out across namespaces and retain independent o
     manager.map_events_from("pods", target)?
     let maps = prepare_mappings(manager.entries[0].mappings, policy)?
     let src = Source {
-        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
         store: ObjectStore.new("*", false), cached: true, policy: policy.predicate(),
     }
     let routes = InformerRoutes {

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A storage key. Empty name selects a collection. An empty ns on a
 /// namespaced LIST or WATCH selects all namespaces.
@@ -11,12 +11,21 @@ pub enum TrackerVerb { Get, List, Create, Update, Patch, Delete, Watch }
 /// Storage operations, not HTTP requests. Create, Update and Patch carry
 /// the complete validated image with assigned UID and resourceVersion.
 /// Removing the last finalizer produces Delete. The previous image is
-/// empty for creation. Watch only authorizes the initial subscription.
+/// empty for creation. Watch authorizes one subscription. For a Provider
+/// or Combined resource, forward watch_id to the task supplying events.
+/// Use a nonblocking handoff. The callback runs under the tracker lock.
 pub struct TrackerRequest {
     pub verb: TrackerVerb,
     pub key: TrackerKey,
     pub previous: str = "",
     pub current: str = "",
+    /// Apply writes use Create or Patch with a complete image. This is
+    /// the requesting manager and force policy after conflict checks.
+    /// No dry run reaches a write. Scale uses plain parent writes.
+    pub apply: Option<ApplyOptions> = .None,
+    /// Set only for Watch. A denied open never publishes this subscription.
+    pub watch_id: u64 = 0,
+    pub watch_plural: str = "",
 }
 
 /// The default row map plus space for a custom representation. Each
@@ -103,8 +112,15 @@ priv fn tracker_result(move call: TrackerCall, track: (mut FakeRows, TrackerRequ
 /// Keep state in FakeRows: side effects on captured state cannot roll back.
 /// The candidate is copied per operation. Normal writes get one additional
 /// Get to check exact readback. The fake owns versions, defaulting, status,
-/// selection and watch delivery. No Apply or scale, eviction or token
-/// endpoints. Cancelling an in-flight storage exchange stops the backend.
+/// selection, apply ownership and watch delivery. The fake plans field
+/// changes before authorizing a storage write. Dry runs, conflicts and
+/// failed persistence checks never commit a row, owner change or event.
+/// Seeded fields follow the usual fake non-apply writer semantics, without
+/// inferring ownership from user-supplied metadata.managedFields.
+/// Built-in endpoints read the parent row.
+/// Scale commits an Update or Patch, eviction a Delete (Update while
+/// finalizers remain), and token requests never write to storage.
+/// Cancelling an in-flight storage exchange stops the backend.
 /// A storage error discards that row's candidate. Collection deletion
 /// commits one row at a time. Seed fully versioned objects with unique UIDs
 /// outside the reserved fake- prefix. A successful provider must leave
@@ -119,11 +135,6 @@ priv fn tracker_result(move call: TrackerCall, track: (mut FakeRows, TrackerRequ
 pub fn ApiFake.with_object_tracker<T>(move resources: Vec<FakeResource>, move initial: FakeRows,
     track: (mut FakeRows, TrackerRequest) -> Result<Vec<str>, Error> from {}, work: ApiFake -> T from {})
     -> T from {} needs { std.tasks.Tasks } fails { Error } {
-    for entry in resources {
-        if entry.apply || !entry.subresources.is_empty() {
-            fail Error { message: "custom trackers do not support apply or built-in subresources" }
-        }
-    }
     let fake = ApiFake.new(move resources)?
     defer ApiFake.close(move fake)
     let requests = std.sync.Channel.new<TrackerCall>(1)

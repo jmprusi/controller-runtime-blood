@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const PLAIN_REPLY: str = "text/plain; charset=utf-8"
 
@@ -29,6 +29,7 @@ priv struct ReviewHead {
     has_type: bool = false,
     has_encoding: bool = false,
     unsupported: bool = false,
+    upgrade: bool = false,
     expect: bool = false,
     framing: Headers = Headers { code: 200 },
 }
@@ -91,6 +92,13 @@ priv fn parse_review_line(mut h: ReviewHead, line: str) fails { Error } {
         h.method = parts[0].clone()
         let target = std.text.split_once(parts[1], "?") ?? std.text.Pair { before: parts[1].clone(), after: "" }
         h.path = target.before
+        // Check the request-target syntax without decoding path aliases.
+        for i in 0..h.path.len() {
+            if h.path.byte(i) == '%' && (i + 2 >= h.path.len() ||
+                !std.text.is_ascii_hexdigit(h.path.byte(i+1)) || !std.text.is_ascii_hexdigit(h.path.byte(i+2))) {
+                fail Error { message: "invalid HTTP path escape" }
+            }
+        }
         h.raw_query = target.after
         return
     }
@@ -110,6 +118,7 @@ priv fn parse_review_line(mut h: ReviewHead, line: str) fails { Error } {
         h.headers.push(WebhookField { key: key.clone(), value: value.clone() })
     }
     match key {
+        "upgrade" => { h.upgrade = true },
         "host" => {
             if h.host || value.is_empty() { fail Error { message: "invalid HTTP host" } }
             h.host = true
@@ -186,7 +195,8 @@ priv fn webhook_request(mut peer: Client, fd: std.os.Fd, deadline: u64,
         if found.status != 0 { return (WebhookResponse { code: found.status, body: "" }, PLAIN_REPLY) }
         h.pattern = found.pattern
         route = found.name
-        if h.method == "GET" || h.method == "HEAD" || h.method == "DELETE" {
+        if h.upgrade { return (WebhookResponse { code: 405, body: "" }, PLAIN_REPLY) }
+        if h.method != "POST" && h.method != "PUT" && h.method != "PATCH" {
             if request.uploading { return (WebhookResponse { code: 400, body: "" }, PLAIN_REPLY) }
             return dispatch_webhook(cfg, logger, move h, route, "")?
         }

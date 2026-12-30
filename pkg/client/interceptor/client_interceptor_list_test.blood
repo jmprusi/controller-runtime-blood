@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const LIST_ITEM_VIEW: str = r#"{"metadata":{"name":"a","namespace":"dev","resourceVersion":"3","uid":"uid-a","labels":{"env":"test"}},"spec":{"answer":9,"secret":"omit","large":9007199254740993},"status":{"ready":false}}"#
 

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Kubernetes admission distinguishes the object type from its REST resource.
 @derive(std.Eq)

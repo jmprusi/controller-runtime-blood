@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "REST request counters are manager-local, lazy and inherited by replacement clients" {
     let first = rest_counters(true)

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn test_owner() -> Object {
     let root = Object { version: "lab.example/v1", kind: "Greeting", data: .None }

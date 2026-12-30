@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A zero limit leaves page size to the server. Use continuation only with
 /// list_page. A CRD may override the default item kind plus "List".

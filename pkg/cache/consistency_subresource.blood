@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only recognized representations of the parent share its write barrier.
 // Subresource POSTs such as eviction or token issuance are virtual creates.

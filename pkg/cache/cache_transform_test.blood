@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "managed fields transform preserves arbitrary values and nested templates" {
     let raw = r#"{"apiVersion":"example.dev/v1","kind":"Job","metadata":{"name":"run","namespace":"dev","uid":"uid-1","resourceVersion":"3","managed\u0046ields":[{"manager":"large","operation":"Update","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{}}}],"labels":{"managedFields":"visible"},"sequence":987654321098765432101234},"spec":{"template":{"metadata":{"managedFields":[{"manager":"keep"}]}},"fraction":1.23000000000012345678}}"#

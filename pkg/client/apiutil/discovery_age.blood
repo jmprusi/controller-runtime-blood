@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Group order, resource lists and the alias indexes derived from them form
 // one snapshot. One expiry per client keeps them coherent even when a

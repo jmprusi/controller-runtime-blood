@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn dynamic_fixture(lifecycle: Lifecycle, root: Object) -> SharedFeeds from { lifecycle } fails { Error } {
     scoped_dynamic_fixture(lifecycle, root, "dev")?

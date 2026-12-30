@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Read just the UID. Never copy a root payload or issue a network read to
 // deliver a key. The subscription checks this identity again under lock.

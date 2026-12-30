@@ -1,0 +1,132 @@
+namespace controller_runtime.envtest
+
+priv const WEBHOOK_VERSION: str = "admissionregistration.k8s.io/v1"
+priv const MUTATING: str = "MutatingWebhookConfiguration"
+priv const VALIDATING: str = "ValidatingWebhookConfiguration"
+
+/// Files are read in path and filename order. Missing paths fail unless
+/// explicitly ignored. Zero timing values select 10 seconds and 100 ms.
+pub struct WebhookInstallOptions {
+    pub paths: Vec<str> = [],
+    pub ignore_error_if_path_missing: bool = false,
+    pub max_time_ms: u64 = 10_000,
+    pub poll_interval_ms: u64 = 100,
+}
+
+priv struct HookConfig { kind: str, name: str, raw: str }
+
+priv struct HookPlan {
+    mutating: Vec<HookConfig> = [],
+    validating: Vec<HookConfig> = [],
+    timeout_ms: u64,
+    interval_ms: u64,
+}
+
+priv fn webhook_path(path: str) -> str from {} fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "expected a local webhook route" }
+    let rest = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    if rest.is_empty() || rest.len() > 255 || rest == "healthz" || rest.ends_with("/") { fail bad }
+    for part in rest.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail bad }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+               b == '-' || b == '_' || b == '.' || b == '~' { continue }
+            fail bad
+        }
+    }
+    "/$rest"
+}
+
+// Reject case variants as well as duplicate keys. Kubernetes' Go decoders
+// may accept an alternative spelling after the rewritten clientConfig.
+priv fn exact_fields(raw: str, names: Vec<str>) fails { controller_runtime.Error, std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let key = field.key_str()?
+        for name in names {
+            if key != name && std.text.lower(key) == std.text.lower(name) {
+                fail controller_runtime.Error { message: "ambiguous webhook manifest field" }
+            }
+        }
+    }
+}
+
+priv fn local_target(config: std.json.Cursor, address: str) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "expected a webhook service path or the prepared loopback URL" }
+    let base = "https://$address"
+    let target = config.opt_field("url")?
+    if config.opt_field("service")? is .Some(service) {
+        if target.is_some() || !controller_runtime.valid_dns_label(service.field("name")?.as_str()?) ||
+            !controller_runtime.valid_dns_label(service.field("namespace")?.as_str()?) { fail bad }
+        let path = webhook_path(service.field("path")?.as_str()?)?
+        return "$base$path"
+    }
+    let .Some(url) = target else { fail bad }
+    let text = url.as_str()?
+    if !text.starts_with("$base/") { fail bad }
+    let _ = webhook_path(text[base.len()..])?
+    move text
+}
+
+priv fn rewrite_config(raw: str, address: str, bundle: str) -> HookConfig from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let obj = controller_runtime.Unstructured.new(raw)?
+    exact_fields(raw, ["apiVersion", "kind", "metadata", "webhooks"])?
+    let doc = std.json.Cursor.new(raw)
+    let kind = doc.field("kind")?.as_str()?
+    let meta = doc.field("metadata")?
+    let name = meta.field("name")?.as_str()?
+    if doc.field("apiVersion")?.as_str()? != WEBHOOK_VERSION || (kind != MUTATING && kind != VALIDATING) ||
+        !controller_runtime.valid_dns_subdomain(name) || !meta.str_or("namespace", "")?.is_empty() {
+        fail controller_runtime.Error { message: "expected a named admissionregistration.k8s.io/v1 webhook configuration" }
+    }
+    let items = doc.field("webhooks")?
+    let entries = Vec.new<str>()
+    let size: u64 = 0
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let before = std.bytes.to_str(item.raw()?) ?? fail controller_runtime.Error { message: "invalid webhook" }
+        exact_fields(before, ["name", "clientConfig"])?
+        if !controller_runtime.valid_dns_subdomain(item.field("name")?.as_str()?) {
+            fail controller_runtime.Error { message: "invalid webhook name" }
+        }
+        let url = local_target(item.field("clientConfig")?, address)?
+        let hook = controller_runtime.Unstructured.new(before)?
+        hook.set_nested_json(["clientConfig"], "{\"url\":${std.json.encode(url)},\"caBundle\":${std.json.encode(bundle)}}")?
+        let after = hook.raw()
+        size += after.len()
+        if size > FILE_LIMIT { fail controller_runtime.Error { message: "webhook configuration exceeds 8 MiB" } }
+        entries.push(move after)
+    }
+    if entries.is_empty() { fail controller_runtime.Error { message: "empty webhook configuration" } }
+    obj.set_nested_json(["webhooks"], "[${std.text.join(entries, ",")}]")?
+    HookConfig { kind, name, raw: obj.raw() }
+}
+
+priv fn webhook_plan(options: WebhookInstallOptions, address: str, bundle: str) -> HookPlan from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    if options.max_time_ms > 86_400_000 || options.poll_interval_ms > 86_400_000 {
+        fail controller_runtime.Error { message: "webhook wait and poll durations must not exceed one day" }
+    }
+    let plan = HookPlan {
+        timeout_ms: if options.max_time_ms == 0 { 10_000 } else { options.max_time_ms },
+        interval_ms: if options.poll_interval_ms == 0 { 100 } else { options.poll_interval_ms },
+    }
+    let files = read_manifests(options.paths, !options.ignore_error_if_path_missing, true)?
+    let seen = Map.new<str, bool>()
+    let bytes: u64 = 0
+    for raw in files {
+        let hook = rewrite_config(raw, address, bundle)?
+        let key = "${hook.kind}/${hook.name}"
+        if seen.contains(key) { fail controller_runtime.Error { message: "duplicate webhook configuration: $key" } }
+        seen.insert(move key, true)
+        bytes += hook.raw.len()
+        if bytes > BATCH_LIMIT { fail controller_runtime.Error { message: "webhook configurations exceed 64 MiB" } }
+        if hook.kind == MUTATING { plan.mutating.push(move hook) }
+        else { plan.validating.push(move hook) }
+    }
+    move plan
+}

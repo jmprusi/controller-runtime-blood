@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Index the live list once. Rows not mentioned by a patch or its order
 // directive must keep their relative order, including concurrent additions.

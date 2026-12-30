@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Each controller owns a distinct annotation. The dispatcher and the workers
 /// use the same registrations, with a private copy for each side of the pool.
@@ -42,15 +42,15 @@ pub struct Predicate {
     /// Stateful alternative to retry_delay. Callback keys use ns/name for
     /// namespaced roots, including single-namespace watches, or name for a
     /// cluster-scoped root. Each dispatcher owns a fresh RetryState.
-    pub rate_limiter: Option<mirror.workqueue.RateLimiter> = .None,
+    pub rate_limiter: Option<controller_runtime.workqueue.RateLimiter> = .None,
     /// Replace the complete scheduler for one shared, watched registration.
     /// This non-priority driver is exclusive with the two storage hooks.
-    pub queue_driver: Option<mirror.workqueue.ObjectQueueDriver> = .None,
+    pub queue_driver: Option<controller_runtime.workqueue.ObjectQueueDriver> = .None,
     /// Optional per-dispatcher ready storage. Scheduling, dirty keys, metrics
     /// and rate limiting remain with the workqueue.
-    pub ready_queue: Option<mirror.workqueue.ReadyQueue> = .None,
+    pub ready_queue: Option<controller_runtime.workqueue.ReadyQueue> = .None,
     /// Optional per-dispatcher timer policy, independent of ready ordering.
-    pub delay_queue: Option<mirror.workqueue.DelayQueue> = .None,
+    pub delay_queue: Option<controller_runtime.workqueue.DelayQueue> = .None,
     /// Optional pure root notification predicate. Runs after any configured
     /// built-in filters. Never gates a retry, timer or secondary route.
     pub filter: Option<fn(ObjectEvent) -> bool> = .None,

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "admission logs sanitize UIDs and exclude object and response content" {
     let sink = std.sync.Channel.new<AdmissionLog>(1)

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Return a usable Kubernetes selector on the scale endpoint. Apps/v1
 // controllers use LabelSelector, core/v1 replication controllers a map.

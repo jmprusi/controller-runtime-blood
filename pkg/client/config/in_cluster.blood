@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Expand an explicit `in-cluster` endpoint into HTTPS with the pod's CA and
 /// rotating service account token. Pass the index of the endpoint argument.

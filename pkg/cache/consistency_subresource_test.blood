@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const TRACKED_SCALE: str = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"10"},"spec":{"replicas":3},"status":{"replicas":1}}"#
 

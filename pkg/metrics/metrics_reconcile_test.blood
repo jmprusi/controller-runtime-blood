@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "reconcile metrics include exact boundaries and explicit terminal failures" {
     let meters = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()

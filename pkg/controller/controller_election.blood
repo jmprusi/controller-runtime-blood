@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Without election all controllers run immediately. Otherwise All runs
 /// on every replica, Warm fills its queue before acquiring the Lease and

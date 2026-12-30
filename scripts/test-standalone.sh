@@ -28,7 +28,7 @@ done
 cmp "$root/LICENSE" LICENSE
 cmp "$root/THIRD_PARTY_NOTICES.md" THIRD_PARTY_NOTICES.md
 for pkg in ctrl workqueue envtest; do
-    cmp "$root/pkg/$pkg/package.blood" "mirror/$pkg/package.blood"
+    cmp "$root/pkg/$pkg/package.blood" "pkg/$pkg/package.blood"
 done
 for lib in tls http yaml; do
     test -s "$lib/LICENSE"

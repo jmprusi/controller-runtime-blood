@@ -7,7 +7,7 @@ priv fn status_endpoint(doc: yaml.Doc, entry: yaml.NodeId) -> bool {
 }
 
 priv fn implementation(factory: str, name: str, trait_name: str, method: str) -> str from {} {
-    "\nimpl mirror.runtime.$trait_name for $name {\n    fn $method(_intent: $name) -> mirror.runtime.SchemeType { ${factory}_type() }\n}\n"
+    "\nimpl controller_runtime.$trait_name for $name {\n    fn $method(_intent: $name) -> controller_runtime.SchemeType { ${factory}_type() }\n}\n"
 }
 
 // FakeApplyLists uses dotted paths. A key containing a dot may still be a
@@ -111,15 +111,15 @@ priv fn fake_registration(doc: yaml.Doc, root: yaml.NodeId, target: Schema, name
     let defaults = DefaultRules {}
     collect_defaults(doc, target.root, [], true, mut defaults)?
     let code = std.text.Builder.new()
-    code.push_str("\npub fn ${name}_fake_resource() -> mirror.runtime.FakeResource fails { mirror.runtime.Error } {\n")
-    code.push_str("    let rules = mirror.runtime.FakeApplyLists.new()\n")
+    code.push_str("\npub fn ${name}_fake_resource() -> controller_runtime.FakeResource fails { controller_runtime.Error } {\n")
+    code.push_str("    let rules = controller_runtime.FakeApplyLists.new()\n")
     for row in rules.rows { code.push_str(row) }
     if !defaults.rows.is_empty() {
-        code.push_str("    let defaults = mirror.runtime.FakeDefaults.new()\n")
+        code.push_str("    let defaults = controller_runtime.FakeDefaults.new()\n")
         for row in defaults.rows { code.push_str(row) }
     }
     let status = if with_status { "true" } else { "false" }
-    code.push_str("    mirror.runtime.FakeResource {\n        descriptor: ${name}_type(), plural: \"$plural\", status: $status,\n")
+    code.push_str("    controller_runtime.FakeResource {\n        descriptor: ${name}_type(), plural: \"$plural\", status: $status,\n")
     if !defaults.rows.is_empty() { code.push_str("        defaults,\n") }
     code.push_str("        apply: true, apply_lists: rules, return_managed_fields: true,\n    }\n}\n")
     std.text.Builder.finish(move code)

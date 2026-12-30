@@ -16,12 +16,12 @@ priv struct QueueState {
 }
 
 priv fn check_queue(input: str) needs { std.sys.Stdio }
-    fails { mirror.runtime.Error, std.json.Bad, std.sys.IoError } {
-    let queue = mirror.workqueue.TypedQueue.with_policy<StreamKey>(mirror.workqueue.RetryPolicy {
+    fails { controller_runtime.Error, std.json.Bad, std.sys.IoError } {
+    let queue = controller_runtime.workqueue.TypedQueue.with_policy<StreamKey>(controller_runtime.workqueue.RetryPolicy {
         base_ms: 10, max_ms: 50, attempts: 2,
     })
     let actions = std.json.decode<Vec<QueueAction>>(input)?
-    let receipts = Vec.new<mirror.workqueue.TypedItem<StreamKey>>()
+    let receipts = Vec.new<controller_runtime.workqueue.TypedItem<StreamKey>>()
     let results = Vec.with_capacity<QueueState>(actions.len())
     for step in actions {
         let taken: Option<StreamKey> = .None
@@ -35,7 +35,7 @@ priv fn check_queue(input: str) needs { std.sys.Stdio }
             } else { accepted = false }
         } else {
             if step.receipt >= receipts.len() {
-                fail mirror.runtime.Error { message: "no dispatch at receipt ${step.receipt} in step ${results.len()}" }
+                fail controller_runtime.Error { message: "no dispatch at receipt ${step.receipt} in step ${results.len()}" }
             }
             let item = receipts[step.receipt].clone()
             if step.op == "tamper" { item.key = step.key.clone() }
@@ -44,7 +44,7 @@ priv fn check_queue(input: str) needs { std.sys.Stdio }
                 "after" => queue.finish_after(item, step.now, step.delay),
                 "poll" => queue.poll(item, step.now),
                 "retry" => queue.retry(item, step.now, step.delay),
-                _ => fail mirror.runtime.Error { message: "invalid queue operation" },
+                _ => fail controller_runtime.Error { message: "invalid queue operation" },
             }
         }
         results.push(QueueState {

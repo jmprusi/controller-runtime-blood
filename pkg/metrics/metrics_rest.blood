@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Bound series by configured manager authorities, known methods and HTTP codes.
 // Keep the shared counters portable across timed worker handoffs without

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn object_route(name: str) -> TypedSubresource<MergeView> from {} fails { Error } {
     let parent = Resource { version: "lab.example/v1", kind: "Item", ns: "dev" }

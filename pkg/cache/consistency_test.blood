@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn drop_test_wait(move wait: CacheWait) {
     let CacheWait { signal, .. } = move wait

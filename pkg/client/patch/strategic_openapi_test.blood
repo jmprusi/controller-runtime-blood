@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Includes both forms of Kubernetes references. One schema array has
 // structural list metadata but no strategic directive, so it is replaced.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const CAUSE_FIXTURE: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":409,"reason":"Conflict","message":"apply conflict","details":{"name":"app","group":"apps","kind":"Deployment","uid":"original","retryAfterSeconds":7,"causes":[{"reason":"FieldManagerConflict","message":"owner","field":"spec.image"},{"reason":"FieldManagerConflict","message":"other","field":"spec.count"}]}}"#
 

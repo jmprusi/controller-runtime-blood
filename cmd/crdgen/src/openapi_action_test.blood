@@ -38,14 +38,14 @@ test "crdgen OpenAPI creates distinct input and result types for a namespaced ac
     let source = review_doc()
     let mode = GenerateMode { openapi: "lab/v1,Check" }
     let code = generate_mode(source, "model", "", "", "", mode)?
-    assert code.contains("pub fn check_v1(ns: str) -> mirror.runtime.TypedAction<CheckV1Request, CheckV1>")
+    assert code.contains("pub fn check_v1(ns: str) -> controller_runtime.TypedAction<CheckV1Request, CheckV1>")
     assert code.contains("pub spec: CheckV1RequestSpec,") && code.contains("pub verb: str,")
     assert code.contains("pub user: Option<str> = .None") && code.contains("pub allowed: bool,")
     assert code.contains("pub status: CheckV1Status,") && code.contains(r#">("checks", true)"#)
     assert !code.contains("LIST_KIND") && !code.contains("SchemeType") && !code.contains("Apply")
     let cluster = source.replace("namespaces/{namespace}/", "").replace("*/*", "application/json")
     let other = generate_mode(cluster, "model", "", "Core", "", mode)?
-    assert other.contains("pub fn core_check_v1() -> mirror.runtime.TypedAction<CoreCheckV1Request, CoreCheckV1>")
+    assert other.contains("pub fn core_check_v1() -> controller_runtime.TypedAction<CoreCheckV1Request, CoreCheckV1>")
     assert other.contains(r#">("checks", false)"#)
     mode.apply = true
     assert (try generate_mode(source, "model", "", "", "", mode)).is_err()

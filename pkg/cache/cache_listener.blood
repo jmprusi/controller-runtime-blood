@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Detached informer notification. ADDED has current, MODIFIED has both
 /// images, and DELETED has previous (the delete event's last image, or

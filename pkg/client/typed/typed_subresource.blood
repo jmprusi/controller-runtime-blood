@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// OpenAPI and Kubernetes discovery may disagree during an API migration.
 /// Pin the parent collection as well as the actual JSON payload type.

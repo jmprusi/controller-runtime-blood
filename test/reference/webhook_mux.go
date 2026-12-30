@@ -23,13 +23,11 @@ type WebhookMux struct {
 	routes []webhookRoute
 }
 
-// Register binds bodyless GET (also HEAD) and DELETE or JSON POST, PUT
-// and PATCH. A {parameter} captures exactly one unescaped, unreserved
-// segment. More specific patterns win independently for each method.
+// Register binds a method or an empty-method fallback. POST, PUT and PATCH
+// carry JSON, all other permitted methods are bodyless. GET includes HEAD.
+// A terminal {path...} captures zero or more segments following its slash.
 func (m *WebhookMux) Register(method, path, name string) error {
-	switch method {
-	case http.MethodGet, http.MethodDelete, http.MethodPost, http.MethodPut, http.MethodPatch:
-	default:
+	if method != "" && !safeWebhookMethod(method) {
 		return fmt.Errorf("invalid webhook method")
 	}
 	if !validWebhookPattern(path) || len(validation.IsDNS1123Label(name)) != 0 {
@@ -39,7 +37,7 @@ func (m *WebhookMux) Register(method, path, name string) error {
 		return fmt.Errorf("at most 32 webhook routes are supported")
 	}
 	for _, r := range m.routes {
-		if r.method == method && ambiguousWebhookPatterns(r.path, path) {
+		if conflictingWebhookRoutes(r, method, path) {
 			return fmt.Errorf("duplicate or ambiguous webhook route")
 		}
 	}
@@ -47,52 +45,115 @@ func (m *WebhookMux) Register(method, path, name string) error {
 	return nil
 }
 
+func safeWebhookMethod(method string) bool {
+	if method == "" || len(method) > 32 || method == "TRACE" || method == "CONNECT" {
+		return false
+	}
+	for i, ch := range method {
+		if !(ch >= 'A' && ch <= 'Z' || i > 0 && (ch >= '0' && ch <= '9' || ch == '-')) {
+			return false
+		}
+	}
+	return true
+}
+
 func validWebhookPattern(path string) bool {
 	if len(path) > 256 || path == "/healthz" || !strings.HasPrefix(path, "/") {
 		return false
 	}
+	parts := strings.Split(path[1:], "/")
 	var params []string
-	for part := range strings.SplitSeq(path[1:], "/") {
+	for i, part := range parts {
 		if !strings.HasPrefix(part, "{") {
 			if !validLiteralSegment(part) {
 				return false
 			}
 			continue
 		}
-		// A top-level wildcard would include the reserved /healthz.
-		if len(part) < 3 || !strings.HasSuffix(part, "}") || len(params) >= webhookParameterLimit ||
-			len(path) == len(part)+1 || slices.Contains(params, part) {
+		// An unprefixed wildcard would include the reserved /healthz.
+		if len(parts) == 1 || !strings.HasSuffix(part, "}") || len(params) >= webhookParameterLimit {
 			return false
 		}
-		for i, r := range part[1 : len(part)-1] {
-			if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+		name, multi := strings.CutSuffix(part[1:len(part)-1], "...")
+		if multi && i != len(parts)-1 || name == "" || slices.Contains(params, name) {
+			return false
+		}
+		for j, r := range name {
+			if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || j > 0 && r >= '0' && r <= '9') {
 				return false
 			}
 		}
-		params = append(params, part)
+		params = append(params, name)
 	}
 	return true
 }
 
-// Overlapping patterns for one method must be strictly ordered by inclusion.
-func ambiguousWebhookPatterns(left, right string) bool {
-	a, b := strings.Split(left, "/"), strings.Split(right, "/")
-	if len(a) != len(b) {
-		return false
-	}
+// Like ServeMux, compare the complete sets of requests selected by each
+// registration. Narrowing a method while broadening a path is a conflict.
+func conflictingWebhookRoutes(r webhookRoute, method, path string) bool {
 	var more, less bool
-	for i, segment := range a {
-		x, y := strings.HasPrefix(segment, "{"), strings.HasPrefix(b[i], "{")
-		switch {
-		case x && !y:
-			less = true
-		case !x && y:
-			more = true
-		case !x && !y && segment != b[i]:
+	if r.method != method {
+		more = method == "" || r.method == "HEAD" && method == "GET"
+		less = r.method == "" || method == "HEAD" && r.method == "GET"
+		if !more && !less {
 			return false
 		}
 	}
-	return more == less
+	a, b := strings.Split(r.path, "/"), strings.Split(path, "/")
+	for i := 0; i < min(len(a), len(b)); i++ {
+		x, y := webhookSegment(a[i]), webhookSegment(b[i])
+		more = more || x > y
+		less = less || x < y
+		if x == 0 || y == 0 {
+			return more == less
+		}
+		if x == 2 && y == 2 && a[i] != b[i] {
+			return false
+		}
+	}
+	return len(a) == len(b) && more == less
+}
+
+// A literal outranks a single capture, which outranks a terminal tail.
+func webhookSegment(part string) int {
+	if strings.HasSuffix(part, "...}") {
+		return 0
+	}
+	if strings.HasPrefix(part, "{") {
+		return 1
+	}
+	return 2
+}
+
+func webhookPathMatch(pattern, path []string) bool {
+	for i, part := range pattern {
+		if i >= len(path) {
+			return false
+		}
+		switch webhookSegment(part) {
+		case 0:
+			return true
+		case 1:
+			if path[i] == "" {
+				return false
+			}
+		default:
+			if path[i] != part {
+				return false
+			}
+		}
+	}
+	return len(pattern) == len(path)
+}
+
+func preferWebhookPath(a, b []string) bool {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		x, y := webhookSegment(a[i]), webhookSegment(b[i])
+		if x != y {
+			return x > y
+		}
+	}
+	return false
 }
 
 type webhookMatch struct {
@@ -105,53 +166,61 @@ func (m WebhookMux) match(method, path string) webhookMatch {
 		return webhookMatch{}
 	}
 	best := webhookMatch{status: http.StatusNotFound}
-	if len(path) > 256 || !validLiteralPath(path) {
+	// A tail can match an empty remainder or preserve a final slash. The
+	// matcher still requires the preceding slash. Never redirect or clean.
+	if len(path) > 256 || !validLiteralPath(strings.TrimSuffix(path, "/")) {
 		return best
 	}
-	if method == http.MethodHead {
-		method = http.MethodGet
-	}
 	parts := strings.Split(path, "/")
-	// Registration rejects intersecting, incomparable patterns. Of those
-	// matching the method, the fewest captures gives the most specific.
-	limit := webhookParameterLimit + 1
-routes:
+	allowed := safeWebhookMethod(method)
+	score := -1
+	var selected []string
 	for _, r := range m.routes {
-		sameMethod := r.method == method
-		if !sameMethod && best.status == 0 {
+		rank := 0
+		if allowed {
+			switch {
+			case r.method == method:
+				rank = 3
+			case method == "HEAD" && r.method == "GET":
+				rank = 2
+			case r.method == "":
+				rank = 1
+			}
+		}
+		if rank < score {
 			continue
 		}
 		pattern := strings.Split(r.path, "/")
-		if len(parts) != len(pattern) {
+		if !webhookPathMatch(pattern, parts) || rank == score && !preferWebhookPath(pattern, selected) {
 			continue
 		}
-		captures := 0
-		for i, s := range pattern {
-			if strings.HasPrefix(s, "{") {
-				captures++
-			} else if parts[i] != s {
-				continue routes
-			}
-		}
-		if captures >= limit && (!sameMethod || best.status == 0) {
-			continue
-		}
-		limit = captures
-		if sameMethod {
-			best = webhookMatch{name: r.name, pattern: r.path}
+		score, selected = rank, pattern
+		if rank == 0 {
+			best = webhookMatch{pattern: r.path, status: http.StatusMethodNotAllowed}
 		} else {
-			best = webhookMatch{status: http.StatusMethodNotAllowed, pattern: r.path}
+			best = webhookMatch{name: r.name, pattern: r.path}
 		}
 	}
 	return best
 }
 
-// PathValue returns the segment captured by name, or "" if absent.
+// PathValue returns a raw segment or the entire raw suffix for a terminal
+// wildcard. An absent name and an empty captured suffix both yield "".
 func (r WebhookRequest) PathValue(name string) string {
+	// The ellipsis belongs to the pattern, never to the capture name.
+	if strings.Contains(name, ".") {
+		return ""
+	}
 	path := strings.Split(r.Path, "/")
 	for i, part := range strings.Split(r.Pattern, "/") {
-		if i < len(path) && part == "{"+name+"}" {
+		if i >= len(path) {
+			break
+		}
+		if part == "{"+name+"}" {
 			return path[i]
+		}
+		if part == "{"+name+"...}" {
+			return strings.Join(path[i:], "/")
 		}
 	}
 	return ""

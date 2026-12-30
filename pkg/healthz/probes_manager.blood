@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Standard serve methods have no application-supplied check layer. Reject
 // an unbound custom check before opening a listener or discovering a kind.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn patch_observation() -> Object {
     let obj = Object { version: "apps/v1", kind: "Deployment", data: .None }

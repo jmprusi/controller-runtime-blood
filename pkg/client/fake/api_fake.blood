@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Explicit offline discovery. Register each version and kind separately.
 /// The optional status endpoint isolates status from regular writes.
@@ -24,6 +24,8 @@ pub struct FakeResource {
     /// Return FieldsV1 for named Apply and Update writers on this GVK.
     /// Requires apply. Entries are derived from ownership, without timestamps.
     pub return_managed_fields: bool = false,
+    /// Replace or supplement automatic commit notifications for this GVK.
+    pub watch_mode: FakeWatchMode = .Commits,
 }
 
 @derive(Eq, Hash)

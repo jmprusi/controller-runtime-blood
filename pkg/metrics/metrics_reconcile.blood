@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // controller-runtime v0.25.3 ReconcileTime, expressed in milliseconds.
 // Workers increment a single noncumulative bucket. Scrapes sum the prefixes.

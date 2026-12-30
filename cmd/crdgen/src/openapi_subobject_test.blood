@@ -36,10 +36,10 @@ test "crdgen OpenAPI subresource bindings follow declared verbs and use sparse s
     let source = object_doc()
     let mode = GenerateMode { openapi: "lab/v1,Example,status", apply: true }
     let code = generate_mode(source, "model", "", "", "", mode)?
-    assert code.contains("pub fn example_status_v1(ns: str) -> mirror.runtime.TypedSubresource<ExampleStatusV1>")
+    assert code.contains("pub fn example_status_v1(ns: str) -> controller_runtime.TypedSubresource<ExampleStatusV1>")
     assert code.contains("get: false, update: true, patch: true, apply: true")
     assert code.contains(r#"collection: "examples", version: "lab/v1", kind: "Example""#)
-    assert code.contains("impl mirror.runtime.SubresourceApplyConfiguration<ExampleStatusV1> for ExampleStatusV1Apply")
+    assert code.contains("impl controller_runtime.SubresourceApplyConfiguration<ExampleStatusV1> for ExampleStatusV1Apply")
     assert code.contains("pub ready: Option<bool> = .None")
     assert !code.contains("ApplyMetadata") && !code.contains("ExampleStatusV1ApplySpec") && !code.contains("_LIST_KIND")
     let readonly = source.replace("application/apply-patch+yaml", "application/no-apply")

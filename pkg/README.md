@@ -1,26 +1,29 @@
 # Runtime packages
 
-The four manifests in this tree are separate Blood packages. The directory
-layout follows the controller-runtime areas an operator author encounters.
+`controller_runtime` implements Kubernetes controller-runtime in Blood.
+Choose `ctrl` for cluster and manager setup, then use `controller_runtime`
+types in your reconciler. Two additional packages expose queues and test
+fixtures independently.
 
 | Blood dependency | Package | Purpose |
 | --- | --- | --- |
 | `ctrl` | [ctrl](ctrl/) | Cluster selection, direct client, manager and controller constructors |
-| `mirror` | [runtime](package.blood) | The public `mirror.runtime` types, generic APIs and implementation |
-| `mirror.workqueue` | [workqueue](workqueue/) | Independent queues, rate limiters, timers and metrics with no Kubernetes dependency |
-| `mirror.envtest` | [envtest](envtest/) | Test-only client configuration, CRD installation and discovery checks |
+| `controller_runtime` | [runtime](package.blood) | Kubernetes clients, caches, controllers, reconciliation, webhooks and manager lifecycle |
+| `controller_runtime.workqueue` | [workqueue](workqueue/) | Independent queues, rate limiters, timers and metrics with no Kubernetes dependency |
+| `controller_runtime.envtest` | [envtest](envtest/) | Test-only client configuration, CRD installation and discovery checks |
 
-The runtime depends on `mirror.workqueue` and the local HTTP, TLS and YAML
-libraries. `ctrl` depends on `mirror`. `mirror.envtest` depends on `ctrl`
-and `mirror`. Production controllers can leave out the test package.
+The runtime depends on `controller_runtime.workqueue` and the local HTTP, TLS and YAML
+libraries. `ctrl` depends on `controller_runtime`. `controller_runtime.envtest` depends on `ctrl`
+and `controller_runtime`. Production controllers can leave out the test package.
 Only the test launcher starts external tools.
 
 ## Where the implementation lives
 
-The directories below share the `mirror.runtime` namespace and private
+The directories below share the `controller_runtime` namespace and private
 helpers. They stay in one package so caches, clients and managers can
 exchange typed objects without exposing transport and cache internals.
-Existing applications can keep their `mirror.runtime` calls.
+The [SDK migration guide](../docs/SDK.md#upgrade-an-existing-operator)
+lists the source changes required for older applications.
 
 | Area | Source |
 | --- | --- |

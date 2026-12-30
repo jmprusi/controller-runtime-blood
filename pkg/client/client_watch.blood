@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Own a dedicated connection until the caller closes this stream.
 /// Optional handshake retries end before this stream opens. There is

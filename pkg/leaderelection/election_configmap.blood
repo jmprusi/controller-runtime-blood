@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const ELECTION_ANNOTATION: str = "control-plane.alpha.kubernetes.io/leader"
 

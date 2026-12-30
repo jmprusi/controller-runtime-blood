@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Page retry and snapshot restart have separate budgets. A 410 is only
 // recoverable when a previous page actually provided a continuation token.

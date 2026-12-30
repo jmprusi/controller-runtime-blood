@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Two startup groups can need the same physical watch. Until the second
 // joins, retain a current snapshot, not an unbounded history of events.

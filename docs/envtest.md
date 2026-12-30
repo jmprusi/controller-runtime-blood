@@ -10,6 +10,33 @@ manager an operator uses. The [test program](../test/nativeclient/src/main.blood
 checks named users, installs a directory of CRDs, adds a served version
 to the Note API, and runs an operator twice. It checks owner references,
 status and stable resource versions, then exercises scoped cleanup.
+It also tests mutation, validation and CRD conversion over HTTPS.
+
+## Attach to a test API you already own
+
+Pass an explicit `ctrl.Config` to [`with_attached`](../pkg/envtest/README.md#attach-to-an-existing-test-control-plane).
+The function verifies API discovery and runs the callback without taking
+ownership of the server. It keeps CRDs by default. Choose `.CreatedOnly`
+to remove new definitions when the callback returns. `.AllInstalled` can
+also delete existing CRDs and all their instances. Use it only on a
+disposable cluster. The [attachment test](../test/nativeclient/src/attach.blood)
+uses a second client on the same isolated local server.
+
+## Test admission and conversion
+
+Start the [prepared listener](../pkg/envtest/README.md#install-local-admission-webhooks)
+before installing admission rules. It supplies the loopback address and
+CA for both webhook configurations and CRD conversion. Installations can
+be updated in place. The [admission fixture](../test/nativeclient/src/webhooks.blood)
+uses dry-run writes to wait for mutation and denial, then checks that no
+object was stored. Removing the certificate files leaves the registration
+objects on the control plane. Delete them explicitly if the server will
+outlive the test.
+
+For a multi-version CRD, pass a [conversion policy](../pkg/envtest/README.md#route-crd-conversion-through-the-listener)
+to `with_crds` while the listener is running. The [Example fixture](../test/nativeclient/src/conversion.blood)
+writes `spec.text` in v1beta1 and reads it as `spec.message` in v1. The
+UID stays the same. Both requests use v1 ConversionReview envelopes.
 
 ## Run without a Go test harness
 
@@ -54,16 +81,16 @@ go test -C test -count=1 -tags=bloodenvtest -run '^TestBloodEnvtestNativeClient$
 
 ## Use the test package
 
-Add `ctrl`, `mirror` and `mirror.envtest` as workspace dependencies, as in
+Add `ctrl`, `mirror` and `controller_runtime.envtest` as workspace dependencies, as in
 the [consumer manifest](../test/nativeclient/package.blood). The
 launcher supplies `BLOOD_ENVTEST_ENDPOINT` and `BLOOD_ENVTEST_DIR` with
 the local API URL and the directory holding CA and token files.
 
 ```blood
-let config = mirror.envtest.Environment.current()?.config()?
+let config = controller_runtime.envtest.Environment.current()?.config()?
 let api = config.client()?
-defer mirror.runtime.ApiClient.close(move api)
-let installed = mirror.envtest.install_crd(mut api, definition_json)?
+defer controller_runtime.ApiClient.close(move api)
+let installed = controller_runtime.envtest.install_crd(mut api, definition_json)?
 ```
 
 Pass one complete `apiextensions.k8s.io/v1` CRD in JSON. Installation
@@ -75,11 +102,11 @@ is checked between API calls. The supervisor also bounds the full test.
 ## Install and update a directory of CRDs
 
 ```blood
-let options = mirror.envtest.CRDInstallOptions {
+let options = controller_runtime.envtest.CRDInstallOptions {
     paths: ["config/crd", "override.yaml"],
     error_if_path_missing: true,
 }
-let installed = mirror.envtest.install_crds(mut api, options)?
+let installed = controller_runtime.envtest.install_crds(mut api, options)?
 ```
 
 Paths are relative to the test process's working directory. Prepare files
@@ -99,9 +126,9 @@ its instances. Both cleanup paths guard against same-name replacements.
 ## Test access with a second identity
 
 ```blood
-let env = mirror.envtest.Environment.current()?
+let env = controller_runtime.envtest.Environment.current()?
 let writer = env.user_config("writer")?.client()?
-defer mirror.runtime.ApiClient.close(move writer)
+defer controller_runtime.ApiClient.close(move writer)
 ```
 
 The supervisor provisions each requested user with a distinct private

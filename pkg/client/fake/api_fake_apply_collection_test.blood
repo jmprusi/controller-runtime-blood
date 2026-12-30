@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn collection_fake() -> ApiFake fails { Error } {
     let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }

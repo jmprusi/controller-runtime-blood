@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A bare field followed by .field, [*] array steps or ["key"] literal
 /// lookups. Quoted keys are Kubernetes qualified names, without escapes.

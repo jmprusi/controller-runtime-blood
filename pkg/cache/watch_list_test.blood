@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "streaming snapshot commits only at the annotated bookmark and retains same-frame live events" {
     let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }

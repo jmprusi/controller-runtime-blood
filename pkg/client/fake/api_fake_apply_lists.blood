@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Per-kind, explicit associative and set lists for in-memory apply.
 /// Dotted paths descend through parent rows. Other lists remain atomic.

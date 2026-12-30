@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn election_seconds(value: str) -> u64 fails { Error } {
     let n = std.num.parse_u64(value) ?? 0

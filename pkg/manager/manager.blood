@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Construct dispatcher callbacks inside the task that owns them.
 pub trait Managed {

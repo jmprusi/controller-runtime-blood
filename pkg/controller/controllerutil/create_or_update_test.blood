@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "create or update overlays maps and complete arrays without rewriting equal number tokens" {
     let have = document(r#"{"meta":{"a":1},"spec":{"n":1.2000e+4,"large":123456789012345678901234567890,"keep":null,"children":[{"a":1,"b":2}],"empty":[1],"old":true},"same":[1.00],"status":{"unchanged":true}}"#)?

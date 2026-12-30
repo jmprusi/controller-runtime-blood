@@ -3,8 +3,8 @@ Package {
     entry: "controllerlab.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
     deps: [
-        Dep { name: "mirror.workqueue", caps: [] },
-        Dep { name: "mirror", caps: [.Fs] },
+        Dep { name: "controller_runtime.workqueue", caps: [] },
+        Dep { name: "controller_runtime", caps: [.Fs] },
         Dep { name: "greeting", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
         Dep { name: "rollout", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
         Dep { name: "stream", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "fake watch interceptor filters data and redacts only its own detached stream" {
     let fake = watch_store()?

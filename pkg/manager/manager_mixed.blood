@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Add a keyed registration to the default operator manager. The two
 /// handlers can share feeds, leadership, probes and metrics. Each has a

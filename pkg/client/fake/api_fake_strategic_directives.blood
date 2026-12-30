@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Validate the full patch before applying a retain directive. As in
 // strategicpatch, explicit null removals need not appear in the keep set,

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "apply object protects identity and ownership before discovery" {
     let op = patch_observation().operation("apply")

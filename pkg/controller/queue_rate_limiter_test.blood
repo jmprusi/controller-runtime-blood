@@ -1,29 +1,29 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct LimitedController {}
 impl Reconciler for LimitedController {}
 impl Managed for LimitedController {
     fn predicate(controller: LimitedController) -> Predicate {
         let policy = Predicate.operator(|_obj| true)
-        policy.rate_limiter = .Some(mirror.workqueue.RateLimiter {
+        policy.rate_limiter = .Some(controller_runtime.workqueue.RateLimiter {
             when: controller_when, forget: controller_forget, num_requeues: controller_count,
         })
         policy
     }
 }
 
-priv fn controller_when(mut state: mirror.workqueue.RetryState, key: str) -> u64 {
+priv fn controller_when(mut state: controller_runtime.workqueue.RetryState, key: str) -> u64 {
     // Deliberately report more than the attempt limit to check that this
     // counter never substitutes for the dispatcher's own failure budget.
     state.counts.insert(key.clone(), 42)
     if key == "qa/app" { 16 } else { 999 }
 }
 
-priv fn controller_forget(mut state: mirror.workqueue.RetryState, key: str) {
+priv fn controller_forget(mut state: controller_runtime.workqueue.RetryState, key: str) {
     let _ = state.counts.remove(key)
 }
 
-priv fn controller_count(state: mirror.workqueue.RetryState, key: str) -> u64 {
+priv fn controller_count(state: controller_runtime.workqueue.RetryState, key: str) -> u64 {
     state.counts.lookup(key) ?? 0
 }
 
@@ -33,7 +33,7 @@ test "stateful registration rejects conflicting schedules and forgets on a termi
     manager.register("pods", config.clone(), LimitedController {})?
     let policy = manager.entries[0].reconciler.predicate()
     let src = Source {
-        queue: mirror.workqueue.Queue.with_limiter(config.retry, config.resource.ns, policy.rate_limiter),
+        queue: controller_runtime.workqueue.Queue.with_limiter(config.retry, config.resource.ns, policy.rate_limiter),
         live: Map.new<str, str>(), store: ObjectStore.new("qa", false), cached: true, policy: policy.clone(),
     }
     provide { std.sys.Clock.Test } {

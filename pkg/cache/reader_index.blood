@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Add an exact-match index to a dynamic source this registration has
 /// already requested. Repeated calls leave the existing index intact.

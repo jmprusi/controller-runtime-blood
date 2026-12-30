@@ -1,0 +1,68 @@
+namespace controller_runtime.envtest
+
+/// An optional CRD installation policy tied to a prepared local listener.
+/// It never accepts a caller-supplied host, URL or CA.
+pub struct ConversionWebhook {
+    priv hooks: view PreparedWebhooks,
+    priv scheme: Option<view controller_runtime.Scheme>,
+}
+
+/// Route all eligible CRDs to /convert even without a registered scheme.
+/// The listener must handle ConversionReview v1 for every selected kind.
+pub fn PreparedWebhooks.conversion_all(hooks: PreparedWebhooks) -> ConversionWebhook from { hooks } {
+    ConversionWebhook { hooks, scheme: .None }
+}
+
+/// Select only CRDs with at least two matching scheme versions and a
+/// registration for every served and storage version in the given scope.
+/// Remove conversion from other structural CRDs before installation.
+pub fn PreparedWebhooks.conversion_for(hooks: PreparedWebhooks, scheme: controller_runtime.Scheme)
+    -> ConversionWebhook from { hooks, scheme } {
+    ConversionWebhook { hooks, scheme: .Some(scheme) }
+}
+
+priv fn can_convert(scheme: controller_runtime.Scheme, spec: DefinitionSpec) -> bool {
+    let count: u64 = 0
+    for v in spec.versions {
+        if scheme.lookup("${spec.group}/${v.name}", spec.names.kind) is .Some(entry) {
+            if entry.namespaced != (spec.scope == "Namespaced") { return false }
+            count += 1
+        } else if v.served || v.storage { return false }
+    }
+    count >= 2
+}
+
+priv fn conversion_body(address: str, bundle: str) -> str from {} {
+    let url = std.json.encode("https://$address/convert")
+    let ca = std.json.encode(bundle)
+    "{\"strategy\":\"Webhook\",\"webhook\":{\"conversionReviewVersions\":[\"v1\"],\"clientConfig\":{\"url\":$url,\"caBundle\":$ca}}}"
+}
+
+priv fn rewrite_conversion(raw: str, body: str, scheme: Option<view controller_runtime.Scheme>) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let desired = definition(raw)?
+    let obj = controller_runtime.Unstructured.new(raw)?
+    exact_fields(raw, ["apiVersion", "kind", "metadata", "spec"])?
+    let spec = obj.nested_json(["spec"])? ?? fail controller_runtime.Error { message: "missing CRD spec" }
+    exact_fields(spec, ["preserveUnknownFields", "conversion", "versions", "names", "group", "scope"])?
+    if obj.nested_bool(["spec", "preserveUnknownFields"])? == .Some(true) { return raw.clone() }
+    if scheme is .Some(registered) && !can_convert(registered, desired.spec) {
+        let _ = obj.remove_nested(["spec", "conversion"])?
+    } else {
+        obj.set_nested_json(["spec", "conversion"], body)?
+    }
+    obj.raw()
+}
+
+priv fn prepare_conversion(mut files: Vec<str>, policy: ConversionWebhook) fails { controller_runtime.Error, std.json.Bad } {
+    let body = conversion_body(policy.hooks.address, policy.hooks.bundle)
+    let bytes: u64 = 0
+    for i in 0..files.len() {
+        let raw = rewrite_conversion(files[i], body, policy.scheme)?
+        bytes += raw.len()
+        if raw.len() > FILE_LIMIT || bytes > BATCH_LIMIT {
+            fail controller_runtime.Error { message: "rewritten CRDs exceed manifest limits" }
+        }
+        files[i] = move raw
+    }
+}

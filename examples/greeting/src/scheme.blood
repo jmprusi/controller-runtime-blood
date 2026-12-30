@@ -23,32 +23,32 @@ priv fn valid_greeting(raw: str) -> bool {
     true
 }
 
-priv fn greeting_scheme() -> mirror.runtime.Scheme fails { mirror.runtime.Error } {
-    let scheme = mirror.runtime.Scheme.new()
+priv fn greeting_scheme() -> controller_runtime.Scheme fails { controller_runtime.Error } {
+    let scheme = controller_runtime.Scheme.new()
     let hub = greeting_v1_type()
     scheme.register_hub(hub, .Some(valid_greeting))?
     for version in ["lab.example/v1beta1", "lab.example/v1alpha1"] {
-        let spoke = mirror.runtime.SchemeType { version: version.clone(), kind: "Greeting", namespaced: true }
+        let spoke = controller_runtime.SchemeType { version: version.clone(), kind: "Greeting", namespaced: true }
         scheme.register_spoke(spoke, .Some(valid_greeting), convert, convert)?
     }
     scheme.set_default(HUB, "Greeting", default_greeting)?
     scheme
 }
 
-priv fn with_default(raw: str) -> str from {} fails { mirror.runtime.Error, std.json.Bad } {
+priv fn with_default(raw: str) -> str from {} fails { controller_runtime.Error, std.json.Bad } {
     let doc = std.json.Cursor.new(raw)
     let .Some(spec) = doc.opt_field("spec")? else {
-        return mirror.runtime.set_review_field(raw, "spec", r#"{"message":"Hello"}"#)?
+        return controller_runtime.set_review_field(raw, "spec", r#"{"message":"Hello"}"#)?
     }
     if spec.opt_field("message")?.is_some() { return raw.clone() }
-    let original = std.bytes.to_str(spec.raw()?) ?? fail mirror.runtime.Error { message: "invalid spec" }
-    let amended = mirror.runtime.set_review_field(original, "message", r#""Hello""#)?
-    mirror.runtime.set_review_field(raw, "spec", amended)?
+    let original = std.bytes.to_str(spec.raw()?) ?? fail controller_runtime.Error { message: "invalid spec" }
+    let amended = controller_runtime.set_review_field(original, "message", r#""Hello""#)?
+    controller_runtime.set_review_field(raw, "spec", amended)?
 }
 
-priv fn default_greeting(item: mirror.runtime.ConversionItem) -> Result<str, mirror.runtime.Error> {
+priv fn default_greeting(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
     try { Result.Ok(with_default(item.raw)?) } catch {
-        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "invalid Greeting spec" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error { message: "invalid Greeting spec" }),
         err => Result.Err(err),
     }
 }

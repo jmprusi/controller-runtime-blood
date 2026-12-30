@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Reconcile a named object using a complete PUT at the observed revision.
 /// Desired maps are recursive subsets; arrays replace the entire value.

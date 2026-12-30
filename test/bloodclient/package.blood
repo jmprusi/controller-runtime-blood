@@ -2,6 +2,6 @@ Package {
     name: "bloodclient",
     entry: "bloodclient.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
-    deps: [Dep { name: "mirror.workqueue", caps: [] },
-           Dep { name: "mirror", caps: [.Fs, .Scheduler] }],
+    deps: [Dep { name: "controller_runtime.workqueue", caps: [] },
+           Dep { name: "controller_runtime", caps: [.Fs, .Scheduler] }],
 }

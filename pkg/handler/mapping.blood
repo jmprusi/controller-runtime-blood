@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Manager entries cross task boundaries. They store only the source and
 // paths. Custom callbacks are resolved by Managed inside the dispatcher.

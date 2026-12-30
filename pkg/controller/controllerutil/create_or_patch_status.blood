@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Derive desired fields, including optional status, from one live snapshot
 /// or a creation scaffold. A terminating object skips the callback.

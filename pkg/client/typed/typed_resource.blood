@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A binding for the fields an operator reads. A view can omit unknown
 /// fields. The original observation remains the authority for writes.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Ownership is private to the fake, per GVK/ns/name and escaped JSON
 // pointer, never inferred from user-supplied metadata.managedFields.

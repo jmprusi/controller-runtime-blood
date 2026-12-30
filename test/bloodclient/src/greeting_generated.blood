@@ -48,7 +48,7 @@ pub struct GreetingV1ApplySpec {
 @derive(std.Json)
 pub struct GreetingV1Apply {
     @std.Json(omit_empty)
-    pub metadata: Option<mirror.runtime.ApplyMetadata> = .None,
+    pub metadata: Option<controller_runtime.ApplyMetadata> = .None,
     @std.Json(omit_empty: true)
     pub spec: Option<GreetingV1ApplySpec> = .None,
 }
@@ -83,29 +83,29 @@ pub struct GreetingV1ApplyStatus {
 
 pub const GREETING_V1_LIST_KIND: str = "GreetingList"
 
-pub fn greeting_v1_type() -> mirror.runtime.SchemeType {
-    mirror.runtime.SchemeType {
+pub fn greeting_v1_type() -> controller_runtime.SchemeType {
+    controller_runtime.SchemeType {
         version: "lab.example/v1", kind: "Greeting",
         list_kind: GREETING_V1_LIST_KIND, namespaced: true,
     }
 }
 
-pub fn greeting_v1(ns: str) -> mirror.runtime.TypedResource<GreetingV1> from {} fails { mirror.runtime.Error } {
+pub fn greeting_v1(ns: str) -> controller_runtime.TypedResource<GreetingV1> from {} fails { controller_runtime.Error } {
     greeting_v1_type().typed<GreetingV1>(ns)?
 }
 
-impl mirror.runtime.ApplyConfiguration for GreetingV1Apply {
-    fn apply_target(_intent: GreetingV1Apply) -> mirror.runtime.SchemeType { greeting_v1_type() }
+impl controller_runtime.ApplyConfiguration for GreetingV1Apply {
+    fn apply_target(_intent: GreetingV1Apply) -> controller_runtime.SchemeType { greeting_v1_type() }
 }
 
-impl mirror.runtime.StatusApplyConfiguration for GreetingV1ApplyStatus {
-    fn status_target(_intent: GreetingV1ApplyStatus) -> mirror.runtime.SchemeType { greeting_v1_type() }
+impl controller_runtime.StatusApplyConfiguration for GreetingV1ApplyStatus {
+    fn status_target(_intent: GreetingV1ApplyStatus) -> controller_runtime.SchemeType { greeting_v1_type() }
 }
 
-pub fn greeting_v1_fake_resource() -> mirror.runtime.FakeResource fails { mirror.runtime.Error } {
-    let rules = mirror.runtime.FakeApplyLists.new()
+pub fn greeting_v1_fake_resource() -> controller_runtime.FakeResource fails { controller_runtime.Error } {
+    let rules = controller_runtime.FakeApplyLists.new()
     rules.merge_list("status.conditions", "type")?
-    mirror.runtime.FakeResource {
+    controller_runtime.FakeResource {
         descriptor: greeting_v1_type(), plural: "greetings", status: true,
         apply: true, apply_lists: rules, return_managed_fields: true,
     }

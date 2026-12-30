@@ -2,7 +2,7 @@ namespace rollout
 
 // The caller passes sorted, unique names. A missing reference still has an
 // entry so creation, deletion and recreation each change the template.
-priv fn snapshot(names: Vec<str>, revisions: Map<str, mirror.runtime.ObjectRevision>) -> str from {} {
+priv fn snapshot(names: Vec<str>, revisions: Map<str, controller_runtime.ObjectRevision>) -> str from {} {
     let out = "{"
     for i in 0..names.len() {
         if i > 0 { out.push(",") }
@@ -25,16 +25,16 @@ priv fn template_patch(value: Option<str>) -> str from {} {
     "{\"spec\":{\"template\":$template}}"
 }
 
-priv layer RolloutOperator: mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-        let done = mirror.runtime.ReconcileResult {}
+priv layer RolloutOperator: controller_runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: controller_runtime.Object, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let done = controller_runtime.ReconcileResult {}
         if !selected(root) { return done }
-        let .Some(cache) = reader else { fail mirror.runtime.Error { message: "rollout requires a cache reader" } }
-        if root.metadata.version.is_empty() { fail mirror.runtime.Error { message: "missing workload revision" } }
+        let .Some(cache) = reader else { fail controller_runtime.Error { message: "rollout requires a cache reader" } }
+        if root.metadata.version.is_empty() { fail controller_runtime.Error { message: "missing workload revision" } }
         let (names, current) = references(root)
-        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone() }
-        let set = mirror.runtime.WatchSet { names }
+        let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone() }
+        let set = controller_runtime.WatchSet { names }
         // No writes until the first LIST has distinguished misses from
         // pending data. An empty set detaches this root from the feed.
         if !cache.watch_set(resource, set, root)? { return done }
@@ -47,7 +47,7 @@ priv layer RolloutOperator: mirror.runtime.Operator needs { std.sys.Fs, std.sys.
         if current == want { return done }
         let patch = template_patch(want)
         try { api.patch_observed(root, patch)? } catch {
-            mirror.runtime.Error { code: 404, .. } => return done,
+            controller_runtime.Error { code: 404, .. } => return done,
             err => fail err,
         }
         done

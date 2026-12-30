@@ -94,7 +94,7 @@ and controller name and leaves namespace and name empty to avoid
 serializing an arbitrary application key. The projection still identifies
 the source object.
 
-For a custom sink, lend a `std.sync.Channel<mirror.runtime.ReconcileLog>`
+For a custom sink, lend a `std.sync.Channel<controller_runtime.ReconcileLog>`
 to `manager.log_sink` and set `manager.log_fields` before serving. In the
 callback, `api.reconcile_context()` returns the optional identity and
 `api.log_reconcile("child-ready", fields)` submits a public event. A

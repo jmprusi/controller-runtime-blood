@@ -41,13 +41,13 @@ pub struct GreetingV1 {
 
 pub const GREETING_V1_LIST_KIND: str = "GreetingList"
 
-pub fn greeting_v1_type() -> mirror.runtime.SchemeType {
-    mirror.runtime.SchemeType {
+pub fn greeting_v1_type() -> controller_runtime.SchemeType {
+    controller_runtime.SchemeType {
         version: "lab.example/v1", kind: "Greeting",
         list_kind: GREETING_V1_LIST_KIND, namespaced: true,
     }
 }
 
-pub fn greeting_v1(ns: str) -> mirror.runtime.TypedResource<GreetingV1> from {} fails { mirror.runtime.Error } {
+pub fn greeting_v1(ns: str) -> controller_runtime.TypedResource<GreetingV1> from {} fails { controller_runtime.Error } {
     greeting_v1_type().typed<GreetingV1>(ns)?
 }

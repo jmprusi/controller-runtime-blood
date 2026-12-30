@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct WatchOptions {
     bookmarks: Option<bool> = .None,

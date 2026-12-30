@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 /// All keys still owned by the queue, including running and delayed keys.
 /// The next timer uses the same monotonic nanoseconds as take and promote.

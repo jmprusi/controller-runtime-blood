@@ -2,5 +2,5 @@ Package {
     name: "greeting",
     entry: "greeting.main",
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
-    deps: [Dep { name: "mirror", caps: [.Fs] }],
+    deps: [Dep { name: "controller_runtime", caps: [.Fs] }],
 }

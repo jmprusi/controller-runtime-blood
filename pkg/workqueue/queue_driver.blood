@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 /// Done includes forgotten, terminal, exhausted and skipped items. Only
 /// After is preemptible. A retry or rate-limited poll consumes prior dirt.

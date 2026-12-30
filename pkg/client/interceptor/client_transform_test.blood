@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const INTERCEPT_DENIED: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409,"message":"private","details":{"name":"x","retryAfterSeconds":2}}"#
 

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const INJECTED_POD: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"synthetic","resourceVersion":"1234"},"spec":{"groups":"test","exact":9007199254740993}}"#
 

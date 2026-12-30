@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Match apimachinery's IsGone and IsResourceExpired. A known reason wins
 // over a conflicting HTTP code. Unrecognized reasons fall back to the code.

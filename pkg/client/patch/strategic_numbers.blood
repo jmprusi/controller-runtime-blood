@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn fractional_token(raw: str) -> bool {
     raw.contains(".") || raw.contains("e") || raw.contains("E")

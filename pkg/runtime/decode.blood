@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Validate the full document before interpreting any fields or enqueueing work.
 priv fn document(body: str) -> std.json.Cursor fails { Error, std.json.Bad } {

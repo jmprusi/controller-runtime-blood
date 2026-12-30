@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Kubernetes aggregated discovery v2. This is opt-in. The normal client
 // still contacts only the requested group and version.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Use the same lock on every replica. Custom requires an ElectionLocks
 /// layer and a manager entry point ending in _with_lock.

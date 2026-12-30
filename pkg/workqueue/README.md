@@ -1,4 +1,4 @@
-# mirror.workqueue
+# controller_runtime.workqueue
 
 Use this [package](package.blood) for keyed work without a Kubernetes
 client. It has no package dependencies. The release checks also test
@@ -12,8 +12,8 @@ ready queue is empty. A cancelled wait reports `std.tasks.Cancelled`.
 Pair each successful `get` with exactly one `done`, including on failure.
 
 ```blood
-let q = mirror.workqueue.ConcurrentQueue.new<str>()
-defer mirror.workqueue.ConcurrentQueue.close(move q)
+let q = controller_runtime.workqueue.ConcurrentQueue.new<str>()
+defer controller_runtime.workqueue.ConcurrentQueue.close(move q)
 q.add("dev/hello")
 let .Some(key) = q.get()? else { return }
 q.add(key)
@@ -52,7 +52,7 @@ while a key is being processed, finishing that key makes one more
 reconciliation available.
 
 ```blood
-let q = mirror.workqueue.Queue.new()
+let q = controller_runtime.workqueue.Queue.new()
 q.add("dev/hello")
 assert q.take(0) == .Some("dev/hello")
 q.add("dev/hello")

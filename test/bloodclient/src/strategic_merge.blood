@@ -5,15 +5,15 @@ priv struct StrategicInput { observed: str, desired: str, optimistic: bool }
 
 priv fn patch_deployment(endpoint: str, body: str, discover: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let input = std.json.decode<StrategicInput>(body)?
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true })?
-    defer mirror.runtime.ApiClient.close(move api)
-    let observed = mirror.runtime.Object.from_json(input.observed)?
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true })?
+    defer controller_runtime.ApiClient.close(move api)
+    let observed = controller_runtime.Object.from_json(input.observed)?
     let schema = if discover {
         api.strategic_schema(observed.version, observed.kind)?
     } else {
-        let explicit = mirror.runtime.StrategicSchema.new("apps/v1", "Deployment")?
+        let explicit = controller_runtime.StrategicSchema.new("apps/v1", "Deployment")?
         explicit.retain_keys("spec.strategy")?
         explicit.merge_list("spec.template.spec.containers", "name")?
         explicit.merge_list("spec.template.spec.containers.env", "name")?
@@ -24,7 +24,7 @@ priv fn patch_deployment(endpoint: str, body: str, discover: bool)
         let changed = api.strategic_merge_from(observed, input.desired, schema, input.optimistic)?
         if changed { "written" } else { "unchanged" }
     } catch {
-        mirror.runtime.Error { http_code: 409, code: 409, .. } => "conflict",
+        controller_runtime.Error { http_code: 409, code: 409, .. } => "conflict",
         e => fail e,
     }
     std.sys.Stdio.write_out(result)?

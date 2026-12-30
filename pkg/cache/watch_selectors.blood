@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Additional, server-side filters for one LIST/WATCH pair. These never
 /// constrain live reads, discovery or writes through the worker's client.

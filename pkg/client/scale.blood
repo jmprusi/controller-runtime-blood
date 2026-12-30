@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A snapshot of autoscaling/v1 Scale. The parent determines the actual
 /// HTTP path and may be any discovered resource with this subresource.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // The sample uses a single stdin envelope so neither original nor
 // replacement payloads appear in the argument vector.

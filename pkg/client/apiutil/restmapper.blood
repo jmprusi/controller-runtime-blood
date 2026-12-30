@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A singular or plural resource name. A detached RESTMapper treats an empty
 /// group or version as a wildcard. On ApiClient the group is exact (empty

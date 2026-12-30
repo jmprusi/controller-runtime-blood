@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Rewrite prepared create, update, patch and apply requests, including
 /// subresources. Object replacements preserve type and metadata. Only a

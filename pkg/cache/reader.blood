@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Each supplied label, selector and field must match. A field may contain
 /// several strings, any one of which can satisfy its equality requirement.

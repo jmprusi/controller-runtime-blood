@@ -86,31 +86,31 @@ pub struct WorkPlanV1ApplySpec {
 @derive(std.Json)
 pub struct WorkPlanV1Apply {
     @std.Json(omit_empty)
-    pub metadata: Option<mirror.runtime.ApplyMetadata> = .None,
+    pub metadata: Option<controller_runtime.ApplyMetadata> = .None,
     @std.Json(omit_empty: true)
     pub spec: Option<WorkPlanV1ApplySpec> = .None,
 }
 
 pub const WORK_PLAN_V1_LIST_KIND: str = "WorkPlanList"
 
-pub fn work_plan_v1_type() -> mirror.runtime.SchemeType {
-    mirror.runtime.SchemeType {
+pub fn work_plan_v1_type() -> controller_runtime.SchemeType {
+    controller_runtime.SchemeType {
         version: "lab.example/v1", kind: "WorkPlan",
         list_kind: WORK_PLAN_V1_LIST_KIND, namespaced: true,
     }
 }
 
-pub fn work_plan_v1(ns: str) -> mirror.runtime.TypedResource<WorkPlanV1> from {} fails { mirror.runtime.Error } {
+pub fn work_plan_v1(ns: str) -> controller_runtime.TypedResource<WorkPlanV1> from {} fails { controller_runtime.Error } {
     work_plan_v1_type().typed<WorkPlanV1>(ns)?
 }
 
-impl mirror.runtime.ApplyConfiguration for WorkPlanV1Apply {
-    fn apply_target(_intent: WorkPlanV1Apply) -> mirror.runtime.SchemeType { work_plan_v1_type() }
+impl controller_runtime.ApplyConfiguration for WorkPlanV1Apply {
+    fn apply_target(_intent: WorkPlanV1Apply) -> controller_runtime.SchemeType { work_plan_v1_type() }
 }
 
-pub fn work_plan_v1_fake_resource() -> mirror.runtime.FakeResource fails { mirror.runtime.Error } {
-    let rules = mirror.runtime.FakeApplyLists.new()
-    let defaults = mirror.runtime.FakeDefaults.new()
+pub fn work_plan_v1_fake_resource() -> controller_runtime.FakeResource fails { controller_runtime.Error } {
+    let rules = controller_runtime.FakeApplyLists.new()
+    let defaults = controller_runtime.FakeDefaults.new()
     defaults.set(["spec"], "{}")?
     defaults.set(["spec","replicas"], "3")?
     defaults.set(["spec","enabled"], "true")?
@@ -120,7 +120,7 @@ pub fn work_plan_v1_fake_resource() -> mirror.runtime.FakeResource fails { mirro
     defaults.set(["spec","service","port"], "8080")?
     defaults.set(["spec","optional","delay"], "15")?
     defaults.set(["spec","workers","[]","enabled"], "true")?
-    mirror.runtime.FakeResource {
+    controller_runtime.FakeResource {
         descriptor: work_plan_v1_type(), plural: "workplans", status: false,
         defaults,
         apply: true, apply_lists: rules, return_managed_fields: true,

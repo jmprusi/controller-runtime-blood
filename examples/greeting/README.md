@@ -38,7 +38,7 @@ BLOOD_OFFLINE=1 "$BLOOD" test -k "offline Greeting"
 BLOOD_OFFLINE=1 "$BLOOD" build -o ../greeting
 ```
 
-The tests in `src/operator_test.blood` use `mirror.runtime.ApiScript`.
+The tests in `src/operator_test.blood` use `controller_runtime.ApiScript`.
 Add expected HTTP exchanges in order, construct the input with
 `Object.from_json`, call `Operator.reconcile` and inspect `script.verify()?`.
 This works without starting a server. Unexpected or missing calls fail
@@ -46,7 +46,7 @@ verification. The script supplies discovery and object replies and has
 no live endpoint.
 
 The stateful alternative in `src/fake_test.blood` registers discovery
-with `mirror.runtime.ApiFake.new`. Two clients share one in-memory
+with `controller_runtime.ApiFake.new`. Two clients share one in-memory
 store. One edits a Greeting while the other reconciles it, including
 a stale-write conflict, a status update and cleanup through finalizers.
 Use `ApiScript` for exact request order and injected failures. Neither
@@ -352,8 +352,8 @@ closes both services. The same test-only TLS restrictions apply.
 
 In the application package, edit `src/main.blood` to choose the root,
 scope and watches. Edit `src/operator.blood` to change the desired child
-and its lifecycle. The exported `mirror` package contains the reusable
-runtime. The application supplies a `mirror.runtime.Operator` layer to
+and its lifecycle. The exported `controller_runtime` package contains the reusable
+runtime. The application supplies a `controller_runtime.Operator` layer to
 `Manager.serve_operators`. Its callback receives the registration name,
 the observed object, a worker-local client, and an optional cache reader.
 

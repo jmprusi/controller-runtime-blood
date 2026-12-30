@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One dispatch task per controller. all_n keeps the first error, cancels
 // sibling scopes (including their worker pools), and waits for cleanup.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "HTTP/2 requires an explicit unambiguous transport option" {
     let (_, default_auth, _, _) = parse_operation(["client", "https://api", "list", "v1", "Pod"])?

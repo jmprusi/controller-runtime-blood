@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "client interceptor GET transforms compose without changing the fake store or unrelated calls" {
     let descriptor = SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }

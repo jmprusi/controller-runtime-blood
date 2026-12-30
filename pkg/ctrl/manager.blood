@@ -13,19 +13,19 @@ pub struct Options {
     pub read_your_writes: bool = false,
     pub cache_sync_timeout_ms: u64 = 0,
     pub graceful_shutdown_timeout_ms: u64 = 0,
-    pub leader_election: Option<mirror.runtime.LeaderElection> = .None,
+    pub leader_election: Option<controller_runtime.LeaderElection> = .None,
 }
 
 /// Construct a manager for the Operator layer. Return the native manager
 /// so callers can install checks, handlers, sources and all other policies.
-pub fn new_manager(move options: Options) -> mirror.runtime.Manager<mirror.runtime.OperatorController> from {}
-    fails { mirror.runtime.Error } {
-    let manager = mirror.runtime.Manager.operators()
+pub fn new_manager(move options: Options) -> controller_runtime.Manager<controller_runtime.OperatorController> from {}
+    fails { controller_runtime.Error } {
+    let manager = controller_runtime.Manager.operators()
     manager.share_informers = options.mode == .Watch
     if options.mode == .Once && (options.watch_list || options.strip_managed_fields ||
        options.watch_bookmarks.is_some() || options.read_your_writes || options.cache_sync_timeout_ms != 0 ||
        options.graceful_shutdown_timeout_ms != 0 || options.leader_election.is_some()) {
-        fail mirror.runtime.Error { message: "one-shot manager cannot use watch or election options" }
+        fail controller_runtime.Error { message: "one-shot manager cannot use watch or election options" }
     }
     manager.watch_list = options.watch_list
     manager.default_strip_managed_fields = options.strip_managed_fields
@@ -48,15 +48,15 @@ pub struct ControllerOptions {
 
 /// Configure the ordinary ControllerBuilder. Watch mode follows the
 /// manager, and additional routes can be declared before complete.
-pub fn Config.controller(config: Config, manager: mirror.runtime.Manager<mirror.runtime.OperatorController>,
-    resource: mirror.runtime.Resource, options: ControllerOptions) -> mirror.runtime.ControllerBuilder from {} {
+pub fn Config.controller(config: Config, manager: controller_runtime.Manager<controller_runtime.OperatorController>,
+    resource: controller_runtime.Resource, options: ControllerOptions) -> controller_runtime.ControllerBuilder from {} {
     let registration = config.registration(resource, options.labels)
     registration.watching = manager.share_informers
     registration.cached = true
     registration.workers = options.workers
     registration.reconcile_timeout_ms = options.reconcile_timeout_ms
     registration.list_page_size = options.list_page_size
-    let builder = mirror.runtime.ControllerBuilder.new(move registration)
+    let builder = controller_runtime.ControllerBuilder.new(move registration)
     builder.name = options.name.clone()
     move builder
 }

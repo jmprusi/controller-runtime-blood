@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Producers pause on their first complete snapshot. Only the subscriber
 // task can release them, after every physical source has finished indexing.

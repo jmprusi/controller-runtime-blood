@@ -30,7 +30,7 @@ test "crdgen emits a deterministic binding and preserves optional wire names" {
     assert code.contains("@std.Json(rename: \"aKey\")\n    pub a_key: str")
     assert code.contains("pub other: Option<i64>")
     assert code.contains("pub fn report_v1(ns: str)")
-    assert code.contains("pub fn report_v1_type() -> mirror.runtime.SchemeType")
+    assert code.contains("pub fn report_v1_type() -> controller_runtime.SchemeType")
     assert code.contains("list_kind: REPORT_V1_LIST_KIND, namespaced: true")
     assert code.contains("pub const REPORT_V1_LIST_KIND: str = \"ReportList\"")
     assert snake("schemaURLValue")? == "schema_url_value"
@@ -140,7 +140,7 @@ test "crdgen generates sparse intent separately from the required read view" {
     let program = generate_mode(raw, "model", "", "Beta", "", mode)?
     assert program.contains("pub a_key: str,") && program.contains("pub a_key: Option<str> = .None,")
     assert program.contains("pub spec: Option<BetaReportV1ApplySpec> = .None")
-    assert program.contains("impl mirror.runtime.ApplyConfiguration for BetaReportV1Apply")
+    assert program.contains("impl controller_runtime.ApplyConfiguration for BetaReportV1Apply")
     assert !program.contains("StatusApplyConfiguration") && !program.contains("_fake_resource")
     let normal = generate(raw, "model", "", "Beta", "")?
     assert !normal.contains("Apply")
@@ -156,12 +156,12 @@ test "crdgen uses only a declared structured status subresource for status confi
     let source = sample_manifest().replace("            spec:", "            status: {type: object, properties: {ready: {type: boolean}}}\n            spec:")
     let mode = GenerateMode { apply: true, fake: true }
     let no_endpoint = generate_mode(source, "model", "", "", "", mode)?
-    assert !no_endpoint.contains("impl mirror.runtime.StatusApplyConfiguration")
+    assert !no_endpoint.contains("impl controller_runtime.StatusApplyConfiguration")
     assert no_endpoint.contains("pub status: Option<ReportV1Status>")
     assert no_endpoint.contains("plural: \"reports\", status: false")
     let with_endpoint = source.replace("      schema:", "      subresources: {status: {}}\n      schema:")
     let code = generate_mode(with_endpoint, "model", "", "", "", mode)?
-    assert code.contains("impl mirror.runtime.StatusApplyConfiguration for ReportV1ApplyStatus")
+    assert code.contains("impl controller_runtime.StatusApplyConfiguration for ReportV1ApplyStatus")
     assert code.contains("pub ready: Option<bool> = .None") && code.contains("plural: \"reports\", status: true")
     assert !code.contains("pub status: Option<ReportV1ApplyStatus>")
 }

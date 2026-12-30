@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Intercept before the typed projection. A TypedObject's value and raw
 /// observation always describe the same accepted object.

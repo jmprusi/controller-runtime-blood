@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "webhook TLS options require both files, accept either order and preserve equals" {
     let args: Vec<str> = ["127.0.0.1:9443", "--tls-key-file=/tmp/k=1", "--tls-cert-file=/tmp/c"]

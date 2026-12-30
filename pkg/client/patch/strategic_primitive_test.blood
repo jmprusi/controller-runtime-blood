@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // As in TestStrategicPrimitive, these private fixture fields exercise
 // strategic patch policies. They are not fields on a real Pod.

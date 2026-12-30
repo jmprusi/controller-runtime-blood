@@ -1,9 +1,9 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn dispatch_custom<K: Eq + std.Hash + std.Clone + std.Portable, Q>(config: TypedController, workers: u64,
     mut custom: CheckedDriver<K, Q>,
     credits: std.sync.Channel<()>, incoming: std.sync.Channel<Option<TypedRequest<K>>>,
-    jobs: std.sync.Channel<mirror.workqueue.TypedItem<K>>,
+    jobs: std.sync.Channel<controller_runtime.workqueue.TypedItem<K>>,
     completions: std.sync.Channel<TypedCompletion<K>>) -> TypedReport
     needs { std.sys.Clock, std.sys.Poll } fails { Error } {
     check_driver(mut custom)?
@@ -70,13 +70,13 @@ priv fn dispatch_custom<K: Eq + std.Hash + std.Clone + std.Portable, Q>(config: 
 
 priv fn run_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
     config: TypedController, name: str, input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>,
-    factory: (str, mirror.workqueue.RetryPolicy) -> Result<mirror.workqueue.QueueDriver<K, Q>, Error> from { factory },
+    factory: (str, controller_runtime.workqueue.RetryPolicy) -> Result<controller_runtime.workqueue.QueueDriver<K, Q>, Error> from { factory },
     callback: K -> Result<ReconcileResult, Error>) -> TypedReport
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     let workers = typed_workers(config)?
     let driver = factory(name, config.retry)?
     let custom = CheckedDriver { driver, keys: Map.new<K, DriverKey>(), attempts: config.retry.attempts }
-    let jobs = std.sync.Channel.new<mirror.workqueue.TypedItem<K>>(workers)
+    let jobs = std.sync.Channel.new<controller_runtime.workqueue.TypedItem<K>>(workers)
     defer std.sync.Channel.release(move jobs)
     let completions = std.sync.Channel.new<TypedCompletion<K>>(workers)
     defer std.sync.Channel.release(move completions)

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn cannot_acquire_informer(reader: CacheReader, resource: Resource) -> bool {
     let owner = reader.acquire_informer(resource) ?? return true

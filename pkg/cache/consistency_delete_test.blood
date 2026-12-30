@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "consistent named delete pins the cached UID without changing options or consuming an extra GET" {
     let root = reader_item("a", "1", "null")

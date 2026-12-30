@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only transport and discovery state move between tasks. The manager
 // supplies its own scoped observer when it resumes a timed callback.

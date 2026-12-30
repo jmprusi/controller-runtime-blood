@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Compatibility probes accept ordinary method tokens but never turn this
 // loopback listener into a tunnel. No header or body reaches a checker.

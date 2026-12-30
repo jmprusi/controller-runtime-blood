@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy)
 priv struct Routes { probes: bool, metrics: bool }

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Transform each item of a successful full-object LIST in server order.
 /// The operation supplies the effective page request. Some

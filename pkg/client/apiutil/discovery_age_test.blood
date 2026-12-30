@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "discovery age expires related aliases, version preference and routes at exactly the interval" {
     let script = ApiScript.new([live_index_step(MAPPER_STABLE), live_index_step(LIVE_REPLACEMENT)])?

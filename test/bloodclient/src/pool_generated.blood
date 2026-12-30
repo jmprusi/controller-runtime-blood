@@ -44,33 +44,33 @@ pub struct EndpointPoolV1ApplySpec {
 @derive(std.Json)
 pub struct EndpointPoolV1Apply {
     @std.Json(omit_empty)
-    pub metadata: Option<mirror.runtime.ApplyMetadata> = .None,
+    pub metadata: Option<controller_runtime.ApplyMetadata> = .None,
     @std.Json(omit_empty: true)
     pub spec: Option<EndpointPoolV1ApplySpec> = .None,
 }
 
 pub const ENDPOINT_POOL_V1_LIST_KIND: str = "EndpointPoolList"
 
-pub fn endpoint_pool_v1_type() -> mirror.runtime.SchemeType {
-    mirror.runtime.SchemeType {
+pub fn endpoint_pool_v1_type() -> controller_runtime.SchemeType {
+    controller_runtime.SchemeType {
         version: "lab.example/v1", kind: "EndpointPool",
         list_kind: ENDPOINT_POOL_V1_LIST_KIND, namespaced: true,
     }
 }
 
-pub fn endpoint_pool_v1(ns: str) -> mirror.runtime.TypedResource<EndpointPoolV1> from {} fails { mirror.runtime.Error } {
+pub fn endpoint_pool_v1(ns: str) -> controller_runtime.TypedResource<EndpointPoolV1> from {} fails { controller_runtime.Error } {
     endpoint_pool_v1_type().typed<EndpointPoolV1>(ns)?
 }
 
-impl mirror.runtime.ApplyConfiguration for EndpointPoolV1Apply {
-    fn apply_target(_intent: EndpointPoolV1Apply) -> mirror.runtime.SchemeType { endpoint_pool_v1_type() }
+impl controller_runtime.ApplyConfiguration for EndpointPoolV1Apply {
+    fn apply_target(_intent: EndpointPoolV1Apply) -> controller_runtime.SchemeType { endpoint_pool_v1_type() }
 }
 
-pub fn endpoint_pool_v1_fake_resource() -> mirror.runtime.FakeResource fails { mirror.runtime.Error } {
-    let rules = mirror.runtime.FakeApplyLists.new()
+pub fn endpoint_pool_v1_fake_resource() -> controller_runtime.FakeResource fails { controller_runtime.Error } {
+    let rules = controller_runtime.FakeApplyLists.new()
     rules.merge_list_keys("spec.ports", ["protocol","port"])?
     rules.set_list("spec.regions")?
-    mirror.runtime.FakeResource {
+    controller_runtime.FakeResource {
         descriptor: endpoint_pool_v1_type(), plural: "endpointpools", status: false,
         apply: true, apply_lists: rules, return_managed_fields: true,
     }

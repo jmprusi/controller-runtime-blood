@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the scraper credential separate from the manager's authenticated
 // API transport. Review errors must never be rendered in a scrape or log.

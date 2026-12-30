@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Called only after committing a real event or an entire authoritative
 // snapshot. A bookmark can advance the network cursor without publishing

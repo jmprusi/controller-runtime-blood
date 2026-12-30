@@ -4,26 +4,26 @@ priv const APPLY_FAILURE: str = r#"{"apiVersion":"v1","kind":"Status","status":"
 
 test "offline Greeting apply distinguishes discovery errors from conflict details and retry headers" {
     for discovery in [true, false] {
-        let steps = Vec.new<mirror.runtime.ApiStep>()
+        let steps = Vec.new<controller_runtime.ApiStep>()
         if discovery {
-            steps.push(mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", status: 403,
+            steps.push(controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", status: 403,
                 retry_after_ms: 1000, reply: APPLY_FAILURE })
         } else {
-            steps.push(mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API })
-            steps.push(mirror.runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello?fieldManager=test",
+            steps.push(controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API })
+            steps.push(controller_runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello?fieldManager=test",
                 status: 409, reply: APPLY_FAILURE, retry_after_ms: 11000 })
         }
-        let script = mirror.runtime.ApiScript.new(move steps)?
-        defer mirror.runtime.ApiScript.close(move script)
+        let script = controller_runtime.ApiScript.new(move steps)?
+        defer controller_runtime.ApiScript.close(move script)
         provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let api = script.client()
-            defer mirror.runtime.ApiClient.close(move api)
-            let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+            defer controller_runtime.ApiClient.close(move api)
+            let resource = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
             try {
-                let _ = api.apply_object(resource, "hello", "{}", mirror.runtime.ApplyOptions { field_manager: "test" })?
+                let _ = api.apply_object(resource, "hello", "{}", controller_runtime.ApplyOptions { field_manager: "test" })?
                 assert false
             } catch {
-                mirror.runtime.Error { http_code, code, details, retry_after_ms, reason, .. } => {
+                controller_runtime.Error { http_code, code, details, retry_after_ms, reason, .. } => {
                     assert http_code == (if discovery { 403 } else { 409 })
                     assert code == 409 && reason == "Conflict"
                     assert retry_after_ms == (if discovery { 7000 } else { 11000 })
@@ -42,23 +42,23 @@ test "offline Greeting apply distinguishes discovery errors from conflict detail
 }
 
 test "offline Greeting watch ERROR retains the successful HTTP status and API failure" {
-    let script = mirror.runtime.ApiScript.new([
-        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
-        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1/namespaces/dev/greetings?watch=true",
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1/namespaces/dev/greetings?watch=true",
             reply: "{\"type\":\"ERROR\",\"object\":$APPLY_FAILURE}", retry_after_ms: 9000 },
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
-        let stream = mirror.runtime.ApiClient.watch(move api, mirror.runtime.Operation {
+        let stream = controller_runtime.ApiClient.watch(move api, controller_runtime.Operation {
             verb: "watch", version: "lab.example/v1", kind: "Greeting", ns: "dev",
         })?
-        defer mirror.runtime.ApiWatch.close(move stream)
+        defer controller_runtime.ApiWatch.close(move stream)
         try {
             let _ = stream.next()?
             assert false
         } catch {
-            mirror.runtime.Error { http_code, code, details, retry_after_ms, .. } => {
+            controller_runtime.Error { http_code, code, details, retry_after_ms, .. } => {
                 assert http_code == 200 && code == 409 && retry_after_ms == 9000
                 let .Some(info) = details else { assert false; return }
                 assert info.causes[0].field == "spec.message"

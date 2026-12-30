@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "watch errors use physical scope and bounded safe failure metadata" {
     let sink = std.sync.Channel.new<WatchError>(1)

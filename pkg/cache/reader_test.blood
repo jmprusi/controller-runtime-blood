@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn reader_item(name: str, rv: str, groups: str) -> Object from {} {
     let labels = Map.new<str, str>()

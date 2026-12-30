@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Atomically transfer stop supervision after discovery. Either the outer
 // group cancels discovery, or the bound group cancels only application work.

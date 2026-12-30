@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn dynamic_field_item(rv: str, groups: str) -> Object from {} {
     let item = dynamic_item("cfg", rv)

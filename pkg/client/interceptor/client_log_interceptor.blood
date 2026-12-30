@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A log interceptor operates on arbitrary binary chunks. A chunk can
 /// split a line, token or UTF-8 character. Callers must handle boundaries.

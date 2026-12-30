@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Configure progress notifications on this manager's shared static watch.
 /// A BOOKMARK delivered by the server still advances the resume cursor.

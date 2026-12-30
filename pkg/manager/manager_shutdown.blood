@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn validate_manager_shutdown<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
     if m.graceful_shutdown_timeout_ms == 0 {

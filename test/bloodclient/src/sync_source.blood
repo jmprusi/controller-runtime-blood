@@ -8,11 +8,11 @@ priv struct SyncFeed {
     release: view std.sync.Channel<()>,
 }
 
-impl mirror.runtime.Reconciler for SyncFeed {}
-impl mirror.runtime.Managed for SyncFeed {
-    fn predicate(r: SyncFeed) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
+impl controller_runtime.Reconciler for SyncFeed {}
+impl controller_runtime.Managed for SyncFeed {
+    fn predicate(r: SyncFeed) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
 
-    fn source(r: SyncFeed, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+    fn source(r: SyncFeed, out: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
         let ns = out.resource().ns
         if out.controller() == "free" {
             let _ = r.queued.recv() ?? return
@@ -26,34 +26,34 @@ impl mirror.runtime.Managed for SyncFeed {
     }
 }
 
-priv layer SignalRelease(release: std.sync.Channel<()>): mirror.runtime.Requests
+priv layer SignalRelease(release: std.sync.Channel<()>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         let prefix = req.controller
         let key = req.name
         read_marker(mut api, "$prefix-$key")?
         if prefix == "free" && key == "release" { let _ = release.send(()) }
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
 priv fn serve_sync_source(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let queued = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move queued)
     let release = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move release)
-    let manager = mirror.runtime.Manager.new<SyncFeed>()
+    let manager = controller_runtime.Manager.new<SyncFeed>()
     manager.share_informers = true
     manager.context_values.insert("namespace", ns.clone())
     for name in ["free", "gated"] {
-        let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-        let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+        let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
         config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
         config.sync_source = name == "gated"
         manager.register(name, move config, SyncFeed { queued, release })?
     }
-    provide { SignalRelease(release) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+    provide { SignalRelease(release) } { controller_runtime.Manager.serve_requests(move manager, "0")? }
 }

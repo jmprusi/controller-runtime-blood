@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn validate_webhook_service(cfg: WebhookServer) fails { Error } {
     if cfg.service_name.is_empty() && cfg.ca_file.is_empty() { return }

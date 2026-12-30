@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Replace the whole transform on a physical cache feed. Retain keeps the
 /// requested representation, including an existing metadata-only projection.

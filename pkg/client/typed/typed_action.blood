@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A create-only endpoint. Q is the input and R the response projection.
 /// Generated bindings do not expose fictitious GET, LIST or UPDATE methods.

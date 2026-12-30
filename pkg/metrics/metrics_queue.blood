@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn retire_queue(lifecycle: Lifecycle, id: u64) {
     if lifecycle.queues is .Some(meters) {
@@ -6,14 +6,14 @@ priv fn retire_queue(lifecycle: Lifecycle, id: u64) {
     }
 }
 
-priv fn close_queue_measures(move items: Vec<std.sync.Mutex<mirror.workqueue.QueueMetrics>>) {
+priv fn close_queue_measures(move items: Vec<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>) {
     for slot in move items { let _ = std.sync.Mutex.into_inner(move slot) }
 }
 
-priv fn controller_queue(pool: Pool, binding: Binding, policy: Predicate) -> mirror.workqueue.Queue from { pool } fails { Error } {
+priv fn controller_queue(pool: Pool, binding: Binding, policy: Predicate) -> controller_runtime.workqueue.Queue from { pool } fails { Error } {
     let q = if pool.observer.lifecycle.queues is .Some(queues) {
-        mirror.workqueue.Queue.with_metrics(pool.config.retry, binding.resource.ns, policy.rate_limiter, queues[pool.observer.id])
-    } else { mirror.workqueue.Queue.with_limiter(pool.config.retry, binding.resource.ns, policy.rate_limiter) }
+        controller_runtime.workqueue.Queue.with_metrics(pool.config.retry, binding.resource.ns, policy.rate_limiter, queues[pool.observer.id])
+    } else { controller_runtime.workqueue.Queue.with_limiter(pool.config.retry, binding.resource.ns, policy.rate_limiter) }
     if policy.ready_queue is .Some(factory) {
         if !q.use_ready_queue(pool.observer.name, binding.resource.ns, factory) {
             fail Error.terminal("ready queue must start empty")
@@ -30,7 +30,7 @@ priv fn controller_queue(pool: Pool, binding: Binding, policy: Predicate) -> mir
     q
 }
 
-priv fn check_workqueue(q: mirror.workqueue.Queue) fails { Error } {
+priv fn check_workqueue(q: controller_runtime.workqueue.Queue) fails { Error } {
     if q.valid() { return }
     if q.has_driver() { fail Error.terminal("workqueue rejected work or returned invalid state") }
     fail Error.terminal("workqueue returned inconsistent storage")
@@ -41,12 +41,12 @@ priv fn queue_family(mut out: std.bytes.Bytes, name: str, kind: str, help: str) 
 }
 
 // The same bounds as prometheus.ExponentialBuckets(10e-9, 10, 12).
-priv fn queue_histogram(mut out: std.bytes.Bytes, controller: str, name: str, h: mirror.workqueue.QueueDuration) {
+priv fn queue_histogram(mut out: std.bytes.Bytes, controller: str, name: str, h: controller_runtime.workqueue.QueueDuration) {
     let labels = "controller=\"$controller\",name=\"$controller\""
     duration_histogram(mut out, "workqueue_$name", labels, h)
 }
 
-priv fn duration_histogram(mut out: std.bytes.Bytes, name: str, labels: str, h: mirror.workqueue.QueueDuration) {
+priv fn duration_histogram(mut out: std.bytes.Bytes, name: str, labels: str, h: controller_runtime.workqueue.QueueDuration) {
     let count = 0u64
     for i in 0..13 {
         let le = match i {
@@ -67,7 +67,7 @@ priv fn workqueue_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
     let .Some(meters) = state.queues else { return }
     // One coherent snapshot per registration. Hold no queue locks while
     // serializing or sending the response to a slow Prometheus client.
-    let samples = Vec.with_capacity<mirror.workqueue.QueueSnapshot>(meters.len())
+    let samples = Vec.with_capacity<controller_runtime.workqueue.QueueSnapshot>(meters.len())
     for i in 0..meters.len() {
         samples.push(meters[i].with { mut counts => counts.snapshot() })
     }

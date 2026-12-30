@@ -1,4 +1,4 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 /// Paths are read in order, and directory entries in lexical order. As
 /// in Go envtest, missing paths are optional unless explicitly required.
@@ -8,33 +8,37 @@ pub struct CRDInstallOptions {
     pub error_if_path_missing: bool = false,
     pub max_time_ms: u64 = 10_000,
     pub poll_interval_ms: u64 = 100,
+    /// Applied by install_crds and with_crds only. File reads and the
+    /// create-only install_crd helper leave conversion exactly as supplied.
+    pub conversion: Option<ConversionWebhook> = .None,
 }
 
 priv const FILE_LIMIT: u64 = 8 * 1024 * 1024
 priv const BATCH_LIMIT: u64 = 64 * 1024 * 1024
 
-priv struct CRDFiles {
+priv struct ManifestFiles {
+    webhooks: bool = false,
     positions: Map<str, u64> = Map.new<str, u64>(),
     bodies: Vec<str> = [],
     bytes: u64 = 0,
 }
 
-priv fn manifest_scalar(doc: yaml.Doc, id: yaml.NodeId) -> str from {} fails { mirror.runtime.Error } {
+priv fn manifest_scalar(doc: yaml.Doc, id: yaml.NodeId) -> str from {} fails { controller_runtime.Error } {
     if doc.is_null(id) { return "null" }
     if doc.as_bool(id) is .Some(value) { return if value { "true" } else { "false" } }
     if doc.as_i64(id) is .Some(value) { return std.json.encode(value) }
     if doc.as_u64(id) is .Some(value) { return std.json.encode(value) }
-    let raw = doc.as_str(id) ?? fail mirror.runtime.Error { message: "expected a scalar in manifest" }
+    let raw = doc.as_str(id) ?? fail controller_runtime.Error { message: "expected a scalar in manifest" }
     if doc.as_f64(id).is_some() {
         // Preserve the decimal spelling rather than round through binary64.
-        let _ = std.json.decode<std.json.Number>(raw) ?? fail mirror.runtime.Error { message: "invalid JSON number" }
+        let _ = std.json.decode<std.json.Number>(raw) ?? fail controller_runtime.Error { message: "invalid JSON number" }
         return raw
     }
     if doc.scalar_style(id) == .Plain {
         match std.text.lower(raw) {
             "y" | "yes" | "on" => return "true",
             "n" | "no" | "off" => return "false",
-            ".nan" | ".inf" | "-.inf" | "+.inf" => fail mirror.runtime.Error { message: "non-finite YAML number" },
+            ".nan" | ".inf" | "-.inf" | "+.inf" => fail controller_runtime.Error { message: "non-finite YAML number" },
             _ => {},
         }
     }
@@ -43,7 +47,7 @@ priv fn manifest_scalar(doc: yaml.Doc, id: yaml.NodeId) -> str from {} fails { m
 
 // The parser bounds nesting. Walk only the document being installed and
 // retain unknown schema properties, defaults, and any extension keys.
-priv fn manifest_json(doc: yaml.Doc, id: yaml.NodeId, mut out: std.text.Builder) fails { mirror.runtime.Error } {
+priv fn manifest_json(doc: yaml.Doc, id: yaml.NodeId, mut out: std.text.Builder) fails { controller_runtime.Error } {
     let kind = doc.kind(id)
     if kind == .Scalar { out.push_str(manifest_scalar(doc, id)?) }
     else if kind == .Map || kind == .Seq {
@@ -55,50 +59,57 @@ priv fn manifest_json(doc: yaml.Doc, id: yaml.NodeId, mut out: std.text.Builder)
             if comma { out.push_str(",") }
             comma = true
             let field = if map {
-                let name = doc.as_str(key) ?? fail mirror.runtime.Error { message: "invalid YAML key" }
+                let name = doc.as_str(key) ?? fail controller_runtime.Error { message: "invalid YAML key" }
                 if name == "<<" || doc.kind(key) != .Scalar || doc.is_null(key) || doc.as_bool(key).is_some() ||
                    doc.as_i64(key).is_some() || doc.as_u64(key).is_some() || doc.as_f64(key).is_some() {
-                    fail mirror.runtime.Error { message: "expected a string key in manifest" }
+                    fail controller_runtime.Error { message: "expected a string key in manifest" }
                 }
                 out.push_str(std.json.encode(name))
                 out.push_str(":")
-                doc.next_child(id, key) ?? fail mirror.runtime.Error { message: "missing YAML value" }
+                doc.next_child(id, key) ?? fail controller_runtime.Error { message: "missing YAML value" }
             } else { key }
             manifest_json(doc, field, mut out)?
             next = doc.next_child(id, field)
         }
         out.push_str(if map { "}" } else { "]" })
-    } else { fail mirror.runtime.Error { message: "unsupported YAML node" } }
-    if out.len() > FILE_LIMIT { fail mirror.runtime.Error { message: "CRD exceeds 8 MiB" } }
+    } else { fail controller_runtime.Error { message: "unsupported YAML node" } }
+    if out.len() > FILE_LIMIT { fail controller_runtime.Error { message: "manifest exceeds 8 MiB" } }
 }
 
-priv fn read_manifest(mut defs: CRDFiles, path: str)
-    needs { std.sys.Fs } fails { mirror.runtime.Error, std.sys.IoError } {
+priv fn read_manifest(mut defs: ManifestFiles, path: str)
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT)?
     defs.bytes += bytes.len()
-    if defs.bytes > BATCH_LIMIT { fail mirror.runtime.Error { message: "manifest inputs exceed 64 MiB" } }
+    if defs.bytes > BATCH_LIMIT { fail controller_runtime.Error { message: "manifest inputs exceed 64 MiB" } }
     let options = yaml.Options {
         max_depth: 128, max_nodes: 524288, max_input_bytes: FILE_LIMIT, max_decoded_bytes: FILE_LIMIT,
         allow_duplicate_keys: false, max_alias_expansions: 0,
     }
     let doc = yaml.Doc.parse_all_bytes_with(bytes.view_of(), options) ??
-        fail mirror.runtime.Error { message: "invalid YAML or JSON manifest: $path" }
+        fail controller_runtime.Error { message: "invalid YAML or JSON manifest: $path" }
     for i in 0..doc.node_count() {
         let id = yaml.NodeId { idx: i.to_u32() }
         if doc.kind(id) == .Alias || doc.tag(id).is_some() || doc.anchor(id).is_some() {
-            fail mirror.runtime.Error { message: "unsupported YAML alias, tag or anchor: $path" }
+            fail controller_runtime.Error { message: "unsupported YAML alias, tag or anchor: $path" }
         }
     }
     for i in 0..doc.doc_count() {
         let .Some(root) = doc.doc_root(i) else { continue }
         if doc.is_null(root) { continue }
-        if doc.kind(root) != .Map { fail mirror.runtime.Error { message: "expected an object in $path" } }
+        if doc.kind(root) != .Map { fail controller_runtime.Error { message: "expected an object in $path" } }
         let .Some(kind) = doc.get(root, "kind") else { continue }
-        if doc.as_str(kind) != .Some(CRD_KIND) { continue }
+        let tag = doc.as_str(kind) ?? continue
+        if defs.webhooks {
+            if tag != MUTATING && tag != VALIDATING { continue }
+        } else if tag != CRD_KIND { continue }
         let out = std.text.Builder.new()
         manifest_json(doc, root, mut out)?
         let raw = std.text.Builder.finish(move out)
-        let parsed = definition(raw) ?? fail mirror.runtime.Error { message: "invalid v1 CRD in $path document ${i+1}" }
+        if defs.webhooks {
+            defs.bodies.push(move raw)
+            continue
+        }
+        let parsed = definition(raw) ?? fail controller_runtime.Error { message: "invalid v1 CRD in $path document ${i+1}" }
         let name = parsed.metadata.name
         if defs.positions.get_cloned(name) is .Some(index) { defs.bodies[index] = move raw }
         else {
@@ -117,15 +128,20 @@ priv fn manifest_extension(path: str) -> bool {
 /// for a given name wins, retaining its original slot in the returned list.
 /// Explicit files must be regular manifests, not symlinks. No API calls.
 pub fn read_crd_files(options: CRDInstallOptions) -> Vec<str> from {}
-    needs { std.sys.Fs } fails { mirror.runtime.Error, std.sys.IoError } {
-    let defs = CRDFiles {}
-    for path in options.paths {
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
+    read_manifests(options.paths, options.error_if_path_missing, false)?
+}
+
+priv fn read_manifests(paths: Vec<str>, required: bool, webhooks: bool) -> Vec<str> from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
+    let defs = ManifestFiles { webhooks }
+    for path in paths {
         if path.is_empty() || path.contains("\0") || path.contains("\n") || path.contains("\r") {
-            fail mirror.runtime.Error { message: "invalid manifest path" }
+            fail controller_runtime.Error { message: "invalid manifest path" }
         }
         let info = try { std.sys.Fs.stat(path)? } catch {
             std.sys.IoError { kind: .NotFound, .. } => {
-                if options.error_if_path_missing { fail mirror.runtime.Error { message: "missing manifest path: $path" } }
+                if required { fail controller_runtime.Error { message: "missing manifest path: $path" } }
                 continue
             },
             err => fail err,
@@ -134,7 +150,7 @@ pub fn read_crd_files(options: CRDInstallOptions) -> Vec<str> from {}
             let names = Vec.new<str>()
             for entry in std.sys.Fs.list(path)? {
                 if entry.kind != .Dir && manifest_extension(entry.name) {
-                    if entry.kind != .File { fail mirror.runtime.Error { message: "expected a regular manifest file in $path" } }
+                    if entry.kind != .File { fail controller_runtime.Error { message: "expected a regular manifest file in $path" } }
                     names.push(entry.name.clone())
                 }
             }
@@ -142,7 +158,7 @@ pub fn read_crd_files(options: CRDInstallOptions) -> Vec<str> from {}
             for name in names { read_manifest(mut defs, "$path/$name")? }
         } else {
             if info.kind != .File || !manifest_extension(path) {
-                fail mirror.runtime.Error { message: "expected a .yaml, .yml or .json file or directory: $path" }
+                fail controller_runtime.Error { message: "expected a .yaml, .yml or .json file or directory: $path" }
             }
             read_manifest(mut defs, path)?
         }

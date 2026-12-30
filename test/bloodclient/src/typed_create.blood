@@ -33,19 +33,19 @@ priv struct CreatedPair { observed: str, value: str }
 
 priv fn create_config_map(endpoint: str, body: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let input = std.json.decode<CreateInput>(body)?
     let desired = std.json.decode<CreateConfigMap>(input.desired)?
     let api = if endpoint.starts_with("--kubeconfig=") {
-        mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig { path: endpoint[13..].clone() })?
+        controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig { path: endpoint[13..].clone() })?
     } else {
-        mirror.runtime.ApiClient.open(endpoint, "", "")?
+        controller_runtime.ApiClient.open(endpoint, "", "")?
     }
-    defer mirror.runtime.ApiClient.close(move api)
+    defer controller_runtime.ApiClient.close(move api)
     let result = try {
-        let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: input.ns.clone() }
+        let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: input.ns.clone() }
         let binding = target.typed<CreateConfigMap>()?
-        let options = mirror.runtime.CreateOptions {
+        let options = controller_runtime.CreateOptions {
             generate_name: input.generate.clone(), field_manager: input.manager.clone(),
             field_validation: input.validation.clone(), dry_run: input.dry,
         }
@@ -54,9 +54,9 @@ priv fn create_config_map(endpoint: str, body: str)
             observed: created.observed.raw.clone(), value: std.json.encode(created.value),
         })
     } catch {
-        mirror.runtime.Error { http_code: 409, code: 409, .. } => "conflict",
-        mirror.runtime.Error { http_code: 503, code: 503, .. } => "unavailable",
-        mirror.runtime.Error { http_code: 0, code: 0, .. } => "rejected",
+        controller_runtime.Error { http_code: 409, code: 409, .. } => "conflict",
+        controller_runtime.Error { http_code: 503, code: 503, .. } => "unavailable",
+        controller_runtime.Error { http_code: 0, code: 0, .. } => "rejected",
         std.json.Bad { .. } => "rejected",
         e => fail e,
     }

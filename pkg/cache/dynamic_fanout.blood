@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const DYNAMIC_BATCH: u64 = 32
 

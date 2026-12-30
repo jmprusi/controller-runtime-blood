@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "resolve kind validates the complete served list before lookup" {
     let group = r#"{"name":"lab.example","versions":[{"version":"v1","groupVersion":"lab.example/v1"},{"version":"v2","groupVersion":"lab.example/v2"}],"preferredVersion":{"version":"v2","groupVersion":"lab.example/v2"}}"#

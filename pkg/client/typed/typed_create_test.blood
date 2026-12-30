@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Copy, std.Json)
 priv struct CreationView { spec: CreationSpec }

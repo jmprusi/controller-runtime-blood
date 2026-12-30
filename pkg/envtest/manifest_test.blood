@@ -1,4 +1,4 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 priv const SAMPLE_CRD: str = r#"apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -75,8 +75,8 @@ test "native fixture rejects required missing paths, non-manifest files, duplica
 
 priv const NOTES_PATH: str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/notes.lab.example"
 
-priv fn discover_crds() -> mirror.runtime.ApiStep {
-    mirror.runtime.ApiStep { method: "GET", path: "/apis/apiextensions.k8s.io/v1",
+priv fn discover_crds() -> controller_runtime.ApiStep {
+    controller_runtime.ApiStep { method: "GET", path: "/apis/apiextensions.k8s.io/v1",
         reply: r#"{"groupVersion":"apiextensions.k8s.io/v1","resources":[{"name":"customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false}]}"# }
 }
 
@@ -85,32 +85,32 @@ priv fn note_observed(uid: str, rv: str) -> str from {} {
     raw.replace("ID", uid).replace("REV", rv)
 }
 
-priv fn read_note(uid: str, rv: str) -> mirror.runtime.ApiStep from {} {
-    mirror.runtime.ApiStep { method: "GET", path: NOTES_PATH, reply: note_observed(uid, rv) }
+priv fn read_note(uid: str, rv: str) -> controller_runtime.ApiStep from {} {
+    controller_runtime.ApiStep { method: "GET", path: NOTES_PATH, reply: note_observed(uid, rv) }
 }
 
-priv fn conflicting_update() -> mirror.runtime.ApiStep {
-    mirror.runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", status: 409,
+priv fn conflicting_update() -> controller_runtime.ApiStep {
+    controller_runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", status: 409,
         reply: r#"{"kind":"Status","status":"Failure","code":409,"reason":"Conflict"}"# }
 }
 
-priv fn served_note(version: str) -> mirror.runtime.ApiStep from {} {
+priv fn served_note(version: str) -> controller_runtime.ApiStep from {} {
     let reply = r#"{"groupVersion":"lab.example/VERSION","resources":[{"name":"notes","kind":"Note","namespaced":true}]}"#
-    mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/$version", reply: reply.replace("VERSION", version) }
+    controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/$version", reply: reply.replace("VERSION", version) }
 }
 
 test "native fixture retries conflicting CRD update at a new revision and waits for every served version" {
-    let script = mirror.runtime.ApiScript.new([
+    let script = controller_runtime.ApiScript.new([
         discover_crds(), read_note("same", "1"), conflicting_update(), read_note("same", "2"),
-        mirror.runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", reply: note_observed("same", "3") },
+        controller_runtime.ApiStep { method: "PUT", path: "$NOTES_PATH?fieldValidation=Strict", reply: note_observed("same", "3") },
         read_note("same", "3"), served_note("v1"),
-        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1beta1", status: 404 },
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1beta1", status: 404 },
         read_note("same", "3"), served_note("v1"), served_note("v1beta1"),
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         save_manifest("notes.yml", SAMPLE_CRD)?
         let options = CRDInstallOptions { paths: ["notes.yml"], poll_interval_ms: 1 }
         let installed = install_crds(mut api, options)?
@@ -122,18 +122,18 @@ test "native fixture retries conflicting CRD update at a new revision and waits 
 }
 
 test "native fixture preflights every file before writing and never updates a recreated CRD" {
-    let script = mirror.runtime.ApiScript.new([
+    let script = controller_runtime.ApiScript.new([
         discover_crds(), read_note("old", "1"), conflicting_update(), read_note("new", "2"),
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         save_manifest("notes.yml", SAMPLE_CRD)?
         save_manifest("bad.yml", "invalid: [")?
-        let bad: Option<Vec<mirror.runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml", "bad.yml"] })
+        let bad: Option<Vec<controller_runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml", "bad.yml"] })
         assert bad.is_none()
-        let replaced: Option<Vec<mirror.runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml"] })
+        let replaced: Option<Vec<controller_runtime.Object>> = try install_crds(mut api, CRDInstallOptions { paths: ["notes.yml"] })
         assert replaced.is_none()
     }
     assert script.verify()?.len() == 4

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "service webhook bind is an explicit canonical IPv4 address without changing diagnostics" {
     // Only parse these addresses. Listener tests use 127.0.0.1 exclusively.

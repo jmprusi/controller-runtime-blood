@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "webhook mux keeps exact registered methods, path cap and distinct metrics" {
     let mux = WebhookMux.new()
@@ -103,4 +103,63 @@ test "webhook mux rejects ambiguous patterns without changing the table" {
         assert (try mux.register("GET", path, "bad")).is_err()
     }
     assert mux.paths() == ["/v1/{ns}/items/{item_id}", "/v1/dev/items/{id}"]
+}
+
+test "webhook mux suffix matching, custom methods and HEAD work in either registration order" {
+    let tail = "/v1/{ns}/files/{path...}"
+    let one = "/v1/{ns}/files/{name}"
+    for reverse in [true, false] {
+        let mux = WebhookMux.new()
+        if reverse { mux.register("HEAD", one, "single")?; mux.register("", tail, "fallback")? }
+        mux.register("GET", tail, "get")?
+        mux.register("OPTIONS", tail, "options")?
+        mux.register("PROPFIND", tail, "list")?
+        if !reverse { mux.register("", tail, "fallback")?; mux.register("HEAD", one, "single")? }
+        assert mux.paths().len() == 2
+        for suffix in ["", "file", "dir/", "dir/sub/file", "file/.../"] {
+            let path = "/v1/dev/files/$suffix"
+            let get = match_webhook(mux, "GET", path)
+            assert get.status == 0 && get.name == "get" && get.pattern == tail
+            let req = WebhookRequest { method: "GET", host: "", path: path.clone(), pattern: get.pattern }
+            assert req.path_value("path") == suffix && req.path_value("ns") == "dev"
+            assert req.path_value("name").is_empty() && req.path_value("path...").is_empty()
+            let head = match_webhook(mux, "HEAD", path)
+            if suffix == "file" { assert head.name == "single" && head.pattern == one }
+            else { assert head.name == "get" && head.pattern == tail }
+            assert match_webhook(mux, "OPTIONS", path).name == "options"
+            assert match_webhook(mux, "PROPFIND", path).name == "list"
+            assert match_webhook(mux, "X-REVIEW", path).name == "fallback"
+        }
+        for path in ["/v1/dev/files", "/v1/dev/files//", "/v1/dev/files/a//", "/v1/dev/files/a/../b", "/v1/dev/files/%2F"] {
+            let miss = match_webhook(mux, "GET", path)
+            assert miss.status == 404 && miss.pattern.is_empty()
+        }
+        for method in ["CONNECT", "TRACE", "Get", "A_B", "7GET", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567"] {
+            assert match_webhook(mux, method, "/v1/dev/files/x").status == 405
+            assert (try mux.register(method, "/other", "other")).is_err()
+        }
+    }
+}
+
+test "webhook mux rejects conflicting method and path specificity before registration" {
+    for paths in [
+        ["GET", "/v1/fixed", "HEAD", "/v1/{path...}"],
+        ["", "/v1/{name}", "GET", "/v1/{tail...}"],
+        ["GET", "/v1/{name}/fixed", "GET", "/v1/files/{path...}"],
+        ["OPTIONS", "/v1/{path...}", "OPTIONS", "/v1/{tail...}"],
+    ] {
+        for reverse in [true, false] {
+            let first = if reverse { 2u64 } else { 0u64 }
+            let second = 2 - first
+            let mux = WebhookMux.new()
+            mux.register(paths[first], paths[first+1], "first")?
+            assert (try mux.register(paths[second], paths[second+1], "second")).is_err()
+            assert mux.paths().len() == 1
+        }
+    }
+    let empty = WebhookMux.new()
+    for path in ["/{tail...}", "/a/{...}", "/a/{name}/{name...}", "/a/{path...}/x", "/a/{path....}"] {
+        assert (try empty.register("", path, "invalid")).is_err()
+    }
+    assert empty.paths().is_empty()
 }

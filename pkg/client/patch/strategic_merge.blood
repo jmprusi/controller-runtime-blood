@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Explicit list policies for one built-in GVK. Paths use dotted field names,
 /// implicitly descending through keyed rows. These must match the server's

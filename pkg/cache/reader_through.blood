@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Opt a distinct, otherwise unwatched kind into live read_through and list_through requests.
 /// This never changes strict cache operations, bypasses existing static

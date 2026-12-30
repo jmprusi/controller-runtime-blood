@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn timer_installed(task: CacheResync) -> bool {
     task.feeds.listeners.with { mut hub =>

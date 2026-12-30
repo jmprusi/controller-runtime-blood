@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const OPENAPI_EXAMPLE: str = r#"  {"openapi":"3.0.10","paths":{},"components":{"schemas":{}},
  "extras":[{"example":9007199254740993},1e+400,{"$ref":"https://external.invalid/no-fetch"}]}

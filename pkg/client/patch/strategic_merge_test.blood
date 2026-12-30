@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Same Pod, list keys and expected deltas as TestStrategicMergeFrom. The Go
 // fixture applies the unlocked body to a concurrently modified Pod as well.

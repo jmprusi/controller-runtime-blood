@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Drop field ownership history from a root, owned or mapped stream.
 /// Live worker reads still return the requested representation.

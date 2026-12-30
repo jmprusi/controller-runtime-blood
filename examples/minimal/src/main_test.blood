@@ -4,19 +4,19 @@ test "minimal controller uses the observed revision and converges without a seco
     let source = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"dev","name":"demo","uid":"owner","resourceVersion":"5","labels":{"demo.example/enabled":"true"}}}"#
     let done = source.replace(r#""resourceVersion":"5""#, r#""resourceVersion":"6","annotations":{"demo.example/ready":"true"}"#)
     let deleting = source.replace(r#""resourceVersion":"5""#, r#""resourceVersion":"7","deletionTimestamp":"2026-01-01T00:00:00Z""#)
-    let script = mirror.runtime.ApiScript.new([
-        mirror.runtime.ApiStep { method: "GET", path: "/api/v1",
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1",
             reply: r#"{"groupVersion":"v1","resources":[{"name":"configmaps","kind":"ConfigMap","namespaced":true,"verbs":["patch"]}]}"# },
-        mirror.runtime.ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/configmaps/demo", reply: done.clone() },
+        controller_runtime.ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/configmaps/demo", reply: done.clone() },
     ])?
-    defer mirror.runtime.ApiScript.close(move script)
+    defer controller_runtime.ApiScript.close(move script)
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
               std.sys.Random.Fixed, MarkReady } {
         let api = script.client()
-        defer mirror.runtime.ApiClient.close(move api)
+        defer controller_runtime.ApiClient.close(move api)
         for raw in [source, done, deleting] {
-            let root = mirror.runtime.Object.from_json(raw)?
-            let result = mirror.runtime.Operator.reconcile("mark-ready", root, mut api, .None)?
+            let root = controller_runtime.Object.from_json(raw)?
+            let result = controller_runtime.Operator.reconcile("mark-ready", root, mut api, .None)?
             assert result.requeue_after_ms == 0
         }
     }

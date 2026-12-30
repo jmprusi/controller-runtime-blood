@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Retain the cadence from initial sync and skip any ticks missed during a
 // long sweep. The dispatcher owns a single deadline for the registration.

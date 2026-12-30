@@ -1,19 +1,19 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
-priv fn save_definition(mut api: mirror.runtime.ApiClient, raw: str, name: str) -> (mirror.runtime.Object, bool) from {}
+priv fn save_definition(mut api: controller_runtime.ApiClient, raw: str, name: str) -> (controller_runtime.Object, bool) from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let resource = mirror.runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let resource = controller_runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
     let .Some(current) = api.get_object(resource, name)? else {
         // Do not turn a concurrent create or an ambiguous write into an overwrite.
-        let op = mirror.runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
-        return (mirror.runtime.Object.from_json(api.execute(op, raw)?)?, true)
+        let op = controller_runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
+        return (controller_runtime.Object.from_json(api.execute(op, raw)?)?, true)
     }
-    let changed = mirror.runtime.Error { message: "CRD changed identity during update: $name" }
-    let op = mirror.runtime.Operation {
+    let changed = controller_runtime.Error { message: "CRD changed identity during update: $name" }
+    let op = controller_runtime.Operation {
         verb: "update", version: CRD_VERSION, kind: CRD_KIND, name: name.clone(), field_validation: "Strict",
     }
-    let desired = mirror.runtime.Unstructured.new(raw)?
+    let desired = controller_runtime.Unstructured.new(raw)?
     let uid = current.metadata.uid.clone()
     let revision = current.metadata.version.clone()
     // client-go's default conflict backoff has four attempts. Use fixed
@@ -23,9 +23,9 @@ priv fn save_definition(mut api: mirror.runtime.ApiClient, raw: str, name: str) 
         let body = desired.raw()
         let reply = if delay == 0 { api.execute(op, body)? } else {
             try { api.execute(op, body)? } catch {
-                mirror.runtime.Error { http_code: 409, code: 409, reason: "Conflict", .. } |
-                mirror.runtime.Error { http_code: 409, code: 409, reason: "", .. } => {
-                    std.tasks.sleep(std.time.millis(delay)) ?? fail mirror.runtime.Error { message: "CRD update cancelled" }
+                controller_runtime.Error { http_code: 409, code: 409, reason: "Conflict", .. } |
+                controller_runtime.Error { http_code: 409, code: 409, reason: "", .. } => {
+                    std.tasks.sleep(std.time.millis(delay)) ?? fail controller_runtime.Error { message: "CRD update cancelled" }
                     let latest = api.get_object(resource, name)? ?? fail changed
                     if latest.metadata.uid != uid { fail changed }
                     revision = latest.metadata.version.clone()
@@ -34,7 +34,7 @@ priv fn save_definition(mut api: mirror.runtime.ApiClient, raw: str, name: str) 
                 err => fail err,
             }
         }
-        let updated = mirror.runtime.Object.from_json(reply)?
+        let updated = controller_runtime.Object.from_json(reply)?
         if updated.metadata.uid != uid { fail changed }
         return (move updated, false)
     }
@@ -45,34 +45,50 @@ priv fn save_definition(mut api: mirror.runtime.ApiClient, raw: str, name: str) 
 /// existing definitions using the current resourceVersion. Wait for every
 /// served version and return observed CRDs in read_crd_files order. There
 /// is no rollback or deletion if a later API operation fails.
-pub fn install_crds(mut api: mirror.runtime.ApiClient, options: CRDInstallOptions) -> Vec<mirror.runtime.Object> from {}
+pub fn install_crds(mut api: controller_runtime.ApiClient, options: CRDInstallOptions) -> Vec<controller_runtime.Object> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let created = Vec.new<CRDIdentity>()
     install_files(mut api, options, mut created)?
 }
 
-priv fn install_files(mut api: mirror.runtime.ApiClient, options: CRDInstallOptions, mut created: Vec<CRDIdentity>)
-    -> Vec<mirror.runtime.Object> from {}
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let timeout = if options.max_time_ms == 0 { 10_000 } else { options.max_time_ms }
-    let interval = if options.poll_interval_ms == 0 { 100 } else { options.poll_interval_ms }
-    if timeout > 86_400_000 || interval > 86_400_000 {
-        fail mirror.runtime.Error { message: "CRD wait and poll durations must not exceed one day" }
+priv fn prepare_definitions(options: CRDInstallOptions) -> Vec<str> from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    if options.max_time_ms > 86_400_000 || options.poll_interval_ms > 86_400_000 {
+        fail controller_runtime.Error { message: "CRD wait and poll durations must not exceed one day" }
     }
     let files = read_crd_files(options)?
-    let saved = Vec.new<mirror.runtime.Object>()
+    if options.conversion is .Some(policy) {
+        prepare_conversion(mut files, policy)?
+    }
+    move files
+}
+
+priv fn install_files(mut api: controller_runtime.ApiClient, options: CRDInstallOptions, mut created: Vec<CRDIdentity>)
+    -> Vec<controller_runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let files = prepare_definitions(options)?
+    install_definitions(mut api, files, options, mut created)?
+}
+
+priv fn install_definitions(mut api: controller_runtime.ApiClient, files: Vec<str>, options: CRDInstallOptions,
+    mut created: Vec<CRDIdentity>) -> Vec<controller_runtime.Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let timeout = if options.max_time_ms == 0 { 10_000 } else { options.max_time_ms }
+    let interval = if options.poll_interval_ms == 0 { 100 } else { options.poll_interval_ms }
+    let saved = Vec.new<controller_runtime.Object>()
     for raw in files {
         let desired = definition(raw)?
         let (result, added) = save_definition(mut api, raw, desired.metadata.name)?
         if result.version != CRD_VERSION || result.kind != CRD_KIND || !result.metadata.ns.is_empty() ||
-           result.metadata.name != desired.metadata.name { fail mirror.runtime.Error { message: "unexpected CRD response" } }
+           result.metadata.name != desired.metadata.name { fail controller_runtime.Error { message: "unexpected CRD response" } }
         if added { created.push(crd_identity(result)?) }
         saved.push(move result)
     }
     let end = std.sys.Clock.now() + timeout * 1_000_000
-    let ready = Vec.new<mirror.runtime.Object>()
+    let ready = Vec.new<controller_runtime.Object>()
     for i in 0..files.len() {
         ready.push(wait_for_crd(mut api, saved[i], definition(files[i])?, end, interval)?)
     }

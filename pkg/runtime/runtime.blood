@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// API failures expose the Kubernetes Status code and reason. A plain HTTP
 /// failure keeps its HTTP code. Local validation errors have code zero.
@@ -84,7 +84,7 @@ pub struct Registration {
     pub reconcile_burst: u64 = 0,
     pub verify_after_ms: u64 = 0,
     pub isolate_errors: bool = false,
-    pub retry: mirror.workqueue.RetryPolicy = mirror.workqueue.RetryPolicy {},
+    pub retry: controller_runtime.workqueue.RetryPolicy = controller_runtime.workqueue.RetryPolicy {},
     priv legacy: bool = false,
     priv keyed: bool = false,
 }

@@ -10,9 +10,9 @@ priv fn check_scale(value: DeploymentScaleV1, replicas: i32) -> bool {
     status.replicas == 2 && status.selector == .Some("app=demo") && read_replicas(value) == replicas
 }
 
-priv fn change_ready(value: DeploymentStatusV1, ready: i32) -> DeploymentStatusV1 from {} fails { mirror.runtime.Error } {
+priv fn change_ready(value: DeploymentStatusV1, ready: i32) -> DeploymentStatusV1 from {} fails { controller_runtime.Error } {
     let desired = value.clone()
-    let .Some(status) = desired.status else { fail mirror.runtime.Error { message: "expected deployment status" } }
+    let .Some(status) = desired.status else { fail controller_runtime.Error { message: "expected deployment status" } }
     status.ready_replicas = .Some(ready)
     desired.status = .Some(move status)
     move desired
@@ -20,62 +20,62 @@ priv fn change_ready(value: DeploymentStatusV1, ready: i32) -> DeploymentStatusV
 
 priv fn run_subobjects(path: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let config = mirror.runtime.Kubeconfig { path: path.clone(), server_options: true }
-    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
-    defer mirror.runtime.ApiClient.close(move api)
-    let options = mirror.runtime.UpdateOptions {}
-    let missing = mirror.runtime.Error { message: "missing subresource revision" }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = controller_runtime.Kubeconfig { path: path.clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer controller_runtime.ApiClient.close(move api)
+    let options = controller_runtime.UpdateOptions {}
+    let missing = controller_runtime.Error { message: "missing subresource revision" }
     let first = api.get_subresource_typed(deployment_scale_v1(ns)?, "demo")? ?? fail missing.clone()
     if api.update_subresource_typed(first, first.value, options)?.is_some() {
-        fail mirror.runtime.Error { message: "expected a local no-op" }
+        fail controller_runtime.Error { message: "expected a local no-op" }
     }
     let desired = first.value.clone()
     desired.spec = .Some(DeploymentScaleV1Spec { replicas: .Some(4) })
-    let dry = mirror.runtime.UpdateOptions { dry_run: true }
+    let dry = controller_runtime.UpdateOptions { dry_run: true }
     let preview = api.update_subresource_typed(first, desired, dry)? ?? fail missing.clone()
     if preview.observed.metadata.version != first.observed.metadata.version ||
         !check_scale(preview.value, 4) {
-        fail mirror.runtime.Error { message: "invalid scale preview" }
+        fail controller_runtime.Error { message: "invalid scale preview" }
     }
     desired.spec = .Some(DeploymentScaleV1Spec { replicas: .Some(0) })
     let zero = api.update_subresource_typed(first, desired, options)? ?? fail missing.clone()
     if zero.observed.metadata.version == first.observed.metadata.version ||
         !check_scale(zero.value, 0) {
-        fail mirror.runtime.Error { message: "invalid zero scale" }
+        fail controller_runtime.Error { message: "invalid zero scale" }
     }
     desired.spec = .Some(DeploymentScaleV1Spec { replicas: .Some(9) })
     let conflict = try {
         let _ = api.update_subresource_typed(preview, desired, options)?
         false
     } catch {
-        mirror.runtime.Error { code: 409, .. } => true,
+        controller_runtime.Error { code: 409, .. } => true,
         err => fail err,
     }
-    if !conflict { fail mirror.runtime.Error { message: "expected stale scale conflict" } }
+    if !conflict { fail controller_runtime.Error { message: "expected stale scale conflict" } }
     desired.spec = .Some(DeploymentScaleV1Spec { replicas: .Some(7) })
     let scaled = api.merge_subresource_typed(zero, desired, options)? ?? fail missing.clone()
     if !check_scale(scaled.value, 7) {
-        fail mirror.runtime.Error { message: "invalid scale patch" }
+        fail controller_runtime.Error { message: "invalid scale patch" }
     }
     let intent = DeploymentScaleV1Apply { spec: .Some(DeploymentScaleV1ApplySpec { replicas: .Some(6) }) }
-    let applied = api.apply_subresource_typed(scaled, intent, mirror.runtime.ApplyOptions { field_manager: "scaler", force: true })?
-    if !check_scale(applied.value, 6) { fail mirror.runtime.Error { message: "invalid applied scale" } }
+    let applied = api.apply_subresource_typed(scaled, intent, controller_runtime.ApplyOptions { field_manager: "scaler", force: true })?
+    if !check_scale(applied.value, 6) { fail controller_runtime.Error { message: "invalid applied scale" } }
     let now = api.get_subresource_typed(deployment_status_v1(ns)?, "demo")? ?? fail missing.clone()
     if now.observed.metadata.version != applied.observed.metadata.version {
-        fail mirror.runtime.Error { message: "lost parent revision" }
+        fail controller_runtime.Error { message: "lost parent revision" }
     }
     let one = api.update_subresource_typed(now, change_ready(now.value, 1)?, options)? ?? fail missing.clone()
     let two = api.merge_subresource_typed(one, change_ready(one.value, 2)?, options)? ?? fail missing
     if !(two.value.status is .Some(status) && status.ready_replicas == .Some(2)) ||
         two.observed.metadata.version == one.observed.metadata.version {
-        fail mirror.runtime.Error { message: "invalid status patch" }
+        fail controller_runtime.Error { message: "invalid status patch" }
     }
     let availability = DeploymentStatusV1Apply { available_replicas: .Some(1) }
     let final = api.apply_subresource_typed(two, availability,
-        mirror.runtime.ApplyOptions { field_manager: "readiness", force: true })?
+        controller_runtime.ApplyOptions { field_manager: "readiness", force: true })?
     if !(final.value.status is .Some(s) && s.ready_replicas == .Some(2) && s.available_replicas == .Some(1)) {
-        fail mirror.runtime.Error { message: "invalid applied status" }
+        fail controller_runtime.Error { message: "invalid applied status" }
     }
 }
 
@@ -88,7 +88,7 @@ pub fn main() -> u8 {
             run_subobjects(args[0], args[1])?
             0
         } catch {
-            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
+            controller_runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O failure"); 1 },
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid response"); 1 },
         }

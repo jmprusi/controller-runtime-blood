@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Index the component slices once. Retaining cursors inside this function
 // avoids copying entire OpenAPI documents for each nested PodTemplateSpec.

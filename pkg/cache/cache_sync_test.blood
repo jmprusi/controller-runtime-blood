@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "cache sync startup limits select by name, default and absolute deadline" {
     let m = Manager.operators()

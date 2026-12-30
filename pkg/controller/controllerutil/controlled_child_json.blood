@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Strings and numbers are compared by value. Map matches are partial except
 // under an array, where merge patch replaces the complete array value.

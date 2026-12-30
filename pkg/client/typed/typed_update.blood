@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Options for one parent or status PUT. The client default field owner
 /// applies when omitted. A scoped dry run cannot be disabled here.

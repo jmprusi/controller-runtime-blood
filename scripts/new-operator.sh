@@ -26,7 +26,7 @@ fi
 # mkdir fails on existing files, symlinks or directories. Do not write
 # through a supplied path into someone else's existing source tree.
 mkdir "$target"
-mkdir "$target/app" "$target/mirror" "$target/crdgen" "$target/webhookcert" "$target/scripts"
+mkdir "$target/app" "$target/pkg" "$target/crdgen" "$target/webhookcert" "$target/scripts"
 mkdir "$target/webhooks" "$target/webhooks/server"
 mkdir "$target/webhooks-mtls" "$target/webhooks-mtls/server" "$target/webhooks-mtls/client-auth"
 cp "$root/scripts/build-operator-image.sh" "$root/scripts/operator-image.py" "$target/scripts/"
@@ -43,7 +43,7 @@ cp "$mtls/client-auth/kustomization.yaml" "$mtls/client-auth/.gitignore" "$targe
 cp -R "$root/cmd/crdgen/src" "$root/cmd/crdgen/package.blood" "$target/crdgen/"
 cp -R "$root/cmd/webhookcert/src" "$root/cmd/webhookcert/package.blood" "$target/webhookcert/"
 cp -R "$root/examples/greeting/src" "$root/examples/greeting/package.blood" "$target/app/"
-cp -R "$root/pkg/." "$target/mirror/"
+cp -R "$root/pkg/." "$target/pkg/"
 cp -R "$tls" "$target/tls"
 cp -R "$http" "$target/http"
 cp -R "$yaml" "$target/yaml"
@@ -62,6 +62,6 @@ cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$target/"
 if [ -f "$root/NOTICE" ]; then cp "$root/NOTICE" "$target/"; fi
 cp "$root/examples/greeting/greeting.yaml" "$target/greeting.yaml"
 cat > "$target/workspace.blood" <<'WORKSPACE'
-Workspace { members: ["app", "mirror", "mirror/ctrl", "mirror/workqueue", "mirror/envtest", "crdgen", "webhookcert", "tls", "http", "yaml"], toolchain: "0.0.25" }
+Workspace { members: ["app", "pkg", "pkg/ctrl", "pkg/workqueue", "pkg/envtest", "crdgen", "webhookcert", "tls", "http", "yaml"], toolchain: "0.0.25" }
 WORKSPACE
 printf '%s\n' "Created Blood workspace in $target"

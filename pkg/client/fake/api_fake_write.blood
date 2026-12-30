@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // The default upstream fake hides field ownership. Honor dryRun regardless
 // of the option order and reject duplicate keys even if encoded differently.
@@ -81,12 +81,12 @@ priv fn fake_store(mut store: FakeStore, key: FakeKey, move fields: Map<str, str
     if obj.metadata.deleting.is_some() && obj.metadata.finalizers.is_empty() {
         // The final update is not stored. Like the upstream tracker, send
         // the previously persisted object, including its terminating state.
-        if commit_tracker(mut store, key, "", false) is .Some(err) { return move err }
+        if commit_tracker(mut store, key, "", false, .None) is .Some(err) { return move err }
         let last = store.rows.remove(key) ?? fail Error { message: "missing terminating object" }
         let _ = store.owners.remove(key)
         notify_fake(mut store, key, "DELETED", last)
     } else {
-        if commit_tracker(mut store, key, raw, creating) is .Some(err) { return move err }
+        if commit_tracker(mut store, key, raw, creating, apply) is .Some(err) { return move err }
         if move apply is .Some(plan) {
             store.owners.insert(key.clone(), move plan.owners)
         }
@@ -164,7 +164,7 @@ priv fn fake_delete(mut store: FakeStore, key: FakeKey, old: Object, body: str) 
         }
     }
     if old.metadata.finalizers.is_empty() {
-        if commit_tracker(mut store, key, "", false) is .Some(err) { return move err }
+        if commit_tracker(mut store, key, "", false, .None) is .Some(err) { return move err }
         let _ = store.rows.remove(key)
         let _ = store.owners.remove(key)
         store.revision += 1

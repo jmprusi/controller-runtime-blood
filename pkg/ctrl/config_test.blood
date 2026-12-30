@@ -1,12 +1,12 @@
 namespace ctrl
 
 test "ctrl kubeconfig selection and HTTP version carry through a watched builder" {
-    let source = mirror.runtime.Kubeconfig { paths: ["/a", "/b"], context: "worker", server_options: true }
+    let source = controller_runtime.Kubeconfig { paths: ["/a", "/b"], context: "worker", server_options: true }
     let cluster = Config.kubeconfig(source)
     cluster.http2 = true
     let opts = Options { strip_managed_fields: true, watch_bookmarks: .Some(false), cache_sync_timeout_ms: 10000 }
     let manager = new_manager(move opts)?
-    let notes = mirror.runtime.Resource { version: "lab.example/v1", kind: "Note", ns: "dev" }
+    let notes = controller_runtime.Resource { version: "lab.example/v1", kind: "Note", ns: "dev" }
     let b = cluster.controller(manager, notes, ControllerOptions {
         name: "notes", labels: "managed=true", workers: 4, list_page_size: 200, reconcile_timeout_ms: 3000,
     })
@@ -16,19 +16,19 @@ test "ctrl kubeconfig selection and HTTP version carry through a watched builder
     assert b.config.kubeconfig.paths == source.paths && b.config.kubeconfig.context == "worker"
     assert b.config.kubeconfig.server_options && b.config.workers == 4 && b.config.list_page_size == 200
     assert b.config.reconcile_timeout_ms == 3000 && b.config.selector == "managed=true"
-    b.owns(mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
-    b.complete(mut manager, mirror.runtime.OperatorController {})?
-    assert (try b.complete(mut manager, mirror.runtime.OperatorController {})).is_err()
+    b.owns(controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
+    b.complete(mut manager, controller_runtime.OperatorController {})?
+    assert (try b.complete(mut manager, controller_runtime.OperatorController {})).is_err()
 }
 
 test "ctrl one shot does not silently accept shared watch settings" {
     let cluster = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
     let manager = new_manager(Options { mode: .Once })?
-    let cm = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
     let b = cluster.controller(manager, cm, ControllerOptions {})
     assert !manager.share_informers && b.config.cached && !b.config.watching && b.config.workers == 1
     assert b.config.ca_file == "/ca" && b.config.token_file == "/token" && b.config.kubeconfig.path.is_empty()
-    b.complete(mut manager, mirror.runtime.OperatorController {})?
+    b.complete(mut manager, controller_runtime.OperatorController {})?
     assert (try new_manager(Options { mode: .Once, watch_list: true })).is_err()
     assert (try new_manager(Options { mode: .Once, watch_bookmarks: .Some(false) })).is_err()
     assert (try new_manager(Options { mode: .Once, read_your_writes: true })).is_err()

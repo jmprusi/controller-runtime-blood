@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "namespace overrides inherit other filters and preserve registration labels" {
     let m = Manager.operators()

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Only subscriptions for the same discovered collection, selector and
 // credentials can consume the same cursor. This key is never logged.

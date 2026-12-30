@@ -14,38 +14,38 @@ priv struct Progress {
     calls: Vec<u64>, due: Vec<u64>, active: u64 = 0, peak: u64 = 0, invalid: bool = false,
 }
 
-priv fn step_result(step: str) -> Result<mirror.runtime.ReconcileResult, mirror.runtime.Error> from {} {
+priv fn step_result(step: str) -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {} {
     match step {
-        "done" => .Ok(mirror.runtime.ReconcileResult {}),
-        "after" => .Ok(mirror.runtime.ReconcileResult { requeue: true, requeue_after_ms: 4 }),
-        "poll" => .Ok(mirror.runtime.ReconcileResult { requeue: true }),
-        "retry" => .Err(mirror.runtime.Error { message: "busy", code: 429, retry_after_ms: 6 }),
-        "terminal" => .Err(mirror.runtime.Error.terminal("retired")),
-        _ => .Err(mirror.runtime.Error.terminal("unexpected call")),
+        "done" => .Ok(controller_runtime.ReconcileResult {}),
+        "after" => .Ok(controller_runtime.ReconcileResult { requeue: true, requeue_after_ms: 4 }),
+        "poll" => .Ok(controller_runtime.ReconcileResult { requeue: true }),
+        "retry" => .Err(controller_runtime.Error { message: "busy", code: 429, retry_after_ms: 6 }),
+        "terminal" => .Err(controller_runtime.Error.terminal("retired")),
+        _ => .Err(controller_runtime.Error.terminal("unexpected call")),
     }
 }
 
 priv fn check_controller(input: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
-    fails { mirror.runtime.Error, std.json.Bad, std.sys.IoError } {
+    fails { controller_runtime.Error, std.json.Bad, std.sys.IoError } {
     let trace = std.json.decode<ControllerTrace>(input)?
     let n = trace.jobs.len()
     let target = std.num.min(n, std.num.min(trace.workers, trace.limit))
-    let source = std.sync.Channel.new<mirror.runtime.TypedRequest<StreamKey>>(n)
+    let source = std.sync.Channel.new<controller_runtime.TypedRequest<StreamKey>>(n)
     defer std.sync.Channel.release(move source)
     let indices = Map.new<StreamKey, u64>()
     for i in 0..n {
         let job = trace.jobs[i]
         if indices.contains(job.key) || job.steps.is_empty() {
-            fail mirror.runtime.Error { message: "expected a distinct key with a nonempty trace" }
+            fail controller_runtime.Error { message: "expected a distinct key with a nonempty trace" }
         }
         indices.insert(job.key.clone(), i)
-        let request = mirror.runtime.TypedRequest { key: job.key.clone(), priority: job.priority }
-        if source.send(move request).is_err() { fail mirror.runtime.Error { message: "source stopped" } }
+        let request = controller_runtime.TypedRequest { key: job.key.clone(), priority: job.priority }
+        if source.send(move request).is_err() { fail controller_runtime.Error { message: "source stopped" } }
     }
     std.sync.Channel.close(source)
-    let config = mirror.runtime.TypedController {
+    let config = controller_runtime.TypedController {
         workers: trace.workers, max_pending: trace.limit,
-        retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 3, attempts: 2 },
+        retry: controller_runtime.workqueue.RetryPolicy { base_ms: 1, max_ms: 3, attempts: 2 },
     }
     let release = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move release)

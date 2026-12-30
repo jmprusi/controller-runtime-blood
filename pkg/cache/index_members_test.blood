@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "field index membership expands and contracts without stale or duplicate names" {
     let index = path_index(field_path("spec.node")?)

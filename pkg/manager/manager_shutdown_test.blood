@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "graceful shutdown requires a bounded watch-only manager option" {
     let m = Manager.operators()

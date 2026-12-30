@@ -3,45 +3,45 @@ namespace bloodclient
 // The ordinary queue carries events even with an empty primary collection.
 // A completed request releases a gate. No resource has to be created just
 // to host a dependency edge.
-priv layer LazyAcknowledgement(start: std.sync.Channel<()>): mirror.runtime.Requests
+priv layer LazyAcknowledgement(start: std.sync.Channel<()>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, _reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, _reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         let _ = api.get_object(req.resource, req.name)?
         if req.name == "begin" || req.name == "parked" { let _ = start.send(()) }
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
 @derive(Copy)
 priv struct LazyInformer { start: view std.sync.Channel<()> }
 
-priv fn open_accounts(reader: mirror.runtime.CacheReader, target: mirror.runtime.Resource, emitter: mirror.runtime.RequestEmitter)
-    fails { mirror.runtime.Error } {
+priv fn open_accounts(reader: controller_runtime.CacheReader, target: controller_runtime.Resource, emitter: controller_runtime.RequestEmitter)
+    fails { controller_runtime.Error } {
     let second = {
         let first = reader.acquire_informer(target)?
-        defer mirror.runtime.CacheInformer.close(move first)
+        defer controller_runtime.CacheInformer.close(move first)
         let keep = reader.acquire_informer(target)?
-        errdefer mirror.runtime.CacheInformer.close(move keep)
+        errdefer controller_runtime.CacheInformer.close(move keep)
         if !keep.wait_for_sync(10000) || !first.has_synced() {
-            fail mirror.runtime.Error { message: "informer did not sync" }
+            fail controller_runtime.Error { message: "informer did not sync" }
         }
         move keep
     }
-    defer mirror.runtime.CacheInformer.close(move second)
+    defer controller_runtime.CacheInformer.close(move second)
     reader.index_field(target, "metadata.name")?
-    let query = mirror.runtime.CacheQuery {}
+    let query = controller_runtime.CacheQuery {}
     query.fields.insert("metadata.name", "seed")
-    let .Some(seed) = reader.get(target, "seed")? else { fail mirror.runtime.Error { message: "missing initial account" } }
+    let .Some(seed) = reader.get(target, "seed")? else { fail controller_runtime.Error { message: "missing initial account" } }
     let same = reader.list(target, query)?
     if same.len() != 1 || same[0].metadata.uid != seed.metadata.uid || seed.metadata.uid.is_empty() {
-        fail mirror.runtime.Error { message: "inconsistent indexed result" }
+        fail controller_runtime.Error { message: "inconsistent indexed result" }
     }
     let listener = reader.listen_dynamic(target, 16)?
-    defer mirror.runtime.CacheListener.close(move listener)
+    defer controller_runtime.CacheListener.close(move listener)
     while !listener.has_synced() {
-        let item = listener.next()? ?? fail mirror.runtime.Error { message: "incomplete initial snapshot" }
-        if !item.initial { fail mirror.runtime.Error { message: "unexpected live notification" } }
+        let item = listener.next()? ?? fail controller_runtime.Error { message: "incomplete initial snapshot" }
+        if !item.initial { fail controller_runtime.Error { message: "unexpected live notification" } }
         let key = marker(item)?
         if !key.is_empty() { emitter.emit(target.ns, key, 0)? }
     }
@@ -54,19 +54,19 @@ priv fn open_accounts(reader: mirror.runtime.CacheReader, target: mirror.runtime
     }
 }
 
-impl mirror.runtime.Reconciler for LazyInformer {}
-impl mirror.runtime.Managed for LazyInformer {
-    fn predicate(r: LazyInformer) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
-    fn source(r: LazyInformer, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
-        let reader = emitter.cache_reader() ?? fail mirror.runtime.Error { message: "no source cache" }
+impl controller_runtime.Reconciler for LazyInformer {}
+impl controller_runtime.Managed for LazyInformer {
+    fn predicate(r: LazyInformer) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
+    fn source(r: LazyInformer, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
+        let reader = emitter.cache_reader() ?? fail controller_runtime.Error { message: "no source cache" }
         let ns = emitter.resource().ns
-        let target = mirror.runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
+        let target = controller_runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
         emitter.emit(ns, "begin", 0)?
         loop {
             let _ = r.start.recv() ?? break
             open_accounts(reader, target, emitter)?
             if std.tasks.scope_cancelled() { break }
-            if (try reader.get(target, "seed")).is_ok() { fail mirror.runtime.Error { message: "informer survived close" } }
+            if (try reader.get(target, "seed")).is_ok() { fail controller_runtime.Error { message: "informer survived close" } }
             emitter.emit(ns, "parked", 0)?
         }
     }
@@ -74,16 +74,16 @@ impl mirror.runtime.Managed for LazyInformer {
 
 priv fn serve_lazy_informer(endpoint: str, ns: str)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let start = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move start)
-    let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
-    let reg = mirror.runtime.Registration.requests("kubeconfig", target, "watched=yes")
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let reg = controller_runtime.Registration.requests("kubeconfig", target, "watched=yes")
     reg.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
-    let manager = mirror.runtime.Manager.new<LazyInformer>()
+    let manager = controller_runtime.Manager.new<LazyInformer>()
     manager.share_informers = true
     manager.register("lazy-informer", move reg, LazyInformer { start })?
     provide { LazyAcknowledgement(start) } {
-        mirror.runtime.Manager.serve_requests(move manager, "0")?
+        controller_runtime.Manager.serve_requests(move manager, "0")?
     }
 }

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Fetch one object or provide a named draft. Return a complete edited JSON
 /// copy of obj.raw, including its managed fields. Omission removes a member.

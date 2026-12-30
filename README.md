@@ -4,9 +4,11 @@ A native Kubernetes controller runtime for [Blood](https://github.com/anomalyco/
 Write a reconciler, register the resources it watches and let the manager
 schedule work. The client handles discovery, TLS and watch streams in process.
 
-The [runtime](pkg/), [operators](examples/) and [tools](cmd/) are written
-in Blood. Build and test an operator offline with the [SDK](docs/SDK.md).
-Running it requires neither Go nor curl. The optional [Go comparisons](test/)
+Use [`ctrl`](pkg/ctrl/) to configure a cluster and start a manager.
+[`controller_runtime`](pkg/) supplies the Kubernetes client, cache,
+reconciliation loop and webhooks. The [operators](examples/) and [tools](cmd/)
+use the same Blood packages. Build an operator offline with the [SDK](docs/SDK.md).
+Running it requires neither Go nor curl. The [Go reference and tests](test/)
 live in their own module.
 
 **Experimental. Use disposable clusters and credentials.** The pinned
@@ -38,14 +40,14 @@ ConfigMap only if its ready annotation is missing or stale. Register it
 for continuous reconciliation with a lab kubeconfig.
 
 ```blood
-let cluster = ctrl.Config.kubeconfig(mirror.runtime.Kubeconfig { path: "lab.kubeconfig" })
+let cluster = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig { path: "lab.kubeconfig" })
 let manager = ctrl.new_manager(ctrl.Options { mode: .Watch })?
-let maps = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+let maps = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
 let builder = cluster.controller(manager, maps, ctrl.ControllerOptions {
     name: "mark-ready", labels: "demo.example/enabled=true",
 })
-builder.complete(mut manager, mirror.runtime.OperatorController {})?
-provide { MarkReady } { mirror.runtime.Manager.serve_operators(move manager, "0")? }
+builder.complete(mut manager, controller_runtime.OperatorController {})?
+provide { MarkReady } { controller_runtime.Manager.serve_operators(move manager, "0")? }
 ```
 
 For a CRD, start with the [Greeting operator](examples/greeting/). It covers
@@ -82,7 +84,7 @@ The source archive adds development tools, comparisons and reports.
 The project tests against **controller-runtime v0.25.3**, **client-go v0.37.4**
 and a disposable **Kubernetes 1.37.0** API server with etcd.
 
-- [x] **4,246 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
+- [x] **4,273 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
 - [x] Generic and typed clients, CRDs, server-side apply, status and scale, shared caches, indexes, work queues, leader election, probes, metrics and webhooks.
 - [x] Generated bindings type-checked for 72 top-level built-in resources and 42 named JSON subresources. Live operations cover a subset of those types.
 - [ ] Full upstream parity remains open. Examples include arbitrary cache and client constructors, recovery from native traps, complete Kubernetes codecs, and streaming exec, attach and port-forward transports.

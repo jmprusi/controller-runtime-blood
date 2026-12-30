@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Update and Apply with the same manager name are distinct owners. An
 // unnamed ordinary writer still protects its field, but has no public entry.

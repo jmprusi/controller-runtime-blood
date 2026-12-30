@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn h2_test_request() -> Vec<http.H2Field> {
     let endpoint = Endpoint { authority: "example.test", token: "", addresses: [], base_path: "/prefix", config: .None }

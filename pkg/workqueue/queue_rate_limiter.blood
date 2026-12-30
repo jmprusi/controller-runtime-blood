@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 /// Dispatcher-owned mutable data for one controller. The maps start empty
 /// and are independent even if registrations use identical callbacks.

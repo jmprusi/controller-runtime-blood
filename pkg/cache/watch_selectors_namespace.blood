@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 @derive(Eq, Hash)
 priv struct NamespaceSelectorKey { version: str, kind: str, ns: str }

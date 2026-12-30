@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A watched request registration and a leader-only controller share a
 /// bounded handoff. The route belongs to one manager run. Provide its

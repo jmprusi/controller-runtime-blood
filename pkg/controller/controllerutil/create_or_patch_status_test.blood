@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "create or patch separates optional status without relaxing desired object validation" {
     let intent = status_intent(r#"{"sta\u0074us":{"phase":"ok"},"spec":{"value":9007199254740993}}"#)?

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// One successfully encoded AdmissionReview decision. The listener assigns
 /// an ID for each call. Opaque UIDs other than canonical UUIDs become empty.

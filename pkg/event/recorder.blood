@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Borrow the counters and optional queue for the lifetime of a single pool.
 priv struct Observer {

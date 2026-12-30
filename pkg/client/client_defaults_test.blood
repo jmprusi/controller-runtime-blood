@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const DEFAULTS_DISCOVERY: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true},{"name":"greetings/status","kind":"Greeting","namespaced":true,"verbs":["patch","update"]},{"name":"greetings/scale","group":"autoscaling","version":"v1","kind":"Scale","namespaced":true,"verbs":["get"]},{"name":"greetings/eviction","group":"policy","version":"v1","kind":"Eviction","namespaced":true,"verbs":["create"]}]}"#
 priv const DEFAULTS_CORE: str = r#"{"groupVersion":"v1","resources":[{"name":"nodes","kind":"Node","namespaced":false}]}"#

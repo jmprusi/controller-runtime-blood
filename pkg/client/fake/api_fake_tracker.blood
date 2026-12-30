@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Borrow the registered object tracker for scoped tasks. Every session
 /// sees the same discovery documents, indexes, objects and watch commits.

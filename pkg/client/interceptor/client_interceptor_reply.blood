@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Validate the observed wire identity before invoking a replacement, and
 // require it again on output. An interceptor cannot repair an invalid reply

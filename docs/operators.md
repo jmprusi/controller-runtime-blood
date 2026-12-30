@@ -7,25 +7,25 @@
 - [Reconcile application-defined keys](#reconcile-application-defined-keys)
 - [Replace a typed controller's queue](#replace-a-typed-controllers-queue)
 
-A Blood `mirror.runtime.Operator` layer implements `reconcile`. It receives
+A Blood `controller_runtime.Operator` layer implements `reconcile`. It receives
 the registration name, an immutable `Object` with original JSON, a mutable
 worker-local `ApiClient`, and an optional `CacheReader`. The same layer can
 dispatch several resource kinds by registration name. This is the core
 of a registration with a shared cache and signal-aware shutdown.
 
 ```blood
-let manager = mirror.runtime.Manager.operators()
-let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
-let config = mirror.runtime.Registration.new("8001", resource, "")
+let manager = controller_runtime.Manager.operators()
+let resource = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+let config = controller_runtime.Registration.new("8001", resource, "")
 config.watching = true
 config.cached = true
 config.workers = 4
 manager.share_informers = true
 manager.register_operator("greetings", move config)?
-let paths = mirror.runtime.FieldPaths { event: "metadata.name", root: "metadata.name" }
+let paths = controller_runtime.FieldPaths { event: "metadata.name", root: "metadata.name" }
 manager.map_fields("greetings", "v1", "ConfigMap", paths)?
 provide { GreetingOperator(true, false) } {
-    mirror.runtime.Manager.serve_operators(move manager, "0")?
+    controller_runtime.Manager.serve_operators(move manager, "0")?
 }
 ```
 
@@ -52,10 +52,10 @@ A conflict starts a fresh attempt.
 | Compute a minimal merge patch from a complete edited copy | `api.merge_from(root, edited_json)?` |
 | Apply a field set with an explicit field manager | `api.apply_object(resource, name, owned_json, options)?` and `api.apply_status(root, status_json, options)?` |
 | Protect cleanup | `root.has_finalizer(key)` and `api.set_finalizer(root, key, present)?` |
-| [Coordinate several cleanup steps](#coordinate-several-finalizers) | `mirror.runtime.Finalizers.new<State>()`, `register`, `finalize` and `finalize_with` |
+| [Coordinate several cleanup steps](#coordinate-several-finalizers) | `controller_runtime.Finalizers.new<State>()`, `register`, `finalize` and `finalize_with` |
 | Merge changes at an observed revision | `api.patch_observed(root, changes_json)?` |
 | Write status | `api.require_status(root)?` and `api.patch_status(root, status_json)?` |
-| Manage conditions | `mirror.runtime.conditions_for(root)?`, `find`, `set`, `remove`, `status` and `status_with` |
+| Manage conditions | `controller_runtime.conditions_for(root)?`, `find`, `set`, `remove`, `status` and `status_with` |
 | Emit a Kubernetes Event | `api.record_event(obj, category, reason, action, note)` with manager recording enabled |
 
 The [controlled child helper](../pkg/controller/controllerutil/controlled_child.blood) accepts
@@ -112,10 +112,10 @@ uses `--conditions` to manage `Ready` alongside its compact status fields.
 Use a [finalizer registry](../pkg/controller/controllerutil/finalizers.blood) when several
 independent cleanup steps protect one object. Register each key once.
 Here `cleanup_storage` and `cleanup_dns` are application callbacks with
-the signature `fn(mut mirror.runtime.Metadata, mut State) -> mirror.runtime.FinalizerResult`.
+the signature `fn(mut controller_runtime.Metadata, mut State) -> controller_runtime.FinalizerResult`.
 
 ```blood
-let registry = mirror.runtime.Finalizers.new<State>()
+let registry = controller_runtime.Finalizers.new<State>()
 registry.register("lab.example/storage", cleanup_storage)?
 registry.register("lab.example/dns", cleanup_dns)?
 let report = registry.finalize(mut metadata, mut fields)
@@ -166,12 +166,12 @@ A stale or retired UID cannot register a dependency for its replacement.
 .build/requests 8001 v1 Pod dev --watch --watch-dependency=v1,ConfigMap,settings
 ```
 
-Construct a `mirror.runtime.Registration.requests(endpoint, resource, selector)`.
+Construct a `controller_runtime.Registration.requests(endpoint, resource, selector)`.
 For continuous reconciliation set `config.watching = true` and
-`manager.share_informers = true` on `mirror.runtime.Manager.requests()`.
+`manager.share_informers = true` on `controller_runtime.Manager.requests()`.
 Call `manager.register_request(name, move config)?`. Provide a layer
-implementing `mirror.runtime.Requests` around
-`mirror.runtime.Manager.serve_requests(move manager, address)?` or
+implementing `controller_runtime.Requests` around
+`controller_runtime.Manager.serve_requests(move manager, address)?` or
 `run_requests`. The Go counterpart is `Controller.Request`.
 
 The queue coalesces keys and includes watch deletions and objects
@@ -232,11 +232,11 @@ to an active request controller. Create one registry per watched controller
 with shared informers. A slot holds one source until its handler exits.
 
 ```blood
-let registry = mirror.runtime.WatchSources.new<str>(2)?
-defer mirror.runtime.WatchSources.release(move registry)
-let manager = mirror.runtime.Manager.new<mirror.runtime.SourceController<str, EventStreams>>()
+let registry = controller_runtime.WatchSources.new<str>(2)?
+defer controller_runtime.WatchSources.release(move registry)
+let manager = controller_runtime.Manager.new<controller_runtime.SourceController<str, EventStreams>>()
 manager.share_informers = true
-let plan = mirror.runtime.ControllerBuilder.new(move config)
+let plan = controller_runtime.ControllerBuilder.new(move config)
 plan.complete_sources(mut manager, registry, EventStreams { a, b })?
 ```
 
@@ -289,10 +289,10 @@ and shared informers, implement `InformerHandler<T>` to filter events in
 accepts a borrowed provider and an application-owned handler.
 
 ```blood
-let manager = mirror.runtime.Manager.new<mirror.runtime.InformerController<Event, Feed, Handler>>()
+let manager = controller_runtime.Manager.new<controller_runtime.InformerController<Event, Feed, Handler>>()
 manager.share_informers = true
-let plan = mirror.runtime.ControllerBuilder.new(move config)
-plan.complete_informer(mut manager, mirror.runtime.InformerBinding { source: feed, handler: Handler {} })?
+let plan = controller_runtime.ControllerBuilder.new(move config)
+plan.complete_informer(mut manager, controller_runtime.InformerBinding { source: feed, handler: Handler {} })?
 ```
 
 Use `complete_typed_informer` to pass a typed worker stage. A peer can
@@ -378,9 +378,9 @@ keys into the normal workqueue. Inside `Managed.source`, with a registered
 secondary resource called `account`, a minimal consumer looks like this.
 
 ```blood
-let cache = emitter.cache_reader() ?? fail mirror.runtime.Error { message: "no cache" }
+let cache = emitter.cache_reader() ?? fail controller_runtime.Error { message: "no cache" }
 let sub = cache.listen(account, 256)?
-defer mirror.runtime.CacheListener.close(move sub)
+defer controller_runtime.CacheListener.close(move sub)
 loop {
     let notice = sub.next()? ?? break
     if notice.event_type == "DELETED" && notice.previous is .Some(old) {
@@ -439,15 +439,15 @@ controller to watch a new resource on demand. A source can do this even if
 its primary collection is empty.
 
 ```blood
-let cache = emitter.cache_reader() ?? fail mirror.runtime.Error { message: "no cache" }
+let cache = emitter.cache_reader() ?? fail controller_runtime.Error { message: "no cache" }
 let feed = cache.acquire_informer(account)?
-defer mirror.runtime.CacheInformer.close(move feed)
+defer controller_runtime.CacheInformer.close(move feed)
 if !feed.wait_for_sync(10_000) {
-    fail mirror.runtime.Error { message: "account cache did not sync" }
+    fail controller_runtime.Error { message: "account cache did not sync" }
 }
-let accounts = cache.list(account, mirror.runtime.CacheQuery {})?
+let accounts = cache.list(account, controller_runtime.CacheQuery {})?
 let sub = cache.listen_dynamic(account, 256)?
-defer mirror.runtime.CacheListener.close(move sub)
+defer controller_runtime.CacheListener.close(move sub)
 ```
 
 Acquisition starts discovery asynchronously. `feed.has_synced()` polls
@@ -540,16 +540,16 @@ It performs no implicit Kubernetes reads. The
 the same revision, then replays the assignments to verify idempotence.
 
 ```blood
-let controller = mirror.runtime.TypedController { workers: 2, max_pending: 32 }
+let controller = controller_runtime.TypedController { workers: 2, max_pending: 32 }
 let report = controller.run(input) { key =>
     reconcile(key)
 }?
 ```
 
-Here `input` is an application-owned `std.sync.Channel<mirror.runtime.TypedRequest<K>>`.
+Here `input` is an application-owned `std.sync.Channel<controller_runtime.TypedRequest<K>>`.
 Derive `Eq` and `Hash` for a cloneable, portable key with stable equality.
 Each request carries the key and an optional signed `priority`, default zero.
-The callback returns `Result<mirror.runtime.ReconcileResult, mirror.runtime.Error>`.
+The callback returns `Result<controller_runtime.ReconcileResult, controller_runtime.Error>`.
 It can use captured shareable services and perform explicit writes.
 Returning annotation changes is an error. The Go counterpart is
 [`RunTyped`](../test/reference/typed_controller.go) with `TypedEvent[K]`
@@ -561,7 +561,7 @@ When `max_pending` distinct keys are active, ready or waiting for timers,
 it stops receiving from the channel until capacity returns. The default
 limit is 1,024. Closing the channel drains pending work including delayed
 checks and retries. The default budget is three consecutive failed attempts.
-Use `retry: mirror.workqueue.RetryPolicy { attempts: 0 }` for unlimited retries.
+Use `retry: controller_runtime.workqueue.RetryPolicy { attempts: 0 }` for unlimited retries.
 A callback that polls forever needs explicit cancellation to stop.
 Cancellation joins the workers and leaves the caller's channel open.
 
@@ -571,7 +571,7 @@ delayed check counts as a success. Report recoverable errors through the
 callback. Native assertion traps still terminate the process.
 
 A standalone `ApiClient` can open a [pool](../pkg/client/transport/client_pool.blood)
-with `let pool = api.pool(2)?`. Defer `mirror.runtime.ApiClientPool.close(move pool)`.
+with `let pool = api.pool(2)?`. Defer `controller_runtime.ApiClientPool.close(move pool)`.
 Pass `pool.borrow()` to scoped workers and call `with_client` to borrow one
 session exclusively for the callback. Each session keeps its own discovery
 cache and reuses a connection. Acquiring one of the 1–32 slots waits for

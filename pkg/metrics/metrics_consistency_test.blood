@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "consistency metrics count only completed reads and separate interrupted attempts" {
     let waits = wait_metrics(true)

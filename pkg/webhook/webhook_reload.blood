@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep just the parsed TLS server. The library shares its immutable
 // identity with in-flight handshakes and wipes it after the last release.

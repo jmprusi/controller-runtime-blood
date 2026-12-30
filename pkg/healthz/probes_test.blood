@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv layer ExampleChecks: HealthChecks {
     fn check(name: str, ready: bool, status: ProbeStatus) -> bool {

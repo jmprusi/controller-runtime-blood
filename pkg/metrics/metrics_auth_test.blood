@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "metrics auth accepts one bearer credential and rejects invalid padding or extra headers" {
     let headers = ScrapeHeaders {}

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn fake_virtuals() -> ApiFake fails { Error } {
     let account = SchemeType { version: "v1", kind: "ServiceAccount", namespaced: true }

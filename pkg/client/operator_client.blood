@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Construct a named operation from the identity supplied by the API.
 pub fn Object.operation(obj: Object, verb: str) -> Operation from {} {

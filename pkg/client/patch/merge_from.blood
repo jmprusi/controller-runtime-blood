@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // LIST rows can omit kind and apiVersion. Their presence must stay
 // unchanged and any explicit value must match the discovered resource.

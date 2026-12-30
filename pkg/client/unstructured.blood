@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Detached JSON object for editing unstructured resources. Each path
 /// element is one literal field name, including any dots or slashes.

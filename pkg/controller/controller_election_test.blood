@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "controller election overrides inherit the manager default and affect only matching typed tasks" {
     let m = Manager.requests()

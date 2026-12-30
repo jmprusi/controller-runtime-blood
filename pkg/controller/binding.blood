@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One immutable discovery result per controller scope. Workers open separate
 // connections using the same CA, credentials, addresses and collection path.

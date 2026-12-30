@@ -1,4 +1,4 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 priv const CRD_VERSION: str = "apiextensions.k8s.io/v1"
 priv const CRD_KIND: str = "CustomResourceDefinition"
@@ -37,10 +37,10 @@ priv struct DefinitionStatus { conditions: Option<Vec<InstallCondition>> = .None
 @derive(std.Json)
 priv struct ObservedDefinition { status: Option<DefinitionStatus> = .None }
 
-priv fn definition(raw: str) -> Definition from {} fails { mirror.runtime.Error, std.json.Bad } {
+priv fn definition(raw: str) -> Definition from {} fails { controller_runtime.Error, std.json.Bad } {
     let desired = std.json.decode<Definition>(raw)?
     let spec = desired.spec
-    let invalid = mirror.runtime.Error { message: "expected one apiextensions.k8s.io/v1 CRD with a served version" }
+    let invalid = controller_runtime.Error { message: "expected one apiextensions.k8s.io/v1 CRD with a served version" }
     if desired.kind != CRD_KIND || desired.version != CRD_VERSION || !desired.metadata.ns.is_empty() ||
        spec.names.kind.is_empty() || spec.names.plural.is_empty() || spec.group.is_empty() ||
        desired.metadata.name != "${spec.names.plural}.${spec.group}" ||
@@ -58,38 +58,38 @@ priv fn definition(raw: str) -> Definition from {} fails { mirror.runtime.Error,
     move desired
 }
 
-priv fn established(raw: str) -> bool fails { mirror.runtime.Error, std.json.Bad } {
+priv fn established(raw: str) -> bool fails { controller_runtime.Error, std.json.Bad } {
     let state = std.json.decode<ObservedDefinition>(raw)?
     let .Some(status) = state.status else { return false }
     let .Some(conditions) = status.conditions else { return false }
     let ready = false
     for condition in conditions {
         if condition.tag == "NamesAccepted" && condition.status == "False" {
-            fail mirror.runtime.Error { message: "CRD names rejected" }
+            fail controller_runtime.Error { message: "CRD names rejected" }
         }
         if condition.tag == "Terminating" && condition.status == "True" {
-            fail mirror.runtime.Error { message: "CRD is terminating" }
+            fail controller_runtime.Error { message: "CRD is terminating" }
         }
         if condition.tag == "Established" && condition.status == "True" { ready = true }
     }
     ready
 }
 
-priv fn discovered(mut api: mirror.runtime.ApiClient, spec: DefinitionSpec) -> bool
+priv fn discovered(mut api: controller_runtime.ApiClient, spec: DefinitionSpec) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     api.invalidate_group(spec.group)
     for version in spec.versions {
         if !version.served { continue }
         let mapping = try {
             api.rest_mapping(spec.group, spec.names.kind, [version.name.clone()])?
         } catch {
-            mirror.runtime.Error { reason: "NoKindMatch", .. } => return false,
+            controller_runtime.Error { reason: "NoKindMatch", .. } => return false,
             err => fail err,
         }
         if mapping.resource != spec.names.plural || mapping.namespaced != (spec.scope == "Namespaced") ||
            mapping.api_version != "${spec.group}/${version.name}" || mapping.kind != spec.names.kind {
-            fail mirror.runtime.Error { message: "CRD discovery returned a different resource" }
+            fail controller_runtime.Error { message: "CRD discovery returned a different resource" }
         }
     }
     true
@@ -98,21 +98,21 @@ priv fn discovered(mut api: mirror.runtime.ApiClient, spec: DefinitionSpec) -> b
 /// Create one complete JSON CRD once. Wait for the same object to become
 /// Established and for every served version to appear in discovery. No
 /// updates to an existing definition, no forced apply and no write retries.
-pub fn install_crd(mut api: mirror.runtime.ApiClient, raw: str) -> mirror.runtime.Object from {}
+pub fn install_crd(mut api: controller_runtime.ApiClient, raw: str) -> controller_runtime.Object from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let desired = definition(raw)?
-    let op = mirror.runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
-    let created = mirror.runtime.Object.from_json(api.execute(op, raw)?)?
+    let op = controller_runtime.Operation { verb: "create", version: CRD_VERSION, kind: CRD_KIND, field_validation: "Strict" }
+    let created = controller_runtime.Object.from_json(api.execute(op, raw)?)?
     return wait_for_crd(mut api, created, desired, std.sys.Clock.now() + 10_000_000_000, 25)?
 }
 
-priv fn wait_for_crd(mut api: mirror.runtime.ApiClient, created: mirror.runtime.Object, desired: Definition,
-    end: u64, poll_ms: u64) -> mirror.runtime.Object from {}
+priv fn wait_for_crd(mut api: controller_runtime.ApiClient, created: controller_runtime.Object, desired: Definition,
+    end: u64, poll_ms: u64) -> controller_runtime.Object from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let resource = mirror.runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
-    let changed = mirror.runtime.Error { message: "installed CRD disappeared or changed identity" }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let resource = controller_runtime.Resource { version: CRD_VERSION, kind: CRD_KIND }
+    let changed = controller_runtime.Error { message: "installed CRD disappeared or changed identity" }
     if created.version != CRD_VERSION || created.kind != CRD_KIND || created.metadata.name != desired.metadata.name ||
        created.metadata.uid.is_empty() || !created.metadata.ns.is_empty() { fail changed }
     loop {
@@ -120,8 +120,8 @@ priv fn wait_for_crd(mut api: mirror.runtime.ApiClient, created: mirror.runtime.
         if current.metadata.uid != created.metadata.uid { fail changed }
         if established(current.raw)? && discovered(mut api, desired.spec)? { return move current }
         let now = std.sys.Clock.now()
-        if now >= end { fail mirror.runtime.Error { message: "CRD did not become discoverable: ${desired.metadata.name}" } }
+        if now >= end { fail controller_runtime.Error { message: "CRD did not become discoverable: ${desired.metadata.name}" } }
         let delay = std.num.min<u64>(end - now, poll_ms * 1_000_000)
-        std.tasks.sleep(std.time.nanos(delay)) ?? fail mirror.runtime.Error { message: "CRD installation cancelled" }
+        std.tasks.sleep(std.time.nanos(delay)) ?? fail controller_runtime.Error { message: "CRD installation cancelled" }
     }
 }

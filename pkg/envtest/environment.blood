@@ -1,4 +1,4 @@
-namespace mirror.envtest
+namespace controller_runtime.envtest
 
 /// Connection information for a single blood-envtest child. There is no
 /// default cluster, kubeconfig lookup, or fallback to anonymous credentials.
@@ -7,8 +7,8 @@ pub struct Environment {
     priv dir: str,
 }
 
-priv fn fixture_environment(endpoint: str, dir: str) -> Environment from {} fails { mirror.runtime.Error } {
-    let bad = mirror.runtime.Error { message: "expected a private blood-envtest fixture" }
+priv fn fixture_environment(endpoint: str, dir: str) -> Environment from {} fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "expected a private blood-envtest fixture" }
     let prefix = "https://127.0.0.1:"
     if !endpoint.starts_with(prefix) { fail bad }
     let port = std.num.parse_u16(endpoint[prefix.len()..]) ?? 0
@@ -26,10 +26,10 @@ priv fn fixture_environment(endpoint: str, dir: str) -> Environment from {} fail
 
 /// Require a physical private directory and regular private credential
 /// files. The supervisor owns them until the trusted test exits.
-pub fn Environment.current() -> Environment from {} needs { std.sys.Env, std.sys.Fs } fails { mirror.runtime.Error } {
+pub fn Environment.current() -> Environment from {} needs { std.sys.Env, std.sys.Fs } fails { controller_runtime.Error } {
     let env = fixture_environment(std.sys.Env.var("BLOOD_ENVTEST_ENDPOINT") ?? "",
                                   std.sys.Env.var("BLOOD_ENVTEST_DIR") ?? "")?
-    let bad = mirror.runtime.Error { message: "invalid blood-envtest client directory or credentials" }
+    let bad = controller_runtime.Error { message: "invalid blood-envtest client directory or credentials" }
     let dir = env.dir
     let resolved = std.sys.Fs.resolve(dir) ?? fail bad
     let info = std.sys.Fs.stat(dir) ?? fail bad
@@ -42,7 +42,7 @@ pub fn Environment.current() -> Environment from {} needs { std.sys.Env, std.sys
 }
 
 /// Use the same verified connection for API calls and the manager.
-pub fn Environment.config(env: Environment) -> ctrl.Config from {} fails { mirror.runtime.Error } {
+pub fn Environment.config(env: Environment) -> ctrl.Config from {} fails { controller_runtime.Error } {
     let config = ctrl.Config.bearer(env.endpoint, "${env.dir}/ca.crt", "${env.dir}/token")?
     config.http2 = true
     move config
@@ -52,9 +52,9 @@ pub fn Environment.config(env: Environment) -> ctrl.Config from {} fails { mirro
 /// A missing user or unsafe credential path fails without consulting
 /// ambient credentials or falling back to the fixture's admin identity.
 pub fn Environment.user_config(env: Environment, name: str) -> ctrl.Config from {}
-    needs { std.sys.Fs } fails { mirror.runtime.Error } {
-    let bad = mirror.runtime.Error { message: "unknown or unsafe blood-envtest user" }
-    if !mirror.runtime.valid_dns_label(name) || name == "blood-envtest" || name == "1" ||
+    needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "unknown or unsafe blood-envtest user" }
+    if !controller_runtime.valid_dns_label(name) || name == "blood-envtest" || name == "1" ||
        name == "admin" || name == "system" { fail bad }
     let users = "${env.dir}/users"
     let dir = "$users/$name"

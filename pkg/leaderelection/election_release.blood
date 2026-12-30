@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // The signal or handle owner survives the structured cancellation scope.
 // Remember the authenticated endpoint of the acquired Lease, not an open

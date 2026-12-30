@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Kubernetes pods/log options. An absent tail_lines uses the server
 /// default. An explicit zero requests no historical lines.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // No addresses and no requests. Only the pool's handoff is under test.
 priv fn pool_template() -> ApiClient from {} {

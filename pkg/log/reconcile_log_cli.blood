@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// CLI support for hosts opting into structured logging. Call before any
 /// credential handling so the error path can keep diagnostics private.

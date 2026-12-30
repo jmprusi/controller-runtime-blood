@@ -1,4 +1,4 @@
-namespace mirror.workqueue
+namespace controller_runtime.workqueue
 
 /// One dispatch of a typed key. Return this item to the same dispatcher.
 /// A copy is valid until the first completion. The item is Portable when
@@ -12,7 +12,7 @@ pub struct TypedItem<K> {
 /// to K. Only opaque internal names reach the priority and deadline heaps.
 /// Keep equality and hashes stable while a key is pending.
 ///
-///     let q = mirror.workqueue.TypedQueue.new<str>()
+///     let q = controller_runtime.workqueue.TypedQueue.new<str>()
 ///     q.add("builds/weekly")
 ///     if q.take(now_ns) is .Some(item) {
 ///         let _ = q.finish_after(item, now_ns, 60_000)

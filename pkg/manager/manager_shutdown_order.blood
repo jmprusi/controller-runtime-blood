@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Register a clean-stop Runnables callback. Each hook gets a fresh API
 /// client and the remaining manager deadline. All-replica hooks and tasks

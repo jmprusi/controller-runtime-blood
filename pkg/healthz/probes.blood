@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Local observations for a pure probe callback. No resource data or
 /// upstream error messages are exposed through this interface.

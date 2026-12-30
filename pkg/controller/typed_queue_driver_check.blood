@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // This ledger exists only for opt-in queues. Check transitions against
 // events and receipts witnessed by the dispatcher, never trusting a
@@ -13,7 +13,7 @@ priv struct DriverKey {
 }
 
 priv struct CheckedDriver<K, Q> {
-    driver: mirror.workqueue.QueueDriver<K, Q>,
+    driver: controller_runtime.workqueue.QueueDriver<K, Q>,
     keys: Map<K, DriverKey>,
     running: u64 = 0,
     deadline: Option<u64> = .None,
@@ -52,7 +52,7 @@ priv fn offer_driver<K: Eq + std.Hash + std.Clone, Q>(mut q: CheckedDriver<K, Q>
 }
 
 priv fn take_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(mut q: CheckedDriver<K, Q>,
-    now: u64) -> Option<mirror.workqueue.TypedItem<K>> fails { Error } {
+    now: u64) -> Option<controller_runtime.workqueue.TypedItem<K>> fails { Error } {
     let take = q.driver.take
     let due = q.deadline is .Some(at) && at <= now
     let next = take(mut q.driver.state, now)
@@ -61,7 +61,7 @@ priv fn take_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(mut q: Check
 }
 
 priv fn validate_taken<K: Eq + std.Hash, Q>(mut q: CheckedDriver<K, Q>,
-    next: Option<mirror.workqueue.TypedItem<K>>, now: u64, due: bool) fails { Error } {
+    next: Option<controller_runtime.workqueue.TypedItem<K>>, now: u64, due: bool) fails { Error } {
     let .Some(item) = next else {
         check_driver(mut q)?
         if q.keys.len() > q.running &&
@@ -80,7 +80,7 @@ priv fn validate_taken<K: Eq + std.Hash, Q>(mut q: CheckedDriver<K, Q>,
 }
 
 priv fn driver_disposition(mut report: TypedReport, outcome: TypedOutcome)
-    -> mirror.workqueue.QueueDisposition fails { Error } {
+    -> controller_runtime.workqueue.QueueDisposition fails { Error } {
     report.attempts += 1
     match outcome {
         .Invalid => fail Error.terminal("typed callbacks cannot return annotation changes"),

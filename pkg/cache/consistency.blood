@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One independent barrier per eligible, physical informer. The manager
 // reserves capacity before I/O, so a stopped watch cannot grow this state

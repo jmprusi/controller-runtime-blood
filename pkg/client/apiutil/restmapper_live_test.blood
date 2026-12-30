@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const LIVE_GROUP: str = r#"{"name":"apps.example.org","versions":[{"version":"v1beta1","groupVersion":"apps.example.org/v1beta1"},{"version":"v1","groupVersion":"apps.example.org/v1"}],"preferredVersion":{"version":"v1","groupVersion":"apps.example.org/v1"}}"#
 priv const LIVE_REPLACEMENT: str = r#"{"groupVersion":"apps.example.org/v1","resources":[{"name":"members","kind":"Member","singularName":"member","namespaced":false}]}"#

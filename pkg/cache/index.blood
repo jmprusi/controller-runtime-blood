@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A namespaced object cache with a reverse index for a single controller
 /// reference. Only unambiguous and complete references enter the UID index.

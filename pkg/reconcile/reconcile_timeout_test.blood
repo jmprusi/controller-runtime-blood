@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Simulate a callback that handles cancellation and publishes its own
 // decision before the deadline wrapper finishes joining it.

@@ -1,0 +1,140 @@
+namespace nativeclient
+
+priv const HOOK: str = r#"apiVersion: admissionregistration.k8s.io/v1
+kind: KINDWebhookConfiguration
+metadata:
+  name: ROUTE-fixture
+webhooks:
+- name: ROUTE.lab.example
+  sideEffects: None
+  admissionReviewVersions: ["v1"]
+  failurePolicy: Fail
+  timeoutSeconds: 2
+  objectSelector:
+    matchLabels:
+      fixture: review
+  clientConfig:
+    service:
+      namespace: default
+      name: fixture
+      path: ROUTE-fixture
+  rules:
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    operations: ["CREATE"]
+    resources: ["configmaps"]
+"#
+
+priv fn fixture_decision(path: str, req: controller_runtime.AdmissionRequest) -> controller_runtime.AdmissionDecision from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected fixture review" }
+    if req.operation != "CREATE" || !req.dry_run { fail bad }
+    let raw = req.object ?? fail bad
+    let doc = std.json.Cursor.new(raw)
+    if doc.field("metadata")?.field("labels")?.field("fixture")?.as_str()? != "review" { fail bad }
+    if path == "/mutate-fixture" {
+        return controller_runtime.AdmissionDecision {
+            allowed: true, patch: r#"[{"op":"add","path":"/metadata/annotations","value":{"lab.example/accepted":"yes"}}]"#,
+        }
+    }
+    if path != "/validate-fixture" { fail bad }
+    if doc.field("data")?.field("value")?.as_str()? == "reject" {
+        return controller_runtime.AdmissionDecision { allowed: false,
+            status: .Some(controller_runtime.AdmissionStatus { code: 422, reason: "Invalid", message: "fixture denied" }) }
+    }
+    controller_runtime.AdmissionDecision { allowed: true }
+}
+
+priv layer FixtureHooks: controller_runtime.Webhooks {
+    fn review(path: str, body: str) -> controller_runtime.WebhookResponse fails { controller_runtime.Error, std.json.Bad } {
+        if path == "/convert" {
+            return controller_runtime.conversion_review(body, "Example", ["lab.example/v1", "lab.example/v1beta1"], example_review)?
+        }
+        let req = controller_runtime.admission_request(body, "v1", "ConfigMap", "configmaps")?
+        req.respond(fixture_decision(path, req)?)?
+    }
+}
+
+priv fn check_hook_target(obj: controller_runtime.Object, url: str, bundle: str)
+    fails { controller_runtime.Error, std.json.Bad } {
+    let items = std.json.Cursor.new(obj.raw).field("webhooks")?
+    let bad = controller_runtime.Error { message: "unexpected webhook target" }
+    let item = items.next_elem()? ?? fail bad
+    let config = item.field("clientConfig")?
+    if config.get_field("service")?.is_some() || config.field("url")?.as_str()? != url ||
+       config.field("caBundle")?.as_str()? != bundle { fail bad }
+}
+
+priv fn admissions_ready(mut api: controller_runtime.ApiClient) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let op = controller_runtime.Operation { verb: "create", version: "v1", kind: "ConfigMap", ns: "default", dry_run: true }
+    let body = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"labels":{"fixture":"review"},"name":"fixture-review"},"data":{"value":"good"}}"#
+    let allowed = controller_runtime.Unstructured.new(api.execute(op, body)?)?
+    if allowed.nested_string(["metadata", "annotations", "lab.example/accepted"])? != .Some("yes") { return false }
+    try {
+        let _ = api.execute(op, body.replace("good", "reject"))?
+        false
+    } catch {
+        controller_runtime.Error { code: 422, http_code: 422, reason: "Invalid", message, .. } => {
+            if !message.contains("fixture denied") { fail controller_runtime.Error { message: "unexpected rejection" } }
+            true
+        },
+        err => fail err,
+    }
+}
+
+priv fn check_webhooks(mut api: controller_runtime.ApiClient, mut stage: u8)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let validating = HOOK.replace("KIND", "Validating").replace("ROUTE", "validate")
+    let mutating = HOOK.replace("KIND", "Mutating").replace("ROUTE", "mutate")
+    std.sys.Fs.create_dir_mode("hooks", 0o700)?
+    fixture_file("hooks/fixtures.yaml", "$validating---\n$mutating")?
+    fixture_file("hooks/ignored.txt", "malformed: [")?
+    let options = controller_runtime.envtest.WebhookInstallOptions { paths: ["missing", "hooks"], ignore_error_if_path_missing: true }
+    let prepared = controller_runtime.envtest.prepare_webhooks(options)?
+    defer controller_runtime.envtest.PreparedWebhooks.cleanup(move prepared)?
+    let started = controller_runtime.WebhookStarted.new()
+    let server = prepared.server(started)
+    let invalid = controller_runtime.Error { message: "unexpected webhook fixture state" }
+    stage = 52
+    provide { FixtureHooks } {
+        scope {
+            let runner = fork { try server.run() }
+            defer std.tasks.Task.cancel(move runner)
+            let start_limit = std.sys.Clock.now() + 5_000_000_000
+            while !started.is_started() {
+                if std.sys.Clock.now() >= start_limit { fail invalid }
+                std.tasks.sleep(std.time.millis(10)) ?? fail invalid
+            }
+            stage = 53
+            let first = prepared.install(mut api)?
+            if first.len() != 2 || first[0].metadata.name != "mutate-fixture" ||
+               first[1].metadata.name != "validate-fixture" { fail invalid }
+            check_hook_target(first[0], "https://${server.address}/mutate-fixture", prepared.ca_bundle())?
+            check_hook_target(first[1], "https://${server.address}/validate-fixture", prepared.ca_bundle())?
+            stage = 54
+            let changed = mutating.replace("metadata:\n", "metadata:\n  labels:\n    revision: second\n")
+            fixture_file("second.yaml", "$validating---\n$changed")?
+            prepared.reload(controller_runtime.envtest.WebhookInstallOptions { paths: ["second.yaml"] })?
+            let second = prepared.install(mut api)?
+            if second.len() != 2 || second[0].metadata.uid != first[0].metadata.uid ||
+               second[1].metadata.uid != first[1].metadata.uid ||
+               controller_runtime.lookup(second[0].metadata.labels, "revision") != .Some("second") { fail invalid }
+            check_hook_target(second[0], "https://${server.address}/mutate-fixture", prepared.ca_bundle())?
+            stage = 55
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            while !admissions_ready(mut api)? {
+                if std.sys.Clock.now() >= deadline { fail invalid }
+                std.tasks.sleep(std.time.millis(100)) ?? fail invalid
+            }
+            stage = 56
+            let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "default" }
+            if api.get_object(cm, "fixture-review")?.is_some() { fail invalid }
+            stage = 57
+            check_conversion(mut api, prepared, server.address)?
+        }
+    }
+    if started.is_started() { fail invalid }
+}

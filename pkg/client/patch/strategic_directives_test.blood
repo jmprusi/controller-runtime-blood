@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Wire fragments match the Go TestStrategicDirectives oracle. Keep observed
 // identity and resourceVersion constant since we only compare the patches.

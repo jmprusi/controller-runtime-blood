@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv const MAPPER_GROUP: str = "apps.example.org"
 priv const MAPPER_BETA: str = r#"{"groupVersion":"apps.example.org/v1beta1","resources":[{"name":"people","kind":"Member","singularName":"person","shortNames":["pe"],"namespaced":true},{"name":"policies","kind":"Policy","namespaced":true}]}"#

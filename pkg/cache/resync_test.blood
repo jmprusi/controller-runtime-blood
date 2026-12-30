@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "resync skips missed intervals without losing the initial cadence" {
     assert next_resync(100, 100, 850) == 900
@@ -18,7 +18,7 @@ test "resync filters root snapshots, retains priorities and preserves scheduled 
         policy.priority = .Some(|_obj| 7)
         policy.filter = .Some(synthetic_root)
         let src = Source {
-            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
             store: ObjectStore.new("dev", false), policy, cached: true,
         }
         let _ = src.store.update(reader_item("key", "1", "null"))?

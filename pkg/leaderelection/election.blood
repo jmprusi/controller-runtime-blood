@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// One Lease protects the entire manager. Supply a distinct identity per
 /// replica. All three interval fields count whole seconds.

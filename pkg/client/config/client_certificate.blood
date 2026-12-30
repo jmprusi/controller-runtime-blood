@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Source identity includes the resolved file pair and policy. Two mounts can
 // contain the same initial chain and rotate independently thereafter.

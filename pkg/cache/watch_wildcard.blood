@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A wildcard with local overrides has a single logical queue and one
 // independently versioned stream per override, plus the residual stream.

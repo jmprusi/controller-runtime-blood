@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep the decoded key for indexing and sorting, and forward its original
 // JSON value in the wire directives. Never coerce an integer through f64.

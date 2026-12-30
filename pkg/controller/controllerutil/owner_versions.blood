@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // This grant belongs to one controller, including on a shared child feed.
 priv struct OwnerVersion { resource: Resource, reference: str, level: u64 }

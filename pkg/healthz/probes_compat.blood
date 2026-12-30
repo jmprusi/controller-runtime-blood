@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Unlike a registered check, the manager's cache gate is never excludable.
 // Exclusions and verbose output apply only to an aggregate request.

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A provider whose registration can reject or block, including cancellation
 // racing with success. Each successful registration owns exactly one token.

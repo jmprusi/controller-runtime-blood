@@ -30,9 +30,9 @@ priv fn fixture_file(path: str, contents: str) needs { std.sys.Fs } fails { std.
 }
 
 // The test supervisor sets cwd to its private temporary directory.
-priv fn install_fixtures(mut api: mirror.runtime.ApiClient, mut stage: u8) -> Vec<mirror.runtime.Object> from {}
+priv fn install_fixtures(mut api: controller_runtime.ApiClient, mut stage: u8) -> Vec<controller_runtime.Object> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     std.sys.Fs.create_dir_mode("manifests", 0o700)?
     std.sys.Fs.create_dir_mode("manifests/nested", 0o700)?
     fixture_file("manifests/20-winner.yml", INITIAL_NOTE.replace("first", "last"))?
@@ -42,52 +42,52 @@ priv fn install_fixtures(mut api: mirror.runtime.ApiClient, mut stage: u8) -> Ve
     fixture_file("manifests/ignored.txt", "invalid: [")?
     fixture_file("broken.yaml", "invalid: [")?
     fixture_file("upgrade.json", DEFINITION)?
-    let invalid = mirror.runtime.Error { message: "unexpected CRD installation state" }
+    let invalid = controller_runtime.Error { message: "unexpected CRD installation state" }
     for path in ["missing", "broken.yaml"] {
-        let options = mirror.envtest.CRDInstallOptions { paths: [path.clone()], error_if_path_missing: true }
-        let rejected: Option<Vec<str>> = try mirror.envtest.read_crd_files(options)
+        let options = controller_runtime.envtest.CRDInstallOptions { paths: [path.clone()], error_if_path_missing: true }
+        let rejected: Option<Vec<str>> = try controller_runtime.envtest.read_crd_files(options)
         if rejected.is_some() { fail invalid }
     }
     stage = 44
-    let opts = mirror.envtest.CRDInstallOptions { paths: ["missing", "manifests"] }
-    let initial = mirror.envtest.install_crds(mut api, opts)?
+    let opts = controller_runtime.envtest.CRDInstallOptions { paths: ["missing", "manifests"] }
+    let initial = controller_runtime.envtest.install_crds(mut api, opts)?
     if initial.len() != 2 || initial[0].metadata.name != "notes.lab.example" ||
-       mirror.runtime.lookup(initial[0].metadata.labels, "fixture") != .Some("last") ||
+       controller_runtime.lookup(initial[0].metadata.labels, "fixture") != .Some("last") ||
        initial[1].metadata.name != "tags.lab.example" || initial[0].metadata.uid.is_empty() ||
        initial[0].raw.contains("v1beta1") { fail invalid }
     stage = 45
-    let upgrade = mirror.envtest.CRDInstallOptions { paths: ["upgrade.json"], error_if_path_missing: true }
-    let changed = mirror.envtest.install_crds(mut api, upgrade)?
+    let upgrade = controller_runtime.envtest.CRDInstallOptions { paths: ["upgrade.json"], error_if_path_missing: true }
+    let changed = controller_runtime.envtest.install_crds(mut api, upgrade)?
     if changed.len() != 1 || changed[0].metadata.uid != initial[0].metadata.uid ||
        changed[0].metadata.version == initial[0].metadata.version { fail invalid }
     [changed[0].clone(), initial[1].clone()]
 }
 
-priv fn wait_absent(mut api: mirror.runtime.ApiClient, crd: mirror.runtime.Resource, name: str)
+priv fn wait_absent(mut api: controller_runtime.ApiClient, crd: controller_runtime.Resource, name: str)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let end = std.sys.Clock.now() + 10_000_000_000
     while api.get_object(crd, name)?.is_some() {
-        if std.sys.Clock.now() >= end { fail mirror.runtime.Error { message: "CRD remains after uninstall" } }
-        std.tasks.sleep(std.time.millis(50)) ?? fail mirror.runtime.Error { message: "CRD cleanup cancelled" }
+        if std.sys.Clock.now() >= end { fail controller_runtime.Error { message: "CRD remains after uninstall" } }
+        std.tasks.sleep(std.time.millis(50)) ?? fail controller_runtime.Error { message: "CRD cleanup cancelled" }
     }
 }
 
-priv fn clean_fixtures(mut api: mirror.runtime.ApiClient, installed: Vec<mirror.runtime.Object>, mut stage: u8)
+priv fn clean_fixtures(mut api: controller_runtime.ApiClient, installed: Vec<controller_runtime.Object>, mut stage: u8)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let crd = mirror.runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
-    let notes: Vec<mirror.runtime.Object> = [installed[0].clone()]
-    mirror.envtest.uninstall_crds(mut api, notes)?
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let crd = controller_runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
+    let notes: Vec<controller_runtime.Object> = [installed[0].clone()]
+    controller_runtime.envtest.uninstall_crds(mut api, notes)?
     wait_absent(mut api, crd, "notes.lab.example")?
-    mirror.envtest.uninstall_crds(mut api, notes)?
-    let lost = mirror.runtime.Error { message: "unexpected CRD ownership change" }
+    controller_runtime.envtest.uninstall_crds(mut api, notes)?
+    let lost = controller_runtime.Error { message: "unexpected CRD ownership change" }
     let before = api.get_object(crd, "tags.lab.example")? ?? fail lost
     if before.metadata.deleting.is_some() || before.metadata.uid != installed[1].metadata.uid { fail lost }
     stage = 47
     fixture_file("meter.json", INITIAL_TAG.replace("Tag", "Meter").replace("tags", "meters"))?
-    let scoped = mirror.envtest.CRDInstallOptions { paths: ["manifests/30-extra.json", "meter.json"], error_if_path_missing: true }
-    let uid = mirror.envtest.with_crds<str>(mut api, scoped) { mut client, move fixtures =>
+    let scoped = controller_runtime.envtest.CRDInstallOptions { paths: ["manifests/30-extra.json", "meter.json"], error_if_path_missing: true }
+    let uid = controller_runtime.envtest.with_crds<str>(mut api, scoped) { mut client, move fixtures =>
         try check_meter(mut client, fixtures)
     }?
     if uid != before.metadata.uid { fail lost }
@@ -97,13 +97,13 @@ priv fn clean_fixtures(mut api: mirror.runtime.ApiClient, installed: Vec<mirror.
     if tag.metadata.deleting.is_some() || tag.metadata.uid != before.metadata.uid { fail lost }
 }
 
-priv fn check_meter(mut client: mirror.runtime.ApiClient, fixtures: Vec<mirror.runtime.Object>) -> str from {}
+priv fn check_meter(mut client: controller_runtime.ApiClient, fixtures: Vec<controller_runtime.Object>) -> str from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { mirror.runtime.Error } {
-    let crd = mirror.runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
-    let meter = client.get_object(crd, "meters.lab.example") ?? fail mirror.runtime.Error { message: "CRD query failed" }
+    fails { controller_runtime.Error } {
+    let crd = controller_runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
+    let meter = client.get_object(crd, "meters.lab.example") ?? fail controller_runtime.Error { message: "CRD query failed" }
     if fixtures.len() != 2 || fixtures[1].metadata.name != "meters.lab.example" || meter.is_none() {
-        fail mirror.runtime.Error { message: "expected a scoped CRD" }
+        fail controller_runtime.Error { message: "expected a scoped CRD" }
     }
     fixtures[0].metadata.uid.clone()
 }

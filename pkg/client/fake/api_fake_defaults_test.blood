@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn widget_defaults(root: bool) -> FakeDefaults from {} fails { Error } {
     let rules = FakeDefaults.new()

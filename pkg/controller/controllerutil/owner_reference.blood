@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A controller blocks owner deletion by default. Ordinary references omit
 /// both optional fields. Supply Some(false) for a nonblocking reference.

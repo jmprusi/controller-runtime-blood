@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Named watches coexist with each other and with the unnamed watch.
 /// Use a nonempty DNS label, unique within this root and watched resource.

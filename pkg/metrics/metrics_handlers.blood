@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// A callback sees only its registered target, the presence of the literal
 /// verbose parameter and the same local snapshot available to probe checks.

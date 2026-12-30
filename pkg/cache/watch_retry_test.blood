@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "watch retries honor the greater status and header floors and survive idle EOF" {
     let state = WatchRecovery {}

@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "field selector validation keeps escapes and rejects empty terms and invalid paths" {
     for field in ["spec.nodeName=", "custom.id==foo", "a-b_1=x,status.phase!=Running", r#"x=value\,one\=two\\three"#] {

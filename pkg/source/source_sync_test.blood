@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn sync_registration() -> Registration from {} {
     let config = Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
@@ -53,7 +53,7 @@ impl Managed for MarkingSource {
 
 priv fn source_fixture() -> Source from {} {
     Source {
-        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
         store: ObjectStore.new("dev", false), cached: true, keyed: true, watching: true,
         policy: Predicate.operator(|_obj| true),
     }
@@ -121,7 +121,7 @@ priv fn sync_dispatch_test(warm: bool, elected: bool)
     scope {
         let runner = fork {
             let controller = RequestController {}
-            let retired: Option<Box<mirror.workqueue.ObjectQueueStorage>> = .None
+            let retired: Option<Box<controller_runtime.workqueue.ObjectQueueStorage>> = .None
             let _: Option<()> = try dispatch_informers(controller, bindings, "", pool,
                 controller.predicate(), empty_mappings(), .Some(feeds), mut retired)
         }

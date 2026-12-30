@@ -96,25 +96,36 @@ additional endpoints, configure the [mux](../pkg/webhook/webhook_mux.blood)
 before serving. Register each review route you want to keep as well.
 
 ```blood
-let state = mirror.runtime.WebhookStarted.new()
+let state = controller_runtime.WebhookStarted.new()
 cfg.started = .Some(state)
 cfg.mux.register("GET", "/app/check", "check")?
 cfg.mux.register("POST", "/validate", "validate")?
 cfg.mux.register("GET", "/webhook/items/{name}", "item")?
 cfg.mux.register("GET", "/webhook/items/current", "current")?
+cfg.mux.register("", "/webhook/files/{path...}", "fallback")?
+cfg.mux.register("GET", "/webhook/files/{path...}", "get")?
+cfg.mux.register("HEAD", "/webhook/files/{name}", "head")?
 ```
 
 Dispatch on `request.route`. A mux accepts up to 32 method and pattern
-pairs. Register GET (also handles HEAD) and DELETE without request bodies,
-or POST, PUT and PATCH with JSON. A HEAD handler sees the actual method.
-Return the GET representation so the server can send its length and
-suppress the body.
+pairs. Use an empty method for a fallback. Method names start with an
+uppercase ASCII letter and allow uppercase letters, digits and hyphens
+up to 32 bytes. CONNECT, TRACE and upgrades are rejected. POST, PUT and
+PATCH require JSON. All other methods take no body. A HEAD request uses
+the GET route unless a more specific HEAD route exists. The handler sees
+HEAD and returns the representation whose length the server sends. The
+server suppresses the response body.
 
-The most specific match for each method wins. Registration rejects
-ambiguous overlaps. The path excludes the query and allows up to eight
-distinct `{identifier}` captures. Each matches one unescaped segment
-of unreserved ASCII. Read `request.path_value("name")` for the captured
-value and `request.pattern` for the registration. Use a DNS label for the
+The most specific match wins. Registration rejects ambiguous overlaps,
+including a narrower method with a broader overlapping path. The path
+excludes the query and allows up to eight named captures. A literal wins
+over `{name}`, which matches one unescaped segment of unreserved ASCII.
+A terminal `{path...}` captures the remaining suffix. For the example
+above, `/webhook/files/` captures an empty string and `/webhook/files/a/b`
+captures `a/b`. The slash before the suffix is required. The server
+rejects escapes, doubled slashes and dot segments without redirecting.
+Read `request.path_value("name")` for the captured value and
+`request.pattern` for the registration. Use a DNS label for the
 handler name. Metrics use the pattern and never a captured value. The borrowed
 `state.is_started()` and `state.started_checker()?` track the lifetime
 of this TLS listener, independently of controller readiness or leadership.
@@ -130,6 +141,10 @@ Add `--webhook-tools` to the example's TLS flags to try
 checks literal precedence, GET and HEAD lengths and each method with valid
 and missing client certificates against the upstream server and all three
 local executables.
+
+The independent [`--webhook-files` example](../test/conformance/webhook_files_test.go)
+shows a method fallback, explicit OPTIONS and PROPFIND routes, and a
+single-segment HEAD override. It echoes routing data and never opens a file.
 
 ## Set a manager shutdown deadline
 

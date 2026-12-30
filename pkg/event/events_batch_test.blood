@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "batches keep the first deadline and never regress either clock" {
     let cache = EventSeriesCache { window_ns: 100, interval_ns: 30 }

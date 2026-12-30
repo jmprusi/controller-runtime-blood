@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // Keep only the primary authenticated binding of each linked target.
 // It lives for the whole joined manager scope, including the peer workers.

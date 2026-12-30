@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "label selectors distinguish empty values from absent labels and compare numeric values" {
     let labels = Map.new<str, str>()

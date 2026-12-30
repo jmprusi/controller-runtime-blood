@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "Lease writes include only configured labels across takeover renewal and release" {
     let e = LeaderElection { ns: "dev", id: "lease", identity: "self" }

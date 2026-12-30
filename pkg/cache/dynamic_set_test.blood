@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv fn watch_set_item(name: str, rv: str, groups: str, zone: str) -> Object from {} {
     let item = dynamic_item(name, rv)

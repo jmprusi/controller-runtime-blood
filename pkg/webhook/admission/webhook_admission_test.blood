@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "admission request distinguishes converted identity, subject details, explicit false and opaque options" {
     let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"u","operation":"DELETE","kind":{"group":"apps","version":"v1","kind":"Deployment"},"resource":{"group":"apps","version":"v1","resource":"deployments"},"subResource":"status","requestKind":{"group":"apps","version":"v1beta1","kind":"Deployment"},"requestResource":{"group":"apps","version":"v1beta1","resource":"deployments"},"requestSubResource":"custom","name":"example","namespace":"test","userInfo":{"username":"alice","uid":"42","groups":["first","second"],"extra":{"example.org/scopes":["prod","test"]}},"oldObject":{"apiVersion":"apps/v1","kind":"Deployment"},"options":{"revision":9007199254740993},"dryRun":false}}"#

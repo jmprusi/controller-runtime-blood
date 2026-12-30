@@ -1,5 +1,5 @@
 Package {
-    name: "mirror.workqueue",
+    name: "controller_runtime.workqueue",
     caps: [],
     test_caps: [.Clock, .Scheduler],
 }

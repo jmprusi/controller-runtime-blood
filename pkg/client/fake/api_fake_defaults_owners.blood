@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // SSA resolves row identity before applying defaults. Never synthesize
 // a missing selector or change a set element under an existing identity.

@@ -1,10 +1,10 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "terminal outcomes consume no retry bucket capacity" {
     let config = Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
     config.options(["--retry-qps=1", "--retry-burst=1"])?
     let src = Source {
-        queue: mirror.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
         store: ObjectStore.new("dev", false), cached: true, keyed: true, isolate: true,
         policy: Predicate.operator(|_obj| true),
     }

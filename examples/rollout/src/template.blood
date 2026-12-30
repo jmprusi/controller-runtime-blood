@@ -58,7 +58,7 @@ priv fn previous(template: std.json.Cursor) -> Option<str> from {} {
 
 // The Pod template has the same location in all supported workload kinds.
 // Follow only ConfigMap reference fields and ignore lookalikes elsewhere.
-priv fn references(root: mirror.runtime.Object) -> (Vec<str>, Option<str>) from {} {
+priv fn references(root: controller_runtime.Object) -> (Vec<str>, Option<str>) from {} {
     let names = Vec.new<str>()
     let spec = std.json.Cursor.new(root.raw).field("spec") ?? return (names, .None)
     let template = spec.field("template") ?? return (names, .None)

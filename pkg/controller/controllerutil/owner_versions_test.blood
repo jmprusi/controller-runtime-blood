@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "verified owner versions belong to one controller and require the live parent identity" {
     let manager = Manager.operators()

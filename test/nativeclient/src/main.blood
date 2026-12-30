@@ -17,59 +17,59 @@ priv struct Note { spec: Spec, status: Option<Status> = .None }
 @derive(std.Json)
 priv struct Child { data: Spec }
 
-priv fn output() -> mirror.runtime.Resource {
-    mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: NS }
+priv fn output() -> controller_runtime.Resource {
+    controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: NS }
 }
 
-priv layer Publish: mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
-        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+priv layer Publish: controller_runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: controller_runtime.Object, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
         let note = std.json.decode<Note>(root.raw)?
         let desired = std.json.encode(Child { data: note.spec.clone() })
         let (outcome, _) = api.ensure_controlled_object(root, output(), root.metadata.name, desired)?
         if outcome != .Created && outcome != .Updated && outcome != .Unchanged {
-            fail mirror.runtime.Error { message: "child not published" }
+            fail controller_runtime.Error { message: "child not published" }
         }
         let status = Status { generation: root.metadata.generation }
         if note.status != .Some(status) { api.patch_status(root, std.json.encode(status))? }
-        mirror.runtime.ReconcileResult {}
+        controller_runtime.ReconcileResult {}
     }
 }
 
-priv fn reconcile_once(config: ctrl.Config, resource: mirror.runtime.Resource)
+priv fn reconcile_once(config: ctrl.Config, resource: controller_runtime.Resource)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError } {
+    fails { controller_runtime.Error, std.sys.IoError } {
     let manager = ctrl.new_manager(ctrl.Options { mode: .Once })?
     let builder = config.controller(manager, resource, ctrl.ControllerOptions { name: "notes" })
-    builder.complete(mut manager, mirror.runtime.OperatorController {})?
-    provide { Publish } { mirror.runtime.Manager.serve_operators(move manager, "0")? }
+    builder.complete(mut manager, controller_runtime.OperatorController {})?
+    provide { Publish } { controller_runtime.Manager.serve_operators(move manager, "0")? }
 }
 
 priv fn exercise(mut stage: u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
-    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
-    let env = mirror.envtest.Environment.current()?
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let env = controller_runtime.envtest.Environment.current()?
     let config = env.config()?
     stage = 32
     let api = config.client()?
-    defer mirror.runtime.ApiClient.close(move api)
-    let options = mirror.runtime.ApplyOptions { field_manager: "operator-test", field_validation: "Strict" }
+    defer controller_runtime.ApiClient.close(move api)
+    let options = controller_runtime.ApplyOptions { field_manager: "operator-test", field_validation: "Strict" }
     stage = 33
-    let _ = api.apply_object(mirror.runtime.Resource { version: "v1", kind: "Namespace" }, NS, "{}", options)?
+    let _ = api.apply_object(controller_runtime.Resource { version: "v1", kind: "Namespace" }, NS, "{}", options)?
     stage = 49
     check_user(env, "writer", ["operators", "team-a", "system:authenticated"])?
     stage = 50
     check_user(env, "reader", ["system:authenticated"])?
     stage = 42
-    let invalid_map = mirror.runtime.Error { message: "minimal controller changed an unexpected field" }
+    let invalid_map = controller_runtime.Error { message: "minimal controller changed an unexpected field" }
     let raw = r#"{"metadata":{"labels":{"demo.example/enabled":"true"},"annotations":{"keep":"yes"}},"data":{"message":"hello"}}"#
     let _ = api.apply_object(output(), "selected", raw, options)?
     let other = api.apply_object(output(), "unselected", r#"{"data":{"message":"ignore"}}"#, options)?
     minimal.run(config, NS, .Once)?
     stage = 43
     let selected = api.get_object(output(), "selected")? ?? fail invalid_map
-    if mirror.runtime.lookup(selected.metadata.annotations, "demo.example/ready") != .Some("true") ||
-       mirror.runtime.lookup(selected.metadata.annotations, "keep") != .Some("yes") ||
+    if controller_runtime.lookup(selected.metadata.annotations, "demo.example/ready") != .Some("true") ||
+       controller_runtime.lookup(selected.metadata.annotations, "keep") != .Some("yes") ||
        std.json.decode<Child>(selected.raw)?.data.message != "hello" { fail invalid_map }
     minimal.run(config, NS, .Once)?
     let stable = api.get_object(output(), "selected")? ?? fail invalid_map
@@ -81,13 +81,13 @@ priv fn exercise(mut stage: u8)
     let installed = install_fixtures(mut api, mut stage)?
     stage = 35
     let duplicate = try {
-        let _ = mirror.envtest.install_crd(mut api, DEFINITION)?
+        let _ = controller_runtime.envtest.install_crd(mut api, DEFINITION)?
         false
-    } catch { mirror.runtime.Error { code: 409, .. } => true, err => fail err }
-    if !duplicate { fail mirror.runtime.Error { message: "existing CRD was overwritten" } }
-    let notes = mirror.runtime.Resource { version: "lab.example/v1", kind: "Note", ns: NS }
-    let beta = mirror.runtime.Resource { version: "lab.example/v1beta1", kind: "Note", ns: NS }
-    let invalid = mirror.runtime.Error { message: "unexpected object state" }
+    } catch { controller_runtime.Error { code: 409, .. } => true, err => fail err }
+    if !duplicate { fail controller_runtime.Error { message: "existing CRD was overwritten" } }
+    let notes = controller_runtime.Resource { version: "lab.example/v1", kind: "Note", ns: NS }
+    let beta = controller_runtime.Resource { version: "lab.example/v1beta1", kind: "Note", ns: NS }
+    let invalid = controller_runtime.Error { message: "unexpected object state" }
     let uid = ""
     for i in 0..2 {
         stage = 36
@@ -118,6 +118,10 @@ priv fn exercise(mut stage: u8)
     if api.get_object(notes, "example")? is .Some(_) { fail invalid }
     stage = 46
     clean_fixtures(mut api, installed, mut stage)?
+    stage = 58
+    check_attached(config, mut api, mut stage)?
+    stage = 51
+    check_webhooks(mut api, mut stage)?
 }
 
 pub fn main() -> u8 {
@@ -126,7 +130,7 @@ pub fn main() -> u8 {
         let stage: u8 = 31
         try { exercise(mut stage)?; 0 } catch {
             // Report the failing stage, never the API response or credential paths.
-            mirror.runtime.Error { .. } => stage,
+            controller_runtime.Error { .. } => stage,
             std.sys.IoError { .. } => stage,
             std.json.Bad { .. } => stage,
         }

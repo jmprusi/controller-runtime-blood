@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Extract optional webhook HTTPS settings. Preserve unrelated flags for
 /// Manager.options and Registration.options.

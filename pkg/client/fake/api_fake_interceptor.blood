@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Synthetic responses are local to a call. No write, event or revision is
 /// committed. Use an HTTP code for status. Errors may omit the body or

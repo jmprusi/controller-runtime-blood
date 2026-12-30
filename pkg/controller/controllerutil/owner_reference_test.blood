@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 test "changing an older owner reference needs an explicit version grant and preserves opaque fields" {
     let owner = Object.from_json(r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"kai","namespace":"dev","uid":"original","resourceVersion":"41"}}"#)?

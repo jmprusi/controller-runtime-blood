@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Transform JSON object merge patches, strategic patches and server-side
 /// apply requests on a parent resource or its status subresource. A parent

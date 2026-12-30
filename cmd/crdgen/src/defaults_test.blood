@@ -9,7 +9,7 @@ test "crdgen default rules are scoped to generated fakes and retain literal path
         .replace("aKey: {type: string}", "aKey: {type: string, default: '$$name', nullable: true}")
         .replace("other:", "other.key:")
     let fake = generate_mode(source, "app", "", "", "", GenerateMode { fake: true })?
-    assert fake.contains("let defaults = mirror.runtime.FakeDefaults.new()")
+    assert fake.contains("let defaults = controller_runtime.FakeDefaults.new()")
     assert fake.contains("defaults.set_nullable([\"spec\",\"aKey\"], \"\\\"$$$$name\\\"\")?")
     assert fake.contains("defaults.set([\"spec\",\"other.key\"], \"1.203456789012345678901\")?")
     let live = generate_mode(source, "app", "", "", "", GenerateMode { apply: true })?

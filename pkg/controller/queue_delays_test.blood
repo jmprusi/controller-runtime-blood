@@ -1,9 +1,9 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // A one-slot driver tests factory wiring and real dispatcher transitions
 // without spawning workers or waiting on wall time.
-priv fn controller_timers() -> mirror.workqueue.DelayQueue {
-    mirror.workqueue.DelayQueue {
+priv fn controller_timers() -> controller_runtime.workqueue.DelayQueue {
+    controller_runtime.workqueue.DelayQueue {
         start: { mut _s, controller, ns, policy =>
             assert controller == "pods" && ns == "dev" && policy.attempts == 3
         },

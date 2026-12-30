@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 /// Synchronous, per-watch policy. before runs after local option checks
 /// and before discovery, transport, or fake subscription registration.

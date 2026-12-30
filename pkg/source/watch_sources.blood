@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 priv struct SourceTicket<T> { slot: u64, source: T, informer: bool }
 priv struct SourceSlots {

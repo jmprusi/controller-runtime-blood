@@ -1,4 +1,4 @@
-namespace mirror.runtime
+namespace controller_runtime
 
 // One rate gate per dispatcher. Advancing virtual time consumes capacity
 // only after prepare has confirmed the object still needs a worker.
@@ -61,7 +61,7 @@ test "dispatch gate bounds bursts after idle periods and rounds intervals up" {
 
 test "annotation priorities are signed decimals and can be overridden with a callback" {
     let src = Source {
-        queue: mirror.workqueue.Queue.new(), policy: Predicate.operator(|_obj| true), live: Map.new<str, str>(),
+        queue: controller_runtime.workqueue.Queue.new(), policy: Predicate.operator(|_obj| true), live: Map.new<str, str>(),
         priority_annotation: "priority", cached: true, store: ObjectStore.new("dev", false),
     }
     let obj = Object { data: .None }
