@@ -54,14 +54,14 @@ finalizers. **Removing a CRD also removes its instances in every namespace.**
 
 The attached installer does not configure admission webhooks. It rejects
 conversion policies and webhook conversion in CRD manifests because the API
-server may run on another host. See the [attachment fixture](../../test/nativeclient/src/attach.blood)
+server may run on another host. See the [attachment fixture](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/attach.blood)
 for an update across two scopes and an independent check that the original
 owner can still reach its API.
 
 ## Exercise RBAC with named users
 
 The supervisor accepts repeatable `--user=NAME[,GROUP...]` options.
-For example, the [native test client](../../test/nativeclient/src/users.blood)
+For example, the [native test client](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/users.blood)
 uses two users. Supply absolute paths to trusted local binaries and a
 fresh workspace.
 
@@ -109,7 +109,7 @@ identity distinct from all startup users. Each call generates a fresh
 P-256 key and a client certificate valid for 15 minutes, backdated by 30
 seconds. Kubernetes reads the name from the common name and groups from
 organizations. RBAC grants apply to these names and groups across all
-credentials. The [live fixture](../../test/nativeclient/src/issue_user.blood)
+credentials. The [live fixture](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/issue_user.blood)
 checks that granting one group access to a single ConfigMap leaves a
 second user without access.
 
@@ -182,7 +182,7 @@ controller_runtime.envtest.uninstall_crds(mut api, definitions)?
 For automatic cleanup use [`with_crds`](cleanup.blood). The callback
 receives the client and the observed definitions, and returns a
 `Result<T, controller_runtime.Error>`. For example, `check_meter` in the
-[native fixture](../../test/nativeclient/src/manifests.blood) reads the
+[native fixture](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/manifests.blood) reads the
 new CRD and returns the UID of another definition.
 
 ```blood
@@ -240,7 +240,7 @@ provide { FixtureHooks } {
 }
 ```
 
-See the [complete listener and dry-run checks](../../test/nativeclient/src/webhooks.blood)
+See the [complete listener and dry-run checks](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/webhooks.blood)
 for the `FixtureHooks` layer and the bounded startup wait. Each
 `clientConfig.service` needs a name, namespace and path. Both
 `mutate-fixture` and `/mutate-fixture` resolve to the same route.
@@ -288,6 +288,6 @@ single-definition `install_crd` rewrites conversion.
 
 The handler accepts `ConversionReview` v1, so only that envelope version
 is advertised. The custom resource can still use a beta version. The
-[round-trip fixture](../../test/nativeclient/src/conversion.blood)
+[round-trip fixture](https://github.com/jmprusi/controller-runtime-blood/blob/main/test/nativeclient/src/conversion.blood)
 creates an Example in v1beta1, reads its stored v1 representation, and
 checks the same UID and value when reading v1beta1 again.

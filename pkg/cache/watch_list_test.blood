@@ -1,5 +1,48 @@
 namespace controller_runtime
 
+test "watch-list replacement preserves the previous snapshot until commit and publishes the marker revision" {
+    let root = reader_item("old", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    feeds.sources[0].subscribers.push(Subscription { id: 0, level: 0 })
+    feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(3))
+    defer close_feeds(move feeds)
+    let callbacks = Vec.new<LocalIndex>()
+    let target = InformerTarget.Group { feeds, index: 0, callbacks }
+    let cursor = FeedCursor { phase: .Replacing, version: "12" }
+    assert snapshot_pending(cursor) && feeds.gate.is_none()
+    provide { std.tasks.Tasks.Deterministic } {
+        inform(target, .Expired)?
+        assert feeds.stores[0].with { mut store => store.objects.contains("dev/old") }
+        publish_feed_snapshot(target, [reader_item("new", "7", "null")], cursor)?
+        assert feeds.stores[0].with { mut store => !store.objects.contains("dev/old") && store.objects.contains("dev/new") }
+        assert feeds.progress[0].with { mut state => state.observed == 12 }
+        cursor.version = "15"
+        publish_feed_snapshot(target, [], cursor)?
+        assert feeds.stores[0].with { mut store => store.objects.is_empty() }
+        assert feeds.progress[0].with { mut state => state.observed == 15 }
+    }
+    let .Ok(expired) = feed_channel(feeds, 0).try_recv() else { assert false; return }
+    assert expired.change is .Expired
+    let .Ok(first) = feed_channel(feeds, 0).try_recv() else { assert false; return }
+    assert first.change is .Replace { items } && items.len() == 1 && items[0].metadata.name == "new"
+    let .Ok(second) = feed_channel(feeds, 0).try_recv() else { assert false; return }
+    assert second.change is .Replace { items: empty } && empty.is_empty()
+}
+
+test "protobuf watch-list expiry before the replacement marker leaves the previous cursor intact" {
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true, protobuf: true }
+    let cursor = FeedCursor { phase: .Replacing, version: "before" }
+    let resource = watch_map_type()
+    for data in [ADDED_WIRE, EXPIRED_WIRE] {
+        let row = std.enc.base64_decode_vec(data, .Standard)?
+        frames.pending.push_bytes(row.view_of())
+    }
+    assert next_watch_frame(mut frames, resource, false, mut cursor.version)? is .Item { .. }
+    assert next_watch_frame(mut frames, resource, false, mut cursor.version)? is .Expired
+    assert frames.initial && snapshot_pending(cursor) && cursor.version == "before"
+}
+
 test "streaming snapshot commits only at the annotated bookmark and retains same-frame live events" {
     let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
     let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true, strip: true, metadata_only: true }

@@ -58,13 +58,14 @@ priv fn bounded_request(mut client: Client, req: WireRequest, policy: ResponsePo
     let limit = response_limit(policy)
     let options = if client.rest is .Some(m) { m.options } else { RESTMetricOptions {} }
     let start = if options.duration { std.sync.wait_clock_ns() } else { 0u64 }
-    let request_size: Option<u64> = if options.request_size { .Some(req.body.len()) } else { .None }
+    let payload = request_bytes(req)
+    let request_size: Option<u64> = if options.request_size { .Some(payload.len()) } else { .None }
     let response_size: Option<u64> = .None
     let method = if client.rest.is_some() { req.method.to_owned() } else { "" }
     defer {
         if options.duration || options.response_size { finish_rest(client, method, start, response_size) }
     }
-    let retries = if req.method == "GET" && req.body.is_empty() && !(policy is .Review) { client.max_retries } else { 0u64 }
+    let retries = if req.method == "GET" && payload.is_empty() && !(policy is .Review) { client.max_retries } else { 0u64 }
     let attempt = RESTAttempt { size: request_size }
     loop {
         let result = bounded_attempt(mut client, req, policy, limit, method, attempt, retries > 0,

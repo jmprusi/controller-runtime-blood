@@ -8,11 +8,11 @@ priv linear struct WatchHandshake {
     deadline: u64,
 }
 
-priv fn watch_handshake(mut client: Client, path: str, metadata_only: bool, initial_deadline: u64, managed: bool)
+priv fn watch_handshake(mut client: Client, path: str, metadata_only: bool, initial_deadline: u64, managed: bool, protobuf: bool)
     -> WatchHandshake from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
-    let accept = if metadata_only { METADATA_ACCEPT } else { "application/json" }
-    let req = WireRequest { method: "GET", path, accept }
+    let accept = watch_accept(metadata_only, protobuf)
+    let req = WireRequest { method: "GET", path, accept, protobuf_watch: protobuf }
     let retries = client.watch_retries
     let attempt = RESTAttempt {}
     loop {
@@ -40,6 +40,9 @@ priv fn watch_handshake_once(mut client: Client, req: WireRequest, initial_deadl
     errdefer std.sys.Net.close_quiet(move fd)
     if managed && client.refresh_at != 0 { client.refresh_watch = .Active }
     let transfer = begin_sized(mut client, fd, req, deadline, attempt)?
+    if req.protobuf_watch {
+        transfer.protobuf_watch = transfer.headers.code >= 300 || protobuf_watch_media(transfer.headers)?
+    }
     WatchHandshake { fd, transfer, deadline }
 }
 

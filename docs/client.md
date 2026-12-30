@@ -3,6 +3,7 @@
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
 - [Prefer protobuf for built-in reads](#prefer-protobuf-for-built-in-reads)
+- [Send protobuf creates and updates](#send-protobuf-creates-and-updates)
 - [Scale a workload without writing its parent](#scale-a-workload-without-writing-its-parent)
 - [Limit API traffic](#limit-api-traffic)
 - [Retry a read or a failed watch handshake](#retry-a-read-or-a-failed-watch-handshake)
@@ -86,7 +87,7 @@ nonzero. The caller handles reconnection and expired versions.
 
 ## Prefer protobuf for built-in reads
 
-JSON is the default. To prefer protobuf on supported GET and LIST requests,
+JSON is the default. To prefer protobuf on supported GET, LIST and WATCH requests,
 set the option before creating clients or registering a controller.
 
 ```blood
@@ -105,11 +106,56 @@ is required. Each eligible page offers `application/vnd.kubernetes.protobuf`
 first and accepts JSON from the server. An invalid binary response fails the
 request. The client never retries a malformed payload as a different type.
 
-Discovery, CRDs, metadata-only reads, subresources, writes and watch
-streams continue to use their existing formats. A [live test](../test/integration/envtest_protobuf_test.go)
-checks actual media types for ConfigMaps, Secrets, Pods, Deployments,
-Leases, a missing object and a custom resource. The [decoder guide](../pkg/protobuf/)
-describes schema coverage, response limits and version skew.
+A [full-object read](../test/integration/envtest_protobuf_test.go) uses the
+exact API version and kind in the registered schema. Full custom resources,
+discovery, subresources and writes keep their existing formats. A
+[metadata projection](../test/integration/envtest_protobuf_metadata_test.go)
+can negotiate `PartialObjectMetadata` even for a custom resource. The
+client checks the projection before exposing it to callers.
+
+[Direct watches](../test/integration/envtest_protobuf_watch_test.go) return
+the same JSON events to the caller whichever format the server selects.
+Binary watches require `stream=watch` and use length-prefixed frames.
+Errors preserve the API status. A direct caller owns reconnection.
+[Managed informers](../test/integration/envtest_protobuf_informer_test.go)
+use the same decoder for ordinary watches and streaming initialization.
+The [codec guide](../pkg/protobuf/) covers schema versions and size limits.
+
+## Send protobuf creates and updates
+
+Writes have an independent opt-in. Enable it before creating the client
+or building the controller. An existing client can call
+`api.use_protobuf_writes(true)`. A plain controller registration uses
+`Registration.protobuf_writes`.
+
+```blood
+let config = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig { path: "lab.kubeconfig" })
+config.protobuf_writes = true
+let api = config.client()?
+defer controller_runtime.ApiClient.close(move api)
+let create = controller_runtime.Operation {
+    verb: "create", version: "v1", kind: "ConfigMap", ns: "dev",
+}
+let saved = api.execute(create, r#"{"metadata":{"name":"settings","namespace":"dev"},"data":{"mode":"warm"}}"#)?
+```
+
+The client encodes a parent CREATE or UPDATE when it recognizes both
+the resource and its list kind. Updates check the returned name,
+namespace and supplied UID. Creates accept a name or a `generateName`
+prefix of up to 58 bytes. Creates with other naming rules use JSON.
+The server can return a protobuf object, a JSON object or a Status.
+A failed write is never replayed in another format.
+
+Full custom resources, actions, subresources, patches, apply and delete
+keep their existing media types. Interceptors see the logical JSON before
+encoding. The in-memory fake and scripts keep their JSON contract. Unknown
+fields on a registered binary object fail locally. Use JSON for versions
+outside the [codec's supported schema](../pkg/protobuf/README.md#scope-and-limits).
+
+The [live write tests](../test/integration/envtest_protobuf_write_test.go)
+check both HTTP versions, a body larger than the HTTP/2 flow-control
+window, Unicode and binary fields, stale updates, dry-run generated names
+and a rejected media type.
 
 ## Scale a workload without writing its parent
 

@@ -103,3 +103,64 @@ test "protobuf budgets bound depth field count and JSON escaping" {
     assert (try quoted("\n\r\t", 7)).is_err()
     assert quoted("\n\r\t", 8)? == "\"\\n\\r\\t\""
 }
+
+priv fn test_frame(event: proto.Writer) -> std.bytes.Bytes from {} {
+    let entry = std.bytes.Bytes.new()
+    let n = event.view_of().len()
+    assert n < 256
+    entry.push_bytes([0, 0, 0, n.to_u8()])
+    entry.push_bytes(event.view_of())
+    move entry
+}
+
+test "protobuf streaming envelope checks frame boundaries and JSON output separately" {
+    let obj = envelope("v1", "ConfigMap", [])
+    let ext = proto.Writer.new()
+    ext.present_bytes(1, obj.view_of())
+    let event = proto.Writer.new()
+    event.present_string(1, "ADDED")
+    event.present_bytes(2, ext.view_of())
+    let frame = test_frame(event)
+    let json = decode_watch(frame, "v1", "ConfigMap", 512)?
+    assert json == r#"{"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap"}}"#
+    assert decode_watch(frame, "v1", "ConfigMap", json.len())? == json
+    assert (try decode_watch(frame, "v1", "ConfigMap", json.len() - 1)).is_err()
+    for i in 0..frame.len() { assert watch_size(frame.view_of()[0..i], 512)?.is_none() }
+    let valid = frame.len()
+    frame.push_bytes([0, 0, 0, 27])
+    assert watch_size(frame, 512)? == .Some(valid)
+    assert (try decode_watch(frame, "v1", "ConfigMap", 512)).is_err()
+    assert (try watch_size([0, 0, 0, 11], 10)).is_err()
+    assert (try watch_size([0, 0, 0, 0], 10)).is_err()
+}
+
+test "protobuf streaming envelope rejects duplicate fields and unexpected event shapes" {
+    let obj = envelope("v1", "ConfigMap", [])
+    let ext = proto.Writer.new()
+    ext.present_bytes(1, obj.view_of())
+    for action in ["ERROR", "UPDATE", "DELETED ", ""] {
+        let wrong = proto.Writer.new()
+        wrong.present_string(1, action)
+        wrong.present_bytes(2, ext.view_of())
+        assert (try decode_watch(test_frame(wrong), "v1", "ConfigMap", 512)).is_err()
+    }
+    let status = envelope("v1", "Status", [])
+    let wrong = proto.Writer.new()
+    wrong.present_bytes(1, status.view_of())
+    let nonerror = proto.Writer.new()
+    nonerror.present_string(1, "ADDED")
+    nonerror.present_bytes(2, wrong.view_of())
+    assert (try decode_watch(test_frame(nonerror), "v1", "ConfigMap", 512)).is_err()
+    for field in [1u32, 2u32, 3u32] {
+        let event = proto.Writer.new()
+        event.present_string(1, "MODIFIED")
+        event.present_bytes(2, ext.view_of())
+        event.present_bytes(proto.FieldNumber(field), [])
+        assert (try decode_watch(test_frame(event), "v1", "ConfigMap", 512)).is_err()
+    }
+    ext.present_bytes(1, obj.view_of())
+    let repeated = proto.Writer.new()
+    repeated.present_string(1, "DELETED")
+    repeated.present_bytes(2, ext.view_of())
+    assert (try decode_watch(test_frame(repeated), "v1", "ConfigMap", 512)).is_err()
+}

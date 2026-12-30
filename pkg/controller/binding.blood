@@ -83,6 +83,10 @@ priv fn binding_list(binding: Binding, mut client: Client, selector: str, contin
     query_param(mut query, "continue", continuation)
     if binding.metadata_only {
         let path = "${binding.collection}$query"
+        if !binding.legacy && client.endpoint.protobuf {
+            let read = protobuf_metadata_read(binding.resource, "", "")
+            return request(mut client, WireRequest { method: "GET", path, accept: PROTOBUF_METADATA_LIST_ACCEPT, protobuf: .Some(read) })?
+        }
         return request(mut client, WireRequest { method: "GET", path, accept: METADATA_LIST_ACCEPT })?
     }
     if !binding.legacy && client.endpoint.protobuf &&

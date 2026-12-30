@@ -1,0 +1,61 @@
+namespace controller_runtime
+
+/// Send supported parent CREATE and UPDATE objects in Kubernetes Protobuf.
+/// This is separate from the read preference. Patches, actions, subresources,
+/// deletes and unknown kinds retain their existing formats. A failed write is
+/// never retried as JSON.
+pub fn ApiClient.use_protobuf_writes(mut api: ApiClient, enabled: bool) {
+    api.connection.endpoint.protobuf_writes = enabled
+}
+
+// Ordinary stored Kubernetes resources have a collection kind as well.
+// Exclude create-only reviews and actions even when a wire schema exists.
+// The script and fake interfaces continue to exchange the original JSON.
+priv fn protobuf_writable(op: Operation) -> bool {
+    (op.verb == "create" || op.verb == "update") && !op.status &&
+        op.subresource.is_empty() && op.create_only_collection.is_empty() &&
+        controller_runtime.protobuf.supports(op.version, op.kind) &&
+        controller_runtime.protobuf.supports(op.version, "${op.kind}List")
+}
+
+priv struct ProtobufWrite {
+    generated: str = "",
+    uid: str = "",
+    preview_create: bool = false,
+}
+
+priv fn protobuf_write_target(op: Operation, body: str) -> ProtobufRead from {}
+    fails { Error, std.json.Bad } {
+    let obj = document(body)?
+    let name = op.name.clone()
+    let write = ProtobufWrite { preview_create: op.verb == "create" && op.dry_run }
+    if obj.get_field("metadata")? is .Some(meta) {
+        if op.verb == "create" {
+            name = meta.str_or("name", "")?
+            if name.is_empty() { write.generated = meta.str_or("generateName", "")? }
+        } else {
+            write.uid = meta.str_or("uid", "")?
+        }
+    }
+    let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    ProtobufRead { resource, name, kind: op.kind.clone(), write: .Some(move write) }
+}
+
+priv fn write_protobuf_object(mut api: ApiClient, op: Operation, path: str, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let read = protobuf_write_target(op, body)?
+    let (method, media) = request_route(op.verb)?
+    // Some resources have server-specific naming rules. Let Kubernetes
+    // validate requests without an identity we can check in a binary reply.
+    if read.name.is_empty() && read.write is .Some(write) &&
+        (write.generated.is_empty() || write.generated.len() > 58) {
+        return api_request(mut api, WireRequest { method, path, media, body })?
+    }
+    let bytes = controller_runtime.protobuf.encode(body, op.version, op.kind, response_limit(.API)) ??
+        fail Error { message: "object cannot be encoded with the registered Kubernetes protobuf schema" }
+    api_request(mut api, WireRequest {
+        method, path, media: "application/vnd.kubernetes.protobuf", accept: PROTOBUF_ACCEPT,
+        protobuf: .Some(read), body, binary: .Some(bytes),
+    })?
+}

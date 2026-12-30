@@ -78,6 +78,7 @@ priv fn receive_transfer(mut client: Client, fd: std.os.Fd, mut transfer: Transf
 priv enum Phase { Length, UntilClose, Size, Data, EndChunk, Trailers, Done }
 
 priv struct Transfer {
+    protobuf_watch: bool = false,
     headers: Headers,
     phase: Phase,
     left: u64 = 0,
@@ -113,7 +114,7 @@ priv fn line_end(bytes: [u8], from: u64) -> Option<u64> fails { Error } {
 priv fn begin_sized(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, attempt: RESTAttempt) -> Transfer
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
     let transfer = measured_headers(mut client, fd, req, deadline, false, attempt)?
-    if transfer.headers.code < 300 && req.protobuf.is_none() { check_format(transfer.headers.media)? }
+    if transfer.headers.code < 300 && req.protobuf.is_none() && !req.protobuf_watch { check_format(transfer.headers.media)? }
     move transfer
 }
 

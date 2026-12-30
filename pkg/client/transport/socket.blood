@@ -3,6 +3,7 @@ namespace controller_runtime
 // Share endpoint settings across workers, never a socket or live TLS session.
 priv struct Endpoint {
     protobuf: bool = false,
+    protobuf_writes: bool = false,
     http2: bool = false,
     client_identity: str = "",
     client_files: ClientFiles = ClientFiles {},
@@ -179,12 +180,21 @@ priv fn connect_until(mut client: Client, until: u64) -> std.os.Fd from {}
 }
 
 priv struct WireRequest {
+    protobuf_watch: bool = false,
     protobuf: Option<view ProtobufRead> = .None,
     method: view str,
     path: view str,
     media: view str = "",
     accept: view str = "application/json",
     body: view str = "",
+    // The logical JSON stays available to interceptors and scripted APIs.
+    // Only the transport uses the optional encoded bytes.
+    binary: Option<view std.bytes.Bytes> = .None,
+}
+
+priv fn request_bytes(req: WireRequest) -> [u8] from { req } {
+    if req.binary is .Some(bytes) { return bytes.view_of() }
+    req.body
 }
 
 priv fn send_request(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64)
@@ -198,11 +208,12 @@ priv fn send_request(mut client: Client, fd: std.os.Fd, req: WireRequest, deadli
     } else if !client.endpoint.token.is_empty() {
         wire.push_str("Authorization: Bearer ${client.endpoint.token}\r\n")
     }
-    if !req.body.is_empty() {
-        wire.push_str("Content-Type: ${req.media}\r\nContent-Length: ${req.body.len()}\r\n")
+    let payload = request_bytes(req)
+    if !payload.is_empty() {
+        wire.push_str("Content-Type: ${req.media}\r\nContent-Length: ${payload.len()}\r\n")
     }
     wire.push_str("\r\n")
-    wire.push_str(req.body)
+    wire.push_bytes(payload)
     let secure = client.session.take()
     if move secure is .Some(s) { return send_secure(mut client, fd, move s, wire, deadline)? }
     if client.endpoint.config.is_some() { fail Error { message: "TLS connection required" } }

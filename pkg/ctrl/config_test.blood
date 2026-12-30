@@ -48,6 +48,12 @@ test "protobuf preference is opt in and follows the cluster config into worker r
     let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
     let cfg = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
     assert !cfg.registration(cm, "").protobuf
+    assert !cfg.registration(cm, "").protobuf_writes
     cfg.protobuf = true
     assert cfg.registration(cm, "").protobuf
+    assert !cfg.registration(cm, "").protobuf_writes
+    cfg.protobuf = false
+    cfg.protobuf_writes = true
+    assert cfg.registration(cm, "").protobuf_writes
+    assert !cfg.registration(cm, "").protobuf
 }

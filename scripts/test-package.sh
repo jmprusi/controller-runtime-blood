@@ -14,6 +14,7 @@ tar -xzf "$root/dist/controller-runtime-blood-sdk.tar.gz"
 tar -xzf "$root/dist/controller-runtime-blood-source.tar.gz"
 src="$work/controller-runtime-blood-source"
 sdk="$work/controller-runtime-blood-sdk"
+python3 "$root/scripts/check-docs.py" --workspace "$sdk"
 for name in scripts/setup-blood.sh scripts/new-operator.sh scripts/test-package.sh; do
     test -x "$src/$name"
 done

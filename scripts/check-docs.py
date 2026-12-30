@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check repository-relative Markdown links, fragments and documented Make targets."""
+import argparse
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import sys
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
+PROJECT = "https://github.com/jmprusi/controller-runtime-blood/blob/main/"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 HEAD = re.compile(r"^#{1,6}\s+(.+)$")
 TARGET = re.compile(r"^([a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*)*):", re.MULTILINE)
@@ -40,21 +42,35 @@ def anchors(path):
 
 
 def main():
-    files = sorted(ROOT.glob("*.md"))
-    for d in ("docs", "pkg", "examples", "cmd", "scripts", "benchmarks", "test"):
-        files.extend(sorted((ROOT / d).rglob("*.md")))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, help="check the exported application and package guides")
+    workspace = parser.parse_args().workspace
+    root = workspace.resolve() if workspace else ROOT
+    folders = ("pkg", "app") if workspace else ("docs", "pkg", "examples", "cmd", "scripts", "benchmarks", "test")
+    files = sorted(root.glob("*.md"))
+    for d in folders:
+        files.extend(sorted((root / d).rglob("*.md")))
+    if not (root / "README.md").is_file():
+        sys.exit(f"missing README.md in {root}")
     targets = {word for row in TARGET.findall((ROOT / "Makefile").read_text()) for word in row.split()}
     count, errors = 0, []
     for doc in files:
         for line_num, line in prose(doc):
-            where = f"{doc.relative_to(ROOT)}:{line_num}"
+            where = f"{doc.relative_to(root)}:{line_num}"
             for ref in LINK.findall(line):
-                if ref.startswith(("https://", "http://", "mailto:")):
+                # Distributed packages link to the public source for files
+                # outside the SDK. Resolve those links locally even offline.
+                if ref.startswith(PROJECT):
+                    base = boundary = ROOT
+                    local = ref[len(PROJECT):]
+                elif ref.startswith(("https://", "http://", "mailto:")):
                     continue
+                else:
+                    base, boundary, local = doc.parent, root, ref
                 count += 1
-                path, _, fragment = unquote(ref).partition("#")
-                dest = (doc.parent / path).resolve() if path else doc
-                if not dest.is_relative_to(ROOT) or not dest.exists():
+                path, _, fragment = unquote(local).partition("#")
+                dest = (base / path).resolve() if path else doc
+                if not dest.is_relative_to(boundary) or not dest.exists():
                     errors.append(f"{where} missing {ref}")
                 elif fragment and dest.suffix == ".md" and fragment not in anchors(dest):
                     errors.append(f"{where} missing heading {ref}")

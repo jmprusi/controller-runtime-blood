@@ -1,0 +1,23 @@
+namespace bloodclient
+
+priv fn encode_protobuf(body: str) needs { std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.Cursor.new(body)
+    std.sys.Stdio.write_out("[")?
+    let comma = false
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        let version = row.field("version")?.as_str()?
+        let kind = row.field("kind")?.as_str()?
+        let data = std.bytes.to_str(row.field("data")?.raw()?) ?? fail controller_runtime.Error { message: "expected object" }
+        let bytes = controller_runtime.protobuf.encode(data, version, kind, 8388608)
+            ?? fail controller_runtime.Error { message: "failed to encode $version $kind" }
+        let out = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(bytes.len(), .Standard))
+        let _ = std.enc.base64_encode_into(bytes.view_of(), .Standard, mut out)
+        let result = std.bytes.Bytes.into_str(move out) ?? fail controller_runtime.Error { message: "invalid base64" }
+        if comma { std.sys.Stdio.write_out(",")? }
+        comma = true
+        std.sys.Stdio.write_out("\"$result\"")?
+    }
+    std.sys.Stdio.write_out("]")?
+}

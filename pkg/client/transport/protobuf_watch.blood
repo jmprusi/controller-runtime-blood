@@ -1,0 +1,77 @@
+namespace controller_runtime
+
+priv fn watch_accept(metadata_only: bool, protobuf: bool) -> str from {} {
+    if metadata_only { return if protobuf { PROTOBUF_METADATA_ACCEPT } else { METADATA_ACCEPT } }
+    if protobuf { PROTOBUF_ACCEPT } else { "application/json" }
+}
+
+// A binary stream has a separate media parameter and an incompatible
+// outer format. Never interpret a plain object response as watch frames.
+// protobuf_media has already checked the complete MIME grammar. Recognize
+// only an actual stream parameter, outside any quoted parameter values.
+priv fn protobuf_watch_media(h: Headers) -> bool fails { Error } {
+    if !protobuf_media(h)? { return false }
+    let text = h.media
+    let at = text.split(";")[0].len()
+    let found = false
+    while at < text.len() {
+        let start = skip_ows(text, at + 1)
+        at = start
+        while at < text.len() && text.byte(at) != '=' { at += 1 }
+        if at >= text.len() { fail invalid_protobuf() }
+        let name = std.text.lower(text[start..at].trim())
+        let value = skip_ows(text, at + 1)
+        at = value
+        let quoted = false
+        while at < text.len() {
+            if quoted && text.byte(at) == '\\' { at += 2; continue }
+            if text.byte(at) == '"' { quoted = !quoted }
+            if !quoted && text.byte(at) == ';' { break }
+            at += 1
+        }
+        if at > text.len() || quoted { fail invalid_protobuf() }
+        if name == "stream" {
+            let mode = text[value..at].trim()
+            if found || (mode != "watch" && mode != "\"watch\"") { fail invalid_protobuf() }
+            found = true
+        }
+    }
+    if !found { fail invalid_protobuf() }
+    true
+}
+
+// A failed handshake carries an ordinary Status. Decode only after the
+// last retry and after the full response has passed the wire-size limit.
+priv fn watch_status_body(t: Transfer, mut pending: std.bytes.Bytes) fails { Error } {
+    if !t.protobuf_watch || t.headers.code < 300 { return }
+    if std.text.lower(t.headers.media.split(";")[0].trim()) != "application/vnd.kubernetes.protobuf" { return }
+    if !protobuf_media(t.headers)? { fail invalid_protobuf() }
+    let raw = controller_runtime.protobuf.decode(pending, "v1", "Status", MAX_FRAME) ?? fail invalid_protobuf()
+    pending.clear()
+    pending.push_str(raw)
+}
+
+priv fn binary_watch_frame(data: [u8], resource: Resource, metadata_only: bool)
+    -> Option<(u64, str)> from {} fails { Error } {
+    let n = controller_runtime.protobuf.watch_size(data, MAX_FRAME) ?? fail invalid_protobuf()
+    let .Some(count) = n else { return .None }
+    let version = if metadata_only { METADATA_VERSION } else { resource.version }
+    let kind = if metadata_only { METADATA_KIND } else { resource.kind }
+    let raw = controller_runtime.protobuf.decode_watch(data[0..count], version, kind, MAX_FRAME) ?? fail invalid_protobuf()
+    .Some((count, move raw))
+}
+
+priv fn next_binary_api_event(mut pending: std.bytes.Bytes, eof: bool, kind: Resource, metadata_scope: Option<Resource>,
+    headers: Headers, intercepted: bool) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let .Some((count, raw)) = move binary_watch_frame(pending, kind, metadata_scope.is_some())? else {
+        if eof && !pending.is_empty() { fail Error { message: "incomplete protobuf watch frame" } }
+        return .None
+    }
+    // Consume a single record at a time. Later partial or malformed frames
+    // must not delay or suppress an earlier event.
+    let json = std.bytes.Bytes.new()
+    json.push_str(raw)
+    let event = next_api_event(mut json, true, metadata_scope, headers, intercepted)?
+    pending.consume(count)
+    move event
+}

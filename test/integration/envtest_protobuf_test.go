@@ -53,6 +53,8 @@ type protobufReply struct {
 
 type protobufObservation struct {
 	path, accept, media, limit string
+	stream, rv, selector       string
+	watch                      bool
 	continued                  bool
 	code                       int
 }
@@ -60,6 +62,11 @@ type protobufObservation struct {
 // Both clients pass through the same recording TLS hop. Only the scoped
 // account is forwarded, and the fixture never decodes or rewrites a response.
 func protobufEndpoint(t *testing.T, c *testCluster) (*rest.Config, func() []protobufObservation) {
+	t.Helper()
+	return protobufEndpointH2(t, c, false)
+}
+
+func protobufEndpointH2(t *testing.T, c *testCluster, h2 bool) (*rest.Config, func() []protobufObservation) {
 	t.Helper()
 	target, err := url.Parse(c.cfg.Host)
 	checkAPI(t, err)
@@ -76,14 +83,14 @@ func protobufEndpoint(t *testing.T, c *testCluster) (*rest.Config, func() []prot
 		Rewrite:   func(p *httputil.ProxyRequest) { p.SetURL(target) },
 		ModifyResponse: func(r *http.Response) error {
 			q := r.Request.URL.Query()
-			media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if err != nil {
 				return err
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			trace = append(trace, protobufObservation{path: r.Request.URL.Path, accept: strings.ReplaceAll(r.Request.Header.Get("Accept"), " ", ""),
-				media: media, limit: q.Get("limit"), continued: q.Get("continue") != "", code: r.StatusCode})
+				media: media, limit: q.Get("limit"), stream: params["stream"], rv: q.Get("resourceVersion"), selector: q.Get("labelSelector"), watch: q.Get("watch") == "true" || q.Get("watch") == "1", continued: q.Get("continue") != "", code: r.StatusCode})
 			return nil
 		},
 	}
@@ -100,6 +107,7 @@ func protobufEndpoint(t *testing.T, c *testCluster) (*rest.Config, func() []prot
 	pair, err := tls.X509KeyPair(leaf.cert, leaf.key)
 	checkAPI(t, err)
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}}
+	server.EnableHTTP2 = h2
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	path := filepath.Join(c.dir, "operator.yaml")

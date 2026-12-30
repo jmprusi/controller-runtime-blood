@@ -1,9 +1,9 @@
 namespace controller_runtime
 
-/// Negotiate Kubernetes Protobuf on supported, full-object GET and LIST
-/// requests. Each page accepts JSON too. Discovery, metadata-only reads,
-/// subresources, watches, writes and unsupported types keep their normal
-/// encoding. A pool inherits this preference from its template.
+/// Prefer Kubernetes Protobuf for supported GET, LIST and WATCH requests.
+/// Metadata projections also work for custom resources. JSON remains
+/// available to the server. Discovery, subresources, writes and unsupported
+/// full objects keep their normal encoding. Pools inherit this preference.
 pub fn ApiClient.use_protobuf(mut api: ApiClient, enabled: bool) {
     api.connection.endpoint.protobuf = enabled
 }
@@ -16,6 +16,12 @@ priv fn protobuf_read(resource: Resource, name: str, list_kind: str) -> Option<P
     .Some(ProtobufRead { resource: resource.clone(), kind, name: name.clone() })
 }
 
+// Keep the original resource and list kind for validating full JSON
+// fallback. Only the metadata GVK is accepted in a binary response.
+priv fn protobuf_metadata_read(resource: Resource, name: str, list_kind: str) -> ProtobufRead from {} {
+    ProtobufRead { resource: resource.clone(), kind: list_kind.clone(), name: name.clone(), metadata_only: true }
+}
+
 priv fn read_object_request(mut api: ApiClient, op: Operation, path: str, list_kind: str) -> Response from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError } {
@@ -24,9 +30,16 @@ priv fn read_object_request(mut api: ApiClient, op: Operation, path: str, list_k
         if op.verb == "list" && op.ns.is_empty() {
             resource.ns = resolved_list_scope(api.discovered, resource)?.ns
         }
+        if op.metadata_only {
+            let read = protobuf_metadata_read(resource, op.name, list_kind)
+            let accept = if op.verb == "list" { PROTOBUF_METADATA_LIST_ACCEPT } else { PROTOBUF_METADATA_ACCEPT }
+            return api_request(mut api, WireRequest { method: "GET", path, accept, protobuf: .Some(read) })?
+        }
         if protobuf_read(resource, op.name, list_kind) is .Some(read) {
             return api_request(mut api, WireRequest { method: "GET", path, accept: PROTOBUF_ACCEPT, protobuf: .Some(read) })?
         }
     }
-    api_request(mut api, WireRequest { method: "GET", path })?
+    let accept = if !op.metadata_only { "application/json" }
+        else if op.verb == "list" { METADATA_LIST_ACCEPT } else { METADATA_ACCEPT }
+    api_request(mut api, WireRequest { method: "GET", path, accept })?
 }

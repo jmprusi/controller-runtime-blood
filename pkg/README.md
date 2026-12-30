@@ -3,15 +3,15 @@
 `controller_runtime` implements Kubernetes controller-runtime in Blood.
 Choose `ctrl` for cluster and manager setup, then use `controller_runtime`
 types in your reconciler. Additional packages provide independent queues,
-Kubernetes wire decoding and test fixtures.
+the Kubernetes wire codec and test fixtures.
 
 | Blood dependency | Package | Purpose |
 | --- | --- | --- |
 | `ctrl` | [ctrl](ctrl/) | Cluster selection, direct client, manager and controller constructors |
 | `controller_runtime` | [runtime](package.blood) | Kubernetes clients, caches, controllers, reconciliation, webhooks and manager lifecycle |
 | `controller_runtime.workqueue` | [workqueue](workqueue/) | Independent queues, rate limiters, timers and metrics with no Kubernetes dependency |
-| `controller_runtime.protobuf` | [protobuf](protobuf/) | Pure Blood decoder for Kubernetes protobuf envelopes on supported reads |
-| `controller_runtime.envtest` | [envtest](envtest/) | Test-only client configuration, CRD installation and discovery checks |
+| `controller_runtime.protobuf` | [protobuf](protobuf/) | Native Kubernetes protobuf codec for objects, lists and watch frames |
+| `controller_runtime.envtest` | [envtest](envtest/) | Disposable test users, attached environments, CRDs, admission and conversion fixtures |
 
 The runtime depends on `controller_runtime.workqueue`, `controller_runtime.protobuf`
 and the local HTTP, TLS and YAML libraries. `ctrl` depends on `controller_runtime`. `controller_runtime.envtest` depends on `ctrl`
@@ -23,7 +23,7 @@ Only the test launcher starts external tools.
 The directories below share the `controller_runtime` namespace and private
 helpers. They stay in one package so caches, clients and managers can
 exchange typed objects without exposing transport and cache internals.
-The [SDK migration guide](../docs/SDK.md#upgrade-an-existing-operator)
+The [SDK migration guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/SDK.md#upgrade-an-existing-operator)
 lists the source changes required for older applications.
 
 | Area | Source |

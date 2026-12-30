@@ -53,6 +53,11 @@ workspace member. The runtime package and its namespace share the name
 `controller_runtime`. Applications that use a custom work queue can add
 `Dep { name: "controller_runtime.workqueue", caps: [] }`. Test programs that run under
 the Blood launcher can add `Dep { name: "controller_runtime.envtest", caps: [.Fs] }`.
+The runtime already includes the `controller_runtime.protobuf` package.
+Use `ctrl.Config.protobuf` for reads and watches or `ctrl.Config.protobuf_writes`
+for creates and updates. Only programs calling the codec directly need an
+extra `Dep { name: "controller_runtime.protobuf", caps: [] }`.
+
 The launcher, generator, control-plane assets and Go harness belong to the
 development checkout.
 

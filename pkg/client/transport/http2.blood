@@ -35,9 +35,10 @@ priv fn h2_fields(req: WireRequest, endpoint: Endpoint, token: str) -> Vec<http.
         auth.never_index = true
         fields.push(move auth)
     }
-    if !req.body.is_empty() {
+    let payload = request_bytes(req)
+    if !payload.is_empty() {
         fields.push(http.H2Field.new("content-type", req.media))
-        fields.push(http.H2Field.new("content-length", "${req.body.len()}"))
+        fields.push(http.H2Field.new("content-length", "${payload.len()}"))
     }
     move fields
 }
@@ -84,13 +85,14 @@ priv fn h2_advance(mut client: Client, fd: std.os.Fd, mut t: Transfer, deadline:
 
 priv fn h2_start(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, follow: bool) -> Transfer
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
-    if req.body.len() > 128 * 1024 * 1024 { fail Error { message: "oversized HTTP/2 request" } }
+    let payload = request_bytes(req)
+    if payload.len() > 128 * 1024 * 1024 { fail Error { message: "oversized HTTP/2 request" } }
     let token = if client.endpoint.token_file.is_empty() { client.endpoint.token.clone() }
         else { bearer_token(client.endpoint.token_file)? }
     let fields = h2_fields(req, client.endpoint, token)
     let tx = std.bytes.Bytes.new()
     if client.h2.is_empty() { client.h2.push(h2_open(mut tx)) }
-    let id = client.h2[0].conn.open_stream(move fields, req.body.is_empty(), mut tx) ??
+    let id = client.h2[0].conn.open_stream(move fields, payload.is_empty(), mut tx) ??
         fail Error { message: "cannot start HTTP/2 stream" }
     client.h2[0].stream = id
     client.h2[0].ended = false
@@ -99,16 +101,16 @@ priv fn h2_start(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: 
     let t = Transfer { headers: Headers {}, phase: .UntilClose, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
     let offset = 0u64
     loop {
-        if offset < req.body.len() { h2_upload(mut client.h2[0], req.body, mut offset, mut tx)? }
+        if offset < payload.len() { h2_upload(mut client.h2[0], payload, mut offset, mut tx)? }
         h2_flush(mut client, fd, mut tx, deadline)?
-        if offset < req.body.len() && client.h2[0].conn.send_credit(id) > 0 { continue }
-        let until = if follow && offset == req.body.len() { std.u64.MAX } else { deadline }
+        if offset < payload.len() && client.h2[0].conn.send_credit(id) > 0 { continue }
+        let until = if follow && offset == payload.len() { std.u64.MAX } else { deadline }
         if client.h2[0].rx.is_empty() { h2_fill_refreshable(mut client, fd, until)? }
         h2_advance(mut client, fd, mut t, until)?
         if t.headers.code != 0 {
             // A server can reject an upload without consuming the request.
             // Retire that socket once the error response has been delivered.
-            if offset < req.body.len() { t.headers.close = true }
+            if offset < payload.len() { t.headers.close = true }
             return move t
         }
     }

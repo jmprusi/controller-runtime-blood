@@ -38,9 +38,13 @@ test "watch bookmarks keep the initial streaming marker and omit disabled ordina
         endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
     }
     assert binding_watch_path(b, "", "10")? == "/api/v1/pods?watch=true&allowWatchBookmarks=true&resourceVersion=10"
-    let bootstrap = watch_list_path(b, "")?
+    let bootstrap = watch_list_path(b, "", "")?
     assert bootstrap == "/api/v1/pods?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan"
+    let replay = watch_list_path(b, "", "rv+/=")?
+    assert replay == "/api/v1/pods?watch=true&allowWatchBookmarks=true&resourceVersion=rv%2B%2F%3D&sendInitialEvents=true&resourceVersionMatch=NotOlderThan"
     b.bookmarks = false
     assert binding_watch_path(b, "", "10")? == "/api/v1/pods?watch=true&resourceVersion=10"
-    assert watch_list_path(b, "")? == bootstrap
+    assert watch_list_path(b, "", "")? == bootstrap
+    let forced = watch_list_path(b, "", "rv+/=")?
+    assert forced == "/api/v1/pods?watch=true&resourceVersion=rv%2B%2F%3D&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan"
 }

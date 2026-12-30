@@ -61,42 +61,60 @@ func fallbackWatchList(err error) bool {
 	return err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// This producer crosses the bookmark without reconnecting. If the server
-// cannot supply an initial snapshot, fall back once to ordinary LIST+WATCH.
-// Later expiry uses the normal relist path with no new streaming snapshot.
+// Only the first snapshot joins the manager's startup barrier. After an
+// established watch expires, atomically replace just this feed when the
+// next stream delivers its initial-events-end bookmark.
 func (b *Binding) watchListFeed(ctx context.Context, level int, initial func([]*Object) bool, emit func(informerUpdate) bool) error {
 	synced := false
-	err := b.followWatch(ctx, "", b.informerSelector(level), func(items []*Object) bool {
+	publish := func(items []*Object, version string) bool {
+		if synced {
+			return emit(informerUpdate{items: items, version: version})
+		}
 		synced = initial(items)
 		return synced
-	}, func(event watch.Event) bool {
-		return event.Type == watch.Bookmark || emit(informerUpdate{event: event})
-	})
-	if ctx.Err() != nil || errors.Is(err, errFeedStopped) {
-		return nil
 	}
-	if synced {
-		if !apierrors.IsGone(err) && !apierrors.IsResourceExpired(err) {
+	deliver := func(event watch.Event) bool {
+		return event.Type == watch.Bookmark || emit(informerUpdate{event: event})
+	}
+	var cursor string
+	for {
+		committed := false
+		err := b.followWatch(ctx, &cursor, b.informerSelector(level), func(items []*Object, version string) bool {
+			committed = publish(items, version)
+			return committed
+		}, deliver)
+		if ctx.Err() != nil || errors.Is(err, errFeedStopped) {
+			return nil
+		}
+		if !fallbackWatchList(err) {
 			return err
 		}
-		if !emit(informerUpdate{expired: true}) {
+		expired := apierrors.IsGone(err) || apierrors.IsResourceExpired(err)
+		if committed {
+			if !expired {
+				return err
+			}
+			if !emit(informerUpdate{expired: true}) {
+				return nil
+			}
+			continue
+		}
+		// If even NotOlderThan cannot serve the last known cursor, try
+		// one fresh streaming snapshot without it. A second rejection,
+		// unsupported request or incomplete snapshot uses LIST+WATCH.
+		if cursor != "" && expired {
+			cursor = ""
+			continue
+		}
+		items, version, err := b.snapshot(ctx, level)
+		if err != nil {
+			return err
+		}
+		if !publish(items, version) {
 			return nil
 		}
-	} else if !fallbackWatchList(err) {
-		return err
+		return b.stream(ctx, level, version, emit)
 	}
-	items, version, err := b.snapshot(ctx, level)
-	if err != nil {
-		return err
-	}
-	if synced {
-		if !emit(informerUpdate{items: items, version: version}) {
-			return nil
-		}
-	} else if !initial(items) {
-		return nil
-	}
-	return b.stream(ctx, level, version, emit)
 }
 
 var errFeedStopped = errors.New("informer feed stopped")

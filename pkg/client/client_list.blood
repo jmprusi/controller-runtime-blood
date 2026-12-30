@@ -104,8 +104,6 @@ priv fn read_pages(mut api: ApiClient, resource: Resource, options: ListOptions,
         let target = ResourceTarget { path: "$path${query_for(op)}" }
         let reply = if !api.interceptors.is_empty() && move intercept_fake(api, op, target, "")? is .Some(synthetic) {
             move synthetic
-        } else if options.metadata_only {
-            api_request(mut api, WireRequest { method: "GET", path: target.path, accept: METADATA_LIST_ACCEPT })?
         } else { read_object_request(mut api, op, target.path, options.list_kind)? }
         if !api.interceptors.is_empty() { client_response_with_kind(api, op, result.kind, mut reply)? }
         let data = if options.metadata_only { checked_metadata_body(move reply)? } else { checked_body(move reply)? }

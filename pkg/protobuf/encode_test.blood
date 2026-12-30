@@ -1,0 +1,91 @@
+namespace controller_runtime.protobuf
+
+priv fn reencode(raw: str, kind: str) -> str from {} fails { Invalid } {
+    let bytes = encode(raw, "v1", kind, 4096)?
+    decode(bytes.view_of(), "v1", kind, 4096)?
+}
+
+test "protobuf encode checks the whole document, registered binding and available budgets" {
+    let empty = encode("{}", "v1", "ConfigMap", 256)?
+    assert decode(empty.view_of(), "v1", "ConfigMap", 256)? == r#"{"apiVersion":"v1","kind":"ConfigMap"}"#
+    assert (try encode("{}", "v1", "ConfigMap", empty.len() - 1)).is_err()
+    assert encode("{}", "v1", "ConfigMap", empty.len())?.len() == empty.len()
+    assert (try encode("{}", "acme/v1", "ConfigMap", 4096)).is_err()
+    let padded = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":null,"data":null}"#
+    assert (try encode(padded, "v1", "ConfigMap", padded.len() - 1)).is_err()
+    assert encode(padded, "v1", "ConfigMap", padded.len())?.len() == empty.len()
+    for bad in ["", "false", "null", "[]", "{}{}", "{} true", r#"{"kind":"Secret"}"#,
+                r#"{"kind":null}"#, r#"{"apiVersion":"v2"}"#, r#"{"metadata":{"unknown":false}}"#,
+                r#"{"unknown":null}"#, r#"{"kind":"ConfigMap","kind":"ConfigMap"}"#,
+                r#"{"metadata":{"name":"x","na\u006de":"y"}}"#, r#"{"data":{"x":"ok","\u0078":"bad"}}"#] {
+        assert (try encode(bad, "v1", "ConfigMap", 4096)).is_err()
+    }
+    let b = EncodeBudget { fields: 1, limit: 1 }
+    reserve_fields(mut b, 1)?
+    assert (try reserve_fields(mut b, 1)).is_err()
+    let nested = std.text.Builder.new()
+    nested.push_str(r#"{"items":["#)
+    for _ in 0..MAX_DEPTH { nested.push_str("[") }
+    for _ in 0..MAX_DEPTH { nested.push_str("]") }
+    nested.push_str("]}")
+    assert (try reencode(std.text.Builder.finish(move nested), "List")).is_err()
+}
+
+test "protobuf encode keeps optional zero fields, string maps, base64 and signed int64" {
+    let raw = r#"{"metadata":{"generation":-9223372036854775808,"deletionGracePeriodSeconds":0,"annotations":{"a/b":"π"}},"data":{"":""},"immutable":false,"binaryData":{"key":"AP7/"}}"#
+    let back = reencode(raw, "ConfigMap")?
+    assert back.contains(r#""generation":-9223372036854775808"#)
+    assert back.contains(r#""deletionGracePeriodSeconds":0"#)
+    assert back.contains(r#""annotations":{"a/b":"π"}"#)
+    assert back.contains(r#""immutable":false"#)
+    assert back.contains(r#""data":{"":""}"#)
+    assert back.contains(r#""binaryData":{"key":"AP7/"}"#)
+    assert reencode(r#"{"metadata":{"generation":9223372036854775807}}"#, "ConfigMap")?.contains("9223372036854775807")
+    for bad in [r#"{"metadata":{"generation":9223372036854775808}}"#, r#"{"metadata":{"generation":-9223372036854775809}}"#,
+                r#"{"metadata":{"generation":1e2}}"#, r#"{"metadata":{"generation":"2"}}"#, r#"{"data":{"a":1}}"#,
+                r#"{"data":[]}"#, r#"{"immutable":22}"#, r#"{"binaryData":{"key":"YQ"}}"#, r#"{"binaryData":{"key":"YR=="}}"#] {
+        assert (try encode(bad, "v1", "ConfigMap", 4096)).is_err()
+    }
+}
+
+test "protobuf encode inline structs, ordered lists, quantities and IntOrString" {
+    let pod = r#"{"spec":{"volumes":[{"name":"v","emptyDir":{"sizeLimit":"2Gi"}}],"containers":[{"name":"a","resources":{"limits":{"cpu":"125m"}}},{"name":"b"}]}}"#
+    let back = reencode(pod, "Pod")?
+    assert back.contains(r#""name":"v","emptyDir":{"sizeLimit":"2Gi"}"#)
+    assert back.contains(r#""containers":[{"name":"a","resources":{"limits":{"cpu":"125m"}}},{"name":"b"}]"#)
+    let svc = r#"{"spec":{"ports":[{"port":80,"targetPort":"8080"},{"port":443,"targetPort":0}]}}"#
+    assert reencode(svc, "Service")?.contains(r#""ports":[{"port":80,"targetPort":"8080"},{"port":443,"targetPort":0}]"#)
+    for bad in [r#"{"spec":{"ports":{"port":80}}}"#, r#"{"spec":{"ports":[{"port":2147483648}]}}"#,
+                r#"{"spec":{"ports":[{"targetPort":1.5}]}}"#, r#"{"spec":{"ports":[{"targetPort":true}]}}"#] {
+        assert (try encode(bad, "v1", "Service", 4096)).is_err()
+    }
+    for good in ["0", ".5", "1.25", "+10m", "-1e-4", "3E+4", "32Ki", "9012345678901234567890n"] { assert valid_amount(good) }
+    for bad in ["", "-.", "1kB", "1..2", "Ki", "1mCPU", "1e", "1E+foo", "1e+1.5", "1e+-1", "1E++2"] { assert !valid_amount(bad) }
+    assert (try reencode(r#"{"spec":{"volumes":[{"emptyDir":{"sizeLimit":"7TiB"}}]}}"#, "Pod")).is_err()
+}
+
+test "protobuf encode exact RFC3339 times before epoch, offset and outlying years" {
+    let raw = r#"{"firstTimestamp":"0001-01-01T00:00:00Z","lastTimestamp":"9999-12-31T23:59:59Z","eventTime":"1970-01-01T00:59:59.999999+01:00"}"#
+    let back = reencode(raw, "Event")?
+    assert back.contains("0001-01-01T00:00:00Z")
+    assert back.contains("9999-12-31T23:59:59Z")
+    assert back.contains("1969-12-31T23:59:59.999999Z")
+    let zero = reencode(r#"{"eventTime":"1970-01-01T00:00:00.000000Z"}"#, "Event")?
+    assert zero.contains("1970-01-01T00:00:00.000000Z")
+    for bad in [r#"{"firstTimestamp":"2001-02-29T00:00:00Z"}"#, r#"{"firstTimestamp":"2001-04-02T00:00:00.1Z"}"#,
+                r#"{"firstTimestamp":"2001-04-02T00:00:00.0012Z"}"#, r#"{"firstTimestamp":"2016-12-31T23:59:60Z"}"#,
+                r#"{"firstTimestamp":"0001-01-01T00:00:00+05:00"}"#, r#"{"eventTime":"2000-01-01T00:00:00.0000011Z"}"#] {
+        assert (try reencode(bad, "Event")).is_err()
+    }
+}
+
+test "protobuf encode validates and preserves embedded raw JSON, extras and FieldsV1" {
+    let raw = r#"{"items":[{"n":9007199254740993,"other":[true,null,0.10]}]}"#
+    assert reencode(raw, "List")?.contains(r#""items":[{"n":9007199254740993,"other":[true,null,0.10]}]"#)
+    assert (try reencode(r#"{"items":[{"nested":[{"k":true,"\u006b":null}]}]}"#, "List")).is_err()
+    let fields = r#"{"metadata":{"managedFields":[{"fieldsV1":{"f:spec":{"f:selector":{}}}}]}}"#
+    assert reencode(fields, "ConfigMap")?.contains(r#""fieldsV1":{"f:spec":{"f:selector":{}}}"#)
+    assert (try reencode(r#"{"metadata":{"managedFields":[{"fieldsV1":[]}]}}"#, "ConfigMap")).is_err()
+    let review = encode(r#"{"spec":{"extra":{"id":["a","b"]}}}"#, "authorization.k8s.io/v1", "SubjectAccessReview", 1024)?
+    assert decode(review.view_of(), "authorization.k8s.io/v1", "SubjectAccessReview", 1024)?.contains(r#""extra":{"id":["a","b"]}"#)
+}

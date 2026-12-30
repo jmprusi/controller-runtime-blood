@@ -1,0 +1,51 @@
+namespace bloodclient
+
+priv fn protobuf_writes(flag: str, ns: str, h2: bool, reject: bool)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let kube = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = if h2 { controller_runtime.ApiClient.from_kubeconfig_http2(kube)? }
+        else { controller_runtime.ApiClient.from_kubeconfig(kube)? }
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf_writes(true)
+    let create = controller_runtime.Operation { verb: "create", version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    if reject {
+        let request = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sample","namespace":NS},"data":{"message":"reject"}}"#
+        let (code, reason) = try {
+            let _ = api.execute(create, request.replace("NS", std.json.encode(ns)))?
+            (0u64, "")
+        } catch {
+            controller_runtime.Error { code, reason, .. } => (code, reason.clone()),
+            err => fail err,
+        }
+        let quoted = std.json.encode(reason)
+        std.sys.Stdio.write_out("{\"code\":$code,\"reason\":$quoted}")?
+        return
+    }
+    let update = controller_runtime.Operation { verb: "update", version: "v1", kind: "ConfigMap", ns: ns.clone(), name: "sample" }
+    // Exceed the initial HTTP/2 flow-control window in each direction.
+    let pad = std.text.Builder.new()
+    for _ in 0..8192 { pad.push_str("xxxxxxxxxxxxxxxx") }
+    let first = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sample","namespace":NS,"labels":{"stage":"one"}},"data":{"message":"hello 🌊","pad":PAD},"binaryData":{"payload":"AP8B"}}"#
+    let body = first.replace("NS", std.json.encode(ns)).replace("PAD", std.json.encode(std.text.Builder.finish(move pad)))
+    let created = api.execute(create, body)?
+    let next = controller_runtime.Unstructured.new(created)?
+    next.set_nested_json(["metadata", "labels", "stage"], r#""two""#)?
+    next.set_nested_json(["data", "message"], r#""updated 雪""#)?
+    next.set_nested_json(["binaryData", "payload"], r#""/wD+AQ==""#)?
+    let updated = api.execute(update, next.raw())?
+    let old = controller_runtime.Unstructured.new(created)?
+    old.set_nested_json(["data", "message"], r#""stale""#)?
+    let (conflict, reason) = try {
+        let _ = api.execute(update, old.raw())?
+        (0u64, "")
+    } catch {
+        controller_runtime.Error { code, reason, .. } => (code, reason.clone()),
+        err => fail err,
+    }
+    create.dry_run = true
+    let draft = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"generateName":"draft-","namespace":NS},"data":{"message":"preview"}}"#
+    let preview = api.execute(create, draft.replace("NS", std.json.encode(ns)))?
+    let quoted = std.json.encode(reason)
+    std.sys.Stdio.write_out("{\"created\":$created,\"updated\":$updated,\"conflict\":$conflict,\"reason\":$quoted,\"preview\":$preview}")?
+}

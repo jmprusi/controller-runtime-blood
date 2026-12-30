@@ -49,7 +49,7 @@ priv fn check_watch_denial(config: controller_runtime.Kubeconfig, ns: str)
     fail controller_runtime.Error { message: "watch outside allowed scope" }
 }
 
-priv fn mask_events(endpoint: str, body: str)
+priv fn mask_events(endpoint: str, body: str, protobuf: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let input = std.json.decode<WatchInput>(body)?
@@ -59,6 +59,7 @@ priv fn mask_events(endpoint: str, body: str)
     let binding = target.typed<CreateConfigMap>()?
     let query = controller_runtime.WatchQuery { resource_version: input.rv.clone(), label_selector: "watched=yes" }
     let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+    api.use_protobuf(protobuf)
     let hook = WatchMask { allowed: input.ns.clone() }
     let stream = controller_runtime.ApiClient.watch_typed_with(move api, binding, query, move hook)?
     defer controller_runtime.InterceptedTypedWatch.close(move stream)

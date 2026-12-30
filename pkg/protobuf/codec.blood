@@ -70,6 +70,10 @@ priv fn type_meta(mut budget: Budget, data: [u8]) -> (str, str) from {} fails { 
 /// the inner bytes. Kubernetes may return a Status instead of a resource.
 /// The same limit bounds the uncompressed wire message and JSON document.
 pub fn decode(bytes: [u8], version: str, kind: str, limit: u64) -> str from {} fails { Invalid } {
+    decode_object(bytes, version, kind, limit, true)?
+}
+
+priv fn decode_object(bytes: [u8], version: str, kind: str, limit: u64, allow_status: bool) -> str from {} fails { Invalid } {
     if bytes.len() < 4 || bytes.len() > limit || bytes.len() > MAX_MESSAGE ||
         bytes[0] != 'k' || bytes[1] != '8' || bytes[2] != 's' || bytes[3] != 0 { fail Invalid {} }
     let data = bytes[4..]
@@ -92,7 +96,7 @@ pub fn decode(bytes: [u8], version: str, kind: str, limit: u64) -> str from {} f
         }
     }
     let (api_version, actual) = type_meta(mut budget, bytes_of(data, meta ?? fail Invalid {})?)?
-    if (version != api_version || kind != actual) && (api_version != "v1" || actual != "Status") { fail Invalid {} }
+    if (version != api_version || kind != actual) && (!allow_status || api_version != "v1" || actual != "Status") { fail Invalid {} }
     let id = root_id(api_version, actual)
     if id == 0 { fail Invalid {} }
     let raw = bytes_of(data, body ?? fail Invalid {})?

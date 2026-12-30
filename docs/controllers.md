@@ -565,11 +565,20 @@ each open response flow into the normal cache. Dynamic subscriptions
 synchronize on demand. A clean disconnect after synchronization resumes
 from the latest complete resourceVersion.
 
-An unsupported initial request (HTTP 400 or 422), expiry, a timeout or
-EOF before the end marker discards the partial snapshot and falls back
-to LIST followed by WATCH. The page size applies to the fallback and
-later relists. Authorization failures and invalid initial objects stop
-the feed. Keep both `list` and `watch` permissions for recovery.
+If a live watch expires, only that feed starts a replacement stream.
+The manager sends `sendInitialEvents=true` with `NotOlderThan` and the last
+complete resourceVersion. If that revision has also expired, the manager
+tries once without it. It keeps the old snapshot available for comparison
+and marks the feed unready until a complete replacement arrives. An
+incomplete replacement cannot publish objects or advance the cursor.
+
+An unsupported snapshot request (HTTP 400 or 422), expiry without a
+cursor, timeout or EOF before the end marker falls back to paginated
+LIST followed by WATCH. That feed keeps using ordinary relists afterward.
+Authorization failures and invalid initial objects stop the feed. Keep both
+`list` and `watch` permissions for recovery. The [shared tests](../test/conformance/manager_watch_list_test.go)
+cover fallback and [the live informer test](../test/integration/envtest_protobuf_informer_test.go)
+compares both startup modes with the pinned client.
 
 The [Greeting test](../test/integration/envtest_manager_stream_test.go) and
 [rollout test](../test/integration/envtest_rollout_test.go) deliberately withhold

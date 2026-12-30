@@ -510,10 +510,10 @@ priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget
     fails { Error, std.sys.IoError, std.json.Bad } {
     if !api.interceptors.is_empty() && move intercept_fake(api, op, target, body)? is .Some(reply) { return move reply }
     let path = target.path
-    if op.metadata_only && op.verb == "get" {
-        return api_request(mut api, WireRequest { method: "GET", path, accept: METADATA_ACCEPT })?
+    if api.connection.endpoint.protobuf_writes && api.script.is_none() && protobuf_writable(op) {
+        return write_protobuf_object(mut api, op, path, body)?
     }
-    if api.connection.endpoint.protobuf && !op.metadata_only && !op.status &&
+    if (op.metadata_only || api.connection.endpoint.protobuf) && !op.status &&
         op.subresource.is_empty() && (op.verb == "get" || op.verb == "list") {
         return read_object_request(mut api, op, path, op.list_kind)?
     }

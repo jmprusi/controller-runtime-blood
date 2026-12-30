@@ -1,15 +1,14 @@
 # controller_runtime.protobuf
 
-A pure Blood decoder for the Kubernetes protobuf wire format. The runtime
-uses it for opted-in full-object GET and paginated LIST requests. Operators
-normally set `ctrl.Config.protobuf = true` or call `api.use_protobuf(true)`.
-JSON remains the default. Neither Go nor a schema compiler is required to
-build or use this package.
+A pure Blood codec for the Kubernetes protobuf wire format. The runtime
+uses it for GET, paginated LIST and WATCH when `ctrl.Config.protobuf` is
+enabled. Set `ctrl.Config.protobuf_writes` separately for CREATE and UPDATE.
+JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
+shows both options. The SDK needs no Go or schema compiler.
 
 ## Decode an envelope
 
-The package exposes two functions. `supports(version, kind)` checks an
-exact external Kubernetes type. `decode(bytes, version, kind, limit)`
+`supports(version, kind)` checks an exact external Kubernetes type. `decode(bytes, version, kind, limit)`
 returns a complete JSON document or `Invalid`. The decoder takes bytes
 after HTTP decompression. Supply the collection kind, for example
 `ConfigMapList`, when decoding a page.
@@ -31,6 +30,40 @@ integers without conversion through a float. It handles byte strings,
 quantities, IntOrString, Time, MicroTime, FieldsV1 and RawExtension.
 An empty root collection uses `items: []` so that a caller can iterate it.
 
+## Encode an object
+
+```blood
+let raw = r#"{"metadata":{"name":"example","namespace":"dev"},"data":{"key":"value"}}"#
+let bytes = controller_runtime.protobuf.encode(raw, "v1", "ConfigMap", 8 * 1024 * 1024)?
+```
+
+The [encoder](encode.blood) uses the same table as the decoder. A caller
+supplies the API version and kind. When the input also includes them,
+both must agree. The encoder preserves optional false and zero fields,
+parses signed integers at their declared width and accepts base64 for byte
+fields. A missing byte-map value decodes as an empty string, following
+the pinned Go unmarshaler. A zero timestamp in a map decodes as `null`.
+Time uses whole seconds and MicroTime uses six fractional digits.
+A value with unsupported precision fails before any write.
+
+## Decode a watch stream
+
+A response with `application/vnd.kubernetes.protobuf;stream=watch` contains
+a sequence of [length-prefixed frames](watch.blood). The four-byte
+big-endian length covers the raw `metav1.WatchEvent`. Its object field
+carries the Kubernetes envelope inside a `RawExtension`.
+
+1. Call `watch_size(bytes, limit)` on the buffered prefix. A partial length
+   or body returns `.None`. A zero or oversized declaration fails immediately.
+2. Pass exactly the returned number of bytes, including the four-byte
+   prefix, to `decode_watch(frame, version, kind, limit)`. For a metadata
+   projection, use `meta.k8s.io/v1` and `PartialObjectMetadata`.
+3. Consume that frame only. At EOF, leftover bytes mean a truncated event.
+
+The output has `type` and `object` fields. Only an `ERROR` event accepts a
+v1 Status in place of the requested object. The client treats a non-2xx
+handshake as an ordinary API response, without watch framing.
+
 ## Scope and limits
 
 - The [schema](schema.blood) contains 320 external version and kind pairs
@@ -38,7 +71,7 @@ An empty root collection uses `items: []` so that a caller can iterate it.
   The set includes list kinds and historical versions. A particular API
   server will serve only a subset.
 - The supplied byte limit applies separately to the uncompressed wire
-  message and the JSON result. The decoder caps both at 64 MiB. It
+  message and the JSON representation. The codec caps both at 64 MiB. It
   limits nesting to 48 message levels and budgets 524,288 fields per
   envelope. Packed scalars also consume one budget unit per payload byte.
 - Unknown fields, unsupported inner encodings, mismatched types, duplicate
@@ -46,15 +79,18 @@ An empty root collection uses `items: []` so that a caller can iterate it.
   decoding. Use JSON for newer schemas if the server adds fields outside
   the pinned table. A malformed binary response never triggers a silent
   second request.
-- This module decodes reads. Binary writes, custom schemas and framed
-  watch events are outside its scope.
+- A metadata-only read or watch uses the built-in metadata schema even
+  when the target is a custom resource. Full custom schemas are outside
+  the registered type table.
 
 ## Check the schema
 
 From the full development checkout, `make test-protobuf` checks the table
-against client-go and compares two serialized examples of each registered
-type. `make test-envtest` also checks the actual HTTP negotiation and
-continuation requests against a disposable Kubernetes API server.
+against client-go and compares an empty and populated example of each
+type in both directions. The Go serializer decodes Blood output without
+type hints. The suite also covers map defaults and framed watch events.
+`make test-envtest` checks HTTP negotiation, pagination, watch recovery
+and persisted changes against a disposable Kubernetes API server.
 
 After changing the pinned Kubernetes version, regenerate the table in
 the development checkout, review its diff and run both checks.
@@ -66,4 +102,4 @@ make test-envtest
 ```
 
 The Go reference uses the pinned Kubernetes type and JSON field tags. Only
-the generated Blood table ships in the SDK alongside the native decoder.
+the generated Blood table ships in the SDK alongside the native codec.

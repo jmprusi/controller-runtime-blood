@@ -6,6 +6,12 @@ priv const METADATA_LIST_KIND: str = "PartialObjectMetadataList"
 priv const METADATA_ACCEPT: str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json"
 priv const METADATA_LIST_ACCEPT: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 
+// Only metadata clients can request the universal Protobuf projection,
+// even for a CRD with no generated schema. Keep the two JSON alternatives
+// in client-go order for servers that cannot produce that representation.
+priv const PROTOBUF_METADATA_ACCEPT: str = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json"
+priv const PROTOBUF_METADATA_LIST_ACCEPT: str = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
+
 // Status messages and arbitrary server-supplied reasons can echo the
 // original object. Keep only a recognized reason, status code and retry hint.
 priv fn metadata_error(err: Error) -> Error from {} {
@@ -46,10 +52,8 @@ priv fn empty_metadata_items(version: str, kind: str, rows: std.json.Cursor) -> 
     version == METADATA_VERSION && kind == METADATA_LIST_KIND && rows.kind()? is .Null
 }
 
-// A full fallback and a claimed partial object both pass through exactly the
-// same projection. Keep the original kind for owner references and writes.
-priv fn metadata_object(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool)
-    -> Object from {} fails { Error, std.json.Bad } {
+priv fn check_metadata_type(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool)
+    fails { Error, std.json.Bad } {
     let v = doc.get_field("apiVersion")?
     let k = doc.get_field("kind")?
     let optional = list_item || (bookmark && v.is_none() && k.is_none())
@@ -60,6 +64,13 @@ priv fn metadata_object(doc: std.json.Cursor, resource: Resource, list_item: boo
     let full = (omit_version || version == resource.version) && (omit_kind || kind == resource.kind)
     let partial = (omit_version || version == METADATA_VERSION) && (omit_kind || kind == METADATA_KIND)
     if !full && !partial { fail Error { message: "unexpected metadata type" } }
+}
+
+// A full fallback and a claimed partial object both pass through exactly the
+// same projection. Keep the original kind for owner references and writes.
+priv fn metadata_object(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool)
+    -> Object from {} fails { Error, std.json.Bad } {
+    check_metadata_type(doc, resource, list_item, bookmark)?
     let meta = metadata(doc)?
     if meta.version.is_empty() || (!bookmark && meta.uid.is_empty()) ||
         ((!bookmark || !meta.name.is_empty()) && !object_name(meta.name)) ||

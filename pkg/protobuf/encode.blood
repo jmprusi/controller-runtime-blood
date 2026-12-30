@@ -1,0 +1,153 @@
+namespace controller_runtime.protobuf
+
+/// Encode one Kubernetes object as k8s\x00 + runtime.Unknown. The supplied
+/// binding identifies the wire type. Reject conflicting TypeMeta, fields
+/// outside the generated schema and ambiguous JSON rather than dropping data.
+/// The size cap applies separately to the JSON input and encoded message.
+pub fn encode(raw: str, version: str, kind: str, limit: u64) -> std.bytes.Bytes from {} fails { Invalid } {
+    let id = root_id(version, kind)
+    if id == 0 || raw.len() > limit || raw.len() > MAX_MESSAGE { fail Invalid {} }
+    let input = std.json.Cursor.new(raw)
+    let doc = input.next_doc() ?? fail Invalid {}
+    let .Some(value) = doc else { fail Invalid {} }
+    if !input.at_end() { fail Invalid {} }
+    let w = proto.Writer.new()
+    w.raw([107, 56, 115, 0])
+    let meta = w.begin_message(1)
+    w.present_string(1, version)
+    w.present_string(2, kind)
+    w.end_message(1, meta)
+    let body = w.begin_message(2)
+    let budget = EncodeBudget { fields: MAX_FIELDS - 4, limit: if limit > MAX_MESSAGE { MAX_MESSAGE } else { limit } }
+    encode_message(mut w, mut budget, value, id, 0, version, kind) ?? fail Invalid {}
+    w.end_message(2, body)
+    if w.len() > budget.limit { fail Invalid {} }
+    proto.Writer.finish_bytes(move w)
+}
+
+@derive(Copy)
+priv struct EncodeBudget {
+    limit: u64,
+    fields: u64,
+}
+
+priv fn reserve_fields(mut budget: EncodeBudget, count: u64) fails { Invalid } {
+    if count > budget.fields { fail Invalid {} }
+    budget.fields -= count
+}
+
+priv fn encode_message(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.json.Cursor,
+                       id: u64, depth: u64, version: str, kind: str) fails { Invalid, std.json.Bad } {
+    if depth >= MAX_DEPTH || !(doc.kind()? is .Object) { fail Invalid {} }
+    let keys = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let cursor = doc
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        // The largest generated message is considerably smaller than this.
+        if keys.contains(key) || values.len() >= 512 { fail Invalid {} }
+        keys.insert(move key, values.len())
+        values.push(field.value)
+    }
+    if depth == 0 {
+        if move keys.remove("apiVersion") is .Some(i) && values[i].as_str()? != version { fail Invalid {} }
+        if move keys.remove("kind") is .Some(i) && values[i].as_str()? != kind { fail Invalid {} }
+    }
+    encode_columns(mut w, mut budget, mut keys, values, id, depth)?
+    if !keys.is_empty() { fail Invalid {} }
+}
+
+// Walk the same descriptor as decode(). An inline struct consumes its
+// portion of the parent's key set. JSON omission tags only affect reads.
+// Explicit false, zero or "" may be a present optional scalar on the wire.
+priv fn encode_columns(mut w: proto.Writer, mut budget: EncodeBudget, mut keys: Map<str, u64>,
+                       values: Vec<std.json.Cursor>, id: u64, depth: u64) fails { Invalid, std.json.Bad } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    for token in descriptor(id).split(" ") {
+        if token.is_empty() { continue }
+        let parts = token.split(":")
+        let number = (std.num.parse_u64(parts[0]) ?? fail Invalid {}).to_u32()
+        let name = parts[1]
+        let t = parts[2]
+        let code = if t.ends_with("?") || t.ends_with("!") { t[0..t.len()-1].clone() } else { t.clone() }
+        if name.is_empty() {
+            let nested = std.num.parse_u64(code) ?? fail Invalid {}
+            reserve_fields(mut budget, 1)?
+            let mark = w.begin_message(proto.FieldNumber(number))
+            encode_columns(mut w, mut budget, mut keys, values, nested, depth + 1)?
+            w.end_message(number, mark)
+        } else if move keys.remove(name) is .Some(i) {
+            if values[i].kind()? is .Null { continue }
+            encode_column(mut w, mut budget, values[i], number, code, depth)?
+        }
+        if w.len() > budget.limit { fail Invalid {} }
+    }
+}
+
+priv fn encode_column(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.json.Cursor,
+                      number: u32, code: str, depth: u64) fails { Invalid, std.json.Bad } {
+    let cursor = doc
+    if code.starts_with("*") {
+        if !(doc.kind()? is .Array) { fail Invalid {} }
+        loop {
+            let .Some(item) = cursor.next_elem()? else { break }
+            encode_value(mut w, mut budget, item, number, code[1..], depth)?
+        }
+    } else if code.starts_with("+") {
+        if !(doc.kind()? is .Object) { fail Invalid {} }
+        let seen = Map.new<str, bool>()
+        loop {
+            let .Some(field) = cursor.next_field()? else { break }
+            let key = field.key_str()?
+            if seen.contains(key) { fail Invalid {} }
+            reserve_fields(mut budget, 2)?
+            let mark = w.begin_message(proto.FieldNumber(number))
+            w.present_string(1, key)
+            seen.insert(move key, true)
+            // Kubernetes omits entry field 2 for a nil byte slice, while
+            // zero Time and nil ExtraValue use an empty submessage.
+            if field.value.kind()? is .Null {
+                if code == "+t" || code == "+a" {
+                    reserve_fields(mut budget, 1)?
+                    w.present_bytes(2, [])
+                } else if code != "+d" { fail Invalid {} }
+            } else {
+                encode_value(mut w, mut budget, field.value, 2, code[1..], depth)?
+            }
+            w.end_message(number, mark)
+            if w.len() > budget.limit { fail Invalid {} }
+        }
+    } else {
+        encode_value(mut w, mut budget, doc, number, code, depth)?
+    }
+}
+
+priv fn encode_value(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.json.Cursor,
+                     number: u32, code: str, depth: u64) fails { Invalid, std.json.Bad } {
+    reserve_fields(mut budget, 1)?
+    let field = proto.FieldNumber(number)
+    match code {
+        "s" => w.present_string(field, doc.as_str()?),
+        "b" => w.present_bool(field, doc.as_bool()?),
+        "i" => w.present_int32(field, std.json.decode_bytes<i32>(doc.raw()?)?),
+        "j" => w.present_int64(field, std.json.decode_bytes<i64>(doc.raw()?)?),
+        "d" => {
+            let text = doc.as_str()?
+            let bytes = std.enc.base64_decode_vec(text, .Standard) ?? fail Invalid {}
+            w.present_bytes(field, bytes.view_of())
+        },
+        _ => {
+            let mark = w.begin_message(field)
+            match code {
+                "u" | "t" | "x" | "q" | "r" | "f" | "a" => encode_special(mut w, mut budget, doc, code, depth)?,
+                _ => {
+                    let nested = std.num.parse_u64(code) ?? fail Invalid {}
+                    encode_message(mut w, mut budget, doc, nested, depth + 1, "", "")?
+                },
+            }
+            w.end_message(number, mark)
+        },
+    }
+    if w.len() > budget.limit { fail Invalid {} }
+}

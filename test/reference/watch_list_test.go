@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +79,61 @@ func TestWatchListTimeoutAndFallback(t *testing.T) {
 		if fallbackWatchList(err) {
 			t.Fatalf("unexpected fallback: %v", err)
 		}
+	}
+}
+
+func TestWatchListReplacementCursor(t *testing.T) {
+	const expired = `{"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","code":410,"reason":"Expired"}}`
+	marker := func(rv string) string {
+		return fmt.Sprintf(`{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"resourceVersion":%q,"annotations":{"k8s.io/initial-events-end":"true"}}}}`, rv)
+	}
+	add := func(rv string) string {
+		return fmt.Sprintf(`{"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"dev","name":"a","uid":"uid-1","resourceVersion":%q}}}`, rv)
+	}
+	steps := []struct{ rv, events string }{
+		{"", marker("initial") + add("live+/=") + expired},
+		{"live+/=", add("uncommitted") + expired},
+		{"", add("older") + marker("snapshot") + expired},
+		{"snapshot", marker("empty") + add("last")},
+	}
+	var calls int
+	api := subresourceClient(func(req *http.Request) (*http.Response, error) {
+		if calls == len(steps) {
+			t.Fatalf("unexpected call: %s", req.URL)
+		}
+		step := steps[calls]
+		calls++
+		q := req.URL.Query()
+		if q.Get("resourceVersion") != step.rv || q.Has("resourceVersion") != (step.rv != "") ||
+			q.Get("watch") != "true" || q.Get("sendInitialEvents") != "true" ||
+			q.Get("resourceVersionMatch") != "NotOlderThan" || q.Get("allowWatchBookmarks") != "true" {
+			t.Fatalf("request %d: unexpected query: %v", calls, q)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(step.events))}, nil
+	}).api
+	b := Binding{api: api, resource: Resource{Version: "v1", Kind: "ConfigMap", Namespace: "dev"}, path: "/api/v1/namespaces/dev/configmaps", noBookmarks: true}
+	var sequence []string
+	err := b.watchListFeed(t.Context(), 0, func(items []*Object) bool {
+		sequence = append(sequence, fmt.Sprintf("initial %d", len(items)))
+		return true
+	}, func(update informerUpdate) bool {
+		switch {
+		case update.expired:
+			sequence = append(sequence, "expired")
+		case update.event.Object != nil:
+			rv := update.event.Object.(*Object).ResourceVersion
+			sequence = append(sequence, "event "+rv)
+			return rv != "last"
+		default:
+			sequence = append(sequence, "snapshot "+update.version)
+			for _, item := range update.items {
+				sequence = append(sequence, "row "+item.ResourceVersion)
+			}
+		}
+		return true
+	})
+	want := []string{"initial 0", "event live+/=", "expired", "snapshot snapshot", "row older", "expired", "snapshot empty", "event last"}
+	if err != nil || calls != len(steps) || !slices.Equal(sequence, want) {
+		t.Fatalf("watch made %d calls, delivered %v, error %v", calls, sequence, err)
 	}
 }

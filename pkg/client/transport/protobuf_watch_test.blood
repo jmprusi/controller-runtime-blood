@@ -1,0 +1,126 @@
+namespace controller_runtime
+
+// Produced with the pinned client-go streaming encoder used by
+// TestWatchWire, including four-byte network-order lengths.
+priv const ADDED_WIRE: str = "AAAAWwoFQURERUQSUgpQazhzAAoPCgJ2MRIJQ29uZmlnTWFwEjUKGwoEaXRlbRIAGgNkZXYiACoDb25lMgExOABCABIKCgV2YWx1ZRIBMRoKCgNrZXkSAwD/ARoAIgA="
+priv const MODIFIED_WIRE: str = "AAAAXgoITU9ESUZJRUQSUgpQazhzAAoPCgJ2MRIJQ29uZmlnTWFwEjUKGwoEaXRlbRIAGgNkZXYiACoDb25lMgEyOABCABIKCgV2YWx1ZRIBMhoKCgNrZXkSAwD/ARoAIgA="
+priv const BOOKMARK_WIRE: str = "AAAAXwoIQk9PS01BUksSUwpRazhzAAoPCgJ2MRIJQ29uZmlnTWFwEjYKNAoAEgAaACIAKgAyATM4AEIAYiEKGWs4cy5pby9pbml0aWFsLWV2ZW50cy1lbmQSBHRydWUaACIA"
+priv const DELETED_WIRE: str = "AAAAXQoHREVMRVRFRBJSClBrOHMACg8KAnYxEglDb25maWdNYXASNQobCgRpdGVtEgAaA2RldiIAKgNvbmUyATQ4AEIAEgoKBXZhbHVlEgE0GgoKA2tleRIDAP8BGgAiAA=="
+priv const EXPIRED_WIRE: str = "AAAASQoFRVJST1ISQAo+azhzAAoMCgJ2MRIGU3RhdHVzEiYKBgoAEgAaABIHRmFpbHVyZRoHZXhwaXJlZCIHRXhwaXJlZDCaAxoAIgA="
+
+priv fn watch_map_type() -> Resource from {} {
+    Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+}
+
+test "protobuf direct watch handles every split in a frame without losing the next record" {
+    let a = std.enc.base64_decode_vec(ADDED_WIRE, .Standard)?
+    let b = std.enc.base64_decode_vec(MODIFIED_WIRE, .Standard)?
+    let headers = Headers { code: 200 }
+    for i in 0..a.len() {
+        let pending = std.bytes.Bytes.new()
+        pending.push_bytes(a.view_of()[0..i])
+        assert next_binary_api_event(mut pending, false, watch_map_type(), .None, headers, false)?.is_none()
+        assert pending.len() == i
+        pending.push_bytes(a.view_of()[i..])
+        pending.push_bytes(b.view_of())
+        let added = next_binary_api_event(mut pending, false, watch_map_type(), .None, headers, false)? ?? ""
+        assert added.contains(r#""type":"ADDED""#) && added.contains(r#""resourceVersion":"1""#)
+        assert pending.len() == b.len()
+        let modified = next_binary_api_event(mut pending, true, watch_map_type(), .None, headers, false)? ?? ""
+        assert modified.contains(r#""type":"MODIFIED""#) && modified.contains(r#""resourceVersion":"2""#)
+        assert pending.is_empty()
+        assert next_binary_api_event(mut pending, true, watch_map_type(), .None, headers, false)?.is_none()
+    }
+}
+
+test "protobuf watch validates the stream parameter separately from quoted text" {
+    let mime = "application/vnd.kubernetes.protobuf"
+    for extra in [";stream=watch", "; Stream = \"watch\"", ";as=PartialObjectMetadata;g=meta.k8s.io;v=v1;stream=watch"] {
+        assert protobuf_watch_media(Headers { media: "$mime$extra" })?
+    }
+    for extra in ["", "; stream=json", ";note=\"quoted;stream=watch\"", ";stream=watch;stream=watch", ";stream=watch;"] {
+        assert (try protobuf_watch_media(Headers { media: "$mime$extra" })).is_err()
+    }
+    assert !protobuf_watch_media(Headers { media: "application/json;stream=watch" })?
+    assert (try protobuf_watch_media(Headers { media: "$mime;stream=watch", repeated_media: true })).is_err()
+}
+
+priv fn invalid_binary_event(mut pending: std.bytes.Bytes, eof: bool) -> bool fails { std.json.Bad } {
+    try {
+        let _ = next_binary_api_event(mut pending, eof, watch_map_type(), .None, Headers { code: 200 }, false)?
+        false
+    } catch {
+        Error { message, .. } => if eof { message == "incomplete protobuf watch frame" } else { message == invalid_protobuf().message },
+        err => fail err,
+    }
+}
+
+test "protobuf direct watch rejects a truncated or oversized successor only after delivering the valid frame" {
+    let bytes = std.enc.base64_decode_vec(ADDED_WIRE, .Standard)?
+    let pending = std.bytes.Bytes.new()
+    let h = Headers { code: 200 }
+    pending.push_bytes(bytes.view_of())
+    pending.push_bytes([0, 0, 0, 10, 4])
+    assert next_binary_api_event(mut pending, true, watch_map_type(), .None, h, false)?.is_some()
+    assert invalid_binary_event(mut pending, true)?
+    pending.clear()
+    pending.push_bytes([255, 255, 255, 255])
+    assert invalid_binary_event(mut pending, false)?
+    pending.clear()
+    pending.push_bytes([0, 0, 0, 0])
+    assert invalid_binary_event(mut pending, false)?
+}
+
+test "protobuf managed watches advance the cursor through bookmarks and preserve it on expiry" {
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), protobuf: true }
+    let version = "before"
+    let resource = watch_map_type()
+    for data in [ADDED_WIRE, MODIFIED_WIRE, BOOKMARK_WIRE, DELETED_WIRE, EXPIRED_WIRE] {
+        let row = std.enc.base64_decode_vec(data, .Standard)?
+        frames.pending.push_bytes(row.view_of())
+    }
+    let .Item { obj, deleted } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert version == "1" && !deleted && obj.metadata.name == "item"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Item { .. }
+    assert version == "2"
+    let .Item { deleted: removed, .. } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert version == "4" && removed
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Expired
+    assert version == "4"
+}
+
+test "protobuf watch-list boundary syncs exactly once across fragments" {
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true, protobuf: true }
+    let version = "before"
+    let resource = watch_map_type()
+    let added = std.enc.base64_decode_vec(ADDED_WIRE, .Standard)?
+    let bookmark = std.enc.base64_decode_vec(BOOKMARK_WIRE, .Standard)?
+    frames.pending.push_bytes(added.view_of())
+    frames.pending.push_bytes(bookmark.view_of()[0..2])
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Item { .. }
+    assert frames.initial && version == "before"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert frames.pending.len() == 2
+    frames.pending.push_bytes(bookmark.view_of()[2..])
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Boundary
+    assert !frames.initial && version == "3"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert frames.pending.is_empty()
+}
+
+test "protobuf watch rejects an object with the wrong identity or representation" {
+    let data = std.enc.base64_decode_vec(ADDED_WIRE, .Standard)?
+    let secret = Resource { version: "v1", kind: "Secret", ns: "dev" }
+    assert (try binary_watch_frame(data.view_of(), secret, false)).is_err()
+    assert (try binary_watch_frame(data.view_of(), watch_map_type(), true)).is_err()
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(std.enc.base64_decode_vec(EXPIRED_WIRE, .Standard)?.view_of())
+    let status = try {
+        let _ = next_binary_api_event(mut stream, true, watch_map_type(), .None, Headers { code: 200 }, false)?
+        0u64
+    } catch {
+        Error { code, .. } => code,
+        err => fail err,
+    }
+    assert status == 410
+}

@@ -10,6 +10,19 @@ import (
 	"time"
 )
 
+// A streaming replacement keeps the last delivered cursor. A bootstrap or
+// a retry after the server rejects that cursor asks for the latest snapshot.
+func watchListQuery(selector, rv string) url.Values {
+	q := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "sendInitialEvents": {"true"}, "resourceVersionMatch": {"NotOlderThan"}}
+	if selector != "" {
+		q.Set("labelSelector", selector)
+	}
+	if rv != "" {
+		q.Set("resourceVersion", rv)
+	}
+	return q
+}
+
 func TestManagerWatchList(t *testing.T) {
 	binary := clientBinary(t)
 	const (
@@ -19,13 +32,7 @@ func TestManagerWatchList(t *testing.T) {
 		endKey    = "k8s.io/initial-events-end"
 		selected  = label + "=true"
 	)
-	query := func(selector string) url.Values {
-		q := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "sendInitialEvents": {"true"}, "resourceVersionMatch": {"NotOlderThan"}}
-		if selector != "" {
-			q.Set("labelSelector", selector)
-		}
-		return q
-	}
+	query := func(selector string) url.Values { return watchListQuery(selector, "") }
 	boundary := func(version, kind, rv string) object {
 		return object{"apiVersion": version, "kind": kind, "metadata": object{"resourceVersion": rv, "annotations": object{endKey: "true"}}}
 	}
@@ -111,11 +118,136 @@ func TestManagerWatchList(t *testing.T) {
 		syncRoot(r, "rv+/=")
 		close(r.done)
 		a.watch("rv+/=").reject(410)
+		// A handshake 410 reopens a streaming snapshot first. Only the
+		// rejection of that replacement should trigger the ordinary LIST.
+		a.expect("GET", people, watchListQuery(selected, "rv+/=")).reject(422)
 		a.expect("GET", people, url.Values{"labelSelector": {selected}, "limit": {"2"}}).ok(personList("next"))
 		resume := a.watch("next")
 		resume.sendEvent("ADDED", drift("kai", "3"))
 		a.patch("kai", "3", object{key: "value-3"}).ok(drift("kai", "3"))
 		stopManager(a, syscall.SIGTERM, resume)
+	})
+	expire := func(r request) {
+		r.sendEvent("ERROR", exchange{}.reject(410).response)
+		close(r.done)
+	}
+	t.Run("replacement-repeated-expiry", func(t *testing.T) {
+		const field = "metadata.name!=old"
+		a, addr := probedManager(t, binary, manager+" --watch-field-selector=dev-sync,lab.example/v1,Person,"+field)
+		a.discover(discovery, groupDiscovery, people)
+		open := func(rv string) request {
+			t.Helper()
+			q := watchListQuery(selected, rv)
+			q.Set("fieldSelector", field)
+			return a.expect("GET", people, q)
+		}
+		first := open("")
+		syncRoot(first, "one")
+		first.sendEvent("ADDED", drift("kai", "live+/="))
+		a.patch("kai", "live+/=", object{key: "value-live+/="}).ok(drift("kai", "live+/="))
+		checkProbe(t, addr, "GET", "/readyz", 200)
+		expire(first)
+		next := open("live+/=")
+		next.sendEvent("ADDED", drift("kai", "new"))
+		pending(a)
+		// Expiry invalidates readiness until this feed publishes again.
+		checkProbe(t, addr, "GET", "/readyz", 503)
+		syncRoot(next, "two")
+		a.patch("kai", "new", object{key: "value-new"}).ok(drift("kai", "new"))
+		checkProbe(t, addr, "GET", "/readyz", 200)
+		// The same connection now processes live events again, including
+		// ordinary bookmarks that advance the next replacement's cursor.
+		next.sendEvent("MODIFIED", drift("kai", "later"))
+		a.patch("kai", "later", object{key: "value-later"}).ok(drift("kai", "later"))
+		next.sendEvent("BOOKMARK", object{"apiVersion": personVersion, "kind": "Person", "metadata": object{"resourceVersion": "watermark"}})
+		expire(next)
+		last := open("watermark")
+		last.sendEvent("ADDED", drift("other", "fresh"))
+		pending(a)
+		syncRoot(last, "three")
+		a.patch("other", "fresh", object{key: "value-fresh"}).ok(drift("other", "fresh"))
+		close(last.done)
+		q := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {"three"}, "labelSelector": {selected}, "fieldSelector": {field}}
+		stopManager(a, syscall.SIGTERM, a.expect("GET", people, q))
+	})
+	for _, mode := range []string{"eof", "422", "twice-expired"} {
+		t.Run("replacement-fallback-"+mode, func(t *testing.T) {
+			a, first := start(t, " --list-page-size=1")
+			syncRoot(first, "first")
+			expire(first)
+			replacement := a.expect("GET", people, watchListQuery(selected, "first"))
+			switch mode {
+			case "eof":
+				replacement.sendEvent("ADDED", drift("discard", "draft"))
+				pending(a)
+				close(replacement.done)
+			case "422":
+				replacement.reject(422)
+			case "twice-expired":
+				replacement.reject(410)
+				latest := a.expect("GET", people, query(selected))
+				latest.sendEvent("ADDED", drift("discard", "draft"))
+				expire(latest)
+			}
+			q := url.Values{"labelSelector": {selected}, "limit": {"1"}}
+			page := personList("snapshot", ownerRoot("fresh"))
+			page["metadata"].(object)["continue"] = "page+/="
+			a.expect("GET", people, q).ok(page)
+			q.Set("continue", "page+/=")
+			a.expect("GET", people, q).ok(personList("snapshot"))
+			stream := a.watch("snapshot")
+			stream.sendEvent("MODIFIED", drift("fresh", "2"))
+			a.patch("fresh", "2", object{key: "value-2"}).ok(drift("fresh", "2"))
+			stopManager(a, syscall.SIGTERM, stream)
+		})
+	}
+	t.Run("replacement-expired-cursor", func(t *testing.T) {
+		a, first := start(t, "")
+		syncRoot(first, "before")
+		expire(first)
+		replacement := a.expect("GET", people, watchListQuery(selected, "before"))
+		replacement.sendEvent("ADDED", drift("discard", "draft"))
+		expire(replacement)
+		// An expired cursor before the replacement boundary is forgotten
+		// once. None of the attempted snapshot's rows may escape.
+		latest := a.expect("GET", people, query(selected))
+		latest.sendEvent("ADDED", drift("kai", "6"))
+		pending(a)
+		syncRoot(latest, "after")
+		a.patch("kai", "6", object{key: "value-6"}).ok(drift("kai", "6"))
+		stopManager(a, syscall.SIGTERM, latest)
+	})
+	for _, mode := range []string{"live", "replacement"} {
+		t.Run("forbidden-expiry-"+mode, func(t *testing.T) {
+			a, first := start(t, "")
+			syncRoot(first, "one")
+			var attempt request
+			if mode == "live" {
+				close(first.done)
+				attempt = a.watch("one")
+			} else {
+				expire(first)
+				attempt = a.expect("GET", people, watchListQuery(selected, "one"))
+			}
+			// A contradictory body cannot turn an HTTP 403 into a retry.
+			attempt.reply(exchange{status: 403, response: exchange{}.reject(410).response})
+			a.finish(true)
+		})
+	}
+	t.Run("replacement-missing-key", func(t *testing.T) {
+		a := startRuntime(t, binary, "requests", personVersion+" Person dev --watch --metadata-only --selector=tier=a"+flag, false)
+		a.discover(discovery, groupDiscovery, people)
+		first := expectAccept(t, a.expect("GET", people, query("tier=a")), acceptPartial)
+		p := partialObject(ownerRoot("kai"))
+		first.sendEvent("ADDED", p)
+		first.sendEvent("BOOKMARK", boundary(metaVersion, partialKind, "2"))
+		expectAccept(t, a.get("kai"), acceptPartial).ok(p)
+		expire(first)
+		replacement := expectAccept(t, a.expect("GET", people, watchListQuery("tier=a", "2")), acceptPartial)
+		pending(a)
+		replacement.sendEvent("BOOKMARK", boundary(metaVersion, partialKind, "3"))
+		expectAccept(t, a.get("kai"), acceptPartial).reject(404)
+		stopManager(a, syscall.SIGTERM, replacement)
 	})
 	t.Run("dynamic-projection-tls", func(t *testing.T) {
 		const flags = " --metadata-only=dev-sync,v1,ConfigMap --strip-managed-fields=dev-sync,v1,ConfigMap --watch-value=dev-sync,v1,ConfigMap,spec.binding.keys,metadata.managedFields[*].manager"

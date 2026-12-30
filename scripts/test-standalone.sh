@@ -12,6 +12,7 @@ if ./scripts/new-operator.sh "$work/project" 2>/dev/null; then
     exit 1
 fi
 cd "$work/project"
+python3 "$root/scripts/check-docs.py" --workspace "$work/project"
 for file in deploy.yaml sample.yaml greeting.yaml kustomization.yaml \
             webhooks/kustomization.yaml webhooks/admission.yaml webhooks/versions.yaml \
             webhooks/server/kustomization.yaml webhooks/server/service.yaml webhooks/server/deployment.yaml \

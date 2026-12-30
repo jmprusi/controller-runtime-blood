@@ -25,7 +25,7 @@ priv struct WatchBuffer {
     excluded: str = "",
     transform: LocalTransform = .None,
     pending: std.bytes.Bytes, offset: u64 = 0, metadata_only: bool = false,
-    strip: bool = false, initial: bool = false,
+    strip: bool = false, initial: bool = false, protobuf: bool = false,
 }
 priv enum WatchFrame { More, Expired, Boundary, Item { obj: Object, deleted: bool } }
 
@@ -36,13 +36,17 @@ priv fn open_watch(mut client: Client, fd: std.os.Fd, move transfer: Transfer, m
     let pending = std.bytes.Bytes.new()
     decode_body(mut transfer, mut pending, false)?
     let code = transfer.headers.code
-    if code == 200 { return .Open { reader: WatchReader { transfer, frames: WatchBuffer { pending, metadata_only, initial } } } }
+    if code == 200 {
+        let protobuf = transfer.protobuf_watch
+        return .Open { reader: WatchReader { transfer, frames: WatchBuffer { pending, metadata_only, initial, protobuf } } }
+    }
     while !(transfer.phase is .Done) {
         if pending.len() > MAX_FRAME { fail Error { message: "oversized watch error" } }
         let count = receive_transfer(mut client, fd, mut transfer, deadline)?
         decode_body(mut transfer, mut pending, count == 0)?
     }
     if pending.len() > MAX_FRAME { fail Error { message: "oversized watch error" } }
+    watch_status_body(transfer, mut pending)?
     let status = api_status(pending) ?? Status { kind: "", code }
     let effective = if status.code != 0 { status.code } else { code }
     if code != 401 && code != 403 && status.reason != "Unauthorized" && status.reason != "Forbidden" {
@@ -67,13 +71,19 @@ priv fn check_watch_status(obj: std.json.Cursor) fails { Error, std.json.Bad } {
 priv fn next_watch_frame(mut frames: WatchBuffer, resource: Resource, legacy: bool, mut version: str) -> WatchFrame from {}
     fails { Error, std.json.Bad } {
     // Advance through a batch without shifting its remaining bytes per event.
-    let cursor = std.json.Cursor.new(frames.pending.view_of()[frames.offset..])
     loop {
+        let remaining = frames.pending.view_of()[frames.offset..]
+        let (count, raw) = if frames.protobuf {
+            let .Some(pair) = move binary_watch_frame(remaining, resource, frames.metadata_only)? else { break }
+            move pair
+        } else { (0u64, "") }
+        let cursor = if frames.protobuf { std.json.Cursor.new(raw) } else { std.json.Cursor.new(remaining) }
         let doc = try { cursor.next_doc()? } catch {
-            std.json.Bad { found: .End, .. } => break,
+            std.json.Bad { found: .End, .. } if !frames.protobuf => break,
             err => fail err,
         }
-        let .Some(event) = doc else { break }
+        let .Some(event) = doc else { frames.offset += cursor.offset(); break }
+        let consumed = if frames.protobuf { count } else { cursor.offset() }
         if event.raw()?.len > MAX_FRAME { fail Error { message: "oversized watch frame" } }
         let action = event.field("type")?.as_str()?
         let obj = event.field("object")?
@@ -81,7 +91,7 @@ priv fn next_watch_frame(mut frames: WatchBuffer, resource: Resource, legacy: bo
             check_watch_status(obj)?
             let reason = obj.str_or("reason", "")?
             let code = obj.u64_or("code", 0)?
-            if expired(reason, code) { return .Expired }
+            if expired(reason, code) { frames.offset += consumed; return .Expired }
             let err = watch_api_error(0, obj.raw()?, 0)
             if frames.metadata_only { fail metadata_error(err) }
             fail err
@@ -90,12 +100,12 @@ priv fn next_watch_frame(mut frames: WatchBuffer, resource: Resource, legacy: bo
             decode_event(obj, resource, true, action == "BOOKMARK")?
         } else { transform_object(obj, resource, false, action == "BOOKMARK", frames.metadata_only, frames.strip, frames.transform, frames.excluded)? }
         if action == "BOOKMARK" {
+            frames.offset += consumed
             if frames.initial {
                 let .Some(annotations) = item.metadata.annotations else { continue }
                 if annotations.lookup("k8s.io/initial-events-end") != .Some("true") { continue }
                 version = item.metadata.version.clone()
                 frames.initial = false
-                frames.offset += cursor.offset()
                 return .Boundary
             }
             version = item.metadata.version.clone()
@@ -106,15 +116,14 @@ priv fn next_watch_frame(mut frames: WatchBuffer, resource: Resource, legacy: bo
             if frames.metadata_only { fail Error { message: "unknown metadata watch event" } }
             fail Error { message: "unknown watch event: $action" }
         }
+        frames.offset += consumed
         if !frames.initial { version = item.metadata.version.clone() }
         let deleted = action == "DELETED"
-        frames.offset += cursor.offset()
         return .Item { obj: item, deleted }
     }
-    let consumed = frames.offset + cursor.offset()
-    frames.pending.consume(consumed)
+    frames.pending.consume(frames.offset)
     frames.offset = 0
-    if frames.pending.len() > MAX_FRAME { fail Error { message: "oversized watch frame" } }
+    if !frames.protobuf && frames.pending.len() > MAX_FRAME { fail Error { message: "oversized watch frame" } }
     .More
 }
 
@@ -127,7 +136,7 @@ priv fn watch_once<M: Managed + std.Shareable>(managed: M, mut client: Client, r
         return false
     }
     let path = binding_watch_path(binding, selector, version)?
-    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut client, path, binding.metadata_only, std.u64.MAX, false)?
+    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut client, path, binding.metadata_only, std.u64.MAX, false, false)?
     defer std.sys.Net.close_quiet(move fd)
     let .Open { reader } = open_watch(mut client, fd, move transfer, binding.metadata_only, false, deadline)? else { return false }
     loop {

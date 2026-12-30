@@ -97,6 +97,7 @@ priv fn manager_endpoint(config: Registration, rest: Option<view std.sync.Mutex<
     }
     let prepared = prepare_endpoint(move settings, rest)?
     prepared.endpoint.protobuf = config.protobuf
+    prepared.endpoint.protobuf_writes = config.protobuf_writes
     move prepared
 }
 

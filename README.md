@@ -84,9 +84,9 @@ The source archive adds development tools, comparisons and reports.
 The project tests against **controller-runtime v0.25.3**, **client-go v0.37.4**
 and a disposable **Kubernetes 1.37.0** API server with etcd.
 
-- [x] **4,273 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
+- [x] **4,281 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
 - [x] Generic and typed clients, CRDs, server-side apply, status and scale, shared caches, indexes, work queues, leader election, probes, metrics and webhooks.
-- [x] Opt-in protobuf reads for registered Kubernetes types. The [wire tests](test/wirecontract/) compare 640 encoded examples against the pinned Go serializer. CRDs keep using JSON.
+- [x] [Protobuf reads and watches](docs/client.md#prefer-protobuf-for-built-in-reads) for built-ins and metadata projections, including custom resource metadata. Enable [binary creates and updates](docs/client.md#send-protobuf-creates-and-updates) separately. Full custom resources use JSON. The [wire tests](test/wirecontract/) cover 320 registered Kubernetes types.
 - [x] Generated bindings type-checked for 72 top-level built-in resources and 42 named JSON subresources. Live operations cover a subset of those types.
 - [ ] Full upstream parity remains open. Examples include arbitrary cache and client constructors, recovery from native traps, complete Kubernetes codecs, and streaming exec, attach and port-forward transports.
 

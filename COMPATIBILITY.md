@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,273 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,281 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -271,7 +271,10 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Tunnel API TLS through an HTTPS CONNECT proxy with independent proxy roots and DNS or IP identity. Keep API client certificates inside the tunnel. [Shared](test/conformance/kubeconfig_https_proxy_test.go) · [Live](test/integration/envtest_kubeconfig_https_proxy_test.go)
 - [ ] Support credential plugins and the remaining kubeconfig transport surface. Runtime subprocesses are intentionally excluded from Blood.
 - [x] Opt into native protobuf for full GET and paginated LIST of registered types, with JSON fallback and Kubernetes Status decoding. Compare 640 encodings across 320 registered versions and kinds. [Decoder](pkg/protobuf/) · [Wire cases](test/wirecontract/roundtrip_test.go) · [Live](test/integration/envtest_protobuf_test.go)
-- [ ] Encode protobuf writes, negotiate binary metadata and watch streams, and support extension schemas.
+- [x] Negotiate protobuf metadata GET and LIST for built-ins and custom resources. Validate the projected type and support JSON fallback. [Live](test/integration/envtest_protobuf_metadata_test.go)
+- [x] Stream framed protobuf watch events, including metadata, bookmarks and Status errors. Validate split frames and handle expired revisions in managed informers. [Wire](test/wirecontract/watch_test.go) · [Direct](test/integration/envtest_protobuf_watch_test.go) · [Managed](test/integration/envtest_protobuf_informer_test.go)
+- [x] Opt into protobuf CREATE and UPDATE for registered parent resources. Validate the returned identity, preserve dry-run semantics and return conflicts without replay. [Encoder](pkg/protobuf/encode.blood) · [Wire](test/wirecontract/encode_test.go) · [Live](test/integration/envtest_protobuf_write_test.go)
+- [ ] Load custom binary schemas and negotiate binary payloads for all subresources and actions.
 - [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 

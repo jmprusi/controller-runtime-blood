@@ -1,0 +1,120 @@
+namespace controller_runtime.protobuf
+
+// RawExtension and FieldsV1 are opaque JSON, including integer and decimal
+// literals. Check container structure without converting values to a float.
+priv fn check_embedded(mut budget: EncodeBudget, doc: std.json.Cursor, depth: u64) fails { Invalid, std.json.Bad } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    let cursor = doc
+    if doc.kind()? is .Object {
+        let seen = Map.new<str, bool>()
+        loop {
+            let .Some(field) = cursor.next_field()? else { break }
+            reserve_fields(mut budget, 1)?
+            let key = field.key_str()?
+            if seen.contains(key) { fail Invalid {} }
+            seen.insert(move key, true)
+            check_embedded(mut budget, field.value, depth + 1)?
+        }
+    } else if doc.kind()? is .Array {
+        loop {
+            let .Some(item) = cursor.next_elem()? else { break }
+            reserve_fields(mut budget, 1)?
+            check_embedded(mut budget, item, depth + 1)?
+        }
+    }
+}
+
+priv fn encode_special(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.json.Cursor,
+                      code: str, depth: u64) fails { Invalid, std.json.Bad } {
+    match code {
+        "a" => encode_column(mut w, mut budget, doc, 1, "*s", depth + 1)?,
+        "r" | "f" => {
+            if code == "f" && !(doc.kind()? is .Object) { fail Invalid {} }
+            check_embedded(mut budget, doc, depth + 1)?
+            reserve_fields(mut budget, 1)?
+            w.present_bytes(1, doc.raw()?)
+        },
+        "q" => {
+            reserve_fields(mut budget, 1)?
+            let amount = if doc.kind()? is .Str { doc.as_str()? } else { std.bytes.to_str(doc.raw()?) ?? fail Invalid {} }
+            if !valid_amount(amount) { fail Invalid {} }
+            w.present_string(1, amount)
+        },
+        "x" => {
+            reserve_fields(mut budget, 2)?
+            if doc.kind()? is .Str {
+                w.present_int64(1, 1)
+                w.present_string(3, doc.as_str()?)
+            } else {
+                w.present_int64(1, 0)
+                w.present_int32(2, std.json.decode_bytes<i32>(doc.raw()?)?)
+            }
+        },
+        "t" | "u" => {
+            reserve_fields(mut budget, 2)?
+            encode_time(mut w, doc.as_str()?, code == "u")?
+        },
+        _ => fail Invalid {},
+    }
+}
+
+// Quantity's wire value is a string. Validate the numeric grammar and
+// recognized Kubernetes suffixes, retaining the original decimal precision.
+priv fn valid_amount(amount: str) -> bool {
+    if amount.is_empty() { return false }
+    let i = 0u64
+    if amount.byte(0) == '+' || amount.byte(0) == '-' { i += 1 }
+    let digits = 0u64
+    let dot = false
+    while i < amount.len() {
+        let c = amount.byte(i)
+        if c >= '0' && c <= '9' { digits += 1 }
+        else if !dot && c == '.' { dot = true }
+        else { break }
+        i += 1
+    }
+    if digits == 0 { return false }
+    let suffix = amount[i..]
+    match suffix {
+        "" | "n" | "u" | "m" | "k" | "M" | "G" | "T" | "P" | "E" |
+        "Ki" | "Mi" | "Gi" | "Ti" | "Pi" | "Ei" => true,
+        _ => {
+            if !suffix.starts_with("e") && !suffix.starts_with("E") { return false }
+            let positive = suffix.starts_with("e+") || suffix.starts_with("E+")
+            let exponent = if positive { suffix[2..].clone() } else { suffix[1..].clone() }
+            if positive && (exponent.starts_with("-") || exponent.starts_with("+")) { return false }
+            let parsed: Option<i32> = try std.num.parse_i32(exponent)
+            parsed.is_some()
+        },
+    }
+}
+
+// Mirror iso_time's Gregorian normalization. Only the normalized year is
+// converted to i64 nanoseconds. UTC offsets participate in the bounds check.
+priv fn encode_time(mut w: proto.Writer, text: str, micro: bool) fails { Invalid } {
+    let end = if micro { 26u64 } else { 19u64 }
+    if text.len() != end + 1 && text.len() != end + 6 { fail Invalid {} }
+    if text.byte(4) != '-' || text.byte(10) != 'T' || text.byte(17) > '5' || (micro && text.byte(19) != '.') { fail Invalid {} }
+    // A four-digit fraction plus Z has the same width as a zone offset.
+    // Reject it here rather than admitting precision lost in the decoder.
+    if text.len() == end + 1 {
+        if text.byte(end) != 'Z' { fail Invalid {} }
+    } else if (text.byte(end) != '+' && text.byte(end) != '-') || text.byte(end+3) != ':' {
+        fail Invalid {}
+    }
+    for i in 0..4 {
+        if text.byte(i) < '0' || text.byte(i) > '9' { fail Invalid {} }
+    }
+    let year = std.num.parse_i32(text[0..4]) ?? fail Invalid {}
+    if year < 1 { fail Invalid {} }
+    let offset = 0i64
+    while year < 1800 { year += 400; offset -= 12622780800 }
+    while year >= 2200 { year -= 400; offset += 12622780800 }
+    let stamp = std.time.parse_rfc3339("$year${text[4..]}") ?? fail Invalid {}
+    let seconds = stamp.ns / 1000000000 + offset
+    let nanos = stamp.ns % 1000000000
+    if nanos < 0 { seconds -= 1; nanos += 1000000000 }
+    if seconds < -62135596800 || seconds > 253402300799 { fail Invalid {} }
+    w.present_int64(1, seconds)
+    w.present_int32(2, nanos.to_i32())
+}

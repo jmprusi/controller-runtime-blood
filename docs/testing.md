@@ -4,21 +4,21 @@
 
 ## Verification snapshot
 
-On December 30, 2026 the following groups passed locally on macOS arm64
+On December 31, 2026 the following groups passed locally on macOS arm64
 with Blood 0.0.25, Go 1.27.5, controller-runtime v0.25.3 and client-go v0.37.4.
 The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,273 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 854 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,281 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 888 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 42 | Offline application, manager configuration, test fixture and protobuf checks |
-| [Go reference](../test/reference/) | 593 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 74 | Offline application, manager configuration, test fixture and protobuf checks |
+| [Go reference](../test/reference/) | 594 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 204 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Local API server tests | 484 | 469 Kubernetes cases plus 12 protobuf cases, two queue checks and a certificate check |
-| [Protobuf wire comparisons](../test/wirecontract/) | 640 | Empty and populated examples of each of 320 external Kubernetes types |
+| Local API server suite | 505 | 502 Kubernetes cases including 32 protobuf checks, plus two queue checks and a certificate check |
+| [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
 | [Linux image checks](../scripts/build-operator-image.sh) | 2 | Static amd64 and arm64 binaries and image archive structure |
@@ -119,6 +119,7 @@ nor client needs curl at runtime.
 | `make test-timeout` | Interrupt stalled reconciles and verify other keys, watches, retries and metrics |
 | `make test-typed-queue` | Compare object queue storage, typed queue factories, retry outcomes and source backpressure |
 | `make test-stream` | Exercise the standalone channel controller, validation and HTTP/2 session reuse |
+| `make test-protobuf` | Check the registry, encoder, decoder and framed watch events against the Kubernetes serializers |
 | `make test-typed-create` | Check creation, generated names and typed response handling in Go and Blood |
 | `make test-typed-merge` | Compare the Go and Blood typed client helpers on the same Deployment edits |
 | `make test-requeue` | Check rate-limited polling, label readiness, deletion and cancellation |
@@ -215,7 +216,9 @@ avoid downloading it. The suite disables existing-cluster mode, binds to
 loopback and creates temporary service accounts and RBAC. It also checks
 [Go/Blood Lease handoff](../test/integration/envtest_election_test.go),
 [namespace isolation](../test/integration/envtest_namespaces_test.go) and
-[client operations](../test/integration/envtest_client_test.go). No ambient
+[client operations](../test/integration/envtest_client_test.go), including
+[protobuf writes](../test/integration/envtest_protobuf_write_test.go) and
+[watch recovery](../test/integration/envtest_protobuf_informer_test.go). No ambient
 kubeconfig or external cluster is needed.
 
 The [direct comparison](../test/integration/parity_test.go) varies the source and

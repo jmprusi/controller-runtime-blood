@@ -1,0 +1,57 @@
+namespace controller_runtime.protobuf
+
+test "protobuf byte maps distinguish nil from empty on writes and normalize both on reads" {
+    let absent = encode(r#"{"binaryData":{"a":null}}"#, "v1", "ConfigMap", 512)?
+    let empty = encode(r#"{"binaryData":{"a":""}}"#, "v1", "ConfigMap", 512)?
+    let key_only = envelope("v1", "ConfigMap", [26, 3, 10, 1, 'a'])
+    let explicit = envelope("v1", "ConfigMap", [26, 5, 10, 1, 'a', 18, 0])
+    assert absent.len() == key_only.len()
+    assert empty.len() == explicit.len()
+    for i in 0..absent.len() { assert absent.view_of()[i] == key_only.view_of()[i] }
+    for i in 0..empty.len() { assert empty.view_of()[i] == explicit.view_of()[i] }
+    let raw = decode(absent.view_of(), "v1", "ConfigMap", 512)?
+    assert raw.contains(r#""binaryData":{"a":""}"#)
+    assert raw == decode(empty.view_of(), "v1", "ConfigMap", 512)?
+    let values = reencode(r#"{"data":{"a":null,"b":"","c":"AP7/"}}"#, "Secret")?
+    assert values.contains(r#""data":{"a":"","b":"","c":"AP7/"}"#)
+}
+
+test "protobuf byte map exceptions do not loosen keys, other map types or wire validation" {
+    let text = envelope("v1", "ConfigMap", [18, 3, 10, 1, 'a'])
+    assert (try decode(text.view_of(), "v1", "ConfigMap", 512)).is_err()
+    let missing_key = envelope("v1", "ConfigMap", [26, 2, 18, 0])
+    assert (try decode(missing_key.view_of(), "v1", "ConfigMap", 512)).is_err()
+    let wrong = envelope("v1", "ConfigMap", [26, 5, 10, 1, 'a', 16, 0])
+    assert (try decode(wrong.view_of(), "v1", "ConfigMap", 512)).is_err()
+    let repeated = envelope("v1", "ConfigMap", [26, 3, 10, 1, 'a', 26, 5, 10, 1, 'a', 18, 0])
+    assert (try decode(repeated.view_of(), "v1", "ConfigMap", 512)).is_err()
+    assert (try reencode(r#"{"data":{"a":null}}"#, "ConfigMap")).is_err()
+    assert (try reencode(r#"{"binaryData":{"a":null,"\u0061":null}}"#, "ConfigMap")).is_err()
+}
+
+test "protobuf zero Time map values round trip separately from the Unix epoch" {
+    let status = r#"{"status":{"disruptedPods":{"a":null,"b":"1970-01-01T00:00:00Z"}}}"#
+    for version in ["policy/v1", "policy/v1beta1"] {
+        let w = encode(status, version, "PodDisruptionBudget", 512)?
+        let raw = decode(w.view_of(), version, "PodDisruptionBudget", 512)?
+        assert raw.contains(r#""disruptedPods":{"a":null,"b":"1970-01-01T00:00:00Z"}"#)
+        let again = encode(raw, version, "PodDisruptionBudget", 512)?
+        assert decode(again.view_of(), version, "PodDisruptionBudget", 512)? == raw
+    }
+}
+
+test "protobuf ExtraValue maps write empty submessages for both null and empty arrays" {
+    let version = "authorization.k8s.io/v1"
+    let kind = "SubjectAccessReview"
+    let absent = encode(r#"{"spec":{"extra":{"a":null}}}"#, version, kind, 512)?
+    let empty = encode(r#"{"spec":{"extra":{"a":[]}}}"#, version, kind, 512)?
+    assert absent.len() == empty.len()
+    for i in 0..absent.len() { assert absent.view_of()[i] == empty.view_of()[i] }
+    assert decode(absent.view_of(), version, kind, 512)?.contains(r#""extra":{"a":[]}"#)
+    let obj = encode(r#"{"spec":{"extra":{"a":["","x"]}}}"#, version, kind, 512)?
+    assert decode(obj.view_of(), version, kind, 512)?.contains(r#""extra":{"a":["","x"]}"#)
+    for bad in [r#"{"spec":{"extra":{"a":[null]}}}"#, r#"{"spec":{"extra":{"a":"x"}}}"#,
+                r#"{"spec":{"extra":{"a":null,"\u0061":[]}}}"#] {
+        assert (try encode(bad, version, kind, 512)).is_err()
+    }
+}

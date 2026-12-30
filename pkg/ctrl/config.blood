@@ -13,8 +13,10 @@ pub struct Config {
     priv source: Source,
     /// When enabled every API connection must negotiate HTTP/2.
     pub http2: bool = false,
-    /// Prefer Kubernetes Protobuf for supported GET and LIST requests.
+    /// Prefer Kubernetes Protobuf for supported GET, LIST and WATCH requests.
     pub protobuf: bool = false,
+    /// Opt in separately to protobuf CREATE and UPDATE of known built-ins.
+    pub protobuf_writes: bool = false,
 }
 
 pub fn Config.kubeconfig(selector: controller_runtime.Kubeconfig) -> Config from {} {
@@ -49,6 +51,7 @@ pub fn Config.client(config: Config) -> controller_runtime.ApiClient from {}
         },
     }
     api.use_protobuf(config.protobuf)
+    api.use_protobuf_writes(config.protobuf_writes)
     move api
 }
 
@@ -66,5 +69,6 @@ pub fn Config.registration(config: Config, resource: controller_runtime.Resource
     }
     reg.http2 = config.http2
     reg.protobuf = config.protobuf
+    reg.protobuf_writes = config.protobuf_writes
     move reg
 }

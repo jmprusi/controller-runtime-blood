@@ -74,15 +74,17 @@ impl controller_runtime.Managed for ObserveAccount {
     }
 }
 
-priv fn serve_listener(endpoint: str, ns: str)
+priv fn serve_listener(endpoint: str, ns: str, protobuf: bool, watch_list: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
     let account = controller_runtime.Resource { version: "v1", kind: "ServiceAccount", ns: ns.clone() }
     let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    config.protobuf = protobuf
     let manager = controller_runtime.Manager.new<ObserveAccount>()
     manager.share_informers = true
+    manager.watch_list = watch_list
     let builder = controller_runtime.ControllerBuilder.new(move config)
     builder.name = "observe"
     builder.watches(account, .RequestField { path: r#"metadata.annotations["lab.example/request"]"# })

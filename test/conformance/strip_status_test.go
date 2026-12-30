@@ -117,6 +117,7 @@ func TestManagerStripStatus(t *testing.T) {
 			repair("7", "second")
 			stream.sendEvent("ERROR", exchange{}.reject(410).response)
 			close(stream.done)
+			expectAccept(t, a.expect("GET", deploymentPath, watchListQuery("stage=prod", "6")), "application/json").reject(422)
 			a.expect("GET", deploymentPath, url.Values{"labelSelector": {"stage=prod"}}).ok(ownedList("Deployment", "fresh", dep("8", "third")))
 			// As with a regular dynamic relist the watch and owner read may
 			// start in either order. The new response replaces the snapshot.

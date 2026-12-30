@@ -55,7 +55,7 @@ verify-blood: build lint test-unit test-minimal standalone test-crdgen test-pack
 verify: verify-blood test
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest ./...
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 

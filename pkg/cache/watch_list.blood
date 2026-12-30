@@ -7,6 +7,23 @@ priv struct FeedGate {
     proceed: std.sync.Channel<()>,
 }
 
+// Streaming snapshots carry a cursor on replacement but not at startup.
+// Only startup passes through the one-use gate. Falling back to paginated
+// LIST switches the producer to ordinary LIST+WATCH recovery.
+@derive(Copy)
+priv enum FeedPhase { Startup, Replacing, Streaming, Ordinary }
+priv struct FeedCursor { phase: FeedPhase, version: str }
+
+priv fn snapshot_pending(cursor: FeedCursor) -> bool {
+    cursor.phase is .Startup || cursor.phase is .Replacing
+}
+
+priv fn publish_feed_snapshot(target: InformerTarget, move items: Vec<Object>, cursor: FeedCursor)
+    needs { std.tasks.Tasks } fails { Error } {
+    if cursor.phase is .Startup { initial_snapshot(target, move items, cursor.version)? }
+    else { inform_at(target, .Replace { items }, cursor.version)? }
+}
+
 priv fn streaming_initial(target: InformerTarget) -> bool {
     match target {
         .Group { feeds, .. } => feeds.gate.is_some(),
@@ -43,8 +60,8 @@ priv fn initial_snapshot(target: InformerTarget, move items: Vec<Object>, versio
     }
 }
 
-priv fn watch_list_path(binding: Binding, selector: str) -> str from {} fails { Error } {
-    let path = binding_watch_path(binding, selector, "")?
+priv fn watch_list_path(binding: Binding, selector: str, version: str) -> str from {} fails { Error } {
+    let path = binding_watch_path(binding, selector, version)?
     // The initial stream cannot be published without a completion marker.
     // Once established, ordinary reconnects honor the per-feed preference.
     if !binding.bookmarks { query_param(mut path, "allowWatchBookmarks", "true") }

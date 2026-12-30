@@ -1,0 +1,52 @@
+namespace controller_runtime.protobuf
+
+/// A protobuf watch uses a four-byte network-order length, followed by
+/// a raw metav1.WatchEvent. The bytes after the first frame belong to the
+/// next event. Reject an oversized declaration before buffering its body.
+pub fn watch_size(data: [u8], limit: u64) -> Option<u64> from {} fails { Invalid } {
+    if data.len() < 4 { return .None }
+    let n: u64 = 0
+    for i in 0..4 { n = n * 256 + data[i].to_u64() }
+    if n == 0 || n > limit || n > MAX_MESSAGE { fail Invalid {} }
+    if n + 4 > data.len() { return .None }
+    .Some(n + 4)
+}
+
+/// Decode exactly one length-prefixed frame. Only RawExtension.raw is
+/// enveloped in runtime.Unknown. ERROR must carry a v1 Status, while every
+/// other event must carry the requested resource or metadata projection.
+pub fn decode_watch(data: [u8], version: str, kind: str, limit: u64) -> str from {} fails { Invalid } {
+    let n = watch_size(data, limit)? ?? fail Invalid {}
+    if n != data.len() || !supports(version, kind) { fail Invalid {} }
+    let frame = data[4..]
+    let r = reader(frame)?
+    let budget = Budget {}
+    let action = ""
+    let extension: Option<proto.Field> = .None
+    let seen = Map.new<u32, bool>()
+    while step(mut budget, mut r, frame)? is .Some(f) {
+        one(mut seen, f)?
+        match f.number() {
+            1 => action = string_of(frame, f, 8)?,
+            2 => extension = .Some(f),
+            _ => fail Invalid {},
+        }
+    }
+    if action != "ADDED" && action != "MODIFIED" && action != "DELETED" &&
+        action != "BOOKMARK" && action != "ERROR" { fail Invalid {} }
+    let ext = bytes_of(frame, extension ?? fail Invalid {})?
+    let inner = reader(ext)?
+    let only = step(mut budget, mut inner, ext)? ?? fail Invalid {}
+    if only.number() != 1 || step(mut budget, mut inner, ext)?.is_some() { fail Invalid {} }
+    let payload = bytes_of(ext, only)?
+    let prefix = "{\"type\":\"$action\",\"object\":"
+    if prefix.len() + 1 >= limit { fail Invalid {} }
+    let maximum = if limit > MAX_MESSAGE { MAX_MESSAGE } else { limit }
+    let obj = if action == "ERROR" {
+        decode_object(payload, "v1", "Status", maximum, false)?
+    } else {
+        decode_object(payload, version, kind, maximum, false)?
+    }
+    if obj.len() > maximum - prefix.len() - 1 { fail Invalid {} }
+    "$prefix$obj}"
+}

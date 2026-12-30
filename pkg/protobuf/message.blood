@@ -29,7 +29,11 @@ priv fn map_values(mut budget: Budget, data: [u8], fields: Vec<proto.Field>,
         keys.insert(move name, true)
         push(mut out, escaped, limit)?
         push(mut out, ":", limit)?
-        let raw = value(mut budget, entry, r, v ?? fail Invalid {}, code, limit - out.len(), depth)?
+        // The Go byte-map decoder initializes even a missing value to
+        // []byte{}, so a key-only entry reads back as empty base64.
+        let raw = if v is .Some(field) {
+            value(mut budget, entry, r, field, code, limit - out.len(), depth)?
+        } else if code == "d" { "\"\"" } else { fail Invalid {} }
         push(mut out, raw, limit)?
     }
     push(mut out, "}", limit)?

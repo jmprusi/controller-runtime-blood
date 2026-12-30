@@ -58,7 +58,7 @@ test "protobuf preference is scoped to ordinary supported reads and carried thro
     for i in 0..calls.len() {
         let accept = if (i >= 2 && i <= 5) || i == 11 {
             "application/vnd.kubernetes.protobuf,application/json"
-        } else if i == 6 { METADATA_ACCEPT } else { "application/json" }
+        } else if i == 6 { PROTOBUF_METADATA_ACCEPT } else { "application/json" }
         assert calls[i].accept == accept
     }
     assert protobuf_read(Resource { version: "v1", kind: "ConfigMap", ns: "dev" }, "", "UnknownRoster").is_none()

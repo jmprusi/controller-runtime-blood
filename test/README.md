@@ -11,7 +11,7 @@ in this directory is linked into a Blood controller or included in the SDK.
 | [reference](reference/) | Implements the project contract in Go with a local queue, cache and dispatcher |
 | [integration](integration/) | Exercises both hosts, compares selected upstream APIs and runs live Kubernetes checks |
 | [integration/upstream](integration/upstream/) | Isolates the upstream manager in its own process for resource measurements |
-| [wirecontract](wirecontract/) | Checks the native protobuf schema and decoder against the pinned Kubernetes serializers |
+| [wirecontract](wirecontract/) | Checks the native protobuf schema, codec and watch frames against the pinned Kubernetes serializers |
 | [bloodclient](bloodclient/) | Blood consumer for typed, generated and fake-client tests |
 | [nativeclient](nativeclient/) | Blood operator test for the native [test launcher](../docs/envtest.md) |
 

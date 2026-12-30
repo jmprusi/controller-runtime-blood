@@ -1,0 +1,114 @@
+namespace controller_runtime
+
+test "protobuf write eligibility excludes subresources actions patches and unregistered kinds" {
+    let op = Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "create" }
+    for verb in ["create", "update", "get", "list", "watch", "patch", "apply", "delete", "delete-collection"] {
+        op.verb = verb.clone()
+        assert protobuf_writable(op) == (verb == "create" || verb == "update")
+    }
+    op.verb = "update"
+    op.status = true
+    assert !protobuf_writable(op)
+    op.status = false
+    op.subresource = "scale"
+    assert !protobuf_writable(op)
+    op.subresource = ""
+    op.verb = "create"
+    op.create_only_collection = "configmaps"
+    assert !protobuf_writable(op)
+    op.create_only_collection = ""
+    op.kind = "Binding"
+    assert !protobuf_writable(op)
+    op.kind = "ConfigMap"
+    op.version = "controller.example/v1"
+    assert !protobuf_writable(op)
+    op.kind = "Deployment"
+    op.version = "apps/v1"
+    assert protobuf_writable(op)
+}
+
+test "protobuf wire bodies count raw bytes without altering the logical request" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes([0, 255, 7, 0, 245])
+    let text = WireRequest { method: "POST", path: "/v1", media: "application/json", body: "{}" }
+    assert std.bytes.eq(request_bytes(text), [123, 125])
+    let req = WireRequest {
+        method: "POST", path: "/v1", media: "application/vnd.kubernetes.protobuf",
+        body: "{}", binary: .Some(data),
+    }
+    assert std.bytes.eq(request_bytes(req), [0, 255, 7, 0, 245])
+    assert req.body == "{}"
+    let endpoint = Endpoint { authority: "fixture", token: "", addresses: [], config: .None }
+    let headers = h2_fields(req, endpoint, "")
+    assert headers[headers.len()-1].named("content-length")
+    assert std.bytes.eq(headers[headers.len()-1].value.view_of(), "5")
+}
+
+test "protobuf create responses validate names revisions and generated prefixes" {
+    let op = Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "create" }
+    let read = protobuf_write_target(op, r#"{"metadata":{"name":"one"}}"#)?
+    validate_negotiated_body(NEGOTIATED_CM, read, 201)?
+    assert (try validate_negotiated_body(NEGOTIATED_CM.replace("one", "other"), read, 201)).is_err()
+    assert (try validate_negotiated_body(NEGOTIATED_CM.replace("42", ""), read, 201)).is_err()
+    let prefix = r#"{"metadata":{"generateName":"draft-"}}"#
+    let row = r#"{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"draft-tj2fr","namespace":"dev"}}"#
+    let persisted = protobuf_write_target(op, prefix)?
+    assert (try validate_negotiated_body(row, persisted, 201)).is_err()
+    op.dry_run = true
+    let preview = protobuf_write_target(op, prefix)?
+    validate_negotiated_body(row, preview, 201)?
+    assert (try validate_negotiated_body(row.replace("draft-", "replaced-"), preview, 201)).is_err()
+    assert (try validate_negotiated_body(row.replace("tj2fr", ""), preview, 201)).is_err()
+    assert (try validate_negotiated_body(row.replace("dev", "qa"), preview, 201)).is_err()
+    assert (try validate_negotiated_body(row.replace("ConfigMap", "Secret"), preview, 201)).is_err()
+}
+
+test "protobuf updates check UID and accept a separate Status response" {
+    let op = Operation { version: "v1", kind: "ConfigMap", ns: "dev", name: "one", verb: "update" }
+    let expected = protobuf_write_target(op, NEGOTIATED_CM)?
+    let change = NEGOTIATED_CM.replace("42", "43")
+    validate_negotiated_body(change, expected, 200)?
+    assert (try validate_negotiated_body(change.replace("uid-1", "uid-2"), expected, 200)).is_err()
+    assert (try validate_negotiated_body(change, expected, 409)).is_err()
+    let conflict = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409}"#
+    let wire = controller_runtime.protobuf.encode(conflict, "v1", "Status", 2048)?
+    let body = negotiated_payload(move wire, expected, true, 409, 2048)?
+    assert document(body)?.field("reason")?.as_str()? == "Conflict"
+    assert api_response(409, move body, 50).code == 409
+}
+
+test "protobuf write preference leaves the scripted JSON contract unchanged" {
+    let discovery = r#"{"groupVersion":"v1","resources":[{"name":"configmaps","namespaced":true,"kind":"ConfigMap"}]}"#
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        ApiStep { method: "POST", path: "/api/v1/namespaces/dev/configmaps", reply: NEGOTIATED_CM, status: 201 },
+    ])?
+    defer ApiScript.close(move script)
+    let create = r#"{"metadata":{"name":"one"},"data":{"x":"private"}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.use_protobuf_writes(true)
+        assert !api.connection.endpoint.protobuf && api.connection.endpoint.protobuf_writes
+        let post = Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "create" }
+        assert api.execute(post, create)? == NEGOTIATED_CM
+    }
+    let calls = script.verify()?
+    assert calls.len() == 2 && calls[1].body == create
+    assert calls[1].media == "application/json" && calls[1].accept == "application/json"
+}
+
+test "protobuf negotiated success must carry the requested object or an explicit failure" {
+    let op = Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "create" }
+    let create = protobuf_write_target(op, r#"{"metadata":{"name":"one"}}"#)?
+    let .Some(get) = protobuf_read(create.resource, "one", "") else { assert false; return }
+    let status = r#"{"apiVersion":"v1","kind":"Status","reason":"Conflict","code":409}"#
+    assert (try validate_negotiated_body(status, create, 201)).is_err()
+    assert (try validate_negotiated_body(status, get, 200)).is_err()
+    let wire = controller_runtime.protobuf.encode(status, "v1", "Status", 4096)?
+    assert (try negotiated_payload(move wire, create, true, 201, 4096)).is_err()
+    // On a failing HTTP response the code already supplies the error signal.
+    validate_negotiated_body(status, create, 409)?
+    validate_negotiated_body(NEGOTIATED_STATUS, get, 200)?
+    assert api_response(200, NEGOTIATED_STATUS.clone(), 0).code == 404
+}

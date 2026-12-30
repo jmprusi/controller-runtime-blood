@@ -1,4 +1,4 @@
-// Package wirecontract pins the optional native protobuf read schema to the
+// Package wirecontract pins the optional native protobuf schema to the
 // external types registered in the same client-go version as the Go oracle.
 package wirecontract
 

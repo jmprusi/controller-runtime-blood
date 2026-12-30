@@ -64,17 +64,20 @@ priv fn inform_at(target: InformerTarget, move change: Change, version: str) nee
     }
 }
 
-priv fn informer_once(binding: Binding, selector: str, mut version: str, target: InformerTarget, deadline: u64, transform: LocalTransform) -> WatchAttempt
+priv fn informer_once(binding: Binding, selector: str, mut cursor: FeedCursor, target: InformerTarget, deadline: u64, transform: LocalTransform) -> WatchAttempt
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Error, std.sys.IoError, std.json.Bad } {
-    let initial = deadline != std.u64.MAX
-    let path = if initial { watch_list_path(binding, selector)? } else { binding_watch_path(binding, selector, version)? }
+    let initial = snapshot_pending(cursor)
+    let path = if initial { watch_list_path(binding, selector, cursor.version)? }
+        else { binding_watch_path(binding, selector, cursor.version)? }
     let client = binding_client(binding)
     defer close_client(move client)
     try {
-        let WatchHandshake { fd, transfer, deadline: until } = move watch_handshake(mut client, path, binding.metadata_only, deadline, true)?
+        let protobuf = client.endpoint.protobuf && !binding.legacy &&
+            (binding.metadata_only || controller_runtime.protobuf.supports(binding.resource.version, binding.resource.kind))
+        let WatchHandshake { fd, transfer, deadline: until } = move watch_handshake(mut client, path, binding.metadata_only, deadline, true, protobuf)?
         defer std.sys.Net.close_quiet(move fd)
-        read_informer(mut client, fd, move transfer, binding, mut version, target, initial, until, transform)?
+        read_informer(mut client, fd, move transfer, binding, mut cursor, target, initial, until, transform)?
     } catch {
         err => {
             if client.refresh_watch is .Retired { return .Rotated }
@@ -83,7 +86,7 @@ priv fn informer_once(binding: Binding, selector: str, mut version: str, target:
     }
 }
 
-priv fn read_informer(mut client: Client, fd: std.os.Fd, move transfer: Transfer, binding: Binding, mut version: str,
+priv fn read_informer(mut client: Client, fd: std.os.Fd, move transfer: Transfer, binding: Binding, mut cursor: FeedCursor,
                       target: InformerTarget, initial: bool, deadline: u64, transform: LocalTransform) -> WatchAttempt
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { Error, std.sys.IoError, std.json.Bad } {
@@ -97,11 +100,12 @@ priv fn read_informer(mut client: Client, fd: std.os.Fd, move transfer: Transfer
     let snapshot = InitialEvents {}
     loop {
         if reader.frames.initial && std.sync.wait_clock_ns() >= deadline { return .Expired { code: 0 } }
-        match move next_watch_frame(mut reader.frames, binding.resource, binding.legacy, mut version)? {
+        match move next_watch_frame(mut reader.frames, binding.resource, binding.legacy, mut cursor.version)? {
             .Expired => return .Expired { code: 410 },
             .Boundary => {
                 let ready = std.mem.replace(mut snapshot, InitialEvents {})
-                initial_snapshot(target, move ready.items, version)?
+                publish_feed_snapshot(target, move ready.items, cursor)?
+                cursor.phase = .Streaming
             },
             .Item { obj, deleted } => {
                 if reader.frames.initial { add_initial_event(mut snapshot, binding.resource, move obj)? }
@@ -135,15 +139,14 @@ priv fn informer_stream<M: Managed>(managed: M, binding: Binding, selector: str,
 
 priv fn produce_stream(binding: Binding, selector: str, initial: str, target: InformerTarget, transform: LocalTransform)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
-    let version = initial.clone()
+    let phase: FeedPhase = if initial.is_empty() && streaming_initial(target) { .Startup } else { .Ordinary }
+    let cursor = FeedCursor { phase, version: initial.clone() }
     let recovery = WatchRecovery {}
     loop {
-        let start = version.clone()
-        // Streaming initialization is the only shared start with no RV.
-        // Until its marker arrives, retries discard all private objects.
-        let deadline = if version.is_empty() && streaming_initial(target) { timeout() } else { std.u64.MAX }
+        let start = cursor.version.clone()
+        let deadline = if snapshot_pending(cursor) { timeout() } else { std.u64.MAX }
         let attempt = try {
-            informer_once(binding, selector, mut version, target, deadline, transform)?
+            informer_once(binding, selector, mut cursor, target, deadline, transform)?
         } catch {
             std.json.Bad { .. } => WatchAttempt.Failed { error: Error { message: "invalid watch response" } },
             std.sys.IoError { path, kind } => {
@@ -151,18 +154,16 @@ priv fn produce_stream(binding: Binding, selector: str, initial: str, target: In
                 else { WatchAttempt.Failed { error: interrupted_exchange("$path: $kind") } }
             },
             err => {
-                if version.is_empty() && deadline != std.u64.MAX && err.reason == "TransportError" &&
+                if snapshot_pending(cursor) && err.reason == "TransportError" &&
                     (std.sync.wait_clock_ns() >= deadline || err.message.starts_with("truncated ")) {
                     WatchAttempt.Expired { code: 0 }
                 } else { WatchAttempt.Failed { error: err } }
             },
         }
         // Only a new cursor or a successful relist clears a failure streak.
-        if start != version { recovery = WatchRecovery {} }
+        if start != cursor.version { recovery = WatchRecovery {} }
         if attempt is .Rotated { continue }
-        if attempt is .Expired { code } {
-            report_watch_error(binding, code, "relist")
-        } else {
+        let expired_code = if attempt is .Expired { code } { code } else {
             let failed = attempt is .Failed { .. }
             let code = if binding.watch_errors.is_some() && attempt is .Failed { error } { watch_error_code(error) } else { 0u64 }
             let delay = try { watch_delay(mut recovery, move attempt, binding.legacy)? } catch {
@@ -175,22 +176,26 @@ priv fn produce_stream(binding: Binding, selector: str, initial: str, target: In
             std.tasks.sleep(std.time.millis(delay.to_i64())) ?? fail Error { message: "informer cancelled" }
             continue
         }
-        if version.is_empty() && deadline != std.u64.MAX {
-            let Snapshot { version: next, items } = informer_list(binding, selector, transform)?
-            initial_snapshot(target, move items, next)?
-            version = move next
-            recovery = WatchRecovery {}
+        report_watch_error(binding, expired_code, "relist")
+        recovery = WatchRecovery {}
+        if !snapshot_pending(cursor) {
+            // Keep the last complete view for the replacement diff. Each
+            // live expiry invalidates this feed exactly once.
+            inform(target, .Expired)?
+            if target is .Direct { .. } { return }
+            if cursor.phase is .Streaming {
+                cursor.phase = .Replacing
+                continue
+            }
+        } else if cursor.phase is .Replacing && expired_code == 410 && !cursor.version.is_empty() {
+            // A rejected NotOlderThan cursor gets one cursor-free attempt.
+            // No private row advances the cursor before the end bookmark.
+            cursor.version = ""
             continue
         }
-        // Keep the old snapshot available for the diff until all pages
-        // have arrived. FIFO ordering puts the replacement before new events.
-        inform(target, .Expired)?
-        // The direct dispatcher drains all prior work and seeds a fresh
-        // queue before reopening its sole watch after expiry.
-        if target is .Direct { .. } { return }
         let Snapshot { version: next, items } = informer_list(binding, selector, transform)?
-        inform_at(target, .Replace { items }, next)?
-        version = next
-        recovery = WatchRecovery {}
+        cursor.version = move next
+        publish_feed_snapshot(target, move items, cursor)?
+        cursor.phase = .Ordinary
     }
 }

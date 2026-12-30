@@ -9,6 +9,7 @@ pub linear struct ApiWatch {
     priv transfer: Transfer,
     priv pending: std.bytes.Bytes,
     priv metadata_scope: Option<Resource>,
+    priv binary_scope: Option<Resource> = .None,
 }
 
 pub fn ApiClient.watch(move api: ApiClient, op: Operation) -> ApiWatch from { api }
@@ -25,6 +26,7 @@ priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Optio
     if op.verb != "watch" { fail Error { message: "expected watch operation" } }
     let path = resolve(mut api, op)?
     let metadata_scope: Option<Resource> = .None
+    let binary = api.connection.endpoint.protobuf && (op.metadata_only || controller_runtime.protobuf.supports(op.version, op.kind))
     if op.metadata_only || expected_scope.is_some() {
         let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
         let scope = resolved_list_scope(api.discovered, resource)?
@@ -34,7 +36,7 @@ priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Optio
         if op.metadata_only { metadata_scope = .Some(move scope) }
     }
     if api.script is .Some(script) {
-        let accept = if op.metadata_only { METADATA_ACCEPT } else { "application/json" }
+        let accept = watch_accept(op.metadata_only, binary)
         let reply = scripted_reply(script, WireRequest { method: "GET", path, accept })?
         if reply.http_code < 200 || reply.http_code >= 300 {
             let err = response_error(reply.http_code, reply.body, reply.retry_after_ms)
@@ -47,21 +49,26 @@ priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Optio
         let transfer = Transfer { headers, phase: .Done, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
         return ApiWatch { api, fd: .None, transfer, pending, metadata_scope }
     }
-    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut api.connection, path, op.metadata_only, std.u64.MAX, false)?
+    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut api.connection, path, op.metadata_only, std.u64.MAX, false, binary)?
     errdefer std.sys.Net.close_quiet(move fd)
     let pending = std.bytes.Bytes.new()
     decode_body(mut transfer, mut pending, false)?
     if transfer.headers.code < 200 || transfer.headers.code >= 300 {
+        if pending.len() > MAX_FRAME { fail Error { message: "oversized API error" } }
         while !(transfer.phase is .Done) {
             let n = receive_transfer(mut api.connection, fd, mut transfer, deadline)?
             decode_body(mut transfer, mut pending, n == 0)?
             if pending.len() > MAX_FRAME { fail Error { message: "oversized API error" } }
         }
+        watch_status_body(transfer, mut pending)?
         let err = response_error(transfer.headers.code, pending, transfer.headers.retry_after_ms)
         if op.metadata_only { fail metadata_error(err) }
         fail err
     }
-    ApiWatch { api, fd: .Some(move fd), transfer, pending, metadata_scope }
+    let binary_scope: Option<Resource> = if transfer.protobuf_watch {
+        .Some(Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() })
+    } else { .None }
+    ApiWatch { api, fd: .Some(move fd), transfer, pending, metadata_scope, binary_scope }
 }
 
 pub fn ApiWatch.close(move stream: ApiWatch) needs { std.sys.Net, std.sys.Poll } {
@@ -123,9 +130,12 @@ pub fn ApiWatch.next(mut stream: ApiWatch) -> Option<str> from {}
 
 priv fn read_api_watch(mut stream: ApiWatch, intercepted: bool) -> Option<str> from {}
     needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError, std.json.Bad } {
+    let binary = stream.binary_scope.clone()
     loop {
         let eof = stream.transfer.phase is .Done
-        let event = next_api_event(mut stream.pending, eof, stream.metadata_scope, stream.transfer.headers, intercepted)?
+        let event = if binary is .Some(kind) {
+            next_binary_api_event(mut stream.pending, eof, kind, stream.metadata_scope, stream.transfer.headers, intercepted)?
+        } else { next_api_event(mut stream.pending, eof, stream.metadata_scope, stream.transfer.headers, intercepted)? }
         if event.is_some() || eof { return event }
         let .Some(fd) = stream.fd else { return .None }
         let count = receive_transfer(mut stream.api.connection, fd, mut stream.transfer, std.u64.MAX)?

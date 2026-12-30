@@ -4,7 +4,7 @@ namespace bloodclient
 @derive(std.Json)
 priv struct EncodedObject { version: str, kind: str, data: str }
 
-priv fn decode_protobuf(body: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+priv fn decode_protobuf(body: str, watch: bool) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let rows = std.json.decode<Vec<EncodedObject>>(body)?
     std.sys.Stdio.write_out("[")?
     let comma = false
@@ -13,7 +13,11 @@ priv fn decode_protobuf(body: str) needs { std.sys.Stdio } fails { std.sys.IoErr
         comma = true
         let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(row.data, .Standard)
         let result = if move decoded is .Some(bytes) {
-            controller_runtime.protobuf.decode(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+            if watch {
+                controller_runtime.protobuf.decode_watch(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+            } else {
+                controller_runtime.protobuf.decode(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+            }
         } else { "null" }
         std.sys.Stdio.write_out(result)?
     }
@@ -25,7 +29,7 @@ priv struct ProtobufReadIntent {
     version: str, kind: str, ns: str, name: str, limit: u64,
 }
 
-priv fn read_protobuf(flag: str, body: str)
+priv fn read_protobuf(flag: str, body: str, metadata_only: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let q = std.json.decode<ProtobufReadIntent>(body)?
@@ -35,12 +39,12 @@ priv fn read_protobuf(flag: str, body: str)
     api.use_protobuf(true)
     let target = controller_runtime.Resource { version: q.version.clone(), kind: q.kind.clone(), ns: q.ns.clone() }
     if !q.name.is_empty() {
-        let row = api.get_object(target, q.name)?
+        let row = if metadata_only { api.get_metadata(target, q.name)? } else { api.get_object(target, q.name)? }
         if row is .Some(obj) { std.sys.Stdio.write_out("{\"code\":200,\"body\":${obj.raw}}")? }
         else { std.sys.Stdio.write_out("{\"code\":404,\"body\":{}}")? }
         return
     }
-    let page = api.list_objects(target, controller_runtime.ListOptions { limit: q.limit })?
+    let page = api.list_objects(target, controller_runtime.ListOptions { limit: q.limit, metadata_only })?
     let version = std.json.encode(page.api_version)
     let kind = std.json.encode(page.kind)
     let rv = std.json.encode(page.resource_version)
@@ -50,4 +54,29 @@ priv fn read_protobuf(flag: str, body: str)
         std.sys.Stdio.write_out(page.items[i].raw)?
     }
     std.sys.Stdio.write_out("]}}")?
+}
+
+priv fn protobuf_watch_metadata(flag: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let q = std.json.decode<WatchInput>(body)?
+    let config = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+    api.use_protobuf(true)
+    let stream = controller_runtime.ApiClient.watch(move api, controller_runtime.Operation {
+        verb: "watch", version: "v1", kind: "ConfigMap", ns: q.ns.clone(), metadata_only: true,
+        version_cursor: q.rv.clone(), label_selector: "watched=yes",
+    })?
+    defer controller_runtime.ApiWatch.close(move stream)
+    std.sys.Stdio.write_out("[")?
+    let count = 0u64
+    while count < 3 {
+        let row = stream.next()? ?? fail controller_runtime.Error { message: "incomplete metadata watch" }
+        let data = std.json.Cursor.new(row)
+        if data.field("type")?.as_str()? == "BOOKMARK" { continue }
+        if count > 0 { std.sys.Stdio.write_out(",")? }
+        count += 1
+        std.sys.Stdio.write_out(row)?
+    }
+    std.sys.Stdio.write_out("]")?
 }

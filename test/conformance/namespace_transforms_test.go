@@ -177,6 +177,7 @@ func TestManagerNamespaceTransforms(t *testing.T) {
 				check("5", "4", true)
 				w[row.child].sendEvent("ERROR", exchange{}.reject(410).response)
 				close(w[row.child].done)
+				expectAccept(t, a.expect("GET", row.child, watchListQuery("", "4")), acceptPartial).reject(422)
 				expectAccept(t, list(a, want[row.child]), acceptPartialList).ok(partialList("6", partialObject(item(row.scope, "6"))))
 				w[row.child] = expectAccept(t, dynamicSyncedAt(a, row.root+"/kai", row.child, "6", person(row.scope, "7")), acceptPartial)
 				check("7", "6", false)

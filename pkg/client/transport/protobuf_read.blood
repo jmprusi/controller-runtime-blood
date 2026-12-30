@@ -29,22 +29,41 @@ priv struct ProtobufRead {
     resource: Resource,
     kind: str,
     name: str,
+    metadata_only: bool = false,
+    write: Option<ProtobufWrite> = .None,
 }
 
 priv fn check_protobuf_item(item: std.json.Cursor, read: ProtobufRead, listing: bool)
     fails { Error, std.json.Bad } {
     // A Kubernetes List may omit each item's TypeMeta. Explicit values
     // must still match the requested resource.
-    if listing {
+    if read.metadata_only {
+        check_metadata_type(item, read.resource, listing, false)?
+    } else if listing {
         match_identity(item, "apiVersion", read.resource.version)?
         match_identity(item, "kind", read.resource.kind)?
     }
     let meta = item.field("metadata")?
     let name = meta.field("name")?.as_str()?
     let ns = meta.str_or("namespace", "")?
-    if !scope_accepts(read.resource.ns, ns) || !object_name(name) ||
-        (!listing && scope_key(read.resource.ns, ns, name) != read.name) || meta.field("uid")?.as_str()?.is_empty() ||
-        meta.field("resourceVersion")?.as_str()?.is_empty() { fail invalid_protobuf() }
+    if !scope_accepts(read.resource.ns, ns) || !object_name(name) { fail invalid_protobuf() }
+    if read.write is .Some(write) {
+        if read.name.is_empty() {
+            if write.generated.is_empty() || !name.starts_with(write.generated) || name.len() <= write.generated.len() {
+                fail invalid_protobuf()
+            }
+        } else if name != read.name { fail invalid_protobuf() }
+        if !write.uid.is_empty() && meta.str_or("uid", "")? != write.uid { fail invalid_protobuf() }
+        // A server-side dry-run create can omit a persisted revision.
+        if write.preview_create {
+            let _ = meta.str_or("uid", "")?
+            let _ = meta.str_or("resourceVersion", "")?
+            return
+        }
+    } else if !listing && scope_key(read.resource.ns, ns, name) != read.name { fail invalid_protobuf() }
+    if meta.field("uid")?.as_str()?.is_empty() || meta.field("resourceVersion")?.as_str()?.is_empty() {
+        fail invalid_protobuf()
+    }
 }
 
 priv fn check_protobuf_payload(raw: str, read: ProtobufRead, code: u64) fails { Error, std.json.Bad } {
@@ -52,16 +71,24 @@ priv fn check_protobuf_payload(raw: str, read: ProtobufRead, code: u64) fails { 
     let kind = doc.field("kind")?.as_str()?
     if kind == "Status" {
         check_watch_status(doc)?
+        // A non-2xx header already signals failure. With a successful
+        // header, checked_body can only identify an explicit failure.
+        if code >= 200 && code < 300 && doc.str_or("status", "")? != "Failure" {
+            fail invalid_protobuf()
+        }
         let _ = decode_api_status(raw)?
         return
     }
-    if code < 200 || code >= 300 || kind != read.kind || doc.field("apiVersion")?.as_str()? != read.resource.version {
-        fail invalid_protobuf()
-    }
+    if code < 200 || code >= 300 { fail invalid_protobuf() }
+    let version = doc.field("apiVersion")?.as_str()?
+    if read.metadata_only {
+        if read.name.is_empty() && !metadata_list_type(read.resource, read.kind, version, kind) { fail invalid_protobuf() }
+    } else if kind != read.kind || version != read.resource.version { fail invalid_protobuf() }
     unique_patch_keys(doc)?
-    if !read.name.is_empty() { return check_protobuf_item(doc, read, false)? }
+    if !read.name.is_empty() || read.write.is_some() { return check_protobuf_item(doc, read, false)? }
     if doc.field("metadata")?.field("resourceVersion")?.as_str()?.is_empty() { fail invalid_protobuf() }
     let rows = doc.field("items")?
+    if read.metadata_only && empty_metadata_items(version, kind, rows)? { return }
     if !(rows.kind()? is .Array) { fail invalid_protobuf() }
     loop {
         let .Some(item) = rows.next_elem()? else { break }
@@ -78,6 +105,9 @@ priv fn negotiated_payload(move bytes: std.bytes.Bytes, read: ProtobufRead, bina
         std.bytes.Bytes.into_str(move bytes) ?? fail invalid_protobuf()
     } else if code < 200 || code >= 300 {
         controller_runtime.protobuf.decode(bytes.view_of(), "v1", "Status", limit) ?? fail invalid_protobuf()
+    } else if read.metadata_only {
+        let kind = if read.name.is_empty() { METADATA_LIST_KIND } else { METADATA_KIND }
+        controller_runtime.protobuf.decode(bytes.view_of(), METADATA_VERSION, kind, limit) ?? fail invalid_protobuf()
     } else {
         controller_runtime.protobuf.decode(bytes.view_of(), read.resource.version, read.kind, limit) ?? fail invalid_protobuf()
     }

@@ -65,7 +65,7 @@ func watchTransportFailure(err error) bool {
 // Keep a single result channel open while reconnecting. Workers, delayed
 // retries and the dispatcher continue to run even during a long Retry-After.
 func (b *Binding) runWatch(ctx context.Context, version, selector string, events chan<- watch.Event) error {
-	return b.followWatch(ctx, version, selector, nil, func(event watch.Event) bool {
+	return b.followWatch(ctx, &version, selector, nil, func(event watch.Event) bool {
 		select {
 		case events <- event:
 			return true
@@ -75,8 +75,10 @@ func (b *Binding) runWatch(ctx context.Context, version, selector string, events
 	})
 }
 
-func (b *Binding) followWatch(ctx context.Context, version, selector string,
-	initial func([]*Object) bool, deliver func(watch.Event) bool) error {
+// The caller owns the last committed cursor across watch expirations.
+// Private initial events cannot advance it until the boundary is accepted.
+func (b *Binding) followWatch(ctx context.Context, version *string, selector string,
+	initial func([]*Object, string) bool, deliver func(watch.Event) bool) error {
 	if selectedScope(b.resource.Namespace) {
 		return fmt.Errorf("watch requires a physical namespace binding")
 	}
@@ -102,8 +104,9 @@ func (b *Binding) followWatch(ctx context.Context, version, selector string,
 			query.Set("sendInitialEvents", "true")
 			query.Set("resourceVersionMatch", "NotOlderThan")
 			attempt, timer, cancel = initialWatchContext(attempt, requestTimeout)
-		} else {
-			query.Set("resourceVersion", version)
+		}
+		if *version != "" || initial == nil {
+			query.Set("resourceVersion", *version)
 		}
 		var snapshot initialEvents
 		stopped := false
@@ -125,7 +128,7 @@ func (b *Binding) followWatch(ctx context.Context, version, selector string,
 					if !timer.Stop() {
 						return io.EOF
 					}
-					stopped = !initial(snapshot.items)
+					stopped = !initial(snapshot.items, obj.ResourceVersion)
 					initial = nil
 					snapshot = initialEvents{}
 					query.Del("sendInitialEvents")
@@ -136,8 +139,8 @@ func (b *Binding) followWatch(ctx context.Context, version, selector string,
 				if stopped {
 					return errFeedStopped
 				}
-				if obj.ResourceVersion != version {
-					version = obj.ResourceVersion
+				if obj.ResourceVersion != *version {
+					*version = obj.ResourceVersion
 					retry = watchRecovery{}
 				}
 				return nil
