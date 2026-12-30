@@ -1,0 +1,25 @@
+namespace mirror.runtime
+
+// Retain the cadence from initial sync and skip any ticks missed during a
+// long sweep. The dispatcher owns a single deadline for the registration.
+priv fn next_resync(due: u64, period: u64, now: u64) -> u64 {
+    now.saturating_add(period - (now - due) % period)
+}
+
+// Synthetic updates are local notifications. They neither replace the
+// cached object nor advance a watch cursor. Existing work covers this tick,
+// preserving its retry deadline or successful delayed check.
+priv fn resync_roots(mut src: Source, token: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } fails { Error } {
+    let eligible = src.policy.eligible
+    let low = initial_priority(src)
+    for i in 0..src.store.entries.len() {
+        let name = src.store.entries.keys_view()[i]
+        if token.is_cancelled() { fail Error { message: "resync cancelled" } }
+        let .Some(obj) = src.store.get_view(name) else { continue }
+        if !eligible(obj) || !permit_event(src, ObjectEvent { kind: .Updated, old: .Some(obj), current: .Some(obj) }) { continue }
+        let priority = if low != 0 { low } else { source_priority(src, obj) }
+        if src.queue.priority(name).is_some() { src.queue.raise_priority(name, priority) }
+        else { src.queue.add_priority(name, priority) }
+    }
+}

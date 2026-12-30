@@ -1,0 +1,257 @@
+namespace mirror.runtime
+
+priv struct ClientCredentials {
+    max_retries: u64 = 0,
+    watch_retries: u64 = 0,
+    qps: u64 = 0,
+    burst: u64 = 0,
+    ca: str = "",
+    token: str = "",
+    cert: str = "",
+    key: str = "",
+    selector: Kubeconfig = Kubeconfig {},
+    http2: bool = false,
+    reload_client_certificate: bool = false,
+    client_certificate_refresh_ms: u64 = 0,
+}
+
+priv fn cli_connection(endpoint: str, auth: ClientCredentials) -> ConnectionConfig from {}
+    needs { std.sys.Fs } fails { Error } {
+    check_identity_files(endpoint, auth.ca, auth.token, auth.cert, auth.key)?
+    let config = connection_for(endpoint, auth.ca, auth.token, auth.selector)?
+    if !auth.cert.is_empty() { config.cert_file = auth.cert.clone(); config.key_file = auth.key.clone() }
+    config.http2 = auth.http2
+    config.reload_client_certificate = auth.reload_client_certificate
+    config.client_certificate_refresh_ms = auth.client_certificate_refresh_ms
+    move config
+}
+
+// Translate CLI options into the same validated request an API caller uses.
+priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerCommand, PodLogOptions) fails { Error } {
+    if args.len() < 4 || (args[2] != "openapi" && args.len() < 5) {
+        fail Error { message: "usage: mirror client ENDPOINT VERB API_VERSION [KIND] [options]" }
+    }
+    let schema = args[2] == "openapi"
+    let first = if schema { 4u64 } else { 5u64 }
+    let op = Operation { verb: args[2].clone(), version: args[3].clone(), kind: if schema { "" } else { args[4].clone() } }
+    if op.verb == "resolve" { op.version = "" }
+    let auth = ClientCredentials {}
+    let owner = OwnerCommand {}
+    let logs = PodLogOptions {}
+    let ownership = op.verb == "set-owner" || op.verb == "remove-owner"
+    let seen = Map.new<str, bool>()
+    for i in first..args.len() {
+        let arg = args[i]
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        let flag = pair.before
+        let value = pair.after
+        let boolean = arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || arg == "--status-json" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" || arg == "--force" || arg == "--dry-run" || arg == "--all-pages" || arg == "--metadata-only" ||
+            arg == "--allow-watch-bookmarks" || arg == "--send-initial-events" || arg == "--controller" ||
+            (op.verb == "logs" && (arg == "--previous" || arg == "--timestamps" || arg == "--follow"))
+        if seen.contains(flag) || (value.is_empty() && !boolean) {
+            fail Error { message: "duplicate or empty flag: $flag" }
+        }
+        seen.insert(flag.clone(), true)
+        if flag == "--api-watch-retries" { auth.watch_retries = api_retry_value(value)?; continue }
+        if flag == "--api-max-retries" { auth.max_retries = api_retry_value(value)?; continue }
+        if flag == "--api-qps" { auth.qps = api_rate_value(value)?; continue }
+        if flag == "--api-burst" { auth.burst = api_rate_value(value)?; continue }
+        if flag == "--client-certificate-refresh-ms" { auth.client_certificate_refresh_ms = parse_client_refresh(value)?; continue }
+        if arg == "--reload-client-certificate" { auth.reload_client_certificate = true; continue }
+        if arg == "--http2" { auth.http2 = true; continue }
+        if arg == "--status-json" { continue }
+        if op.verb == "create-or-patch" && arg == "--with-status" { op.status = true; continue }
+        if flag == "--kubeconfig-proxy-ca-file" { auth.selector.proxy_ca_file = value.clone(); continue }
+        if flag == "--kubeconfig-proxy-server-name" { auth.selector.proxy_server_name = value.clone(); continue }
+        if arg == "--kubeconfig-proxy" { auth.selector.proxy = true; continue }
+        if arg == "--kubeconfig-proxy-auth" { auth.selector.proxy_auth = true; continue }
+        if arg == "--kubeconfig-server-options" { auth.selector.server_options = true; continue }
+        if schema || ownership || op.verb == "logs" || op.verb == "resolve" || op.verb == "create-or-patch" || op.verb == "create-or-update" {
+            if op.verb == "resolve" && flag == "--api-version" { op.version = value.clone(); continue }
+            if !schema && op.verb != "resolve" && flag == "--name" { op.name = value.clone(); continue }
+            if !schema && op.verb != "resolve" && flag == "--namespace" { op.ns = value.clone(); continue }
+            if flag != "--kubeconfig" && flag != "--kubeconfig-list" && flag != "--context" &&
+                flag != "--ca-file" && flag != "--token-file" && flag != "--client-cert-file" && flag != "--client-key-file" {
+                if op.verb == "logs" { parse_log_option(mut logs, arg, flag, value)?; continue }
+                if ownership { parse_owner_option(mut owner, op.verb, arg, flag, value)?; continue }
+                fail Error { message: "invalid ${op.verb} flag: $flag" }
+            }
+        }
+        match flag {
+            "--namespace" => { op.ns = value.clone() },
+            "--name" => { op.name = value.clone() },
+            "--subresource" => { op.subresource = value.clone() },
+            "--label-selector" => { op.label_selector = value.clone() },
+            "--field-selector" => { op.field_selector = value.clone() },
+            "--resource-version" => { op.version_cursor = value.clone() },
+            "--resource-version-match" => { op.resource_version_match = value.clone() },
+            "--timeout-seconds" => {
+                op.timeout_seconds = std.num.parse_u64(value) ?? 0
+                if op.timeout_seconds == 0 || value.starts_with("+") { fail Error { message: "invalid timeout seconds" } }
+            },
+            "--allow-watch-bookmarks" | "--send-initial-events" => {
+                if !boolean { fail Error { message: "unexpected watch argument" } }
+                if flag == "--allow-watch-bookmarks" { op.allow_watch_bookmarks = true }
+                else { op.send_initial_events = true }
+            },
+            "--metadata-only" => {
+                if arg != "--metadata-only" { fail Error { message: "unexpected metadata-only argument" } }
+                op.metadata_only = true
+            },
+            "--all-pages" => {
+                if arg != "--all-pages" { fail Error { message: "unexpected all-pages argument" } }
+                op.all_pages = true
+            },
+            "--list-kind" => { op.list_kind = value.clone() },
+            "--limit" => {
+                op.limit = std.num.parse_u64(value) ?? 0
+                if op.limit == 0 || value.starts_with("+") { fail Error { message: "invalid limit" } }
+            },
+            "--continue" => { op.continuation = value.clone() },
+            "--field-manager" => { op.manager = value.clone() },
+            "--field-validation" => { op.field_validation = value.clone() },
+            "--dry-run" => {
+                if arg != "--dry-run" { fail Error { message: "unexpected dry-run argument" } }
+                op.dry_run = true
+            },
+            "--patch-type" => { op.patch_type = value.clone() },
+            "--precondition-uid" => { op.precondition_uid = value.clone() },
+            "--precondition-resource-version" => { op.precondition_resource_version = value.clone() },
+            "--propagation-policy" => { op.propagation_policy = value.clone() },
+            "--grace-period-seconds" => {
+                for n in 0..value.len() {
+                    if value.byte(n) < '0' || value.byte(n) > '9' { fail Error { message: "invalid grace period" } }
+                }
+                let seconds = std.num.parse_u64(value) ?? fail Error { message: "invalid grace period" }
+                op.grace_period_seconds = .Some(seconds)
+            },
+            "--force" => {
+                if arg != "--force" { fail Error { message: "unexpected force argument" } }
+                op.force = true
+            },
+            "--kubeconfig" => { auth.selector.path = value.clone() },
+            "--kubeconfig-list" => { auth.selector.paths = value.split(":") },
+            "--context" => { auth.selector.context = value.clone() },
+            "--client-cert-file" => { auth.cert = value.clone() },
+            "--client-key-file" => { auth.key = value.clone() },
+            "--ca-file" => { auth.ca = value.clone() },
+            "--token-file" => { auth.token = value.clone() },
+            _ => fail Error { message: "unknown option: $flag" },
+        }
+    }
+    validate_api_rate(auth.qps, auth.burst)?
+    (op, auth, owner, logs)
+}
+
+priv fn cli_client(endpoint: str, auth: ClientCredentials) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let config = cli_connection(endpoint, auth)?
+    let api = open_configured(move config)?
+    api.connection.max_retries = auth.max_retries
+    api.connection.watch_retries = auth.watch_retries
+    if auth.qps > 0 { install_api_rate(mut api.connection, new_api_rate(auth.qps, auth.burst)) }
+    move api
+}
+
+priv fn emit(raw: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Raw CR/LF can only be structural whitespace in validated JSON.
+    // Leave escaped strings and number tokens byte-for-byte unchanged.
+    let line = std.bytes.Bytes.new()
+    for b in raw {
+        if b != '\r' && b != '\n' { line.push_byte(b) }
+    }
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line)?
+}
+
+pub fn run_client(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let (op, auth, owner, logs) = parse_operation(args)?
+    if op.verb == "openapi" {
+        validate_api_version(op.version)?
+        let api = cli_client(args[1], auth)?
+        defer ApiClient.close(move api)
+        let raw = api.openapi_v3(op.version)?
+        std.sys.Stdio.write_out(raw)?
+        return
+    }
+    if op.verb == "logs" {
+        if op.version != "v1" || op.kind != "Pod" { fail Error { message: "logs requires a v1 Pod" } }
+        validate_pod_logs(op.ns, op.name, logs)?
+        let api = cli_client(args[1], auth)?
+        defer ApiClient.close(move api)
+        let stream = api.stream_pod_logs(op.ns, op.name, logs)?
+        defer PodLogStream.close(move stream)
+        loop {
+            let .Some(chunk) = stream.next()? else { break }
+            std.sys.Stdio.write_out(chunk)?
+        }
+        return
+    }
+    if op.verb == "set-owner" || op.verb == "remove-owner" {
+        let target = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+        validate_owner_pair(owner.resource, owner.name, target, op.name)?
+        let api = cli_client(args[1], auth)?
+        defer ApiClient.close(move api)
+        let result = run_owner_command(owner, mut api, target, op.name, op.verb == "remove-owner")?
+        emit("{\"changed\":${std.json.encode(result.changed)},\"object\":${result.object.raw}}")?
+        return
+    }
+    if op.verb == "resolve" {
+        if args[3].is_empty() { fail Error { message: "use - for the core API group" } }
+        let group = if args[3] == "-" { "" } else { args[3].clone() }
+        validate_mapping(group, op.kind, op.version)?
+        let api = cli_client(args[1], auth)?
+        defer ApiClient.close(move api)
+        let mapping = api.resolve_kind(group, op.kind, op.version)?
+        emit(std.json.encode(mapping))?
+        return
+    }
+    if op.verb == "create-or-patch" || op.verb == "create-or-update" {
+        let target = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+        target.validate_key(op.name)?
+    } else { validate_op(op)? }
+    let api = cli_client(args[1], auth)?
+    if op.verb == "watch" {
+        let stream = ApiClient.watch(move api, op)?
+        defer ApiWatch.close(move stream)
+        loop {
+            let .Some(event) = stream.next()? else { break }
+            emit(event)?
+        }
+        return
+    }
+    defer ApiClient.close(move api)
+    let body = if has_body(op) || op.verb == "create-or-patch" || op.verb == "create-or-update" {
+        let bytes = std.sys.Stdio.read_all_bytes(128 * 1024 * 1024)?
+        std.bytes.Bytes.into_str(move bytes) ?? fail Error { message: "invalid UTF-8 input" }
+    } else { "" }
+    if op.verb == "create-or-patch" || op.verb == "create-or-update" {
+        let target = Resource { version: op.version, kind: op.kind, ns: op.ns }
+        let result = if op.verb == "create-or-update" {
+            api.create_or_update(target, op.name, body)?
+        } else if op.status {
+            api.create_or_patch_with_status(target, op.name, body)?
+        } else { api.create_or_patch(target, op.name, body)? }
+        emit("{\"operation\":\"${result.operation.as_str()}\",\"object\":${result.object.raw}}")?
+        return
+    }
+    let reply = api.execute(op, body)?
+    if !reply.is_empty() { emit(reply)? }
+}
+
+/// Keep the process signal policy separate from the client API.
+pub fn run_client_command(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sys.Signals }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if args.len() < 3 || args[2] != "logs" { return run_client(args)? }
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let signal = std.sys.Signals.poll_fd(watcher) ?? fail Error { message: "signal watcher unavailable" }
+    race {
+        run_client(args)?,
+        wait_shutdown(signal)?,
+    }
+    while std.sys.Signals.try_recv(watcher)?.is_some() {}
+}

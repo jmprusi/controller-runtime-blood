@@ -1,0 +1,104 @@
+namespace mirror.runtime
+
+/// Append a child under the last declared owned resource, or the root.
+pub fn Manager.owns<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str, version: str, kind: str)
+    fails { Error } {
+    add_owned(mut m, name, Resource { version: version.clone(), kind: kind.clone() }, .None, false)?
+}
+
+/// Choose the root or any earlier owned resource as the parent. Omitted
+/// namespaces inherit the root namespace. Declaration order prevents cycles.
+pub fn Manager.owns_under<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    child: Resource, parent: Resource) fails { Error } {
+    add_owned(mut m, name, child.clone(), .Some(parent), false)?
+}
+
+/// Use a separate watch scope for the child. An empty namespace is a
+/// cluster-scoped child. None picks the most recent owned kind, or root.
+pub fn Manager.owns_from<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    child: Resource, parent: Option<view Resource>) fails { Error } {
+    add_owned(mut m, name, child.clone(), parent, true)?
+}
+
+/// Route all matching references on this child edge, including non-controlling
+/// owners. This affects notifications only, never permission to mutate a child.
+pub fn Manager.match_every_owner<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, child_version: str, child_kind: str) fails { Error } {
+    let child = Resource { version: child_version.clone(), kind: child_kind.clone() }
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let level = owner_level(m.entries[i], child)?
+        if level == 0 { fail Error { message: "expected a declared child for --match-every-owner" } }
+        // Root is level zero and a registration supports up to 63 children.
+        let mask = 1u64 << level
+        if (m.entries[i].every_owner & mask) != 0 { fail Error { message: "duplicate --match-every-owner" } }
+        m.entries[i].every_owner = m.entries[i].every_owner | mask
+        return
+    }
+    fail Error { message: "unknown controller $name for --match-every-owner" }
+}
+
+// Every kind occurs at most once in a controller. Resolve its actual
+// scope, independent of the namespace of the root.
+priv fn owner_level<R>(entry: Entry<R>, target: Resource) -> u64 fails { Error } {
+    if same_kind(target, entry.config.resource) && (target.ns.is_empty() || target.ns == entry.config.resource.ns) {
+        return 0
+    }
+    for i in 0..entry.children.len() {
+        let other = entry.children[i]
+        if same_kind(target, other) && (target.ns.is_empty() || target.ns == other.ns) { return i + 1 }
+    }
+    fail Error { message: "expected the root or an earlier owned parent" }
+}
+
+// Cluster-scoped owners can have either kind of dependent. Otherwise
+// the parent must be in the same namespace as each child.
+priv fn includes_dependent(owner: str, child: str) -> bool {
+    if owner.is_empty() { return true }
+    if child.is_empty() { return false }
+    if child == "*" { return owner == "*" }
+    for ns in child.split("+") { if !scope_accepts(owner, ns) { return false } }
+    true
+}
+
+priv fn add_owned<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move child: Resource, parent: Option<view Resource>, explicit: bool) fails { Error } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let config = m.entries[i].config
+        let root = config.resource
+        if !config.watching || !config.cached || (!explicit && root.ns.is_empty()) || config.legacy {
+            fail Error { message: "owned watches require a compatible discovery target with --watch and --cache" }
+        }
+        if m.entries[i].children.len() + m.entries[i].mappings.len() >= 63 {
+            fail Error { message: "at most 63 secondary sources per controller" }
+        }
+        if !explicit {
+            if !child.ns.is_empty() && child.ns != root.ns {
+                fail Error { message: "controller $name requires children in namespace ${root.ns}" }
+            }
+            child.ns = root.ns.clone()
+        }
+        let version = child.version
+        let kind = child.kind
+        for mapping in m.entries[i].mappings {
+            if mapping.resource.version == version && mapping.resource.kind == kind {
+                fail Error { message: "controller $name repeats a mapped source" }
+            }
+        }
+        validate_scope(child)?
+        if version == root.version && kind == root.kind { fail Error { message: "controller $name repeats its root" } }
+        for other in m.entries[i].children {
+            if other.version == version && other.kind == kind { fail Error { message: "controller $name repeats a child" } }
+        }
+        let level = if parent is .Some(target) { owner_level(m.entries[i], target)? }
+            else { m.entries[i].children.len() }
+        let included = if level == 0 { includes_dependent(root.ns, child.ns) }
+            else { includes_dependent(m.entries[i].children[level - 1].ns, child.ns) }
+        if !included { fail Error { message: "controller $name must watch each dependent in its parent's scope" } }
+        m.entries[i].children.push(move child)
+        m.entries[i].parents.push(level)
+        return
+    }
+    fail Error { message: "unknown controller $name" }
+}

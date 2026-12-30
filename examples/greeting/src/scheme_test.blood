@@ -1,0 +1,30 @@
+namespace greeting
+
+test "offline Greeting scheme defaults unpersisted input, converts via the hub, retains the observed revision" {
+    let scheme = greeting_scheme()?
+    let initial = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hi","namespace":"dev","uid":"uid-1","resourceVersion":"104"},"spec":{"other":9007199254740993}}"#
+    let refused0: Option<str> = try scheme.convert(initial, HUB)
+    assert refused0.is_none()
+    let current = scheme.default_object(initial)?
+    assert current.contains(r#""message":"Hello""#) && current.contains("9007199254740993")
+    assert scheme.default_object(current)? == current
+    let alpha = scheme.convert(current, "lab.example/v1alpha1")?
+    let beta = scheme.convert(alpha, "lab.example/v1beta1")?
+    assert alpha.contains(r#""greeting":"Hello""#)
+    assert beta.contains(r#""text":"Hello""#) && beta.contains("9007199254740993")
+    let source = mirror.runtime.Object.from_json(beta)?
+    let stable = scheme.typed<GreetingV1>(HUB, "Greeting", "dev")?
+    let projected = scheme.observe(stable, source.clone())?
+    assert projected.value.spec.message == "Hello"
+    assert projected.observed.version == "lab.example/v1beta1" && projected.observed.raw == beta
+    assert projected.observed.metadata.uid == "uid-1" && projected.observed.metadata.version == "104"
+    let elsewhere = greeting_v1("qa")?
+    let refused1: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(elsewhere, source.clone())
+    assert refused1.is_none()
+    source.metadata.uid = "stale"
+    let refused2: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, source.clone())
+    assert refused2.is_none()
+    source.version = HUB
+    let refused3: Option<mirror.runtime.TypedObject<GreetingV1>> = try scheme.observe(stable, move source)
+    assert refused3.is_none()
+}

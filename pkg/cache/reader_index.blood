@@ -1,0 +1,72 @@
+namespace mirror.runtime
+
+/// Add an exact-match index to a dynamic source this registration has
+/// already requested. Repeated calls leave the existing index intact.
+/// This does not start a watch or change which events wake the root.
+pub fn CacheReader.index_field(reader: CacheReader, resource: Resource, path: str) fails { Error } {
+    if reader_slot(reader, resource).is_some() { fail Error { message: "index_field requires a dynamic source" } }
+    let result = reader.feeds.dynamic.state.with { mut state =>
+        try index_dynamic_locked(mut state, reader, resource, path)
+    }
+    if move result is .Err(err) { fail err }
+}
+
+priv fn index_dynamic_locked(mut state: DynamicState, reader: CacheReader, resource: Resource, path: str)
+    fails { Error } {
+    // Match get/list when this callback still pins a retired generation.
+    if reader.root is .Some(obj) {
+        let root = dynamic_root(reader.feeds, reader.id, obj)
+        for source in mut state.retired {
+            if !dynamic_resource(source.store.resource, resource) { continue }
+            if source.pins.get_view(root) is .Some(uid) && uid == obj.metadata.uid {
+                index_store_field(mut source.store, path)?
+                return
+            }
+        }
+    }
+    for source in mut state.sources {
+        if can_read_dynamic(source, reader.id) && dynamic_resource(source.store.resource, resource) {
+            index_store_field(mut source.store, path)?
+            return
+        }
+    }
+    fail Error { message: "unrequested dynamic source ${resource.version} ${resource.kind}" }
+}
+
+priv fn index_store_field(mut store: ReaderStore, path: str) fails { Error } {
+    for existing in store.indexes {
+        if existing.path == path { return }
+    }
+    let field = CacheIndex {
+        path: path.clone(), fields: field_path(path)?,
+        by_name: Map.new<str, Vec<str>>(), by_key: Map.new<str, IndexMembers<str>>(),
+    }
+    for name in store.objects.keys_view() {
+        if store.objects.get_view(name) is .Some(obj) { change_index(mut field, name, obj, false) }
+    }
+    store.indexes.push(move field)
+}
+
+// Reconcile the index definitions under the registry lock. A path added
+// during the off-lock LIST build must also cover the replacement objects.
+priv fn restore_indexes(previous: ReaderStore, mut next: ReaderStore) fails { Error } {
+    if !dynamic_resource(previous.resource, next.resource) {
+        fail Error { message: "unexpected resource in reader snapshot" }
+    }
+    for field in previous.indexes { index_store_field(mut next, field.path)? }
+}
+
+priv fn dynamic_store_change(mut store: ReaderStore, obj: Object, deleted: bool)
+    -> Option<Map<str, Vec<str>>> from {} fails { Error } {
+    if !change_reader_object(mut store, obj, deleted)? { return .None }
+    let affected = Map.new<str, Vec<str>>()
+    for field in mut store.indexes {
+        let keys = field.by_name.get_cloned(obj.metadata.name) ?? Vec.new<str>()
+        change_index(mut field, obj.metadata.name, obj, deleted)
+        if field.by_name.get_view(obj.metadata.name) is .Some(current) {
+            for key in current { keys.push(key.clone()) }
+        }
+        affected.insert(field.path.clone(), unique_keys(move keys))
+    }
+    .Some(move affected)
+}

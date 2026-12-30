@@ -1,0 +1,29 @@
+namespace mirror.runtime
+
+/// Configure progress notifications on this manager's shared static watch.
+/// A BOOKMARK delivered by the server still advances the resume cursor.
+pub fn Manager.set_watch_bookmarks<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, enabled: bool) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { bookmarks: .Some(enabled) })?
+}
+
+/// Apply to each future dynamic subscription to this kind. Overrides on
+/// the root watch are independent of this secondary's bookmark policy.
+pub fn Manager.set_dynamic_watch_bookmarks<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, enabled: bool) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { bookmarks: .Some(enabled) })?
+}
+
+/// Replace the kind default on a selected or wildcard static source.
+/// "*" affects only the residual all-namespaces watch.
+pub fn Manager.set_namespace_watch_bookmarks<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, ns: str, enabled: bool) fails { Error } {
+    configure_namespace(mut m, name, version, kind, ns, WatchSelectors {}, .None, .Some(enabled))?
+}
+
+priv fn partition_bookmarks<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, b: Binding, ns: str) -> bool {
+    if entry.namespace_bookmarks.is_empty() { return b.bookmarks }
+    entry.namespace_bookmarks.lookup(namespace_selector_key(b.resource, ns)) ?? b.bookmarks
+}

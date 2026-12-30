@@ -1,0 +1,34 @@
+namespace mirror.runtime
+
+test "election client configuration stays isolated from the workload credentials and label options" {
+    let manager = Manager.operators()
+    let remaining = Vec.new<str>()
+    let args: Vec<str> = [
+        "--kubeconfig=workload-file", "--leader-election-context=locks", "--context=workload",
+        "--leader-election-kubeconfig=management-file", "--leader-election-label=example.org/team=alpha",
+        "--leader-elect", "--leader-election-identity=replica", "--leader-election-namespace=dev",
+        "--leader-election-id=lease", "--http2", "--leader-election-label=empty=",
+    ]
+    let _ = manager.options(args, mut remaining)?
+    assert remaining.len() == 3 && remaining[0] == "--kubeconfig=workload-file"
+    assert remaining[1] == "--context=workload" && remaining[2] == "--http2"
+    let .Some(election) = manager.election else { fail Error { message: "no election" } }
+    let .Some(client) = election.config else { fail Error { message: "no Lease client" } }
+    assert client.endpoint == "kubeconfig" && client.kubeconfig.context == "locks"
+    assert client.kubeconfig.path == "management-file" && client.token_file.is_empty()
+    assert !client.http2 && !client.reload_client_certificate
+    assert election.labels.get_cloned("example.org/team") is .Some(name) && name == "alpha"
+    assert election.labels.get_cloned("empty") is .Some(value) && value.is_empty()
+}
+
+test "election client library can pin a distinct direct transport" {
+    let manager = Manager.requests()
+    let remote = ElectionClientConfig { endpoint: "https://management.example", ca_file: "management-ca",
+        client_cert_file: "client.pem", client_key_file: "private.pem", reload_client_certificate: true, http2: true }
+    manager.elect(LeaderElection { identity: "replica", ns: "dev", id: "lease", config: .Some(move remote) })?
+    let .Some(election) = manager.election else { fail Error { message: "no election" } }
+    let .Some(client) = election.config else { fail Error { message: "no direct transport" } }
+    assert client.http2 && client.reload_client_certificate
+    assert client.ca_file == "management-ca" && client.client_cert_file == "client.pem"
+    assert lease_path(election) == "/apis/coordination.k8s.io/v1/namespaces/dev/leases"
+}

@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+/// CLI support for hosts opting into structured logging. Call before any
+/// credential handling so the error path can keep diagnostics private.
+pub fn log_requested(args: Vec<str>) -> bool {
+    for arg in args { if arg == "--log-reconciles" || arg == "--log-watch-errors" || arg == "--log-admission" { return true } }
+    false
+}
+
+pub fn admission_log_requested(args: Vec<str>) -> bool {
+    for arg in args { if arg == "--log-admission" { return true } }
+    false
+}
+
+/// One ordered output queue for the enabled CLI streams.
+pub enum ManagerLog {
+    Attempt { record: ReconcileLog },
+    Watch { record: WatchError },
+    Admission { record: AdmissionLog },
+}
+
+pub struct ManagerLogs {
+    priv reconciles: bool,
+    priv watches: bool,
+    priv admissions: bool,
+    priv fields: Map<str, str>,
+    priv sink: view std.sync.Channel<ManagerLog>,
+}
+
+pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Channel<ManagerLog>)
+    -> ManagerLogs from { sink } fails { Error } {
+    let remaining = Vec.new<str>()
+    let admissions = false
+    let watches = false
+    for arg in args {
+        if arg == "--log-watch-errors" && !watches { watches = true }
+        else if arg.starts_with("--log-watch-errors") { fail Error { message: "invalid watch log option" } }
+        else if arg == "--log-admission" && !admissions { admissions = true }
+        else if arg.starts_with("--log-admission") { fail Error { message: "invalid admission log option" } }
+        else { remaining.push(arg.clone()) }
+    }
+    let reconciles = log_requested(remaining)
+    if !reconciles {
+        if !watches && !admissions { fail Error { message: "missing log option" } }
+        for arg in remaining {
+            if arg.starts_with("--log-") { fail Error { message: "unexpected log option" } }
+            rest.push(arg.clone())
+        }
+        return ManagerLogs { reconciles, watches, admissions, fields: Map.new<str, str>(), sink }
+    }
+    ManagerLogs { reconciles, watches, admissions, fields: log_options(remaining, mut rest)?, sink }
+}
+
+/// Remove CLI log flags. Only public, bounded tags may be supplied.
+pub fn log_options(args: Vec<str>, mut rest: Vec<str>) -> Map<str, str> from {} fails { Error } {
+    let bad = Error { message: "invalid reconcile log options" }
+    let fields = Map.new<str, str>()
+    let enabled = false
+    for arg in args {
+        if arg == "--log-reconciles" && !enabled { enabled = true }
+        else if arg.starts_with("--log-reconciles") { fail bad }
+        else if arg.starts_with("--log-field=") {
+            let item = std.text.split_once(arg[12..], "=") ?? fail bad
+            if fields.len() == 16 || fields.contains(item.before) { fail bad }
+            fields.insert(item.before, item.after)
+        }
+        else { rest.push(arg.clone()) }
+    }
+    if !enabled || !valid_log_fields(fields) { fail bad }
+    fields
+}
+
+// A CLI sink has just one writer. Poll in pipe-atomic increments so a slow
+// reader cannot prevent signal delivery or joining the writer at shutdown.
+// Regular files do not implement readiness notifications on every platform.
+priv fn write_log_line(mut poll: std.sys.Poller, watched: bool, line: [u8], mut pos: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Poll } {
+    if !watched { return (try std.sys.Stdio.write_err_bytes_no_sigpipe(line)).is_ok() }
+    let events = Vec.new<std.sys.PollEvent>()
+    while pos < line.len {
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? return false
+        if n == 0 || !events[0].writable || events[0].hangup || events[0].error { return false }
+        let end = std.num.min(line.len, pos + 512)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line[pos..end]) ?? return false
+        pos = end
+    }
+    true
+}
+
+pub fn write_reconcile_logs(logs: std.sync.Channel<ReconcileLog>) needs { std.sys.Stdio, std.sys.Poll } {
+    write_structured_logs(logs) { record => std.json.encode(record) }
+}
+
+pub fn write_manager_logs(logs: std.sync.Channel<ManagerLog>) needs { std.sys.Stdio, std.sys.Poll } {
+    write_structured_logs(logs) { line =>
+        match line {
+            .Attempt { record } => std.json.encode(record),
+            .Watch { record } => std.json.encode(record),
+            .Admission { record } => std.json.encode(record),
+        }
+    }
+}
+
+priv fn write_structured_logs<T: std.Portable>(logs: std.sync.Channel<T>, encode: T -> str from {})
+    needs { std.sys.Stdio, std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let watched = (try std.sys.Poll.register(mut poll, 2, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))).is_ok()
+    // Keep at most one partially written record. Drop newer records under
+    // pressure and resume at the previous byte when the descriptor drains.
+    let pending = ""
+    let pos = 0u64
+    loop {
+        let record = logs.recv() ?? break
+        if pending.is_empty() {
+            pending = "${encode(record)}\n"
+            pos = 0
+        }
+        if write_log_line(mut poll, watched, pending, mut pos) { pending = "" }
+        else if !watched { break }
+    }
+}
+
+pub fn log_failure() needs { std.sys.Stdio, std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let watched = (try std.sys.Poll.register(mut poll, 2, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))).is_ok()
+    let pos = 0u64
+    let _ = write_log_line(mut poll, watched, "{\"event\":\"failure\"}\n", mut pos)
+}

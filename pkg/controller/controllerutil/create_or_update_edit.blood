@@ -1,0 +1,123 @@
+namespace mirror.runtime
+
+/// Fetch one object or provide a named draft. Return a complete edited JSON
+/// copy of obj.raw, including its managed fields. Omission removes a member.
+/// POST on a miss, PUT with the original revision on change. Status edits
+/// require create_or_patch_edit. Callback failures do not send a write.
+pub fn ApiClient.create_or_update_edit(mut api: ApiClient, resource: Resource, name: str,
+    edit: Object -> str from {} fails E) -> CreateOrPatchResult from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad, E } {
+    let before = editable_named(mut api, resource, name)?
+    if before.metadata.deleting.is_some() {
+        return CreateOrPatchResult { operation: .Terminating, object: before }
+    }
+    let raw = edit(before)?
+    let desired = document(raw)?
+    validate_named_edit(before, desired)?
+    let old = document(before.raw)?
+    if !same_edit_status(old, desired)? {
+        fail Error { message: "use create_or_patch_edit for status changes" }
+    }
+    if before.metadata.uid.is_empty() { return create_edited(mut api, before, raw)? }
+    if child_matches(desired, old, true)? {
+        return CreateOrPatchResult { operation: .Unchanged, object: before }
+    }
+    let op = before.operation("update")
+    let reply = api.execute(op, raw)?
+    let object = applied_object(op, reply, before.metadata.uid)?
+    CreateOrPatchResult { operation: .Updated, object }
+}
+
+priv fn editable_named(mut api: ApiClient, resource: Resource, name: str)
+    -> Object from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    resource.validate_key(name)?
+    if move observed_named(mut api, resource, name)? is .Some(live) { return move live }
+    named_draft(api, resource, name)?
+}
+
+priv fn same_edit_status(old: std.json.Cursor, desired: std.json.Cursor) -> bool fails { Error, std.json.Bad } {
+    let .Some(status) = old.get_field("status")? else { return desired.get_field("status")?.is_none() }
+    let .Some(next) = desired.get_field("status")? else { return false }
+    child_matches(next, status, true)?
+}
+
+priv fn create_edited(mut api: ApiClient, draft: Object, raw: str)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = draft.operation("create")
+    op.name = ""
+    let reply = api.execute(op, raw)?
+    op.name = draft.metadata.name.clone()
+    let object = applied_object(op, reply, "")?
+    CreateOrPatchResult { operation: .Created, object }
+}
+
+// Validate edited owner links as references, not as evidence of ownership.
+// This detached edit does not read or resolve the potential parent.
+priv fn validate_edit_owners(before: Object, meta: std.json.Cursor) fails { Error, std.json.Bad } {
+    let .Some(owners) = meta.opt_field("ownerReferences")? else { return }
+    let uids = Map.new<str, bool>()
+    let names = Map.new<str, bool>()
+    let controlled = false
+    loop {
+        let .Some(item) = owners.next_elem()? else { break }
+        let link = validate_link(item)?
+        let _ = item.opt_bool("blockOwnerDeletion")?
+        let key = owner_ref_key(link.version, link.kind, link.name)
+        if link.uid == before.metadata.uid || key == owner_ref_key(before.version, before.kind, before.metadata.name) ||
+            uids.contains(link.uid) || names.contains(key) || (link.controller && controlled) {
+            fail Error { message: "invalid or ambiguous owner reference" }
+        }
+        controlled = controlled || link.controller
+        uids.insert(link.uid.clone(), true)
+        names.insert(move key, true)
+    }
+}
+
+priv fn validate_named_edit(before: Object, desired: std.json.Cursor) fails { Error, std.json.Bad } {
+    unique_patch_keys(desired)?
+    let fields = desired
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        for reserved in ["apiVersion", "kind", "metadata", "status"] {
+            if key != reserved && std.text.lower(key) == std.text.lower(reserved) {
+                fail Error { message: "ambiguous object field" }
+            }
+        }
+    }
+    if desired.field("apiVersion")?.as_str()? != before.version || desired.field("kind")?.as_str()? != before.kind {
+        fail Error { message: "cannot change an object's type" }
+    }
+    let meta = desired.field("metadata")?
+    let previous = document(before.raw)?.field("metadata")?
+    let .Some(changed) = merge_delta(previous, meta)? else { return }
+    let delta = document(changed)?
+    loop {
+        let .Some(field) = delta.next_field()? else { break }
+        let key = field.key_str()?
+        match key {
+            "annotations" | "labels" => {
+                let .Some(entries) = meta.get_field(key)? else { continue }
+                loop {
+                    let .Some(entry) = entries.next_field()? else { break }
+                    if !(entry.value.kind()? is .Str) { fail Error { message: "expected metadata strings" } }
+                }
+            },
+            "finalizers" => {
+                let .Some(entries) = meta.get_field(key)? else { continue }
+                let keys = Map.new<str, bool>()
+                loop {
+                    let .Some(entry) = entries.next_elem()? else { break }
+                    let name = entry.as_str()?
+                    if !valid_label(name, "") || keys.contains(name) { fail Error { message: "invalid or duplicate finalizer" } }
+                    keys.insert(name.clone(), true)
+                }
+            },
+            "ownerReferences" => validate_edit_owners(before, meta)?,
+            _ => fail Error { message: "cannot edit server metadata or identity" },
+        }
+    }
+}

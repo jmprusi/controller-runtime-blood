@@ -1,0 +1,110 @@
+namespace mirror.runtime
+
+priv fn h2_test_request() -> Vec<http.H2Field> {
+    let endpoint = Endpoint { authority: "example.test", token: "", addresses: [], base_path: "/prefix", config: .None }
+    h2_fields(WireRequest { method: "GET", path: "/api/v1/nodes?watch=true" }, endpoint, "fixture")
+}
+
+priv fn h2_test_transfer() -> Transfer {
+    Transfer { headers: Headers {}, phase: .UntilClose, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
+}
+
+test "HTTP/2 sequential streams carry sensitive authorization and end on trailers or HEADERS" {
+    let tx = std.bytes.Bytes.new()
+    let state = h2_open(mut tx)
+    let peer = http.H2Conn.open(.Server, http.H2Config.streaming(), mut state.rx)
+    for id in [1u32, 3u32] {
+        let t = h2_test_transfer()
+        state.ended = false
+        state.stream = state.conn.open_stream(h2_test_request(), true, mut tx)?
+        assert state.stream == id
+        let cursor = 0u64
+        let event = peer.receive_stream(tx.view_of(), mut cursor, mut state.rx)?
+        let .Some(.Headers { stream, headers, end_stream }) = move event else { assert false; return }
+        assert stream == id && end_stream && cursor == tx.len()
+        tx.clear()
+        assert headers[3].named(":path") && std.bytes.eq(headers[3].value, "/prefix/api/v1/nodes?watch=true")
+        assert headers[6].named("authorization") && headers[6].never_index
+        if id == 1 {
+            peer.send_headers(id, [http.H2Field.new(":status", "103")], false, mut state.rx)?
+            peer.send_headers(id, [http.H2Field.new(":status", "429"), http.H2Field.new("retry-after", "3"),
+                http.H2Field.new("content-length", "4")], false, mut state.rx)?
+            peer.send_data(id, b"busy", false, mut state.rx)?
+            peer.send_trailers(id, [http.H2Field.new("x-footer", "ok")], mut state.rx)?
+            h2_step(mut state, mut t, mut tx)?
+            assert t.headers.code == 0
+            h2_step(mut state, mut t, mut tx)?
+            assert t.headers.code == 429 && t.headers.retry_after_ms == 3000
+            h2_step(mut state, mut t, mut tx)?
+            assert t.buf.to_str()? == "busy" && !state.ended
+        } else {
+            peer.send_headers(id, [http.H2Field.new(":status", "204")], true, mut state.rx)?
+            let closing = std.bytes.Bytes.new()
+            peer.drain(mut closing)
+            state.rx.push_bytes(closing.view_of()[..7])
+        }
+        h2_step(mut state, mut t, mut tx)?
+        assert state.ended && state.conn.active() == 0 && !t.headers.close
+        if id == 3 {
+            h2_step(mut state, mut t, mut tx)?
+            assert t.headers.close && t.headers.code == 204
+        }
+        assert state.rx.is_empty()
+    }
+}
+
+test "HTTP/2 incomplete streams refuse premature GOAWAY or reset even across fragmented frames" {
+    for reset in [true, false] {
+        let tx = std.bytes.Bytes.new()
+        let state = h2_open(mut tx)
+        let wire = std.bytes.Bytes.new()
+        let peer = http.H2Conn.open(.Server, http.H2Config.streaming(), mut wire)
+        let t = h2_test_transfer()
+        state.stream = state.conn.open_stream(h2_test_request(), true, mut tx)?
+        if reset {
+            let at = 0u64
+            let _ = peer.receive_stream(tx.view_of(), mut at, mut wire)?
+            peer.cancel(state.stream, mut wire)
+        } else { peer.drain(mut wire) }
+        for i in 0..wire.len() {
+            state.rx.push_byte(wire.byte(i))
+            let result = try h2_step(mut state, mut t, mut tx)
+            if i + 1 == wire.len() { assert result.is_err() }
+            else { assert result.is_ok() }
+        }
+        assert !state.ended
+    }
+}
+
+test "HTTP/2 uploads hold zero pending bytes once initial send credit runs out" {
+    let tx = std.bytes.Bytes.new()
+    let state = h2_open(mut tx)
+    state.stream = state.conn.open_stream(h2_test_request(), false, mut tx)?
+    let body = std.bytes.Bytes.new()
+    for _ in 0..4096 { body.push_str("0123456789abcdef") }
+    let off = 0u64
+    for _ in 0..3 { h2_upload(mut state, body, mut off, mut tx)? }
+    assert off == 65535 && state.conn.send_credit(state.stream) == 0
+    assert state.conn.queued_out(state.stream) == 0
+}
+
+test "HTTP/2 header budgets and frame sizes fail before sending or buffering payloads" {
+    let tx = std.bytes.Bytes.new()
+    let state = h2_open(mut tx)
+    let t = h2_test_transfer()
+    let wire = tx.len()
+    let fields = h2_test_request()
+    let oversized = std.bytes.Bytes.new()
+    for _ in 0..8192 { oversized.push_str("0123456789abcdef") }
+    fields.push(http.H2Field.new("x-oversized", oversized))
+    assert (try state.conn.open_stream(move fields, true, mut tx)).is_err()
+    assert tx.len() == wire && state.conn.active() == 0
+    // A lower peer SETTINGS_MAX_HEADER_LIST_SIZE also clamps future writes.
+    let _ = http.H2Conn.open(.Server, http.H2Config { max_header_list: 64 }, mut state.rx)
+    h2_step(mut state, mut t, mut tx)?
+    assert (try state.conn.open_stream(h2_test_request(), true, mut tx)).is_err()
+    // A DATA frame claiming 16,385 bytes must fail on the 9-byte prefix.
+    state.rx.push_bytes([0u8, 64, 1, 0, 0, 0, 0, 0, 1])
+    assert (try h2_step(mut state, mut t, mut tx)).is_err()
+    assert t.buf.is_empty()
+}

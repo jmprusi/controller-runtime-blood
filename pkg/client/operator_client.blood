@@ -1,0 +1,165 @@
+namespace mirror.runtime
+
+/// Construct a named operation from the identity supplied by the API.
+pub fn Object.operation(obj: Object, verb: str) -> Operation from {} {
+    Operation {
+        verb: verb.clone(), version: obj.version.clone(), kind: obj.kind.clone(),
+        ns: obj.metadata.ns.clone(), name: obj.metadata.name.clone(),
+    }
+}
+
+/// A controller reference is valid only for this exact owner, including UID.
+pub fn Object.controlled_by(child: Object, root: Object) -> bool {
+    controlled_with_versions([], child, root)
+}
+
+pub fn Object.controller_reference(root: Object) -> OwnerReference from {} fails { Error } {
+    if root.metadata.uid.is_empty() || root.metadata.name.is_empty() || root.version.is_empty() || root.kind.is_empty() {
+        fail Error { message: "incomplete owner reference" }
+    }
+    OwnerReference {
+        version: root.version.clone(), kind: root.kind.clone(), name: root.metadata.name.clone(),
+        uid: root.metadata.uid.clone(), controller: true,
+    }
+}
+
+priv fn require_revision(obj: Object) fails { Error } {
+    if obj.metadata.uid.is_empty() || obj.metadata.version.is_empty() {
+        fail Error { message: "operation requires UID and resourceVersion" }
+    }
+}
+
+// Only an actual 404 with consistent Kubernetes status fields can authorize
+// creation of a dependent or release of a finalizer. Plain 404 is valid.
+priv fn object_not_found(reply: Response) -> bool {
+    if reply.http_code != 404 || reply.code != 404 { return false }
+    let body = reply.body.trim()
+    if !body.starts_with("{") && !body.starts_with("[") { return true }
+    let valid: Option<bool> = try valid_missing_response(body)
+    valid ?? false
+}
+
+// Inspect the original fields before any Status defaults can mask an
+// invalid code, a conflicting reason or duplicate JSON members.
+priv fn valid_missing_response(body: str) -> bool fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    if !(doc.kind()? is .Object) { return false }
+    unique_patch_keys(doc)?
+    match_identity(doc, "kind", "Status")?
+    match_identity(doc, "status", "Failure")?
+    match_identity(doc, "reason", "NotFound")?
+    if doc.get_field("code")? is .Some(field) {
+        let code = std.bytes.to_str(field.raw()?) ?? return false
+        return code == "404"
+    }
+    true
+}
+
+/// Return None only for a missing object. A discovery error, even a 404,
+/// must never authorize cleanup. Validate the response before trusting it.
+pub fn ApiClient.get_object(mut api: ApiClient, resource: Resource, name: str) -> Option<Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = Operation {
+        verb: "get", version: resource.version.clone(), kind: resource.kind.clone(),
+        ns: resource.ns.clone(), name: name.clone(),
+    }
+    let reply = execute_request(mut api, op, "")?
+    if object_not_found(reply) { return .None }
+    let body = checked_body(move reply)?
+    let obj = resource_object(document(body)?, resource, false)?
+    apply_response_defaults(api, mut op)?
+    check_key(obj.metadata, op.ns, false)?
+    if obj.metadata.name != name { fail Error { message: "unexpected object name" } }
+    require_revision(obj)?
+    .Some(move obj)
+}
+
+/// Only delete the revision that the caller inspected. Re-read the owner
+/// reference and current UID before retrying a conflicting delete.
+pub fn ApiClient.delete_observed(mut api: ApiClient, obj: Object)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    require_revision(obj)?
+    let op = obj.operation("delete")
+    op.precondition_uid = obj.metadata.uid.clone()
+    op.precondition_resource_version = obj.metadata.version.clone()
+    let reply = execute_request(mut api, op, "")?
+    if object_not_found(reply) { return }
+    // DELETE can acknowledge an already missing object in a Status body.
+    // A caller must still check absence with a subsequent live GET.
+    if reply.http_code == 200 && reply.code == 404 {
+        let status = api_error(reply.code, reply.body)
+        if status.code == 404 && (status.reason.is_empty() || status.reason == "NotFound") { return }
+    }
+    let _ = checked_body(move reply)?
+}
+
+@derive(std.Json)
+priv struct FinalizerMetadata {
+    @std.Json(rename: "resourceVersion") version: str,
+    finalizers: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct FinalizerPatch { metadata: FinalizerMetadata }
+
+pub fn Object.has_finalizer(obj: Object, key: str) -> bool {
+    for entry in obj.metadata.finalizers {
+        if entry == key { return true }
+    }
+    false
+}
+
+priv fn finalizer_change(obj: Object, key: str, present: bool) -> Option<str> from {} fails { Error } {
+    require_revision(obj)?
+    if key.is_empty() { fail Error { message: "missing finalizer key" } }
+    if obj.has_finalizer(key) == present { return .None }
+    if present && obj.metadata.deleting.is_some() { fail Error { message: "cannot add a finalizer during deletion" } }
+    let keys = Vec.new<str>()
+    for entry in obj.metadata.finalizers {
+        if entry != key { keys.push(entry.clone()) }
+    }
+    if present { keys.push(key.clone()) }
+    let metadata = FinalizerMetadata { version: obj.metadata.version.clone(), finalizers: keys }
+    .Some(std.json.encode(FinalizerPatch { metadata }))
+}
+
+/// Optimistically update just this key and preserve the order of every
+/// other finalizer. A successful write requires a fresh object before reuse.
+pub fn ApiClient.set_finalizer(mut api: ApiClient, obj: Object, key: str, present: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(body) = finalizer_change(obj, key, present)? else { return false }
+    let _ = api.execute(obj.operation("patch"), body)?
+    true
+}
+
+/// Check that discovery advertises status on the given resource and scope.
+pub fn ApiClient.require_status(mut api: ApiClient, obj: Object)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = obj.operation("patch")
+    op.status = true
+    validate_op(op)?
+    let _ = resolve(mut api, op)?
+}
+
+priv fn status_change(obj: Object, status: str) -> str from {} fails { Error, std.json.Bad } {
+    require_revision(obj)?
+    let doc = document(status)?
+    if !(doc.kind()? is .Object) { fail Error { message: "expected a status object" } }
+    let version = std.json.encode(obj.metadata.version)
+    "{\"metadata\":{\"resourceVersion\":$version},\"status\":$status}"
+}
+
+/// Merge a JSON object into /status with an optimistic resourceVersion.
+/// Only the provided fields change. Unknown CRD data stays on the server.
+pub fn ApiClient.patch_status(mut api: ApiClient, obj: Object, status: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = obj.operation("patch")
+    op.status = true
+    let body = status_change(obj, status)?
+    let _ = api.execute(op, body)?
+}

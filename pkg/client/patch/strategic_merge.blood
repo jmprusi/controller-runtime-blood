@@ -1,0 +1,175 @@
+namespace mirror.runtime
+
+/// Explicit list policies for one built-in GVK. Paths use dotted field names,
+/// implicitly descending through keyed rows. These must match the server's
+/// schema. Strategic merge is not a patch format for ordinary CRDs.
+pub struct StrategicSchema {
+    priv version: str,
+    priv kind: str,
+    priv lists: Map<str, str> = Map.new<str, str>(),
+    // Unsupported server directives may be preserved but never rewritten.
+    priv restricted: Map<str, bool> = Map.new<str, bool>(),
+    priv retain: Map<str, bool> = Map.new<str, bool>(),
+}
+
+pub fn StrategicSchema.new(version: str, kind: str) -> StrategicSchema from {} fails { Error } {
+    validate_target(Operation { verb: "patch", version: version.clone(), kind: kind.clone() })?
+    StrategicSchema { version: version.clone(), kind: kind.clone() }
+}
+
+priv fn strategic_name(field: str) -> bool {
+    if field.is_empty() { return false }
+    let b = field.byte(0)
+    if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return false }
+    for i in 1..field.len() { if !field_byte(field.byte(i)) { return false } }
+    true
+}
+
+// A leading dollar cannot be a user-declared merge key.
+priv const STRATEGIC_STRINGS: str = r#"$strings"#
+
+priv const STRATEGIC_INTEGERS: str = r#"$integers"#
+priv const STRATEGIC_NUMBERS: str = r#"$numbers"#
+priv const STRATEGIC_BOOLEANS: str = r#"$booleans"#
+
+priv fn strategic_primitive(key: str) -> bool {
+    key == STRATEGIC_STRINGS || key == STRATEGIC_INTEGERS || key == STRATEGIC_NUMBERS || key == STRATEGIC_BOOLEANS
+}
+
+priv fn strategic_leaf(key: str) -> bool { key.is_empty() || strategic_primitive(key) }
+
+priv fn validate_strategy_path(path: str) fails { Error } {
+    let parts = path.split(".")
+    for field in parts {
+        if !strategic_name(field) { fail Error { message: "expected a dotted strategic list path" } }
+    }
+    if path.is_empty() { fail Error { message: "empty strategic policy" } }
+    match std.text.lower(parts[0]) {
+        "metadata" | "apiversion" | "kind" | "status" => fail Error { message: "reserved strategic list path" },
+        _ => {},
+    }
+}
+
+priv fn register_strategy(mut schema: StrategicSchema, path: str, key: str) fails { Error } {
+    validate_strategy_path(path)?
+    if schema.lists.contains(path) || schema.restricted.contains(path) || schema.retain.contains(path) {
+        fail Error { message: "duplicate or conflicting list policy" }
+    }
+    for other in move schema.retain.keys() {
+        if strategic_leaf(key) && other.starts_with("$path.") || other == "$path.$key" {
+            fail Error { message: "incompatible retainKeys policy" }
+        }
+    }
+    for other in move schema.lists.keys() {
+        let .Some(old) = schema.lists.get_view(other) else { continue }
+        if (strategic_leaf(key) && other.starts_with("$path.")) || (strategic_leaf(old) && path.starts_with("$other.")) {
+            fail Error { message: "cannot descend through a replacement list" }
+        }
+        if other == "$path.$key" || path == "$other.$old" {
+            fail Error { message: "a list cannot be a merge key" }
+        }
+    }
+    schema.lists.insert(path.clone(), key.clone())
+}
+
+/// Merge map entries by a unique nonempty string or signed integer member.
+/// Example: merge_list("spec.containers.env", "name").
+pub fn StrategicSchema.merge_list(mut schema: StrategicSchema, path: str, key: str) fails { Error } {
+    if !strategic_name(key) { fail Error { message: "expected a strategic merge key" } }
+    register_strategy(mut schema, path, key)?
+}
+
+/// Merge a list of unique strings, e.g. Node spec.podCIDRs.
+pub fn StrategicSchema.merge_strings(mut schema: StrategicSchema, path: str) fails { Error } {
+    register_strategy(mut schema, path, STRATEGIC_STRINGS)?
+}
+
+/// Merge unique signed i64 values. Only canonical decimal integer JSON
+/// tokens are accepted, including when comparing unchanged fields.
+pub fn StrategicSchema.merge_integers(mut schema: StrategicSchema, path: str) fails { Error } {
+    register_strategy(mut schema, path, STRATEGIC_INTEGERS)?
+}
+
+/// Merge unique JSON numbers. Use either canonical signed i64 tokens or
+/// nonintegral binary64 values across a list and its edits. Decimal tokens
+/// must retain their exact decimal value in shortest round-trip notation.
+/// Whole-valued floats such as 1.0 would lose their type on the wire.
+pub fn StrategicSchema.merge_numbers(mut schema: StrategicSchema, path: str) fails { Error } {
+    register_strategy(mut schema, path, STRATEGIC_NUMBERS)?
+}
+
+/// Merge unique JSON booleans on an explicitly mergeable list.
+pub fn StrategicSchema.merge_booleans(mut schema: StrategicSchema, path: str) fails { Error } {
+    register_strategy(mut schema, path, STRATEGIC_BOOLEANS)?
+}
+
+/// Clear fields absent from a changed map, or from changed keyed list rows.
+/// For rows, configure merge_list on the same path first.
+pub fn StrategicSchema.retain_keys(mut schema: StrategicSchema, path: str) fails { Error } {
+    validate_strategy_path(path)?
+    if schema.retain.contains(path) || schema.restricted.contains(path) {
+        fail Error { message: "duplicate or unsupported retainKeys policy" }
+    }
+    for other in move schema.lists.keys() {
+        let .Some(key) = schema.lists.get_view(other) else { continue }
+        if strategic_leaf(key) && (path == other || path.starts_with("$other.")) || path == "$other.$key" {
+            fail Error { message: "retainKeys requires a map or a keyed row" }
+        }
+    }
+    schema.retain.insert(path.clone(), true)
+}
+
+/// Opt in to replacing a whole list, e.g. spec.containers.args.
+pub fn StrategicSchema.replace_list(mut schema: StrategicSchema, path: str) fails { Error } {
+    register_strategy(mut schema, path, "")?
+}
+
+// A literal key containing a dot must not match an unrelated nested rule.
+priv fn strategic_path(parent: str, key: str) -> str from {} {
+    if !strategic_name(key) { return "!" }
+    if parent.is_empty() { return key.clone() }
+    "$parent.$key"
+}
+
+priv fn strategic_delta(schema: StrategicSchema, observed: Object, desired_json: str) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    if schema.version != observed.version || schema.kind != observed.kind {
+        fail Error { message: "strategic schema does not match the observed resource" }
+    }
+    require_revision(observed)?
+    validate_op(observed.operation("patch"))?
+    let before = document(observed.raw)?
+    let after = document(desired_json)?
+    let key_types = Map.new<str, bool>()
+    validate_merge_document(observed, before)?
+    validate_merge_document(observed, after)?
+    check_strategic_tree(schema, "", before, mut key_types)?
+    check_strategic_tree(schema, "", after, mut key_types)?
+    let .Some(delta) = strategic_map(schema, "", before, after)? else { return .None }
+    validate_typed_delta(document(delta)?)?
+    .Some(move delta)
+}
+
+/// Diff a complete desired JSON copy. Omission removes a member. Only
+/// labels and annotations are mutable in metadata. An optimistic patch
+/// includes metadata.resourceVersion even for an otherwise empty diff.
+pub fn StrategicSchema.patch(schema: StrategicSchema, observed: Object, desired_json: str, optimistic: bool)
+    -> str from {} fails { Error, std.json.Bad } {
+    let delta = strategic_delta(schema, observed, desired_json)? ?? "{}"
+    if optimistic { return observed_patch(observed, delta)? }
+    delta
+}
+
+/// Send at most one strategic merge PATCH. Return false on no change.
+/// Conflicts are returned to the caller for a fresh read and recomputation.
+pub fn ApiClient.strategic_merge_from(mut api: ApiClient, observed: Object, desired_json: str,
+    schema: StrategicSchema, optimistic: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(delta) = strategic_delta(schema, observed, desired_json)? else { return false }
+    let body = if optimistic { observed_patch(observed, delta)? } else { delta.clone() }
+    let op = observed.operation("patch")
+    op.patch_type = "strategic"
+    let _ = api.execute(op, body)?
+    true
+}

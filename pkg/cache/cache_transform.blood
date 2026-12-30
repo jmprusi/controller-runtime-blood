@@ -1,0 +1,65 @@
+namespace mirror.runtime
+
+/// Drop field ownership history from a root, owned or mapped stream.
+/// Live worker reads still return the requested representation.
+pub fn Manager.strip_managed_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { strip_managed_fields: true })?
+}
+
+/// Apply the same transform to future CacheReader.watch_* subscriptions.
+pub fn Manager.strip_dynamic_managed_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { strip_managed_fields: true })?
+}
+
+// Rebuild just the outer object and its immediate metadata. Unknown values
+// retain their raw JSON, including integer and decimal tokens. Nested objects
+// may have their own metadata.managedFields and are deliberately untouched.
+priv fn write_cache_fields(mut out: std.text.Builder, doc: std.json.Cursor, in_metadata: bool)
+    fails { Error, std.json.Bad } {
+    let cursor = doc
+    let comma = false
+    out.push_str("{")
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if in_metadata && key == "managedFields" { continue }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        if !in_metadata && key == "metadata" {
+            write_cache_fields(mut out, field.value, true)?
+        } else {
+            let value = std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid cache value" }
+            out.push_str(value)
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn strip_managed_fields(doc: std.json.Cursor) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let .Some(meta) = doc.opt_field("metadata")? else { return .None }
+    if meta.get_field("managedFields")?.is_none() { return .None }
+    let out = std.text.Builder.new()
+    write_cache_fields(mut out, doc, false)?
+    .Some(std.text.Builder.finish(move out))
+}
+
+priv fn observed_object(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool,
+    partial: bool, strip: bool) -> Object from {} fails { Error, std.json.Bad } {
+    if strip && strip_managed_fields(doc)? is .Some(raw) {
+        return cache_object(document(raw)?, resource, list_item, bookmark, partial)?
+    }
+    cache_object(doc, resource, list_item, bookmark, partial)?
+}
+
+priv fn cache_object(item: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool,
+    partial: bool) -> Object from {} fails { Error, std.json.Bad } {
+    if partial { return metadata_object(item, resource, list_item, bookmark)? }
+    if list_item { return resource_object(item, resource, true)? }
+    decode_event(item, resource, false, bookmark)?
+}

@@ -1,0 +1,197 @@
+namespace mirror.runtime
+
+/// A controller blocks owner deletion by default. Ordinary references omit
+/// both optional fields. Supply Some(false) for a nonblocking reference.
+@derive(Copy)
+pub struct OwnerOptions {
+    pub controller: bool = false,
+    pub block_owner_deletion: Option<bool> = .None,
+}
+
+pub struct OwnerChange { pub changed: bool, pub object: Object }
+
+priv fn validate_owner_pair(parent: Resource, name: str, child: Resource, key: str) fails { Error } {
+    parent.validate_key(name)?
+    child.validate_key(key)?
+    if (!parent.ns.is_empty() && parent.ns != child.ns) || (parent.ns == child.ns && name == key &&
+        parent.kind == child.kind && scheme_group(parent.version) == scheme_group(child.version)) {
+        fail Error { message: "invalid owner or dependent identity or scope" }
+    }
+}
+
+priv fn owner_metadata(obj: Object, remove: bool) -> std.json.Cursor from obj fails { Error, std.json.Bad } {
+    require_revision(obj)?
+    validate_op(obj.operation("get"))?
+    let doc = document(obj.raw)?
+    validate_merge_document(obj, doc)?
+    let meta = doc.field("metadata")?
+    if !remove && (obj.metadata.deleting.is_some() || meta.opt_field("deletionTimestamp")?.is_some()) {
+        fail Error { message: "cannot set ownership during deletion" }
+    }
+    let entries = meta
+    loop {
+        let .Some(field) = entries.next_field()? else { break }
+        let key = field.key_str()?
+        let lower = std.text.lower(key)
+        if (lower == "ownerreferences" && key != "ownerReferences") || (lower == "deletiontimestamp" && key != "deletionTimestamp") {
+            fail Error { message: "ambiguous owner metadata" }
+        }
+    }
+    meta
+}
+
+priv fn owner_ref_key(version: str, kind: str, name: str) -> str from {} {
+    "${scheme_group(version)}/$kind/$name"
+}
+
+priv fn validate_link(fields: std.json.Cursor) -> OwnerReference from {} fails { Error, std.json.Bad } {
+    let entry = fields
+    loop {
+        let .Some(field) = entry.next_field()? else { break }
+        let key = field.key_str()?
+        let lower = std.text.lower(key)
+        for expected in ["apiVersion", "kind", "name", "uid", "controller", "blockOwnerDeletion"] {
+            if key != expected && lower == std.text.lower(expected) { fail Error { message: "ambiguous owner field $expected" } }
+        }
+    }
+    let link = OwnerReference {
+        version: fields.field("apiVersion")?.as_str()?, kind: fields.field("kind")?.as_str()?,
+        uid: fields.field("uid")?.as_str()?, name: fields.field("name")?.as_str()?,
+        controller: fields.opt_bool("controller")? ?? false,
+    }
+    let target = Resource { version: link.version.clone(), kind: link.kind.clone() }
+    target.validate_key(link.name)?
+    if link.uid.is_empty() { fail Error { message: "missing owner UID" } }
+    link
+}
+
+// The standard OwnerReference only projects known fields. Copy any other
+// fields from the wire document verbatim, including precise number tokens.
+priv fn append_owner_link(mut out: std.text.Builder, owner: Object, options: OwnerOptions, previous: Option<std.json.Cursor>)
+    fails { Error, std.json.Bad } {
+    out.push_str("{\"apiVersion\":")
+    out.push_str(std.json.encode(owner.version))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(owner.kind))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(owner.metadata.name))
+    out.push_str(",\"uid\":")
+    out.push_str(std.json.encode(owner.metadata.uid))
+    if options.controller { out.push_str(",\"controller\":true") }
+    if options.block_owner_deletion is .Some(block) {
+        out.push_str(",\"blockOwnerDeletion\":")
+        out.push_str(std.json.encode(block))
+    }
+    if previous is .Some(cursor) {
+        let fields = cursor
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let key = field.key_str()?
+            if key == "apiVersion" || key == "kind" || key == "name" || key == "uid" ||
+                key == "controller" || key == "blockOwnerDeletion" { continue }
+            out.push_str(",")
+            out.push_str(std.json.encode(key))
+            out.push_str(":")
+            out.push_str(std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid owner extension" })
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn owner_delta(aliases: Vec<OwnerVersion>, owner: Object, child: Object, supplied: OwnerOptions, remove: bool)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let _ = owner_metadata(owner, remove)?
+    let meta = owner_metadata(child, remove)?
+    let target = owner_ref_key(owner.version, owner.kind, owner.metadata.name)
+    if owner.metadata.uid == child.metadata.uid || (!owner.metadata.ns.is_empty() && owner.metadata.ns != child.metadata.ns) ||
+        (owner.metadata.ns == child.metadata.ns && target == owner_ref_key(child.version, child.kind, child.metadata.name)) {
+        fail Error { message: "invalid owner or dependent identity or scope" }
+    }
+    let options = supplied
+    if !remove && options.controller && options.block_owner_deletion.is_none() { options.block_owner_deletion = .Some(true) }
+    let out = std.text.Builder.new()
+    out.push_str("{\"metadata\":{\"ownerReferences\":[")
+    let uids = Map.new<str, bool>()
+    let names = Map.new<str, bool>()
+    let written = false
+    let has_controller = false
+    let found = false
+    let changed = false
+    if meta.opt_field("ownerReferences")? is .Some(cursor) {
+        let items = cursor
+        loop {
+            let .Some(fields) = items.next_elem()? else { break }
+            let link = validate_link(fields)?
+            let block = fields.opt_bool("blockOwnerDeletion")?
+            let key = owner_ref_key(link.version, link.kind, link.name)
+            if link.uid == child.metadata.uid || uids.contains(link.uid) || names.contains(key) {
+                fail Error { message: "invalid or duplicate owner reference" }
+            }
+            uids.insert(link.uid.clone(), true)
+            names.insert(key.clone(), true)
+            if link.controller && has_controller { fail Error { message: "multiple controlling owners" } }
+            if link.controller { has_controller = true }
+            if key == target || link.uid == owner.metadata.uid {
+                if !matches_owner_version(aliases, owner, link) { fail Error { message: "conflicting owner UID or version" } }
+                found = true
+                if remove {
+                    if !options.controller || link.controller { changed = true; continue }
+                } else {
+                    changed = link.version != owner.version || link.controller != options.controller || block != options.block_owner_deletion
+                    if written { out.push_str(",") }
+                    append_owner_link(mut out, owner, options, .Some(fields))?
+                    written = true
+                    continue
+                }
+            } else if link.controller && options.controller && !remove {
+                fail Error { message: "dependent already has a different controller" }
+            }
+            if written { out.push_str(",") }
+            out.push_str(std.bytes.to_str(fields.raw()?) ?? fail Error { message: "invalid owner reference" })
+            written = true
+        }
+    }
+    if !found && !remove {
+        if written { out.push_str(",") }
+        append_owner_link(mut out, owner, options, .None)?
+        changed = true
+    }
+    if !changed { return .None }
+    out.push_str("]}}")
+    .Some(std.text.Builder.finish(move out))
+}
+
+/// Explicitly adopt or change one reference. This never changes the
+/// non-adoption behavior of ensure_controlled. Use a fresh child observation.
+pub fn ApiClient.set_owner_reference(mut api: ApiClient, owner: Object, child: Object, options: OwnerOptions)
+    -> OwnerChange from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    change_owner(mut api, owner, child, options, false)?
+}
+
+/// Remove the matching UID, optionally only if it is the controller.
+/// An absent reference is a successful no-op. Cleanup can run during deletion.
+pub fn ApiClient.remove_owner_reference(mut api: ApiClient, owner: Object, child: Object, controller_only: bool)
+    -> OwnerChange from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    change_owner(mut api, owner, child, OwnerOptions { controller: controller_only }, true)?
+}
+
+priv fn change_owner(mut api: ApiClient, owner: Object, child: Object, options: OwnerOptions, remove: bool)
+    -> OwnerChange from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(patch) = owner_delta(api.owner_versions, owner, child, options, remove)? else {
+        return OwnerChange { changed: false, object: child.clone() }
+    }
+    let body = observed_patch(child, patch)?
+    let op = child.operation("patch")
+    let reply = api.execute(op, body)?
+    let object = applied_object(op, reply, child.metadata.uid)?
+    // A controller-only removal must remove the entire reference. The
+    // narrower filter was only for deciding whether to send the PATCH.
+    let expected = if remove { OwnerOptions {} } else { options }
+    if owner_delta(api.owner_versions, owner, object, expected, remove)?.is_some() {
+        fail Error { message: "server did not confirm the requested ownership" }
+    }
+    OwnerChange { changed: true, object }
+}

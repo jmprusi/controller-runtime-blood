@@ -1,0 +1,74 @@
+namespace mirror.runtime
+
+priv fn validate_manager_shutdown<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    if m.graceful_shutdown_timeout_ms == 0 {
+        for task in m.runnables {
+            if task.shutdown { fail Error { message: "shutdown hooks require --graceful-shutdown-timeout-ms" } }
+        }
+        return
+    }
+    if m.graceful_shutdown_timeout_ms > 300000 { fail Error { message: "invalid graceful shutdown timeout" } }
+    for entry in m.entries {
+        if !entry.config.watching { fail Error { message: "--graceful-shutdown-timeout-ms requires --watch" } }
+    }
+}
+
+priv fn webhook_grace(webhook: Option<view WebhookServer>) -> u64 {
+    if webhook is .Some(cfg) { return cfg.drain_ms }
+    0
+}
+
+priv fn drain_complete(gate: WebhookGate) -> bool {
+    gate.stopping && !gate.work_pending && gate.active == 0 && !gate.timed_out && gate.failure.is_none()
+}
+
+// Discovery and elected work have different cancellation boundaries. Once
+// either has joined, a duplicate notification by the outer scope is harmless.
+priv fn controllers_joined(d: WebhookDrain) {
+    let last = d.gate.with { mut gate =>
+        gate.work_pending = false
+        drain_complete(gate)
+    }
+    if last { d.finished.notify_all() }
+}
+
+// A shorter webhook grace interval ends only the HTTPS tasks. Both waits
+// charge time to the same stop instant, including the time spent joining.
+priv fn wait_for_shutdown(d: WebhookDrain, started: u64, local: u64, total: u64) {
+    if local > 0 && local < total {
+        let cutoff = started + local * 1_000_000
+        if d.finished.wait_cancel(.Some(cutoff.saturating_sub(std.sync.wait_clock_ns()))) { return }
+        if std.tasks.scope_cancelled() { return }
+        d.webhook_cutoff.notify_all()
+    }
+    let limit = if total == 0 { local } else { total }
+    let deadline = started + limit * 1_000_000
+    if d.finished.wait_cancel(.Some(deadline.saturating_sub(std.sync.wait_clock_ns()))) { return }
+    if total != 0 && !std.tasks.scope_cancelled() {
+        d.gate.with { mut gate =>
+            if !drain_complete(gate) { gate.timed_out = true }
+        }
+    }
+}
+
+priv fn run_managed_webhook(listener: std.os.Fd, server: ServingIdentity, metrics: WebhookMetrics, total: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, WebhookHTTP }
+    fails { Error } {
+    let local = server.settings.drain_ms
+    if local != 0 && local < total && metrics.drain is .Some(d) {
+        // Borrow the linear TLS identity within the joined group. The
+        // sentinel cancels only this child scope, leaving renewal intact.
+        let result = std.tasks.all_n<(), Option<Error>>(2, 2) { i =>
+            if i == 0 {
+                let serving = try run_webhook(listener, server, .Some(metrics))
+                if move serving is .Err(err) { Result.Err(.Some(err)) } else { Result.Err(.None) }
+            } else {
+                let _ = d.webhook_cutoff.wait_cancel(.None)
+                Result.Err(.None)
+            }
+        }
+        if move result is .Err(failure) {
+            if move failure is .Some(err) { fail err }
+        }
+    } else { run_webhook(listener, server, .Some(metrics))? }
+}

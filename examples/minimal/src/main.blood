@@ -1,0 +1,51 @@
+namespace minimal
+
+// Only ConfigMaps explicitly labelled demo.example/enabled=true are listed.
+priv layer MarkReady: mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient,
+        reader: Option<mirror.runtime.CacheReader>) -> mirror.runtime.ReconcileResult
+        fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        if root.metadata.deleting.is_none() &&
+           mirror.runtime.lookup(root.metadata.annotations, "demo.example/ready") != .Some("true") {
+            // Patch only our field, conditional on the observed resourceVersion.
+            api.patch_observed(root, r#"{"metadata":{"annotations":{"demo.example/ready":"true"}}}"#)?
+        }
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+pub fn run(cluster: ctrl.Config, ns: str, mode: ctrl.Mode)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    if ns.is_empty() || ns == "*" || ns.contains("+") {
+        fail mirror.runtime.Error { message: "choose one namespace" }
+    }
+    let manager = ctrl.new_manager(ctrl.Options { mode })?
+    let maps = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let builder = cluster.controller(manager, maps, ctrl.ControllerOptions {
+        name: "mark-ready", labels: "demo.example/enabled=true",
+    })
+    builder.complete(mut manager, mirror.runtime.OperatorController {})?
+    provide { MarkReady } { mirror.runtime.Manager.serve_operators(move manager, "0")? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live,
+              std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Signals.Live } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 || (args.len() == 3 && args[2] != "--watch") {
+            std.sys.Stdio.eprintln("usage: minimal KUBECONFIG_FILE|in-cluster NAMESPACE [--watch]")
+            return 2
+        }
+        try {
+            let cluster = if args[0] == "in-cluster" { ctrl.Config.in_cluster()? }
+                          else { ctrl.Config.kubeconfig(mirror.runtime.Kubeconfig { path: args[0].clone() }) }
+            run(cluster, args[1], if args.len() == 3 { .Watch } else { .Once })?
+            0
+        } catch {
+            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("I/O failure $kind"); 1 },
+        }
+    }
+}

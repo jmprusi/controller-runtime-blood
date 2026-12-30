@@ -1,0 +1,63 @@
+namespace mirror.runtime
+
+priv fn scheme_same(item: ConversionItem) -> Result<str, Error> { Result.Ok(item.raw.clone()) }
+
+priv fn scheme_tamper(item: ConversionItem) -> Result<str, Error> {
+    Result.Ok(item.raw.replace("kai", "other"))
+}
+
+test "scheme registrations enforce one hub, one scope and nonoverlapping list kinds per GVK" {
+    let scheme = Scheme.new()
+    let hub = SchemeType { version: "lab.example/v1", kind: "Item", namespaced: true, list_kind: "Inventory" }
+    let old = hub.clone()
+    old.version = "lab.example/v1beta1"
+    assert (try scheme.register_spoke(old, .None, scheme_same, scheme_same)).is_err()
+    scheme.register_hub(hub, .None)?
+    assert (try scheme.register_hub(hub, .None)).is_err()
+    assert (try scheme.register_hub(old, .None)).is_err()
+    let overlap = SchemeType { version: hub.version.clone(), kind: hub.list_kind.clone(), namespaced: true }
+    assert (try scheme.register_hub(overlap, .None)).is_err()
+    let other = old.clone()
+    other.namespaced = false
+    assert (try scheme.register_spoke(other, .None, scheme_same, scheme_same)).is_err()
+    scheme.register_spoke(old, .None, scheme_same, scheme_tamper)?
+    let .Some(entry) = scheme.lookup(old.version, old.kind) else { assert false; return }
+    assert entry.list_kind == "Inventory" && entry.namespaced
+    other.version = "other.example/v1"
+    scheme.register_hub(other, .None)?
+    let raw = r#"{"apiVersion":"lab.example/v1","kind":"Item","metadata":{"name":"kai"}}"#
+    let refused0: Option<str> = try scheme.convert(raw, other.version)
+    assert refused0.is_none()
+    let refused1: Option<str> = try scheme.convert(raw, old.version)
+    assert refused1.is_none()
+    assert (try scheme.set_default(hub.version, "BadKind", scheme_same)).is_err()
+    scheme.set_default(hub.version, hub.kind, scheme_tamper)?
+    let refused2: Option<str> = try scheme.default_object(raw)
+    assert refused2.is_none()
+    scheme.set_default(hub.version, hub.kind, scheme_same)?
+    assert scheme.default_object(raw)? == raw
+    assert scheme.convert(raw, hub.version)? == raw
+    let target = scheme.typed<CachedFields>(hub.version, hub.kind, "dev")?
+    assert target.list_kind == "Inventory"
+    assert (try scheme.typed<CachedFields>(hub.version, hub.kind, "")).is_err()
+    assert (try scheme.typed<CachedFields>(other.version, other.kind, "*")).is_err()
+    assert (try scheme.typed<CachedFields>(other.version, other.kind, "")).is_ok()
+}
+
+test "scheme conversion rejects invalid intermediate hub data before the next callback" {
+    let scheme = Scheme.new()
+    let entry = SchemeType { version: "test.example/v1", kind: "Entry", namespaced: false }
+    scheme.register_hub(entry, .Some(|raw| raw.contains("valid-field")))?
+    entry.version = "test.example/v1alpha1"
+    scheme.register_spoke(entry, .None, scheme_same, scheme_same)?
+    entry.version = "test.example/v1beta1"
+    scheme.register_spoke(entry, .None, scheme_same, scheme_same)?
+    let raw = r#"{"apiVersion":"test.example/v1alpha1","kind":"Entry","value":12}"#
+    let refused3: Option<str> = try scheme.convert(raw, entry.version)
+    assert refused3.is_none()
+    let valid = raw.replace("value", "valid-field")
+    assert scheme.convert(valid, entry.version)? == valid.replace("v1alpha1", "v1beta1")
+    let dupe = valid.replace("12", r#"{"q":true,"q":false}"#)
+    let refused4: Option<str> = try scheme.convert(dupe, entry.version)
+    assert refused4.is_none()
+}

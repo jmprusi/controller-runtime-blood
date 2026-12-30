@@ -1,0 +1,47 @@
+namespace mirror.runtime
+
+priv fn accepts_webhook_metrics(paths: Vec<str>) -> bool {
+    let metrics = new_webhook_metrics(paths, true) ?? return false
+    close_webhook_metrics(move metrics)
+    true
+}
+
+test "webhook metric registrations require unique bounded literal paths" {
+    for invalid in ["", "/", "/healthz", "relative", "/.", "/a/..", "/a//b", "/a/", "/x?token=foo", "/%2f", "/x\ny", "/a\"b"] {
+        assert !accepts_webhook_metrics([invalid.clone()])
+    }
+    assert !accepts_webhook_metrics(["/duplicate", "/duplicate"])
+    let paths = Vec.new<str>()
+    for i in 0..32 { paths.push("/api/foo.~-/route_$i") }
+    assert accepts_webhook_metrics(paths)
+    paths.push("/extra")
+    assert !accepts_webhook_metrics(paths)
+    let disabled = new_webhook_metrics(["/admit"], false)?
+    defer close_webhook_metrics(move disabled)
+    assert disabled.samples.is_empty()
+    assert begin_webhook(.Some(disabled), "/admit").is_none()
+}
+
+test "webhook metrics distinguish concurrent HTTP outcomes and ignore unregistered paths" {
+    let metrics = new_webhook_metrics(["/admit", "/convert"], true)?
+    defer close_webhook_metrics(move metrics)
+    let state = new_lifecycle(0)
+    state.webhooks = .Some(metrics)
+    let first = begin_webhook(state.webhooks, "/admit")
+    let next = begin_webhook(state.webhooks, "/admit")
+    assert begin_webhook(state.webhooks, "/unknown").is_none()
+    let initial = metrics_text(state)
+    assert initial.contains("controller_runtime_webhook_requests_in_flight{webhook=\"/admit\"} 2\n")
+    assert initial.contains("controller_runtime_webhook_requests_total{webhook=\"/convert\",code=\"500\"} 0\n")
+    assert !initial.contains("webhook_latency_seconds") && !initial.contains("/unknown")
+    finish_webhook(state.webhooks, next, 400)
+    assert metrics_text(state).contains("controller_runtime_webhook_requests_in_flight{webhook=\"/admit\"} 1\n")
+    finish_webhook(state.webhooks, first, 200)
+    let text = metrics_text(state)
+    assert text.contains("controller_runtime_webhook_requests_in_flight{webhook=\"/admit\"} 0\n")
+    assert text.contains("controller_runtime_webhook_requests_total{webhook=\"/admit\",code=\"400\"} 1\n")
+    assert text.contains("controller_runtime_webhook_requests_total{webhook=\"/admit\",code=\"200\"} 1\n")
+    assert text.contains("controller_runtime_webhook_latency_seconds_count{webhook=\"/admit\"} 2\n")
+    assert text.contains("controller_runtime_webhook_latency_seconds_bucket{webhook=\"/admit\",le=\"+Inf\"} 2\n")
+    assert !text.contains("controller_runtime_webhook_latency_seconds_count{webhook=\"/convert\"}")
+}

@@ -1,0 +1,121 @@
+namespace mirror.runtime
+
+test "fake watch interceptor filters data and redacts only its own detached stream" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let tracker = fake.tracker()
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let visits = std.sync.Atomic.new<u64>(0)
+    let hooked = tracker.watch_with(target, WatchMask { visits })?
+    defer InterceptedFakeWatch.close(move hooked)
+    let original = fake.watch(target)?
+    defer FakeWatch.close(move original)
+    let first = r#"{"metadata":{"name":"a"},"spec":{"groups":"private","n":9007199254740993}}"#
+    let _ = fake_exchange(fake, "POST", POD_PATH, first.replace(r#""a""#, r#""skip""#))?
+    assert hooked.try_next()?.is_none()
+    let _ = expect_fake_event(original, "ADDED", "dev", "skip")?
+    let _ = fake_exchange(fake, "POST", POD_PATH, first)?
+    let _ = fake_exchange(fake, "PATCH", "$POD_PATH/a", r#"{"metadata":{"labels":{"app":"changed"}}}"#)?
+    let _ = fake_exchange(fake, "DELETE", "$POD_PATH/a", "")?
+    assert visits.load(.SeqCst) == 1
+    for kind in ["ADDED", "MODIFIED", "DELETED"] {
+        let saved = expect_fake_event(original, kind, "dev", "a")?
+        let .Some(filtered) = hooked.try_next()? else { assert false; return }
+        assert filtered.event_type == kind && filtered.object.raw == saved.raw.replace("private", "redacted")
+        assert saved.raw.contains("private") && filtered.object.raw.contains("9007199254740993")
+        assert filtered.object.metadata.version == saved.metadata.version && filtered.object.metadata.uid == saved.metadata.uid
+    }
+    hooked.stop()
+    assert hooked.next()?.is_none() && visits.load(.SeqCst) == 4
+    assert fake.script.state.with { mut state => state.fake.watchers.len() == 1 }
+}
+
+test "fake watch interceptor rejection or unsafe substitution is sticky and unregisters just its subscription" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let visits = std.sync.Atomic.new<u64>(0)
+    let denied = fake.watch_with(target, WatchMask { visits, reject: true })?
+    defer InterceptedFakeWatch.close(move denied)
+    let changed = fake.watch_with(target, WatchMask { visits, replacement: .Some(WATCH_TEST_ROW) })?
+    defer InterceptedFakeWatch.close(move changed)
+    let plain = fake.watch(target)?
+    defer FakeWatch.close(move plain)
+    let _ = fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?
+    let _ = fake_exchange(fake, "DELETE", "$POD_PATH/a", "")?
+    for i in 0..2 {
+        try {
+            let _ = denied.try_next()?
+            assert false
+        } catch { Error { code, reason, .. } => assert code == 403 && reason == "Blocked" }
+        assert (try changed.try_next()).is_err()
+    }
+    assert fake.script.state.with { mut state => state.fake.watchers.len() == 1 }
+    assert visits.load(.SeqCst) == 2
+    let _ = expect_fake_event(plain, "ADDED", "dev", "a")?
+    let _ = expect_fake_event(plain, "DELETED", "dev", "a")?
+}
+
+test "fake watch interceptor preserves backpressure and reports overflow after the last accepted event" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let visits = std.sync.Atomic.new<u64>(0)
+    let hooked = fake.watch_with(target, WatchMask { visits })?
+    defer InterceptedFakeWatch.close(move hooked)
+    for i in 0..101 {
+        let body = "{\"metadata\":{\"name\":\"p$i\"}}"
+        assert fake_exchange(fake, "POST", POD_PATH, body)?.code == 201
+    }
+    assert visits.load(.SeqCst) == 0
+    for i in 0..100 {
+        assert hooked.try_next()? is .Some(event) && event.object.metadata.name == "p$i"
+    }
+    for i in 0..2 {
+        try {
+            let _ = hooked.try_next()?
+            assert false
+        } catch { Error { reason, .. } => assert reason == "WatchOverflow" }
+    }
+    assert visits.load(.SeqCst) == 100
+}
+
+test "fake watch interceptor cancellation releases the reader and stop wakes an independent task" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let visits = std.sync.Atomic.new<u64>(0)
+    let hooked = fake.watch_with(target, WatchMask { visits })?
+    defer InterceptedFakeWatch.close(move hooked)
+    let reader = hooked.reader()
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    let cancelled = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                let _ = started.send(())
+                if (try reader.next()) is .Err(err) && err.reason == "Cancelled" { cancelled.store(1, .SeqCst) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move worker)
+        }
+        assert cancelled.load(.SeqCst) == 1
+        let _ = fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?
+        assert hooked.try_next()? is .Some(e) && e.event_type == "ADDED"
+        scope {
+            let waiting = fork {
+                let _ = started.send(())
+                let _ = done.send((try reader.next()) is .Ok(.None))
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            hooked.stop()
+            let success = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move waiting)
+            assert success == .Ok(true)
+        }
+    }
+    assert visits.load(.Acquire) == 1
+}

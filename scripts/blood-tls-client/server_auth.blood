@@ -1,0 +1,91 @@
+/// Opt-in TLS 1.3 client authentication for the pinned, unaudited Blood
+/// server. The default TlsServer.handshake does not request a certificate.
+namespace tls
+
+/// An explicit, validated set of CA roots, independent of all system trust.
+pub struct ClientRoots { priv roots: TrustStore }
+
+pub fn ClientRoots.from_pem(pem: [u8], now: std.time.Timestamp) -> ClientRoots fails { ServerConfigError } {
+    if pem.len > 1_048_576 { fail cfg_bad_pem() }
+    let ders = cfg_chain_pem(pem)?
+    let roots = TrustStore.new()
+    for i in 0..ders.len() {
+        let der = ders[i].view_of()
+        for j in 0..i {
+            if std.bytes.eq(der, ders[j]) { fail cfg_bad_pem() }
+        }
+        let cert = Cert.parse_anchor(der) ?? fail cfg_bad_pem()
+        if x509_client_ca_fault(cert, 0, x509_seconds(now)) is .Some(fault) {
+            fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+        }
+        try { roots.insert_der(der)? } catch { _ => fail cfg_bad_pem() }
+    }
+    ClientRoots { roots }
+}
+
+priv fn x509_client_ca_fault(cert: Cert, counted: u8, when: i64) -> Option<CertError> {
+    if x509_out_of_date(cert, when) is .Some(fault) { return .Some(fault) }
+    x509_issuer_policy_for(cert, counted, true)
+}
+
+priv struct ServerClientCheck { priv roots: ClientRoots, priv now: std.time.Timestamp }
+
+/// Require a client certificate for this handshake, including after a
+/// HelloRetryRequest. The requirement follows the handshake state itself.
+pub fn TlsServer.handshake_authenticated(s: TlsServer, seed: [u8; 32], roots: ClientRoots,
+    now: std.time.Timestamp) -> ServerHandshake {
+    let check = ServerClientCheck { roots: roots.clone(), now }
+    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed, .Some(check))
+}
+
+priv fn srv_request_len() -> u64 { 4 + 1 + 2 + 4 + 2 + 2 * (SIG_SCHEMES.len + SIG_CERT_ONLY.len) }
+
+/// RFC 8446 §4.3.2. Empty context, signature_algorithms only. As in the
+/// client hello, PKCS#1 schemes are available solely for path signatures.
+/// The verifier alone uses the root names. None go on the wire.
+priv fn srv_push_client_request(mut out: std.bytes.Bytes) {
+    out.push_byte(HS_CERTIFICATE_REQUEST)
+    let msg = hs_open_len(mut out, 3)
+    out.push_byte(0)
+    let exts = hs_open_len(mut out, 2)
+    let sigs = hs_open_ext(mut out, HsExt.SignatureAlgorithms)
+    let schemes = hs_open_len(mut out, 2)
+    for s in SIG_SCHEMES { push_be16(mut out, s.code()) }
+    for code in SIG_CERT_ONLY { push_be16(mut out, code) }
+    hs_close_len(mut out, schemes, 2)
+    hs_close_len(mut out, sigs, 2)
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, msg, 3)
+}
+
+/// Buffer at most one bounded client flight. Validate the framing before
+/// the path search, so fragmentation cannot cause repeated chain checks.
+/// Only advance the transcript once all three messages are present.
+priv fn srv_verify_client(check: ServerClientCheck, mut transcript: Sha2, secret: [u8], msg: [u8])
+    -> bool fails { RuleBroken } {
+    if msg.len > 65_536 + 520 + 52 { fail RuleBroken { rule: .ChainTooLarge } }
+    if msg.len == 0 { return false }
+    if msg[0] != HS_CERTIFICATE { fail RuleBroken { rule: .UnexpectedMessage } }
+    let .Some(end) = handshake_ready(msg)? else { return false }
+    if end > 65_536 { fail RuleBroken { rule: .ChainTooLarge } }
+    if end == msg.len { return false }
+    let rest = msg[end..msg.len]
+    if rest[0] != HS_CERTIFICATE_VERIFY { fail RuleBroken { rule: .UnexpectedMessage } }
+    if rest.len >= 4 && be24(rest, 1) > 516 { fail RuleBroken { rule: .Decode } }
+    let .Some(size) = handshake_ready(rest)? else { return false }
+    let finished = rest[size..rest.len]
+    if hs_finished_size(finished, transcript.alg())? is .None { return false }
+
+    let cert = msg[0..end]
+    let spans = hs_certificate_spans(cert)?
+    if spans.len() > X509_MAX_DEPTH.to_u64() { fail RuleBroken { rule: .ChainTooLarge } }
+    let verified = verify_peer_chain(check.roots.roots, cert, spans, .None, check.now)
+        ?? fail RuleBroken { rule: .BadCertificateVerify }
+    let leaf = span_bytes(cert, spans[0])
+    let key = verified.leaf.key
+    if !x509_key_in_bounds(key, leaf.len) { fail RuleBroken { rule: .InternalError } }
+    transcript.update(cert)
+    let _ = hs_verify_peer_signature(mut transcript, .Client, [], key, leaf, rest[0..size])?
+    hs_check_finished(transcript, secret, finished)?
+    true
+}

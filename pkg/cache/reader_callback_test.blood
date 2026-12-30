@@ -1,0 +1,69 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct CallbackPolicy { names_only: bool }
+
+priv fn derived_keys(obj: Object) -> Vec<str> from {} {
+    let name = obj.metadata.name
+    [name.clone(), "${obj.metadata.ns}/$name", obj.metadata.uid.clone(), "", name.clone()]
+}
+
+impl Reconciler for CallbackPolicy {}
+impl Managed for CallbackPolicy {
+    fn predicate(r: CallbackPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn index_keys(r: CallbackPolicy, resource: Resource, alias: str) -> Option<fn(Object) -> Vec<str>> {
+        if alias == "@missing" || resource.ns != "dev+qa" { return .None }
+        if r.names_only { return .Some(object_name_key) }
+        .Some(derived_keys)
+    }
+}
+
+test "static callback indexes stay registration local on a shared selected namespace" {
+    let manager = Manager.new<CallbackPolicy>()
+    manager.share_informers = true
+    let selected = Resource { version: "v1", kind: "Pod", ns: "dev+qa" }
+    let physical = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    for name in ["derived", "names"] {
+        let config = Registration.new("8080", selected, "")
+        config.watching = true
+        config.cached = true
+        manager.register(name, move config, CallbackPolicy { names_only: name == "names" })?
+        manager.index_callback(name, selected, "@key")?
+        assert (try manager.index_callback(name, selected, "@key")).is_err()
+        assert (try manager.index_callback(name, physical, "@wrong-scope")).is_err()
+        for bad in ["@", "metadata.name", "@bad.key", "@Upper", "@missing"] {
+            assert (try manager.index_callback(name, selected, bad)).is_err()
+        }
+    }
+    let source = Feed {
+        resource: physical.clone(), readable: true, controller: "derived", selector: "", version: "1",
+        paths: ["spec.groups"], subscribers: [Subscription { id: 0, level: 0 }, Subscription { id: 1, level: 0 }],
+    }
+    let callbacks = feed_callbacks(manager, source)?
+    assert callbacks.len() == 2
+    let old = reader_item("a", "1", r#""red""#)
+    let store = static_reader(source, [old.clone(), reader_item("b", "1", r#""green""#)], callbacks)?
+    let query = CacheQuery {}
+    query.fields.insert("@key", "dev/a")
+    query.fields.insert("spec.groups", "red")
+    assert list_scoped(store, 0, "dev", query)?.len() == 1
+    assert list_scoped(store, 1, "dev", query)?.is_empty()
+    assert (try list_scoped(store, 2, "dev", query)).is_err()
+    let set = WatchSet {}
+    set.fields.insert("@key", ["a", "dev/a", "a-1"])
+    assert count_scoped(store, 0, "dev", set, query)? == 1
+    assert count_scoped(store, 1, "dev", set, query)? == 0
+    assert (try count_scoped(store, 2, "dev", set, CacheQuery {})).is_err()
+    query.fields.insert("@key", "")
+    assert list_scoped(store, 0, "dev", query)?.is_empty()
+    query.fields.insert("@key", "a-1")
+    assert list_scoped(store, 0, "dev", query)?.len() == 1
+    let newer = reader_item("a", "2", r#""red""#)
+    change_static_reader(mut store, newer, false, callbacks)?
+    assert list_scoped(store, 0, "dev", query)?.is_empty()
+    query.fields.insert("@key", "a-2")
+    change_static_reader(mut store, old, true, callbacks)?
+    assert list_scoped(store, 0, "dev", query)?.len() == 1
+    change_static_reader(mut store, newer, true, callbacks)?
+    assert list_scoped(store, 0, "dev", query)?.is_empty()
+}

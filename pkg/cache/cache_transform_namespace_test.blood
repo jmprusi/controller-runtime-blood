@@ -1,0 +1,79 @@
+namespace mirror.runtime
+
+priv struct PerNamespacePolicy {}
+impl Reconciler for PerNamespacePolicy {}
+impl Managed for PerNamespacePolicy {
+    fn predicate(p: PerNamespacePolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn transform(p: PerNamespacePolicy, resource: Resource) -> Option<fn(Object) -> str> {
+        if resource.ns == "dev" { return .Some(|obj| obj.raw.replace("old", "new")) }
+        if resource.ns == "*" { return .Some(|obj| obj.raw.replace("old", "fallback")) }
+        .None
+    }
+}
+
+test "namespace transform callbacks resolve the partition and replace the kind's projection" {
+    let m = Manager.new<PerNamespacePolicy>()
+    m.share_informers = true
+    let r = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    let cfg = Registration.new("8001", r, "")
+    cfg.watching = true
+    cfg.cached = true
+    m.register("work", move cfg, PerNamespacePolicy {})?
+    m.strip_managed_fields("work", "v1", "ConfigMap")?
+    m.strip_status("work", "v1", "ConfigMap")?
+    assert (try m.transform_namespace_watch("work", "v1", "ConfigMap", "qa")).is_err()
+    assert m.entries[0].namespace_selectors.is_empty()
+    m.transform_namespace_watch("work", "v1", "ConfigMap", "dev")?
+    m.transform_namespace_watch("work", "v1", "ConfigMap", "*")?
+    m.select_namespace_watch("work", "v1", "ConfigMap", "qa", WatchSelectors { label: "tier=web" })?
+    let entry = m.entries[0]
+    let plan = watch_partitions(entry, r)
+    assert plan.excluded == "dev+qa"
+    let baseline = Binding {
+        resource: r.clone(), legacy: false, collection: "/api/v1/configmaps",
+        endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
+    }
+    configure_binding(mut baseline, entry.sources, true)
+    let inherited = partition_projection(entry, baseline, "qa")
+    assert inherited.strip && inherited.transform is .StripStatus
+    for ns in ["dev", "*"] {
+        let local = partition_projection(entry, baseline, ns)
+        assert !local.strip && local.transform is .NamespaceCallback
+        assert transform_identity(local.transform, 1) != transform_identity(local.transform, 2)
+        let physical = Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let b = physical_binding(baseline, physical, "", WatchSelectors {})
+        b.transform = local.transform
+        b.strip_managed_fields = local.strip
+        let actual = if ns == "*" { "prod" } else { "dev" }
+        let input = CACHE_FIXTURE.replace("dev", actual)
+        let transform = cache_transform(entry.reconciler, b)?
+        let item = binding_list_item(b, document(input)?, transform)?
+        assert item.raw.contains("writer") && item.raw.contains("discard")
+        assert item.raw.contains("1.23000000000000000001")
+        let .Some(labels) = item.metadata.labels else { assert false; return }
+        assert labels.lookup("source") == .Some(if ns == "*" { "fallback" } else { "new" })
+    }
+}
+
+test "namespace transform options are atomic regardless of selector or metadata registration order" {
+    let m = Manager.operators()
+    m.share_informers = true
+    let r = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let cfg = Registration.new("8001", r, "")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    m.owns("work", "v1", "Secret")?
+    m.watch_metadata("work", "v1", "Secret")?
+    assert (try m.set_namespace_transform("work", "v1", "Secret", "dev", .StripStatus)).is_err()
+    assert m.entries[0].namespace_selectors.is_empty()
+    for i in 0..32 { m.set_namespace_transform("work", "v1", "Secret", "app-$i", .Retain)? }
+    m.set_namespace_transform("work", "v1", "Secret", "*", .StripManagedFields)?
+    m.select_namespace_watch("work", "v1", "Secret", "app-0", WatchSelectors { field: "metadata.name=x" })?
+    assert (try m.select_namespace_watch("work", "v1", "Secret", "extra", WatchSelectors { label: "k=v" })).is_err()
+    assert (try m.set_namespace_transform("work", "v1", "Secret", "app-0", .Retain)).is_err()
+    m.owns("work", "v1", "ConfigMap")?
+    m.set_namespace_transform("work", "v1", "ConfigMap", "dev", .StripBoth)?
+    assert (try m.watch_metadata("work", "v1", "ConfigMap")).is_err()
+    assert (try m.bypass_static_cache("work", "v1", "ConfigMap")).is_err()
+}

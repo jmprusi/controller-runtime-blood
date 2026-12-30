@@ -1,0 +1,32 @@
+namespace requests
+
+// Preserve first registration order even if flags for two resources are
+// interleaved. There is one physical source per registration and namespace.
+priv struct EventRoute {
+    resource: mirror.runtime.Resource,
+    field: Option<str> = .None,
+    phases: mirror.runtime.RequestEventFields = mirror.runtime.RequestEventFields.new(),
+}
+
+priv fn add_route(mut routes: Vec<EventRoute>, scope: str, flag: str, spec: str)
+    fails { mirror.runtime.Error } {
+    let parts = spec.split(",")
+    if flag == "--map-request" && parts.len() != 3 {
+        fail mirror.runtime.Error { message: "expected --map-request=VERSION,KIND,FIELD_PATH" }
+    }
+    if flag == "--handle-request" && parts.len() != 4 {
+        fail mirror.runtime.Error { message: "expected --handle-request=VERSION,KIND,EVENT,FIELD_PATH" }
+    }
+    let resource = mirror.runtime.Resource { version: parts[0].clone(), kind: parts[1].clone(), ns: scope.clone() }
+    for route in mut routes {
+        if route.resource.version != resource.version || route.resource.kind != resource.kind { continue }
+        if flag == "--map-request" || route.field.is_some() {
+            fail mirror.runtime.Error { message: "duplicate request mapping source" }
+        }
+        return route.phases.add(parts[2], parts[3])?
+    }
+    let route = EventRoute { resource }
+    if flag == "--map-request" { route.field = .Some(parts[2].clone()) }
+    else { route.phases.add(parts[2], parts[3])? }
+    routes.push(move route)
+}

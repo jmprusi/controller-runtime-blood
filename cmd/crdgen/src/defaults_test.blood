@@ -1,0 +1,48 @@
+namespace crdgen
+
+priv fn with_defaults(value: str) -> str from {} {
+    sample_manifest().replace("other: {type: integer}", "other: {$value}")
+}
+
+test "crdgen default rules are scoped to generated fakes and retain literal paths and numeric precision" {
+    let source = with_defaults("type: number, default: 1.203456789012345678901")
+        .replace("aKey: {type: string}", "aKey: {type: string, default: '$$name', nullable: true}")
+        .replace("other:", "other.key:")
+    let fake = generate_mode(source, "app", "", "", "", GenerateMode { fake: true })?
+    assert fake.contains("let defaults = mirror.runtime.FakeDefaults.new()")
+    assert fake.contains("defaults.set_nullable([\"spec\",\"aKey\"], \"\\\"$$$$name\\\"\")?")
+    assert fake.contains("defaults.set([\"spec\",\"other.key\"], \"1.203456789012345678901\")?")
+    let live = generate_mode(source, "app", "", "", "", GenerateMode { apply: true })?
+    assert !live.contains("FakeDefaults") && !live.contains("1.203456789012345678901")
+    let plain = generate_mode(sample_manifest(), "app", "", "", "", GenerateMode { fake: true })?
+    assert !plain.contains("FakeDefaults")
+}
+
+test "crdgen default object and array literals retain nulls empties and quoted scalar types" {
+    let source = with_defaults("type: array, items: {type: object, properties: {flag: {type: boolean, default: false}}}, default: [{flag: true}, {}]")
+    let code = generate_mode(source, "app", "", "", "", GenerateMode { fake: true })?
+    assert code.contains("defaults.set([\"spec\",\"other\"], \"[{\\\"flag\\\":true},{}]\")?")
+    assert code.contains("defaults.set([\"spec\",\"other\",\"[]\",\"flag\"], \"false\")?")
+    let values = parse("{a: null, b: [0, false, 'true', '', 9007199254740993], c: {}}")?
+    let root = values.doc_root(0) ?? fail bad("missing root")
+    let out = std.text.Builder.new()
+    emit_default(values, root, mut out)?
+    assert std.text.Builder.finish(move out) == r#"{"a":null,"b":[0,false,"true","",9007199254740993],"c":{}}"#
+}
+
+test "crdgen refuses unsupported fake defaults before writing any binding" {
+    let fake = GenerateMode { fake: true }
+    for value in [
+        "type: integer, default: false", "type: integer, default: 1.25", "type: integer, default: '3'",
+        "type: integer, format: int32, default: 2147483648", "type: string, default: on",
+        "type: string, nullable: true, default: null", "type: boolean, default: 0",
+        "type: number, default: .inf", "type: object, additionalProperties: {type: integer, default: 3}",
+        "type: array, items: {type: integer}, default: {}",
+        "type: array, x-kubernetes-list-type: set, items: {type: integer, default: 1}",
+        "type: array, x-kubernetes-list-type: map, x-kubernetes-list-map-keys: [id], items: {type: object, required: [id], properties: {id: {type: integer, default: 1}}}",
+    ] {
+        assert (try generate_mode(with_defaults(value), "app", "", "", "", fake)).is_err()
+    }
+    let status = with_defaults("type: integer, default: 3").replace("spec:\n              type", "status:\n              type")
+    assert (try generate_mode(status, "app", "", "", "", fake)).is_err()
+}

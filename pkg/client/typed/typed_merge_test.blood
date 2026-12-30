@@ -1,0 +1,152 @@
+namespace mirror.runtime
+
+priv const TYPED_MERGE_RAW: str = r#"{"apiVersion":"lab.example/v1","kind":"Item","metadata":{"name":"demo","namespace":"dev","uid":"original","resourceVersion":"18","labels":{"drop":"old","keep":"me"},"generation":1},"spec":{"child":{"visible":"before","hidden":9007199254740993},"items":[{"visible":"before","extra":true}],"names":["a","b"],"extra":"remove","value":"set"},"status":{"ready":true}}"#
+
+@derive(std.Json)
+priv struct MergeViewChild { visible: str }
+@derive(std.Json)
+priv struct MergeViewSpec {
+    @std.Json(omit_empty) child: Option<MergeViewChild>,
+    @std.Json(omit_empty) items: Vec<MergeViewChild>,
+    names: Vec<str>,
+    @std.Json(omit_empty) extra: Option<str>,
+    value: Option<str>,
+    synthetic: str = "defaulted",
+}
+@derive(std.Json)
+priv struct MergeViewMeta { labels: Map<str, str>, generation: u64 }
+@derive(std.Json)
+priv struct MergeViewStatus { ready: bool }
+@derive(std.Json)
+priv struct MergeView { spec: MergeViewSpec, metadata: MergeViewMeta, status: MergeViewStatus }
+
+priv fn merge_view_binding() -> TypedResource<MergeView> fails { Error } {
+    Resource { version: "lab.example/v1", kind: "Item", ns: "dev+prod" }.typed<MergeView>()?
+}
+
+test "typed merge projects both images and edits visible siblings with optimistic locking" {
+    let binding = merge_view_binding()?
+    let observed = Object.from_json(TYPED_MERGE_RAW)?
+    let desired = binding.decode(observed)?
+    assert typed_merge_patch(binding, observed, desired, false)?.is_none()
+    desired.spec.child = .Some(MergeViewChild { visible: "after" })
+    desired.spec.names = ["changed"]
+    desired.spec.extra = .None
+    let _ = desired.metadata.labels.remove("drop")
+    desired.metadata.labels.insert("new", "yes")
+    let .Some(delta) = typed_merge_patch(binding, observed, desired, false)? else { assert false; return }
+    let body = observed_patch(observed, delta)?
+    let expected = r#"{"spec":{"child":{"visible":"after"},"names":["changed"],"extra":null},"metadata":{"resourceVersion":"18","labels":{"drop":null,"new":"yes"}}}"#
+    assert child_matches(document(expected)?, document(body)?, true)?
+    assert observed.raw == TYPED_MERGE_RAW
+    // GVK may be supplied by the containing list.
+    observed.raw = TYPED_MERGE_RAW.replace(r#""apiVersion":"lab.example/v1","kind":"Item","#, "")
+    assert typed_merge_patch(binding, observed, desired, false)? == .Some(delta)
+}
+
+test "typed merge rejects lossy replacements, reserved edits, unsafe null and malformed observations" {
+    let binding = merge_view_binding()?
+    let observed = Object.from_json(TYPED_MERGE_RAW)?
+    let projected = binding.decode(observed)?
+    for op in 0..6 {
+        let desired = projected.clone()
+        match op {
+            0 => desired.spec.child = .None,
+            1 => desired.spec.items.clear(),
+            2 => desired.spec.items[0].visible = "changed",
+            3 => desired.metadata.generation = 2,
+            4 => desired.status.ready = false,
+            _ => desired.spec.value = .None,
+        }
+        let result: Option<Option<str>> = try typed_merge_patch(binding, observed, desired, false)
+        assert result.is_none()
+    }
+    for raw in [
+        TYPED_MERGE_RAW.replace("original", "other"),
+        TYPED_MERGE_RAW.replace("demo", "other"),
+        TYPED_MERGE_RAW.replace("dev", "qa"),
+        TYPED_MERGE_RAW.replace("18", "19"),
+        TYPED_MERGE_RAW.replace("lab.example/v1", "lab.example/v2"),
+        TYPED_MERGE_RAW.replace("Item", "Other"),
+        TYPED_MERGE_RAW.replace(r#""extra":true"#, r#""extra":true,"\u0065xtra":true"#),
+    ] {
+        observed.raw = raw.clone()
+        let result: Option<Option<str>> = try typed_merge_patch(binding, observed, projected, false)
+        assert result.is_none()
+    }
+}
+
+test "typed merge refuses converted scheme views until rebound to the observed version" {
+    let scheme = Scheme.new()
+    let hub = SchemeType { version: "lab.example/v1", kind: "Item", namespaced: true }
+    let spoke = hub.clone()
+    spoke.version = "lab.example/v1beta1"
+    scheme.register_hub(hub, .None)?
+    scheme.register_spoke(spoke, .None, scheme_same, scheme_same)?
+    let target = spoke.typed<MergeView>("*")?
+    let converted = scheme.observe(target, Object.from_json(TYPED_MERGE_RAW)?)?
+    converted.value.spec.names = ["new"]
+    let result: Option<Option<str>> = try typed_merge_patch(target, converted.observed, converted.value, false)
+    assert result.is_none()
+    let update = target.decode(Object.from_json(TYPED_MERGE_RAW.replace("lab.example/v1", "lab.example/v1beta1"))?)?
+    update.status.ready = false
+    let rejected: Option<Option<str>> = try typed_merge_patch(target, converted.observed, update, true)
+    assert rejected.is_none()
+}
+
+@derive(std.Json)
+priv struct MergeStatusFields {
+    ready: bool,
+    @std.Json(omit_empty) detail: Option<MergeViewChild> = .None,
+    @std.Json(omit_empty) items: Vec<MergeViewChild> = [],
+}
+@derive(std.Json)
+priv struct MergeStatusView {
+    spec: MergeViewSpec,
+    metadata: MergeViewMeta,
+    @std.Json(omit_empty) status: Option<MergeStatusFields> = .None,
+}
+
+test "typed merge allocates an absent or null status and skips unchanged edits" {
+    let binding = Resource { version: "lab.example/v1", kind: "Item", ns: "*" }.typed<MergeStatusView>()?
+    let existing = r#","status":{"ready":true}"#
+    for initial in ["", r#","status":null"#, existing.clone()] {
+        let observed = Object.from_json(TYPED_MERGE_RAW.replace(existing, initial))?
+        let desired = binding.decode(observed)?
+        assert typed_merge_patch(binding, observed, desired, true)?.is_none()
+        desired.status = .Some(MergeStatusFields { ready: false })
+        let .Some(delta) = typed_merge_patch(binding, observed, desired, true)? else { assert false; return }
+        let body = status_change(observed, delta)?
+        let expected = r#"{"metadata":{"resourceVersion":"18"},"status":{"ready":false}}"#
+        assert child_matches(document(expected)?, document(body)?, true)?
+    }
+}
+
+test "typed merge protects unseen status members and rejects simultaneous edits" {
+    let binding = Resource { version: "lab.example/v1", kind: "Item", ns: "dev" }.typed<MergeStatusView>()?
+    let status = r#""ready":true,"detail":{"visible":"old","hidden":9007199254740993},"items":[{"visible":"first","unknown":true}]"#
+    let observed = Object.from_json(TYPED_MERGE_RAW.replace(r#""ready":true"#, status))?
+    let expected = r#"{"metadata":{"resourceVersion":"18"},"status":{"detail":{"visible":"after"}}}"#
+    for op in 0..7 {
+        let desired = binding.decode(observed)?
+        let .Some(fields) = desired.status.clone() else { assert false; return }
+        fields.detail = .Some(MergeViewChild { visible: "after" })
+        match op {
+            1 => fields.detail = .None,
+            2 => fields.items.clear(),
+            3 => fields.items[0].visible = "new",
+            4 => desired.spec.names = ["changed"],
+            5 => desired.metadata.labels.insert("new", "yes"),
+            _ => {},
+        }
+        desired.status = .Some(move fields)
+        if op == 6 { desired.status = .None }
+        if op == 0 {
+            let .Some(delta) = typed_merge_patch(binding, observed, desired, true)? else { assert false; return }
+            assert child_matches(document(expected)?, document(status_change(observed, delta)?)?, true)?
+        } else {
+            let result: Option<Option<str>> = try typed_merge_patch(binding, observed, desired, true)
+            assert result.is_none()
+        }
+    }
+}

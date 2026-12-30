@@ -1,0 +1,52 @@
+namespace mirror.runtime
+
+test "watch errors use physical scope and bounded safe failure metadata" {
+    let sink = std.sync.Channel.new<WatchError>(1)
+    defer std.sync.Channel.release(move sink)
+    let manager = Manager.requests()
+    assert watch_sink(manager).is_none()
+    manager.watch_errors = .Some(sink)
+    let root = Binding {
+        resource: Resource { version: "v1", kind: "Pod", ns: "dev+qa" },
+        collection: "/private", legacy: false, watch_errors: watch_sink(manager),
+        endpoint: Endpoint { authority: "private-host", addresses: [], token: "private-token", config: .None },
+    }
+    let pod = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let b = physical_binding(root, pod, "/private/dev", WatchSelectors { label: "private-label" })
+    let err = Error { code: 429, message: "private-message", http_code: 403 }
+    assert watch_error_code(err) == 403
+    assert watch_error_code(Error { code: 503, message: "" }) == 503
+    assert watch_error_code(Error { code: 999, message: "" }) == 0
+    provide { std.tasks.PoolTasks } {
+        report_watch_error(b, watch_error_code(err), "stop")
+        report_watch_error(b, 410, "relist")
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        assert record.event == "watch-error" && record.version == "v1" && record.kind == "Pod"
+        assert record.ns == "dev" && record.code == 403 && record.action == "stop"
+        assert !std.json.encode(record).contains("private")
+        assert sink.try_recv().is_err()
+        scope {
+            std.tasks.scope_token().cancel()
+            report_watch_error(b, 0, "stop")
+        }
+        assert sink.try_recv().is_err()
+        std.sync.Channel.close(sink)
+        report_watch_error(b, 0, "retry")
+    }
+}
+
+test "watch logs keep distinct CLI options and one ordered collector" {
+    let records = std.sync.Channel.new<ManagerLog>(2)
+    defer std.sync.Channel.release(move records)
+    let flags = Vec.new<str>()
+    let args: Vec<str> = ["--log-watch-errors", "--watch", "--log-reconciles", "--log-field=pool=jobs"]
+    let options = manager_log_options(args, mut flags, records)?
+    assert options.reconciles && options.watches && options.fields.get_cloned("pool") == .Some("jobs")
+    assert flags.len() == 1 && flags[0] == "--watch"
+    let manager = Manager.requests()
+    manager.cli_logs = .Some(options)
+    assert watch_sink(manager) is .Some(.Combined { .. })
+    for bad in ["--log-watch-errors", "--log-watch-errors=true", "--log-field=job=x"] {
+        assert (try manager_log_options(["--log-watch-errors", bad.clone()], mut flags, records)).is_err()
+    }
+}

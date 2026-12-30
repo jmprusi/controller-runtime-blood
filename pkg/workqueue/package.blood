@@ -1,0 +1,5 @@
+Package {
+    name: "mirror.workqueue",
+    caps: [],
+    test_caps: [.Clock, .Scheduler],
+}

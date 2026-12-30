@@ -1,0 +1,118 @@
+namespace mirror.runtime
+
+test "full object edit creates without status then patches status only and skips unchanged rows" {
+    let desired = EDIT_STORED.replace("false", "true")
+    let saved = desired.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#)
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 },
+        ApiStep { method: "POST", path: DEFAULTS_PATH, status: 201, reply: EDIT_STORED },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", reply: saved.clone() },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: saved },
+    ])?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for expected in [PatchOperation.Created, PatchOperation.UpdatedStatusOnly, PatchOperation.Unchanged] {
+            let result = api.create_or_patch_edit(edit_resource(), "x") { obj =>
+                let _ = calls.fetch_add(1, .SeqCst)
+                let raw = if obj.metadata.uid.is_empty() {
+                    set_review_field(obj.raw, "spec", r#"{"message":"first"}"#)?
+                } else { obj.raw.clone() }
+                set_review_field(raw, "status", r#"{"ready":true,"drop":true}"#)?
+            }?
+            assert result.operation == expected
+        }
+    }
+    assert calls.load(.SeqCst) == 3
+    let requests = script.verify()?
+    assert requests.len() == 6
+    assert document(requests[2].body)?.get_field("status")?.is_none()
+    assert requests[4].body == r#"{"metadata":{"resourceVersion":"3"},"status":{"ready":true}}"#
+}
+
+test "full object edit patches explicit removals then binds status to the main acknowledgment" {
+    let admitted = EDIT_AFTER.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#)
+        .replace(r#""drop":true"#, r#""drop":true,"foreign":9007199254740993"#)
+    let saved = admitted.replace(r#""resourceVersion":"4""#, r#""resourceVersion":"5""#)
+        .replace(r#""drop":true,"#, "").replace("false", "true")
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: admitted },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", reply: saved.clone() },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result = api.create_or_patch_edit(edit_resource(), "x") { obj =>
+            assert obj.raw == EDIT_STORED
+            set_review_field(EDIT_AFTER, "status", r#"{"ready":true}"#)?
+        }?
+        assert result.operation == .UpdatedStatus && result.object.raw == saved
+    }
+    let requests = script.verify()?
+    let main = r#"{"metadata":{"resourceVersion":"3","annotations":{"obsolete":null},"finalizers":["example.org/replacement"],"ownerReferences":[{"apiVersion":"v1","kind":"ConfigMap","name":"parent","uid":"parent-uid"}]},"spec":{"message":"second","remove":null}}"#
+    let status = r#"{"metadata":{"resourceVersion":"4"},"status":{"ready":true,"drop":null}}"#
+    assert requests.len() == 4 && requests[2].media == "application/merge-patch+json"
+    assert child_matches(document(main)?, document(requests[2].body)?, true)?
+    assert child_matches(document(status)?, document(requests[3].body)?, true)?
+}
+
+test "full object edit checks status discovery before a write and never replays main on later failure" {
+    let saved = EDIT_AFTER.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#)
+    let get = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED }
+    let patch = ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: saved }
+    let unsupported = ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true}]}"# }
+    let conflict = ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", status: 409, reply: r#"{"kind":"Status","code":409,"reason":"Conflict"}"# }
+    let absent: Vec<ApiStep> = [unsupported, get.clone()]
+    let stale: Vec<ApiStep> = [defaults_discovery(), get, patch, conflict]
+    for steps in [absent, stale] {
+        let expected = steps.len()
+        let script = ApiScript.new(steps.clone())?
+        defer ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer ApiClient.close(move api)
+            let result: Option<CreateOrPatchResult> = try api.create_or_patch_edit(edit_resource(), "x") { _ =>
+                EDIT_AFTER.replace("false", "true")
+            }
+            assert result.is_none()
+        }
+        assert script.verify()?.len() == expected
+    }
+}
+
+test "full object edit rejects a replaced acknowledgment and stops when the main write starts deletion" {
+    let get = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED }
+    let changed = EDIT_AFTER.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#)
+    let replaced = changed.replace(r#""uid":"u""#, r#""uid":"new""#)
+    let deleting = changed.replace(r#""generation":1"#, r#""generation":2,"deletionTimestamp":"2026-01-01T00:00:00Z""#)
+    let script = ApiScript.new([defaults_discovery(), get.clone(),
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: replaced },
+        get.clone(), ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: deleting },
+        get.clone(), get])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let desired = EDIT_AFTER.replace("false", "true")
+        let conflict: Option<CreateOrPatchResult> = try api.create_or_patch_edit(edit_resource(), "x") { _ => desired.clone() }
+        assert conflict.is_none()
+        let stopped = api.create_or_patch_edit(edit_resource(), "x") { _ => desired.clone() }?
+        assert stopped.operation == .Terminating
+        let rejected: Option<CreateOrPatchResult> = try api.create_or_patch_edit(edit_resource(), "x") { _ =>
+            fail Error { message: "rejected" }
+        }
+        let denied: Option<CreateOrPatchResult> = try api.create_or_update_edit(edit_resource(), "x") { _ =>
+            fail Error { message: "rejected" }
+        }
+        assert rejected.is_none() && denied.is_none()
+    }
+    assert script.verify()?.len() == 7
+}

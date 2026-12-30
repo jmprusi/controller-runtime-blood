@@ -1,0 +1,55 @@
+namespace rollout
+
+// The caller passes sorted, unique names. A missing reference still has an
+// entry so creation, deletion and recreation each change the template.
+priv fn snapshot(names: Vec<str>, revisions: Map<str, mirror.runtime.ObjectRevision>) -> str from {} {
+    let out = "{"
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        let name = names[i]
+        out.push(std.json.encode(name))
+        out.push(":")
+        if revisions.get_view(name) is .Some(item) {
+            let uid = std.json.encode(item.uid)
+            let version = std.json.encode(item.version)
+            out.push("{\"uid\":$uid,\"resourceVersion\":$version}")
+        } else { out.push("null") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn template_patch(value: Option<str>) -> str from {} {
+    let change = if value is .Some(text) { std.json.encode(text) } else { "null" }
+    let template = "{\"metadata\":{\"annotations\":{\"$ANNOTATION\":$change}}}"
+    "{\"spec\":{\"template\":$template}}"
+}
+
+priv layer RolloutOperator: mirror.runtime.Operator needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(name: str, root: mirror.runtime.Object, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        let done = mirror.runtime.ReconcileResult {}
+        if !selected(root) { return done }
+        let .Some(cache) = reader else { fail mirror.runtime.Error { message: "rollout requires a cache reader" } }
+        if root.metadata.version.is_empty() { fail mirror.runtime.Error { message: "missing workload revision" } }
+        let (names, current) = references(root)
+        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: root.metadata.ns.clone() }
+        let set = mirror.runtime.WatchSet { names }
+        // No writes until the first LIST has distinguished misses from
+        // pending data. An empty set detaches this root from the feed.
+        if !cache.watch_set(resource, set, root)? { return done }
+        let want: Option<str> = if set.names.is_empty() {
+            Option.None
+        } else {
+            let revisions = cache.revisions(resource, set.names)?
+            Option.Some(snapshot(set.names, revisions))
+        }
+        if current == want { return done }
+        let patch = template_patch(want)
+        try { api.patch_observed(root, patch)? } catch {
+            mirror.runtime.Error { code: 404, .. } => return done,
+            err => fail err,
+        }
+        done
+    }
+}

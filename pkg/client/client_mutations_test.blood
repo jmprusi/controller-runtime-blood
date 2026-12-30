@@ -1,0 +1,80 @@
+namespace mirror.runtime
+
+test "client mutations encode only requested delete options including explicit zero grace" {
+    let op = Operation { verb: "delete", version: "v1", kind: "Pod", ns: "dev", name: "demo" }
+    assert !has_delete_options(op)
+    op.grace_period_seconds = .Some(0)
+    validate_op(op)?
+    let encoded = delete_options_body(op)
+    let doc = document(encoded)?
+    assert doc.field("kind")?.as_str()? == "DeleteOptions"
+    assert doc.field("apiVersion")?.as_str()? == "v1"
+    assert doc.field("gracePeriodSeconds")?.as_u64()? == 0
+    assert doc.get_field("preconditions")?.is_none() && doc.get_field("propagationPolicy")?.is_none()
+    op.grace_period_seconds = .None
+    op.precondition_resource_version = "rv+/="
+    let version = delete_options_body(op)
+    let partial = document(version)?
+    assert partial.get_field("gracePeriodSeconds")?.is_none()
+    assert partial.field("preconditions")?.get_field("uid")?.is_none()
+    assert partial.field("preconditions")?.field("resourceVersion")?.as_str()? == "rv+/="
+    op.precondition_uid = "u-1"
+    op.grace_period_seconds = .Some(9223372036854775807)
+    for policy in ["Background", "Orphan", "Foreground"] {
+        op.propagation_policy = policy.clone()
+        validate_op(op)?
+        let full = delete_options_body(op)
+        let options = document(full)?
+        assert options.field("preconditions")?.field("uid")?.as_str()? == "u-1"
+        assert options.field("propagationPolicy")?.as_str()? == policy
+        assert options.field("gracePeriodSeconds")?.as_u64()? == 9223372036854775807
+    }
+    op.grace_period_seconds = .Some(9223372036854775808)
+    assert (try validate_op(op)).is_err()
+    op.grace_period_seconds = .None
+    op.precondition_uid = "a\nb"
+    assert (try validate_op(op)).is_err()
+    op.precondition_uid = ""
+    op.propagation_policy = "foreground"
+    assert (try validate_op(op)).is_err()
+    op.propagation_policy = ""
+    op.verb = "get"
+    assert (try validate_op(op)).is_err()
+}
+
+test "client mutations validate JSON Patch operations and pointer escapes" {
+    let op = Operation { verb: "patch", version: "v1", kind: "Pod", name: "demo", patch_type: "json" }
+    validate_op(op)?
+    validate_body(op, "[]")?
+    validate_body(op, r#"[
+        {"op":"test","path":"/metadata/uid","value":"before"},
+        {"op":"add","path":"/items/-","value":123456789012345678901234567890},
+        {"op":"copy","from":"/items/0","path":"/a~0b~1c"},
+        {"op":"move","from":"/items/0","path":"/items/1"},
+        {"op":"remove","path":"/items/0"},
+        {"op":"replace","path":"","value":null,"extra":false}
+    ]"#)?
+    for raw in [
+        "", "null", "{}", "[null]", "[1]", "[] []", "[{}]",
+        r#"[{"op":"add","path":""}]"#, r#"[{"op":"remove","path":null}]"#,
+        r#"[{"op":"test","path":"/a"}]"#, r#"[{"op":"replace","path":"bad","value":1}]"#,
+        r#"[{"op":"copy","path":"/x"}]"#, r#"[{"op":"move","from":"/a","path":"/a/b"}]"#,
+        r#"[{"op":"copy","from":"/a~2b","path":"/b"}]"#, r#"[{"op":"remove","path":"/ends~"}]"#,
+        r#"[{"op":"append","path":"/key"}]"#, r#"[{"op":"remove","op":"remove","path":"/a"}]"#,
+    ] {
+        let valid: Option<()> = try validate_body(op, raw)
+        assert valid.is_none()
+    }
+    op.patch_type = "merge"
+    validate_op(op)?
+    let invalid: Option<()> = try validate_body(op, "[]")
+    assert invalid.is_none()
+    op.patch_type = "strategic"
+    validate_op(op)?
+    validate_body(op, r#"{"spec":{"$patch":"replace"}}"#)?
+    op.patch_type = "strategic-typo"
+    assert (try validate_op(op)).is_err()
+    op.verb = "update"
+    op.patch_type = "json"
+    assert (try validate_op(op)).is_err()
+}

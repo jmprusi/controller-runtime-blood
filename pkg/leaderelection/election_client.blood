@@ -1,0 +1,63 @@
+namespace mirror.runtime
+
+/// Explicit management cluster authentication for the Lease only. No
+/// credentials, TLS flags or contexts are inherited from the controller.
+/// Endpoint may be "kubeconfig", a verified HTTPS URL or a loopback port.
+pub struct ElectionClientConfig {
+    pub endpoint: str,
+    pub kubeconfig: Kubeconfig = Kubeconfig {},
+    pub ca_file: str = "",
+    pub token_file: str = "",
+    pub client_cert_file: str = "",
+    pub client_key_file: str = "",
+    pub reload_client_certificate: bool = false,
+    pub client_certificate_refresh_ms: u64 = 0,
+    pub http2: bool = false,
+}
+
+priv fn invalid_election_config() -> Error {
+    Error { message: "invalid leader election client configuration" }
+}
+
+// Load credentials before any discovery, retaining the validated identity
+// for the joined election lifetime and the optional post-join release.
+priv fn prepare_election_endpoint(c: ElectionClientConfig) -> PreparedEndpoint from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error } {
+    try {
+        check_identity_files(c.endpoint, c.ca_file, c.token_file, c.client_cert_file, c.client_key_file)?
+        let config = connection_for(c.endpoint, c.ca_file, c.token_file, c.kubeconfig)?
+        if !c.client_cert_file.is_empty() {
+            config.cert_file = c.client_cert_file.clone()
+            config.key_file = c.client_key_file.clone()
+        }
+        if c.reload_client_certificate { config.reload_client_certificate = true }
+        if c.client_certificate_refresh_ms > 0 { config.client_certificate_refresh_ms = c.client_certificate_refresh_ms }
+        config.http2 = c.http2
+        prepare_endpoint(move config)?
+    } catch {
+        Error { .. } => fail invalid_election_config(),
+        std.sys.IoError { .. } => fail invalid_election_config(),
+    }
+}
+
+priv fn discover_lease(settings: PreparedEndpoint, e: LeaderElection, rest: Option<view std.sync.Mutex<RestCounters>>,
+    rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>) -> Binding from { settings, rest, rate }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let target = Resource { version: LEASE_API, kind: "Lease", ns: e.ns.clone() }
+    if e.lock is .ConfigMap {
+        target.version = "v1"
+        target.kind = "ConfigMap"
+    }
+    let binding = try {
+        bind_resource(settings, target, false, 0, rest, rate, 0)?
+    } catch {
+        Error { code, .. } => fail Error { message: "leader election discovery failed", code },
+        std.sys.IoError { .. } => fail Error { message: "leader election discovery failed" },
+        std.json.Bad { .. } => fail Error { message: "leader election discovery failed" },
+    }
+    if binding.collection != lease_path(e) {
+        if e.lock is .ConfigMap { fail Error { message: "expected namespaced configmaps in leader election discovery" } }
+        fail Error { message: "expected namespaced leases in leader election discovery" }
+    }
+    binding
+}

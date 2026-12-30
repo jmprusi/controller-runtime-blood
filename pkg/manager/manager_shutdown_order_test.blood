@@ -1,0 +1,18 @@
+namespace mirror.runtime
+
+test "ordered shutdown hooks share task validation and require an overall deadline" {
+    let m = Manager.operators()
+    m.add_shutdown_hook("flush", false)?
+    m.add_shutdown_hook("leader", true)?
+    assert m.runnables[0].shutdown && !m.runnables[0].needs_leader
+    assert m.runnables[1].shutdown && m.runnables[1].needs_leader
+    assert (try m.add_runnable("flush", true)).is_err()
+    m.add_runnable("task", true)?
+    assert (try m.add_shutdown_hook("task", false)).is_err()
+    assert (try m.add_shutdown_hook("bad/name", false)).is_err()
+    assert (try validate_manager_shutdown(m)).is_err()
+    m.graceful_shutdown_timeout_ms = 100
+    validate_manager_shutdown(m)?
+    for i in 3..32 { m.add_runnable("task-$i", false)? }
+    assert (try m.add_shutdown_hook("overflow", true)).is_err()
+}

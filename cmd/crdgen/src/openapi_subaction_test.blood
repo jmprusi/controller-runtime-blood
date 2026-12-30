@@ -1,0 +1,44 @@
+namespace crdgen
+
+priv fn subaction_doc() -> str from {} {
+    let extra = review_doc().replace("openapi: 3.0.0\npaths:\n", "")
+    let parts = std.text.split_once(extra, "components:\n  schemas:\n") ?? return ""
+    let route = parts.before.replace("/checks:", "/examples/{name}/check:")
+    api_doc().replace("components:\n  schemas:\n", "${route}components:\n  schemas:\n${parts.after}\n")
+}
+
+test "crdgen OpenAPI resolves a named subresource under its own parent collection" {
+    let mode = GenerateMode { openapi: "lab/v1,Example,check" }
+    let source = subaction_doc()
+    let code = generate_mode(source, "model", "", "", "", mode)?
+    assert code.contains("pub fn example_check_v1(ns: str) -> mirror.runtime.TypedAction<ExampleCheckV1Request, ExampleCheckV1>")
+    assert code.contains(r#">("examples", "check", "lab/v1", "Check", true)"#)
+    assert code.contains("pub spec: ExampleCheckV1RequestSpec,") && code.contains("pub allowed: bool,")
+    let global = source.replace("namespaces/{namespace}/", "")
+    let named = generate_mode(global, "model", "", "Core", "", mode)?
+    assert named.contains("pub fn core_example_check_v1() -> mirror.runtime.TypedAction")
+    assert named.contains(r#">("examples", "check", "lab/v1", "Check", false)"#)
+    mode.apply = true
+    assert (try generate_mode(source, "model", "", "", "", mode)).is_err()
+}
+
+test "crdgen OpenAPI rejects ambiguous operations and broken subresource contracts" {
+    let source = subaction_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Example,check" }
+    for raw in [
+        source.replace("    post:", "    put: {}\n    post:"),
+        source.replace("    post:", "    get: {}\n    post:"),
+        source.replace("examples/{name}/check:", "others/{name}/check:"),
+        source.replace("x-kubernetes-action: post", "x-kubernetes-action: connect"),
+        source.replace("required: true", "required: false"),
+        source.replace("kind: Check}", "kind: Unrelated}").replace("kind: Unrelated}]", "kind: Check}]"),
+        source.replace("group: lab, version: v1, kind: Check", "group: ../bad, version: v1, kind: Check"),
+        source.replace("        status:\n", "        reply:\n"),
+        source.replace("          content:\n            application/json:\n              schema: {$$ref: '#/components/schemas/com.lab.Check'}",
+            "          content:\n            application/json:\n              schema: {$$ref: '#/components/schemas/com.lab.Example'}"),
+    ] { assert (try generate_mode(raw, "model", "", "", "", mode)).is_err() }
+    for arg in ["lab/v1,Example,", "lab/v1,Example,../check", "lab/v1,Example,status", "lab/v1,Example,check,other",
+        "lab/v1,Check,check", "lab/v1,Example,exec", "lab/v1,Other,check"] {
+        assert (try generate_mode(source, "model", "", "", "", GenerateMode { openapi: arg.clone() })).is_err()
+    }
+}

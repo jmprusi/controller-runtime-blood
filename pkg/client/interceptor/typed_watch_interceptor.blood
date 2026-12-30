@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+/// Intercept before the typed projection. A TypedObject's value and raw
+/// observation always describe the same accepted object.
+pub linear struct InterceptedTypedWatch<T, H> {
+    priv stream: InterceptedWatch<H>,
+    priv binding: TypedResource<T>,
+}
+
+pub fn ApiClient.watch_typed_with<T: std.Json, H: WatchInterceptor>(move api: ApiClient,
+    binding: TypedResource<T>, query: WatchQuery, move hook: H)
+    -> InterceptedTypedWatch<T, H> from { api, hook }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let target = binding.target
+    let op = typed_watch_request(target, query)
+    let stream = open_intercepted_watch(move api, op, .Some(target.ns.clone()), move hook)?
+    InterceptedTypedWatch { stream, binding: TypedResource { target: target.clone(), list_kind: binding.list_kind.clone() } }
+}
+
+pub fn InterceptedTypedWatch.close<T: std.Json, H: WatchInterceptor>(move watch: InterceptedTypedWatch<T, H>)
+    needs { std.sys.Net, std.sys.Poll } {
+    let InterceptedTypedWatch { stream, .. } = move watch
+    InterceptedWatch.close(move stream)
+}
+
+pub fn InterceptedTypedWatch.next<T: std.Json, H: WatchInterceptor>(mut watch: InterceptedTypedWatch<T, H>)
+    -> Option<TypedEvent<T>> from {} needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(text) = watch.stream.next()? else { return .None }
+    try { decode_typed_event(watch.binding, text)? } catch {
+        std.json.Bad { .. } => {
+            let err = Error { message: "invalid typed watch event" }
+            watch.stream.failed = .Some(err.clone())
+            fail err
+        },
+        err => { watch.stream.failed = .Some(err.clone()); fail err },
+    }
+}

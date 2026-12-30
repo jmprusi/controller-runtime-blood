@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+// Borrowed only for one Run. No token is sent through a queue. The task
+// that adds the handler also removes it, even if the caller is cancelled.
+priv struct LateAttachment {
+    slots: view std.sync.Mutex<SourceSlots>,
+    answer: view std.sync.Channel<Result<(), Error>>,
+    attached: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    slot: u64,
+}
+
+priv fn confirm_attachment(receipt: LateAttachment) {
+    if receipt.attached.swap(true, .SeqCst) { return }
+    receipt.slots.with { mut slots =>
+        if !slots.stopped && slots.waiting & (1u64 << receipt.slot) != 0 {
+            let _ = receipt.answer.try_send(.Ok(()))
+        }
+    }
+}
+
+priv fn run_late_informer<T: std.Portable, C: SourceHandler<T> + std.Shareable>(registry: WatchSources<T>,
+    ticket: SourceTicket<T>, emitter: RequestEmitter, callbacks: C) fails { Error } {
+    let index = ticket.slot
+    let receipt = LateAttachment { slots: registry.slots, answer: registry.answers[index], slot: index }
+    let out = emitter
+    out.attachment = .Some(receipt)
+    let result = try callbacks.run(ticket.source, out)
+    if receipt.attached.load(.SeqCst) {
+        finish_source(registry, index)
+        result?
+    } else {
+        let failure = match move result {
+            .Err(err) => move err,
+            .Ok(_) => Error { message: "informer source ended without attaching" },
+        }
+        answer_start(registry, index, .Err(move failure))
+    }
+}

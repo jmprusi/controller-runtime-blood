@@ -1,0 +1,584 @@
+namespace mirror.runtime
+
+/// API failures expose the Kubernetes Status code and reason. A plain HTTP
+/// failure keeps its HTTP code. Local validation errors have code zero.
+pub struct Error {
+    pub message: str,
+    /// Actual HTTP response. A watch ERROR may report a different code.
+    pub http_code: u64 = 0,
+    pub code: u64 = 0,
+    pub reason: str = "",
+    /// Parsed Kubernetes message and details, absent for unstructured HTTP errors.
+    pub status_message: Option<str> = .None,
+    pub details: Option<StatusDetails> = .None,
+    pub is_terminal: bool = false,
+    pub retry_after_ms: u64 = 0,
+}
+
+/// Retire this attempt without retries or stopping peers. A future event
+/// for the same key can still schedule it with a fresh budget.
+pub fn Error.terminal(message: str) -> Error from {} {
+    Error { message: message.clone(), is_terminal: true }
+}
+
+@derive(std.Json)
+pub struct OwnerReference {
+    @std.Json(rename: "apiVersion") pub version: str = "",
+    pub kind: str = "",
+    pub name: str = "",
+    pub uid: str = "",
+    pub controller: bool = false,
+}
+
+@derive(std.Json)
+pub struct Metadata {
+    pub generation: u64 = 0,
+    pub finalizers: Vec<str> = Vec.new<str>(),
+    pub name: str = "",
+    pub uid: str = "",
+    @std.Json(rename: "namespace") pub ns: str = "",
+    @std.Json(rename: "resourceVersion") pub version: str = "",
+    @std.Json(rename: "deletionTimestamp") pub deleting: Option<str>,
+    pub labels: Option<Map<str, str>>,
+    pub annotations: Option<Map<str, str>>,
+    @std.Json(rename: "ownerReferences") pub owners: Option<Vec<OwnerReference>> = .None,
+}
+
+/// One registration targets exactly one discovered group/version, kind
+/// and scope. An empty namespace means a cluster-scoped kind. Use "*"
+/// to watch all namespaces, or "dev+qa" to select namespaces on a shared watch.
+pub struct Resource { pub version: str, pub kind: str, pub ns: str = "" }
+
+pub struct Registration {
+    pub resource: Resource,
+    pub endpoint: str,
+    pub selector: str,
+    pub ca_file: str = "",
+    pub token_file: str = "",
+    /// A certificate and unencrypted PEM key are an alternative to bearer auth.
+    /// Reload the selected certificate files before each physical TLS connection.
+    pub reload_client_certificate: bool = false,
+    /// When reloading, check the selected file pair every 50..3600000 ms
+    /// on managed watches, and before reusing a connection when due.
+    pub client_certificate_refresh_ms: u64 = 0,
+    pub client_cert_file: str = "",
+    pub client_key_file: str = "",
+    pub kubeconfig: Kubeconfig = Kubeconfig {},
+    // Require verified TLS and negotiated h2 on every API connection.
+    pub http2: bool = false,
+    pub watching: bool = false,
+    pub cached: bool = false,
+    /// Require Managed.source to mark its initial events synced before the
+    /// first callback. Only valid on watched, shared keyed registrations.
+    pub sync_source: bool = false,
+    priv watch_slots: u64 = 0,
+    priv watch_registry: u64 = 0,
+    pub workers: u64 = 1,
+    pub list_page_size: u64 = 0,
+    pub sync_period_ms: u64 = 0,
+    pub priority_annotation: str = "",
+    pub event_filters: EventFilters = EventFilters {},
+    /// Cooperative timeout for one worker attempt. Zero leaves it disabled.
+    pub reconcile_timeout_ms: u64 = 0,
+    pub reconcile_qps: u64 = 0,
+    pub reconcile_burst: u64 = 0,
+    pub verify_after_ms: u64 = 0,
+    pub isolate_errors: bool = false,
+    pub retry: mirror.workqueue.RetryPolicy = mirror.workqueue.RetryPolicy {},
+    priv legacy: bool = false,
+    priv keyed: bool = false,
+}
+
+/// Discover the requested resource once, then reuse the binding across every
+/// page and watch connection. Configure options on the returned registration.
+pub fn Registration.new(endpoint: str, resource: Resource, selector: str) -> Registration {
+    Registration { endpoint: endpoint.clone(), resource: resource.clone(), selector: selector.clone() }
+}
+
+/// Generic policies receive the immutable original object JSON. The legacy
+/// ConfigMap adapter already has a typed string map and needs no raw copy.
+@derive(std.Json)
+pub struct Object {
+    pub metadata: Metadata = Metadata { labels: .None, annotations: .None, deleting: .None },
+    pub version: str = "v1",
+    pub kind: str = "ConfigMap",
+    pub raw: str = "",
+    pub data: Option<Map<str, str>>,
+}
+
+pub fn lookup(fields: Option<Map<str, str>>, key: str) -> Option<str> {
+    let .Some(values) = fields else { return .None }
+    values.get_cloned(key)
+}
+
+@derive(std.Json)
+priv struct PatchMetadata {
+    @std.Json(rename: "resourceVersion") version: str,
+    annotations: Option<Map<str, Option<str>>>,
+}
+
+@derive(std.Json)
+priv struct Patch { metadata: PatchMetadata }
+
+priv fn merge_patch(meta: Metadata, move changes: Vec<Annotation>) -> str fails { Error } {
+    if meta.version.is_empty() { fail Error { message: "missing resourceVersion" } }
+    // Like Go's omitempty, removing every key clears the annotations field.
+    let clear = meta.annotations is .Some(fields) && fields.len() == changes.len()
+    let values = Map.new<str, Option<str>>()
+    for change in move changes {
+        if change.value.is_some() { clear = false }
+        values.insert(change.key, change.value)
+    }
+    let annotations: Option<Map<str, Option<str>>> = if clear { Option.None } else { Option.Some(values) }
+    std.json.encode(Patch { metadata: PatchMetadata { version: meta.version.clone(), annotations } })
+}
+
+// A namespace is a DNS label. A ConfigMap name may contain several dot-separated labels.
+/// DNS names used for Kubernetes namespaces and many object names.
+/// A generic API resource may use less restrictive path segment rules.
+pub fn valid_dns_label(name: str) -> bool { valid_name(name, false) }
+pub fn valid_dns_subdomain(name: str) -> bool { valid_name(name, true) }
+
+priv fn valid_name(name: str, dotted: bool) -> bool {
+    if name.is_empty() || name.len() > (if dotted { 253 } else { 63 }) { return false }
+    let previous_alnum = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            previous_alnum = true
+            continue
+        }
+        if b == '-' && i > 0 && name.byte(i - 1) != '.' {
+            previous_alnum = false
+            continue
+        }
+        if !dotted || b != '.' || !previous_alnum { return false }
+        previous_alnum = false
+    }
+    previous_alnum
+}
+
+priv fn check_key(meta: Metadata, ns: str, legacy: bool) fails { Error } {
+    let valid = if legacy { valid_name(meta.name, true) } else { object_name(meta.name) }
+    if (legacy && multi_scope(ns)) || !scope_accepts(ns, meta.ns) || !valid { fail Error { message: "invalid object key" } }
+}
+
+/// Apply changes optimistically. A positive delay requests a new live read
+/// after success, including when there are no changes to apply.
+pub struct ReconcileResult {
+    pub changes: Vec<Annotation> = Vec.new<Annotation>(),
+    pub requeue_after_ms: u64 = 0,
+    /// Watch-only polling through the retry limiter. An explicit positive
+    /// delay wins. Polls do not count toward the consecutive error limit.
+    pub requeue: bool = false,
+}
+
+/// Provide an Operator layer from a manager host. Each worker supplies its
+/// own authenticated API client and an optional root-scoped cache reader.
+pub shareable service Operator {
+    fn reconcile(name: str, obj: Object, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult
+        fails { Error, std.sys.IoError, std.json.Bad };
+}
+
+priv layer NoOperator: Operator {
+    fn reconcile(name: str, obj: Object, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        fail Error { message: "controller $name requires an Operator layer" }
+    }
+}
+
+pub trait Reconciler {
+    fn reconcile(r: Self, obj: Object) -> ReconcileResult fails { Error } {
+        fail Error { message: "missing reconcile callback" }
+    }
+    /// Enabled by Predicate.use_cache_reader on a shared manager. The
+    /// reader covers the registration's sources and performs no network I/O.
+    fn reconcile_cached(r: Self, obj: Object, reader: CacheReader) -> ReconcileResult fails { Error } {
+        r.reconcile(obj)?
+    }
+    /// Leave enabled for any controller that can request a delayed success.
+    fn schedules(r: Self) -> bool { true }
+}
+
+priv fn retryable(code: u64) -> bool {
+    code == 409 || code == 429 || (code >= 500 && code < 600)
+}
+
+// Attempt exactly once. The queue schedules retries so a delayed key
+// never holds a worker and every subsequent attempt starts with a GET.
+priv fn sync_key<R: Reconciler>(mut api: ApiClient, binding: Binding, job: Job, r: R, observer: Observer,
+    operator: Option<Predicate>, mut trace: AttemptTrace) -> Outcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator } fails { Error, std.sys.IoError, std.json.Bad } {
+    if job.snapshot is .Some(obj) {
+        if trace.timed { trace.uid = obj.metadata.uid.clone() }
+        return apply(mut api, binding, obj, r, observer, operator)?
+    }
+    let current = binding_get(binding, mut api.connection, job.name)?
+    if current.code == 404 { return .Done }
+    if retryable(current.code) {
+        return .Retry { code: current.code, floor_ms: root_retry_delay(current, binding.legacy), expected: job.uid.clone() }
+    }
+    let data = if binding.legacy { success(move current, job.name)? } else { checked_body(move current)? }
+    let obj = if binding.legacy { decode_map(data)? } else {
+        resource_object(document(data)?, binding.resource, false)?
+    }
+    check_get_key(binding.resource.ns, job.name, obj.metadata)?
+    if !job.uid.is_empty() && job.uid != obj.metadata.uid { return .Done }
+    if trace.timed { trace.uid = obj.metadata.uid.clone() }
+    apply(mut api, binding, obj, r, observer, operator)?
+}
+
+priv fn operate(mut api: ApiClient, obj: Object, observer: Observer, policy: Predicate) -> Outcome
+    needs { Operator } fails { Error, std.sys.IoError, std.json.Bad } {
+    let eligible = policy.eligible
+    if !eligible(obj) { return .Done }
+    let result = try {
+        if observer.reader is .Some(reader) {
+            let bound = CacheReader { root: .Some(obj), ..reader }
+            defer unpin_dynamic(bound)
+            Operator.reconcile(observer.name, obj, mut api, .Some(bound))?
+        } else { Operator.reconcile(observer.name, obj, mut api, .None)? }
+    } catch {
+        Error { message, code, reason, is_terminal, retry_after_ms, .. } => {
+            if !is_terminal && retryable(code) {
+                return .Retry { code, floor_ms: retry_after_ms, expected: obj.metadata.uid.clone() }
+            }
+            fail Error { message, code, reason, is_terminal, retry_after_ms }
+        },
+        err => fail err,
+    }
+    if !result.changes.is_empty() { fail Error { message: "operators cannot return annotation changes" } }
+    success_result(obj, result.requeue_after_ms, result.requeue)
+}
+
+priv fn apply<R: Reconciler>(mut api: ApiClient, binding: Binding, obj: Object, r: R, observer: Observer,
+    operator: Option<Predicate>) -> Outcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator } fails { Error, std.sys.IoError, std.json.Bad } {
+    if operator is .Some(policy) { return operate(mut api, obj, observer, policy)? }
+    let ReconcileResult { changes, requeue_after_ms, requeue } = if observer.reader is .Some(reader) {
+        let bound = CacheReader { root: .Some(obj), ..reader }
+        defer unpin_dynamic(bound)
+        r.reconcile_cached(obj, bound)?
+    } else { r.reconcile(obj)? }
+    if changes.is_empty() { return success_result(obj, requeue_after_ms, requeue) }
+    let body = merge_patch(obj.metadata, move changes)?
+    let key = scope_key(binding.resource.ns, obj.metadata.ns, obj.metadata.name)
+    let result = if observer.reader is .Some(cache) && !cache.feeds.progress.is_empty() && !binding.legacy {
+        tracked_annotation_patch(binding, mut api.connection, key, body, observer, obj)?
+    } else { binding_patch(binding, mut api.connection, key, body)? }
+    if result.code == 404 { return .Done }
+    if retryable(result.code) {
+        return .Retry { code: result.code, floor_ms: root_retry_delay(result, binding.legacy), expected: "" }
+    }
+    if binding.legacy { let _ = decode_map(success(move result, obj.metadata.name)?)? }
+    else { let _ = checked_body(move result)? }
+    record_patch(observer, obj)
+    success_result(obj, requeue_after_ms, requeue)
+}
+
+priv fn success_result(obj: Object, delay: u64, requeue: bool) -> Outcome from {} {
+    scheduled_result(obj.metadata.uid, delay, requeue)
+}
+
+priv fn scheduled_result(uid: str, delay: u64, requeue: bool) -> Outcome from {} {
+    if delay > 0 { return .Requeue { delay, expected: uid.clone() } }
+    if requeue { return .Poll { expected: uid.clone() } }
+    .Done
+}
+
+priv fn validate_options(config: Registration) fails { Error } {
+    validate_flags(config)?
+    if config.sync_period_ms > 0 && !config.cached { fail Error { message: "sync period requires a cache" } }
+}
+
+priv fn validate_flags(config: Registration) fails { Error } {
+    if config.http2 && config.legacy { fail Error { message: "HTTP/2 requires TLS" } }
+    check_credentials(config.endpoint, config.ca_file, config.token_file, config.kubeconfig)?
+    check_identity_files(config.endpoint, config.ca_file, config.token_file, config.client_cert_file, config.client_key_file)?
+    check_client_refresh(config.client_certificate_refresh_ms, config.reload_client_certificate || config.kubeconfig.reload_client_certificate)?
+    if config.reload_client_certificate && config.endpoint != "kubeconfig" && config.client_cert_file.is_empty() {
+        fail identity_error()
+    }
+    if config.sync_period_ms > 0 && (config.legacy || !config.watching || config.sync_period_ms > 86400000) {
+        fail Error { message: "sync period requires a discovered watch and an interval from 1ms to 24h" }
+    }
+    if config.keyed && (!config.isolate_errors || !config.cached) {
+        fail Error { message: "request registrations need cache and per-key isolation" }
+    }
+    if config.watch_slots != 0 && !config.sync_source { fail Error { message: "source registry requires startup sync" } }
+    if config.sync_source && (!config.keyed || !config.watching) {
+        fail Error { message: "source sync requires a watched request registration" }
+    }
+    if config.workers == 0 || config.workers > 32 { fail Error { message: "expected 1 to 32 workers" } }
+    if !config.priority_annotation.is_empty() && !valid_label(config.priority_annotation, "") {
+        fail Error { message: "invalid priority annotation" }
+    }
+    if config.reconcile_timeout_ms > 3600000 { fail Error { message: "invalid reconciliation timeout" } }
+    if config.reconcile_qps > 100000 || config.reconcile_burst > 100000 ||
+        (config.reconcile_burst > 0 && config.reconcile_qps == 0) {
+        fail Error { message: "expected 1 to 100000 reconciliations per second and an optional burst" }
+    }
+    if config.list_page_size > 2147483647 || (config.legacy && config.list_page_size > 0) {
+        fail Error { message: "invalid list page size" }
+    }
+    let policy = config.retry
+    if policy.qps > 100000 || policy.burst > 100000 || (policy.qps == 0) != (policy.burst == 0) {
+        fail Error { message: "retry QPS and burst must be set together from 1 to 100000" }
+    }
+    if config.verify_after_ms > 3600000 || policy.base_ms == 0 || policy.max_ms < policy.base_ms || policy.fast_attempts > 100000 ||
+            policy.max_ms > 3600000 || (policy.attempts == 0 && !config.keyed) || policy.attempts > 32 {
+        fail Error { message: "invalid retry or verification policy" }
+    }
+}
+
+priv fn validate_retry_delay(config: Registration, policy: Predicate) fails { Error } {
+    if policy.queue_driver is .Some(driver) && (!config.watching || !config.cached ||
+        driver.capacity == 0 || driver.capacity > 100_000 || policy.ready_queue.is_some() ||
+        policy.delay_queue.is_some() || !config.priority_annotation.is_empty() || policy.priority.is_some()) {
+        fail Error { message: "invalid custom workqueue configuration" }
+    }
+    if policy.retry_delay.is_some() && policy.rate_limiter.is_some() {
+        fail Error { message: "only one retry policy can own a queue" }
+    }
+    if config.retry.fast_attempts != 0 && (policy.retry_delay.is_some() || policy.rate_limiter.is_some()) {
+        fail Error { message: "custom and fast/slow retry delays are mutually exclusive" }
+    }
+}
+
+pub fn resync<R: Reconciler + std.Shareable>(config: Registration, r: R, policy: Predicate)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    validate_options(config)?
+    validate_retry_delay(config, policy)?
+    if selected_scope(config.resource.ns) { fail Error { message: "selected namespaces require a shared manager watch" } }
+    if policy.with_client || config.keyed { fail Error { message: "operators require a manager" } }
+    if policy.queue_driver.is_some() { fail Error { message: "custom workqueues require a shared manager" } }
+    if policy.use_cache_reader { fail Error { message: "cache readers require a shared manager" } }
+    let settings = registration_endpoint(config)?
+    defer drop_endpoint(move settings)
+    let binding = bind_resource(settings, config.resource, config.legacy, config.list_page_size, .None, .None, 0)?
+    let lifecycle = new_lifecycle(0)
+    provide { NoOperator, NoRequests } {
+        run_pool([binding], config, r, Standalone {}, policy, Observer { lifecycle, id: 0 }, empty_mappings(), .None)?
+    }
+}
+
+priv fn dispatch<M: Managed + std.Shareable>(managed: M, binding: Binding, selector: str, watching: bool, pool: Pool, cached: bool, policy: Predicate)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError, std.json.Bad } {
+    let client = binding_client(binding)
+    defer close_client(move client)
+    // Keep a receiver alive across reconnects. A channel closes when its
+    // last registered receiver is released.
+    let rx = pool.results.with_receiver { r => r.share() }
+    let results = client.slot.chan(rx)
+    std.sync.Receiver.release(move rx)
+    defer { let _ = client.slot.remove_chan(move results) }
+    loop {
+        // Each relist gets a fresh store. A clean EOF reuses the same source.
+        let src = Source {
+            queue: controller_queue(pool, binding, policy)?,
+            priority_annotation: pool.config.priority_annotation.clone(),
+            watching, initial: true, event_filters: pool.config.event_filters,
+            gate: dispatch_gate(pool.config), keyed: pool.config.keyed, cached, store: ObjectStore.new(binding.resource.ns, binding.legacy),
+            isolate: pool.config.isolate_errors, attempts: pool.config.retry.attempts,
+            policy: policy.clone(), live: Map.new<str, str>(),
+        }
+        defer discard_dispatcher(move src)
+        let version = seed(mut client, binding, selector, watching, mut src, cache_transform(managed, binding)?)?
+        src.initial = false
+        set_ready(pool.observer.lifecycle, pool.observer.id, true)
+        drain(mut src, pool, watching)?
+        if !watching { return }
+        loop {
+            let resume = watch_once(managed, mut client, results, binding, selector, mut version, mut src, pool)?
+            if !resume { set_ready(pool.observer.lifecycle, pool.observer.id, false) }
+            drain(mut src, pool, true)?
+            if !resume { break }
+            std.time.sleep(std.time.millis(100))
+        }
+    }
+}
+
+// Drain a complete snapshot before starting any workers. Continuation tokens
+// are opaque and cannot repeat, and every page has the same collection RV.
+priv fn seed(mut client: Client, binding: Binding, selector: str, watching: bool,
+    mut src: Source, transform: LocalTransform) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError, std.json.Bad } {
+    let pages = ListProgress {}
+    let compact = can_compact_seed(src)
+    // Keep this table local to the in-progress snapshot, never the workers.
+    let versions = Map.new<str, str>()
+    loop {
+        let reply = controller_page(binding, mut client, selector, pages.token)?
+        if restart_list(mut pages, reply.code) {
+            // Neither workers nor subscribers have observed this snapshot.
+            src.store = ObjectStore.new(binding.resource.ns, binding.legacy)
+            versions = Map.new<str, str>()
+            src.queue.discard_snapshot()
+            continue
+        }
+        let data = binding_body(binding, move reply)?
+        let page = document(data)?
+        let (rv, next) = binding_page_info(binding, page)?
+        advance_list(mut pages, move rv, move next, watching)?
+        if !(binding.legacy && page.kind()? is .Null) && page.opt_field("items")? is .Some(raw_items) {
+            let items = raw_items
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                let obj = binding_list_item(binding, item, transform)?
+                if compact { compact_observe(mut src, mut versions, move obj)? }
+                else { observe(mut src, move obj)? }
+            }
+        }
+        if pages.token.is_empty() { return pages.version }
+    }
+}
+
+/// CLI adapter. Programmatic callers can construct a Registration directly.
+pub fn registration(args: Vec<str>, selector: str) -> Registration fails { Error } {
+    let usage = "usage: mirror PORT NAMESPACE [options] or mirror reconcile ENDPOINT API_VERSION KIND [options]"
+    let generic = !args.is_empty() && args[0] == "reconcile"
+    let flags: u64 = if generic { 4 } else { 2 }
+    if args.len() < flags { fail Error { message: usage } }
+    let config = if generic {
+        let resource = Resource { version: args[2].clone(), kind: args[3].clone() }
+        Registration.new(args[1], resource, selector)
+    } else {
+        if !valid_name(args[1], false) { fail Error { message: usage } }
+        let resource = Resource { version: "v1", kind: "ConfigMap", ns: args[1].clone() }
+        Registration { resource, endpoint: args[0].clone(), selector: selector.clone(), legacy: true }
+    }
+    read_options(mut config, args, flags, generic)?
+    validate_options(config)?
+    config
+}
+
+/// Apply common controller options without changing the registered scope.
+pub fn Registration.options(mut config: Registration, args: Vec<str>) fails { Error } {
+    read_options(mut config, args, 0, false)?
+    // Operator hosts may enable the cache after parsing their flags.
+    // Registration and standalone execution check the final configuration.
+    validate_flags(config)?
+}
+
+priv fn read_options(mut config: Registration, args: Vec<str>, flags: u64, allow_ns: bool) fails { Error } {
+    let usage = "invalid or duplicate controller option"
+    let have_workers = false
+    let seen = Map.new<str, bool>()
+    for i in flags..args.len() {
+        let arg = args[i]
+        if arg == "--watch" && !config.watching { config.watching = true; continue }
+        if arg == "--cache" && !config.cached { config.cached = true; continue }
+        if arg == "--isolate-errors" && !config.isolate_errors { config.isolate_errors = true; continue }
+        if arg == "--reload-client-certificate" && !config.legacy && !config.reload_client_certificate {
+            config.reload_client_certificate = true
+            continue
+        }
+        if arg == "--http2" && !config.legacy && !config.http2 { config.http2 = true; continue }
+        if arg == "--kubeconfig-proxy-auth" && !config.legacy && !config.kubeconfig.proxy_auth {
+            config.kubeconfig.proxy_auth = true
+            continue
+        }
+        if arg == "--kubeconfig-proxy" && !config.legacy && !config.kubeconfig.proxy {
+            config.kubeconfig.proxy = true
+            continue
+        }
+        if arg == "--kubeconfig-server-options" && !config.legacy && !config.kubeconfig.server_options {
+            config.kubeconfig.server_options = true
+            continue
+        }
+        let option = std.text.split_once(arg, "=") ?? fail Error { message: usage }
+        let value = option.after
+        if value.is_empty() { fail Error { message: usage } }
+        let flag = option.before
+        if flag == "--kubeconfig-proxy-ca-file" && !config.legacy && config.kubeconfig.proxy_ca_file.is_empty() {
+            config.kubeconfig.proxy_ca_file = value.clone()
+            continue
+        }
+        if flag == "--kubeconfig-proxy-server-name" && !config.legacy && config.kubeconfig.proxy_server_name.is_empty() {
+            config.kubeconfig.proxy_server_name = value.clone()
+            continue
+        }
+        if flag == "--client-certificate-refresh-ms" && !config.legacy && config.client_certificate_refresh_ms == 0 {
+            config.client_certificate_refresh_ms = parse_client_refresh(value)?
+            continue
+        }
+        if flag == "--sync-period-ms" {
+            let n = std.num.parse_u64(value) ?? 0
+            if config.sync_period_ms != 0 || value.starts_with("+") || n == 0 || n > 86400000 {
+                fail Error { message: "invalid or duplicate sync period" }
+            }
+            config.sync_period_ms = n
+            continue
+        }
+        if flag == "--list-page-size" {
+            let n = std.num.parse_u64(value) ?? 0
+            if config.legacy || config.list_page_size != 0 || value.starts_with("+") || n == 0 || n > 2147483647 {
+                fail Error { message: "invalid or duplicate list page size" }
+            }
+            config.list_page_size = n
+            continue
+        }
+        if flag == "--priority-annotation" && config.priority_annotation.is_empty() {
+            config.priority_annotation = value.clone()
+            continue
+        }
+        if flag == "--retry-fast-attempts" {
+            let n = std.num.parse_u64(value) ?? 0
+            if config.retry.fast_attempts != 0 || value.starts_with("+") || n == 0 || n > 100000 {
+                fail Error { message: "invalid or duplicate fast retry count" }
+            }
+            config.retry.fast_attempts = n
+            continue
+        }
+        if flag == "--reconcile-qps" || flag == "--reconcile-burst" || flag == "--retry-qps" || flag == "--retry-burst" {
+            if seen.contains(flag) || value.starts_with("+") { fail Error { message: usage } }
+            seen.insert(flag.clone(), true)
+            let n = std.num.parse_u64(value) ?? 0
+            if n == 0 || n > 100000 { fail Error { message: usage } }
+            if flag == "--reconcile-qps" { config.reconcile_qps = n }
+            else if flag == "--retry-qps" { config.retry.qps = n }
+            else if flag == "--retry-burst" { config.retry.burst = n }
+            else { config.reconcile_burst = n }
+            continue
+        }
+        if flag == "--reconcile-timeout-ms" || flag == "--verify-after-ms" || flag == "--retry-base-ms" || flag == "--retry-max-ms" || flag == "--max-attempts" {
+            if seen.contains(flag) || value.starts_with("+") { fail Error { message: usage } }
+            seen.insert(flag.clone(), true)
+            let n = std.num.parse_u64(value) ?? 0
+            if n == 0 || n > 3600000 { fail Error { message: usage } }
+            if flag == "--reconcile-timeout-ms" { config.reconcile_timeout_ms = n }
+            else if flag == "--verify-after-ms" { config.verify_after_ms = n }
+            else if flag == "--retry-base-ms" { config.retry.base_ms = n }
+            else if flag == "--retry-max-ms" { config.retry.max_ms = n }
+            else { config.retry.attempts = n }
+            continue
+        }
+        if option.before == "--workers" && !have_workers {
+            config.workers = std.num.parse_u64(value) ?? 0
+            if value.starts_with("+") { fail Error { message: usage } }
+            have_workers = true
+        } else if allow_ns && option.before == "--namespace" && config.resource.ns.is_empty() {
+            config.resource.ns = value.clone()
+        } else if !config.legacy && flag == "--kubeconfig" && config.kubeconfig.path.is_empty() {
+            config.kubeconfig.path = value.clone()
+        } else if !config.legacy && flag == "--kubeconfig-list" && config.kubeconfig.paths.is_empty() {
+            config.kubeconfig.paths = value.split(":")
+        } else if !config.legacy && flag == "--context" && config.kubeconfig.context.is_empty() {
+            config.kubeconfig.context = value.clone()
+        } else if !config.legacy && option.before == "--ca-file" && config.ca_file.is_empty() {
+            config.ca_file = value.clone()
+        } else if !config.legacy && flag == "--client-cert-file" && config.client_cert_file.is_empty() {
+            config.client_cert_file = value.clone()
+        } else if !config.legacy && flag == "--client-key-file" && config.client_key_file.is_empty() {
+            config.client_key_file = value.clone()
+        } else if !config.legacy && option.before == "--token-file" && config.token_file.is_empty() {
+            config.token_file = value.clone()
+        } else { fail Error { message: usage } }
+    }
+}
+
+// Kubernetes MicroTime uses exactly six fractional digits in UTC.
+priv fn micro_time(stamp: std.time.Timestamp) -> str {
+    let now = std.time.format_civil(std.time.utc(stamp), "%FT%T.%N")
+    "${now[0..26]}Z"
+}

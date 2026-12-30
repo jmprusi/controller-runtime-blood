@@ -1,0 +1,274 @@
+namespace mirror.runtime
+
+// Share endpoint settings across workers, never a socket or live TLS session.
+priv struct Endpoint {
+    http2: bool = false,
+    client_identity: str = "",
+    client_files: ClientFiles = ClientFiles {},
+    client_subject: [u8; 32] = [0; 32],
+    authority: str,
+    base_path: str = "",
+    server_name: str = "",
+    proxy: str = "",
+    proxy_basic: str = "",
+    proxy_identity: str = "",
+    proxy_config: Option<tls.ClientConfig> = .None,
+    addresses: Vec<std.sys.SocketAddr>,
+    ca_file: str = "",
+    ca_identity: str = "",
+    token: str, // Initial feed identity, also the bearer value when supplied inline.
+    token_file: str = "",
+    config: Option<tls.ClientConfig>,
+}
+
+// Only a completely framed response can return a connection to its owner.
+priv linear struct Client {
+    max_retries: u64 = 0,
+    watch_retries: u64 = 0,
+    rate: Option<std.sync.Shared<std.sync.Channel<APITokens>>> = .None,
+    rest: Option<RestCounters> = .None,
+    identity: Option<tls.ClientIdentity>,
+    h2: Vec<H2State> = [],
+    endpoint: Endpoint,
+    session: Option<tls.Session>,
+    tunnel: ProxyStream = ProxyStream {},
+    sent_identity: [u8; 32] = [0; 32],
+    refresh_at: u64 = 0,
+    refresh_watch: WatchRefresh = .Off,
+    rx: std.bytes.Bytes,
+    slot: std.sync.IoSlot,
+    idle: Option<std.os.Fd>,
+}
+
+priv fn connectable(move endpoint: Endpoint) -> Client {
+    connect_identity(move endpoint, .None)
+}
+
+priv fn connect_identity(move endpoint: Endpoint, move identity: Option<tls.ClientIdentity>) -> Client {
+    connect_observed(move endpoint, move identity, .None)
+}
+
+priv fn connect_observed(move endpoint: Endpoint, move identity: Option<tls.ClientIdentity>, metrics: Option<view std.sync.Mutex<RestCounters>>)
+    -> Client from {} {
+    let rest = if metrics is .Some(slot) { slot.with { mut item => Option.Some(RestCounters { shared: item.shared.share(), options: item.options }) } }
+        else { Option.None<RestCounters> }
+    connect_measured(move endpoint, move identity, move rest)
+}
+
+priv fn connect_measured(move endpoint: Endpoint, move identity: Option<tls.ClientIdentity>, move rest: Option<RestCounters>)
+    -> Client from {} {
+    Client { endpoint, identity, rest, session: .None, rx: std.bytes.Bytes.new(), slot: std.sync.IoSlot.new(), idle: .None }
+}
+
+priv fn close_client(move client: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { idle, slot, session, identity, rest, rate, tunnel, .. } = move client
+    drop_tunnel(move tunnel)
+    drop_api_rate(move rate)
+    close_rest_counters(move rest)
+    if move identity is .Some(id) { tls.ClientIdentity.wipe(move id) }
+    if move session is .Some(s) { tls.Session.abort(move s) }
+    if move idle is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    // Cleanup follows the socket close, including during cancellation.
+    std.sync.IoSlot.close(move slot) ?? ()
+}
+
+priv fn timeout() -> u64 { std.sync.wait_clock_ns() + 10_000_000_000 }
+
+// Keep interrupted exchanges distinct from malformed HTTP and untrusted TLS.
+// The Lease loop retries these only after re-reading the current record.
+priv fn interrupted_exchange(message: str) -> Error from {} {
+    Error { message: message.clone(), reason: "TransportError" }
+}
+
+// Waiting on a nonblocking descriptor makes a stalled read or write
+// interruptible by task cancellation, as well as by the request deadline.
+priv fn wait_socket(mut slot: std.sync.IoSlot, fd: std.os.Fd, interest: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll } fails { Error, std.sys.IoError } {
+    let source = slot.io(fd.borrow(), std.sys.Interest.of(interest))?
+    wait_source(mut slot, source, deadline)?
+}
+
+// Retire even a canceled registration before its descriptor can close.
+priv fn wait_source(mut slot: std.sync.IoSlot, source: std.sync.WaitSource, deadline: u64)
+    needs { std.sys.Poll } fails { Error, std.sys.IoError } {
+    errdefer { let _ = slot.remove(source) ?? false }
+    let until: Option<u64> = if deadline == std.u64.MAX { .None } else { .Some(deadline) }
+    let ready = try { std.sync.wait_any(mut slot, [source], until)? } catch {
+        // Match std.sys.Net's cancellation semantics. In particular, a
+        // cancelled partial webhook request is not an HTTP parse failure.
+        std.tasks.Cancelled {} => fail std.sys.IoError { path: "socket", kind: .Other { code: std.os.ECANCELED } },
+        err => fail err,
+    }
+    let _ = slot.remove(source)?
+    if ready.is_none() { fail interrupted_exchange("HTTP request timeout") }
+}
+
+priv fn connect_request(mut client: Client, method: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    connect_sized(mut client, method, RESTAttempt {}, std.u64.MAX)?
+}
+
+priv fn connect_sized(mut client: Client, method: str, attempt: RESTAttempt, until: u64) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    errdefer rest_headers(client, method, 0, attempt)
+    if until == std.u64.MAX { return connect(mut client)? }
+    // The initial-events deadline also covers TCP, tunnel negotiation and
+    // TLS. Surface expiration uniformly so the informer can fall back to LIST.
+    let fd = try { connect_until(mut client, until)? } catch {
+        err => {
+            if std.sync.wait_clock_ns() >= until { fail interrupted_exchange("initial watch connection deadline") }
+            fail err
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.sync.wait_clock_ns() >= until { fail interrupted_exchange("initial watch connection deadline") }
+    move fd
+}
+
+priv fn connect(mut client: Client) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    connect_until(mut client, std.u64.MAX)?
+}
+
+priv fn connect_until(mut client: Client, until: u64) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let idle = std.mem.replace(mut client.idle, Option.None)
+    if move idle is .Some(fd) {
+        // The server can close its end while idle. Reconnect before writing
+        // in that case, and never replay a PATCH after a transport failure.
+        let probe = std.bytes.Bytes.new()
+        let state = try std.sys.Net.recv_upto(fd, mut probe, 1)
+        if state is .Err(err) && err.kind == .WouldBlock && !certificate_changed(mut client) { return move fd }
+        std.sys.Net.close_quiet(move fd)
+    }
+    // A new connection cannot inherit HPACK, stream IDs or flow control.
+    client.h2.clear()
+    drop_tunnel(std.mem.replace(mut client.tunnel, ProxyStream {}))
+    if client.endpoint.proxy.starts_with("https://") != client.endpoint.proxy_config.is_some() { fail tunnel_failure() }
+    if !client.endpoint.proxy.is_empty() && client.endpoint.config.is_none() { fail tunnel_failure() }
+    if client.endpoint.http2 && client.endpoint.config.is_none() { fail Error { message: "HTTP/2 requires TLS" } }
+    if move client.session.take() is .Some(s) { tls.Session.abort(move s) }
+    let identity = dial_identity(client)?
+    defer { if move identity is .Some(id) { tls.ClientIdentity.wipe(move id) } }
+    let setup = if client.endpoint.proxy_config.is_some() { std.num.min<u64>(timeout(), until) } else { until }
+    let fd = dial(client.endpoint.addresses, setup)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if client.endpoint.config is .Some(config) {
+        let cfg = config.clone()
+        let deadline = std.num.min<u64>(setup, timeout())
+        if client.endpoint.proxy_config is .Some(settings) {
+            let outer = settings.clone()
+            handshake(mut client, fd, move outer, .None, deadline, true) ?? fail tunnel_failure()
+            if client.tunnel.sessions.is_empty() { fail tunnel_failure() }
+        }
+        if client.endpoint.proxy.starts_with("socks5://") {
+            socks_tunnel(mut client.slot, fd, client.endpoint.authority, client.endpoint.proxy_basic, deadline) ?? fail tunnel_failure()
+        } else if !client.endpoint.proxy.is_empty() {
+            proxy_tunnel(mut client, fd, deadline) ?? fail tunnel_failure()
+        }
+        let credential: Option<view tls.ClientIdentity> = if identity is .Some(id) { .Some(id) } else { .None }
+        handshake(mut client, fd, move cfg, credential, deadline, false)?
+        if client.endpoint.client_files.refresh_ms > 0 && identity is .Some(id) {
+            client.sent_identity = id.fingerprint()
+            client.refresh_at = std.sync.wait_clock_ns() + client.endpoint.client_files.refresh_ms * 1000000
+        }
+    }
+    move fd
+}
+
+priv struct WireRequest {
+    method: view str,
+    path: view str,
+    media: view str = "",
+    accept: view str = "application/json",
+    body: view str = "",
+}
+
+priv fn send_request(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("${req.method} ${client.endpoint.base_path}${req.path} HTTP/1.1\r\nHost: ${client.endpoint.authority}\r\n")
+    wire.push_str("Accept: ${req.accept}\r\nAccept-Encoding: gzip\r\n")
+    if !client.endpoint.token_file.is_empty() {
+        let token = bearer_token(client.endpoint.token_file)?
+        wire.push_str("Authorization: Bearer $token\r\n")
+    } else if !client.endpoint.token.is_empty() {
+        wire.push_str("Authorization: Bearer ${client.endpoint.token}\r\n")
+    }
+    if !req.body.is_empty() {
+        wire.push_str("Content-Type: ${req.media}\r\nContent-Length: ${req.body.len()}\r\n")
+    }
+    wire.push_str("\r\n")
+    wire.push_str(req.body)
+    let secure = client.session.take()
+    if move secure is .Some(s) { return send_secure(mut client, fd, move s, wire, deadline)? }
+    if client.endpoint.config.is_some() { fail Error { message: "TLS connection required" } }
+    send_raw(mut client.slot, fd, wire, deadline)?
+}
+
+priv fn send_raw(mut slot: std.sync.IoSlot, fd: std.os.Fd, wire: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < wire.len() {
+        if std.sync.wait_clock_ns() >= deadline { fail interrupted_exchange("request timeout") }
+        let count = try { std.sys.Net.send_from(fd, wire, sent)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_socket(mut slot, fd, .Writable, deadline)?
+                continue
+            },
+            err => fail err,
+        }
+        if count == 0 { fail interrupted_exchange("short HTTP write") }
+        sent += count
+    }
+}
+
+// Normal API reads are bounded. The watch body uses its own event loop.
+priv fn receive(mut client: Client, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if client.endpoint.config.is_none() { return receive_raw(mut client.slot, fd, mut buf, deadline)? }
+    loop {
+        if open_records(mut client, fd, mut buf, deadline)? is .Some(n) { return n }
+        if tunnel_receive(mut client.tunnel, mut client.slot, fd, mut client.rx, deadline, deadline)? == 0 {
+            fail interrupted_exchange("truncated TLS response")
+        }
+    }
+}
+
+priv fn receive_raw(mut slot: std.sync.IoSlot, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    receive_raw_limited(mut slot, fd, mut buf, deadline, 32 * 1024)?
+}
+
+priv fn receive_raw_limited(mut slot: std.sync.IoSlot, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64, limit: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    loop {
+        if std.sync.wait_clock_ns() >= deadline { fail interrupted_exchange("HTTP response timeout") }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, limit)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_socket(mut slot, fd, .Readable, deadline)?
+                continue
+            },
+            err => fail err,
+        }
+        return n
+    }
+}
+
+priv fn dial_timeout(until: u64, now: u64) -> std.os.Timespec fails { Error } {
+    let left = std.num.min<u64>(until.saturating_sub(now), 10_000_000_000)
+    if left == 0 { fail interrupted_exchange("connection deadline") }
+    std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+}
+
+priv fn dial(addresses: Vec<std.sys.SocketAddr>, until: u64) -> std.os.Fd from {}
+    needs { std.sys.Net } fails { Error } {
+    for addr in addresses {
+        let budget = if until == std.u64.MAX { std.os.Timespec { sec: 10, nsec: 0 } }
+            else { dial_timeout(until, std.sync.wait_clock_ns())? }
+        let result = try std.sys.Net.connect(addr, .Some(budget))
+        if move result is .Ok(fd) { return move fd }
+    }
+    fail interrupted_exchange("connection failed")
+}

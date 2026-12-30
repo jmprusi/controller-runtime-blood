@@ -1,0 +1,151 @@
+namespace mirror.runtime
+
+priv const LEASE_API: str = "coordination.k8s.io/v1"
+priv const LEASE_INT_MAX: u64 = 2147483647
+
+priv fn invalid_lease(message: str) -> Error {
+    Error { message: "invalid Lease: $message", reason: "InvalidLease" }
+}
+
+priv fn valid_lease_time(stamp: str) -> bool {
+    stamp.is_empty() || (stamp.ends_with("Z") && (try std.time.parse_rfc3339(stamp)).is_ok())
+}
+
+priv fn parse_lease(body: str, e: LeaderElection) -> ElectionRecord from {} fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    let meta = doc.field("metadata")?
+    let version = meta.str_or("resourceVersion", "")?
+    if doc.str_or("kind", "")? != "Lease" || doc.str_or("apiVersion", "")? != LEASE_API ||
+            meta.str_or("namespace", "")? != e.ns || meta.str_or("name", "")? != e.id || version.is_empty() {
+        fail invalid_lease("unexpected identity or missing resourceVersion")
+    }
+    let spec = doc.field("spec")?
+    if !(spec.kind()? is .Object) || !spec.str_or("strategy", "")?.is_empty() ||
+            !spec.str_or("preferredHolder", "")?.is_empty() {
+        fail invalid_lease("expected a standard, uncoordinated Lease spec")
+    }
+    let record = ElectionRecord {
+        version, holder: spec.str_or("holderIdentity", "")?,
+        duration: spec.u64_or("leaseDurationSeconds", 0)?,
+        transitions: spec.u64_or("leaseTransitions", 0)?,
+        acquired: spec.str_or("acquireTime", "")?, renewed: spec.str_or("renewTime", "")?,
+    }
+    if (!record.holder.is_empty() && record.duration == 0) || record.duration > LEASE_INT_MAX ||
+            record.transitions > LEASE_INT_MAX {
+        fail invalid_lease("duration or transition count out of range")
+    }
+    if !valid_lease_time(record.acquired) || !valid_lease_time(record.renewed) {
+        fail invalid_lease("invalid timestamp")
+    }
+    record
+}
+
+priv fn lease_path(e: LeaderElection) -> str {
+    if e.lock is .ConfigMap { return "/api/v1/namespaces/${e.ns}/configmaps" }
+    "/apis/$LEASE_API/namespaces/${e.ns}/leases"
+}
+
+priv fn lease_get(mut client: Client, e: LeaderElection) -> Option<ElectionRecord> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let reply = exchange(mut client, "get", "${lease_path(e)}/${e.id}", "")?
+    if object_not_found(reply) { return .None }
+    .Some(parse_lock(checked_body(move reply)?, e)?)
+}
+
+@derive(std.Json)
+priv struct LeaseMetadata {
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(rename: "namespace", omit_empty) ns: str = "",
+    @std.Json(rename: "resourceVersion", omit_empty) version: str = "",
+    @std.Json(omit_empty) annotations: Map<str, str> = Map.new<str, str>(),
+    @std.Json(omit_empty) labels: Map<str, str> = Map.new<str, str>(),
+}
+
+@derive(std.Json)
+priv struct LeaseSpec {
+    @std.Json(rename: "holderIdentity") holder: str,
+    @std.Json(rename: "leaseDurationSeconds") duration: u64,
+    @std.Json(rename: "leaseTransitions") transitions: u64,
+    @std.Json(rename: "acquireTime", omit_empty) acquired: str,
+    @std.Json(rename: "renewTime") renewed: str,
+}
+
+@derive(std.Json)
+priv struct LeaseWrite {
+    @std.Json(rename: "apiVersion", omit_empty) api: str = "",
+    @std.Json(omit_empty) kind: str = "",
+    metadata: LeaseMetadata,
+    spec: LeaseSpec,
+}
+
+priv fn lease_body(e: LeaderElection, old: Option<ElectionRecord>, renewing: bool, stamp: str)
+    -> LeaseWrite fails { Error } {
+    let spec = LeaseSpec {
+        holder: e.identity.clone(), duration: e.duration, transitions: 0,
+        acquired: stamp.clone(), renewed: stamp.clone(),
+    }
+    if old is .Some(previous) {
+        spec.transitions = previous.transitions
+        if renewing {
+            spec.acquired = previous.acquired.clone()
+        } else {
+            if spec.transitions == LEASE_INT_MAX { fail invalid_lease("transition count overflow") }
+            spec.transitions += 1
+        }
+        // Merge only the election fields and require the version just read.
+        return LeaseWrite { metadata: LeaseMetadata { version: previous.version.clone(), labels: e.labels.clone() }, spec }
+    }
+    LeaseWrite {
+        api: LEASE_API.clone(), kind: "Lease",
+        metadata: LeaseMetadata { name: e.id.clone(), ns: e.ns.clone(), labels: e.labels.clone() }, spec,
+    }
+}
+
+priv fn lease_write(mut client: Client, e: LeaderElection, old: Option<ElectionRecord>, renewing: bool)
+    -> ElectionRecord from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let write = lease_body(e, old, renewing, micro_time(std.sys.Clock.wall()))?
+    let path = lease_path(e)
+    let reply = if old.is_some() {
+        exchange(mut client, "patch", "$path/${e.id}", encode_lock(e, write))?
+    } else {
+        exchange(mut client, "create", path, encode_lock(e, write))?
+    }
+    let confirmed = parse_lock(checked_body(move reply)?, e)?
+    confirm_lease(write, confirmed)?
+    confirmed
+}
+
+priv fn confirm_lease(write: LeaseWrite, confirmed: ElectionRecord) fails { Error } {
+    let spec = write.spec
+    if confirmed.version.is_empty() || confirmed.version == write.metadata.version || confirmed.holder != spec.holder ||
+            confirmed.duration != spec.duration || confirmed.transitions != spec.transitions ||
+            confirmed.acquired != spec.acquired || confirmed.renewed != spec.renewed {
+        fail invalid_lease("write did not confirm ownership")
+    }
+}
+
+test "Lease creates omit resourceVersion and patches echo opaque versions" {
+    let e = LeaderElection { ns: "locks", id: "mirror", identity: "replica-a" }
+    let stamp = "2026-01-02T03:04:05.000000Z"
+    let create = std.json.encode(lease_body(e, .None, false, stamp)?)
+    let doc = document(create)?
+    assert doc.field("metadata")?.get_field("resourceVersion")?.is_none()
+    assert doc.field("spec")?.field("leaseTransitions")?.as_u64()? == 0
+    let old = parse_lease(r#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"mirror","namespace":"locks","resourceVersion":"v\"7"},"spec":{"holderIdentity":null,"renewTime":null}}"#, e)?
+    let patch = std.json.encode(lease_body(e, .Some(old), false, stamp)?)
+    let p = document(patch)?
+    assert p.get_field("kind")?.is_none()
+    assert p.field("metadata")?.get_field("name")?.is_none()
+    assert p.field("metadata")?.field("resourceVersion")?.as_str()? == "v\"7"
+    assert p.field("spec")?.field("leaseTransitions")?.as_u64()? == 1
+}
+
+test "Lease writes reject transition overflow and coordinated election" {
+    let e = LeaderElection { ns: "locks", id: "mirror", identity: "replica-a" }
+    let old = ElectionRecord { version: "2", holder: "b", duration: 10, transitions: LEASE_INT_MAX, acquired: "", renewed: "" }
+    assert (try lease_body(e, .Some(old), false, "2026-01-02T03:04:05.000000Z")).is_err()
+    let record: Option<ElectionRecord> = try parse_lease(r#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"mirror","namespace":"locks","resourceVersion":"3"},"spec":{"strategy":"OldestEmulationVersion"}}"#, e)
+    assert record.is_none()
+}

@@ -1,0 +1,205 @@
+namespace crdgen
+
+// Keep output bounded even when a short schema repeats a very long prefix.
+priv struct Output {
+    types: Vec<str> = [],
+    names: Map<str, bool> = Map.new<str, bool>(),
+    bytes: u64 = 0,
+    applying: bool = false,
+    action: bool = false,
+    subresource: bool = false,
+    models: Option<yaml.NodeId> = .None,
+    prefix: str = "",
+    kind: str = "",
+    resolved: Map<str, str> = Map.new<str, str>(),
+    active: Map<str, bool> = Map.new<str, bool>(),
+}
+
+priv fn optional(doc: yaml.Doc, node: yaml.NodeId, required: bool, value: str) -> str from {} fails { Problem } {
+    let nullable = flag(doc, node, "nullable")?
+    if required && !nullable { return value.clone() }
+    "Option<$value>"
+}
+
+priv fn field_type(doc: yaml.Doc, node: yaml.NodeId, name: str, mut out: Output) -> str from {} fails { Problem } {
+    if name.len() > 320 || doc.kind(node) != .Map { fail bad("invalid or excessively nested field schema") }
+    if out.models is .Some(models) {
+        if model_link(doc, node)? is .Some(id) { return referenced_field(doc, models, id, mut out)? }
+        if doc.get(node, "anyOf").is_some() || doc.get(node, "not").is_some() { fail bad("unsupported OpenAPI composition") }
+        if doc.get(node, "oneOf") is .Some(choices) { return openapi_scalar_union(doc, node, choices)? }
+        // Kubernetes declares free-form JSON and some extension unions
+        // without a wire type. Leave that whole value with the caller.
+        if doc.get(node, "type").is_none() && doc.get(node, "properties").is_none() &&
+            doc.get(node, "items").is_none() && doc.get(node, "additionalProperties").is_none() {
+            return "std.json.Value"
+        }
+    }
+    if doc.get(node, "$$ref").is_some() { fail bad("schema references are unsupported") }
+    if flag(doc, node, "x-kubernetes-int-or-string")? || flag(doc, node, "x-kubernetes-preserve-unknown-fields")? ||
+        flag(doc, node, "x-kubernetes-embedded-resource")? { return "std.json.Value" }
+    match read(doc, node, "type")? {
+        "string" => "str",
+        "boolean" => "bool",
+        "integer" => {
+            if doc.get(node, "format") is .Some(id) && text(doc, id)? == "int32" { return "i32" }
+            "i64"
+        },
+        "number" => "std.json.Number",
+        "array" => {
+            let item = field(doc, node, "items")?
+            let typ = field_type(doc, item, "${name}Item", mut out)?
+            "Vec<${optional(doc, item, true, typ)?}>"
+        },
+        "object" => {
+            if doc.get(node, "additionalProperties") is .Some(value) {
+                if doc.get(node, "properties").is_some() { fail bad("object cannot combine properties with additionalProperties") }
+                if doc.kind(value) == .Scalar {
+                    let allowed = doc.as_bool(value) ?? fail bad("expected a schema or boolean for additionalProperties")
+                    if !allowed { fail bad("additionalProperties false is unsupported") }
+                    return "Map<str, std.json.Value>"
+                }
+                let typ = field_type(doc, value, "${name}Value", mut out)?
+                return "Map<str, ${optional(doc, value, true, typ)?}>"
+            }
+            if doc.get(node, "properties").is_none() { return "std.json.Value" }
+            emit_struct(doc, node, name, false, mut out)?
+            name.clone()
+        },
+        _ => fail bad("unsupported field type in $name"),
+    }
+}
+
+priv fn required_keys(doc: yaml.Doc, node: yaml.NodeId) -> Map<str, bool> from {} fails { Problem } {
+    let result = Map.new<str, bool>()
+    if doc.get(node, "required") is .Some(items) {
+        if doc.kind(items) != .Seq { fail bad("required must be a sequence") }
+        let next = doc.first_child(items)
+        while next is .Some(item) {
+            let key = text(doc, item)?
+            if result.contains(key) { fail bad("duplicate required field") }
+            result.insert(move key, true)
+            next = doc.next_child(items, item)
+        }
+    }
+    result
+}
+
+priv fn emit_struct(doc: yaml.Doc, node: yaml.NodeId, name: str, root: bool, mut out: Output) fails { Problem } {
+    if out.names.len() >= 4096 || name.len() > 320 { fail bad("too many generated types or type name too long") }
+    if out.names.contains(name) { fail bad("generated type collision for $name") }
+    out.names.insert(name.clone(), true)
+    let properties = field(doc, node, "properties")?
+    if doc.kind(properties) != .Map || doc.pair_count(properties) > 4096 { fail bad("expected a map of up to 4096 properties") }
+    let required = required_keys(doc, node)?
+    let seen = Map.new<str, bool>()
+    let next = doc.first_child(properties)
+    let buf = std.text.Builder.new()
+    buf.push_str("@derive(std.Json)\npub struct $name {\n")
+    if root && out.applying && !out.subresource {
+        seen.insert("metadata", true)
+        buf.push_str("    @std.Json(omit_empty)\n    pub metadata: Option<mirror.runtime.ApplyMetadata> = .None,\n")
+    }
+    while next is .Some(id) {
+        let wire = text(doc, id)?
+        let value = doc.next_child(properties, id) ?? fail bad("expected property schema")
+        next = doc.next_child(properties, value)
+        let mandatory = required.remove(wire).is_some() && !out.applying
+        if root && (out.applying || out.action) && wire == "status" { continue }
+        if root && (wire == "metadata" || wire == "apiVersion" || wire == "kind") { continue }
+        // The built-in CRD type includes JSON Schema's two dollar keys.
+        // Emit fixed names and literal annotations only for these fields.
+        let dollar = out.models.is_some() && (wire == "$$ref" || wire == "$$schema")
+        let key = if dollar { "json_${wire[1..]}" } else { snake(wire)? }
+        if seen.contains(key) { fail bad("generated field collision for $key in $name") }
+        seen.insert(key.clone(), true)
+        let base = field_type(doc, value, "$name${pascal(key)}", mut out)?
+        let typ = optional(doc, value, mandatory, base)?
+        let rename = wire != key
+        let omit = !mandatory
+        if rename || omit {
+            buf.push_str("    @std.Json(")
+            if rename {
+                let literal = if dollar { std.json.encode(wire).replace("$$", "$$$$") } else { std.json.encode(wire) }
+                buf.push_str("rename: $literal")
+            }
+            if rename && omit { buf.push_str(", ") }
+            if omit { buf.push_str("omit_empty: true") }
+            buf.push_str(")\n")
+        }
+        let initial = if out.applying || (out.action && !mandatory) { " = .None" } else { "" }
+        buf.push_str("    pub $key: $typ${initial},\n")
+    }
+    if !required.is_empty() { fail bad("required property has no schema in $name") }
+    buf.push_str("}\n\n")
+    let code = std.text.Builder.finish(move buf)
+    out.bytes += code.len()
+    if out.bytes > 8388608 { fail bad("generated code exceeds 8 MiB") }
+    out.types.push(move code)
+}
+
+priv fn generate(raw: [u8], pkg: str, version: str, prefix: str, crd: str) -> str from {} fails { Problem } {
+    generate_mode(raw, pkg, version, prefix, crd, GenerateMode {})?
+}
+
+priv struct GenerateMode { apply: bool = false, fake: bool = false, openapi: str = "" }
+
+priv fn generate_mode(raw: [u8], pkg: str, version: str, prefix: str, crd: str, mode: GenerateMode)
+    -> str from {} fails { Problem } {
+    check_package(pkg)?
+    if !prefix.is_empty() { check_kind(prefix)? }
+    let doc = parse(raw)?
+    let openapi = !mode.openapi.is_empty()
+    if openapi && (!version.is_empty() || !crd.is_empty() || mode.fake) {
+        fail bad("--openapi cannot be combined with --crd, --version or --fake-resource")
+    }
+    let root = if openapi { openapi_root(doc)? } else { select_definition(doc, crd)? }
+    let target = if openapi { openapi_schema(doc, root, mode.openapi)? } else { schema(doc, root, version)? }
+    let api_version = if target.group.is_empty() { target.version.clone() } else { "${target.group}/${target.version}" }
+    let suffix = if target.subresource.is_empty() { "" } else { pascal(snake(target.subresource)?) }
+    let name = "$prefix${target.kind}$suffix${pascal(snake(target.version)?)}"
+    let fn_name = snake(name)?
+    if !target.action_collection.is_empty() {
+        if mode.apply { fail bad("a create-only action cannot have apply configurations") }
+        return generate_action(doc, target, api_version, name, fn_name, pkg)?
+    }
+    if !target.subresource.is_empty() {
+        return generate_subobject(doc, target, api_version, name, fn_name, pkg, mode.apply)?
+    }
+    let output = Output { models: target.models, prefix: name.clone(), kind: target.kind.clone() }
+    emit_struct(doc, target.root, name, true, mut output)?
+    let with_status = if openapi { target.status } else { status_endpoint(doc, target.entry) }
+    let status: Option<yaml.NodeId> = if mode.apply && with_status { status_shape(doc, target)? } else { .None }
+    if mode.apply {
+        output.applying = true
+        output.resolved.clear()
+        output.prefix = "${name}Apply"
+        emit_struct(doc, target.root, "${name}Apply", true, mut output)?
+        if status is .Some(node) { emit_struct(doc, node, "${name}ApplyStatus", false, mut output)? }
+    }
+    let code = std.text.Builder.new()
+    code.push_str("// Generated by crdgen from $api_version ${target.kind}.\n")
+    if openapi { code.push_str("// Regenerate from the Kubernetes OpenAPI v3 document. Use the original observation for updates.\n") }
+    else { code.push_str("// Edit the CRD and regenerate. Use the original observation for updates.\n") }
+    code.push_str("namespace $pkg\n\n")
+    for item in output.types { code.push_str(item) }
+    code.push_str("pub const ${std.text.upper(fn_name)}_LIST_KIND: str = \"${target.list_kind}\"\n\n")
+    let arg = if target.namespaced { "ns: str" } else { "" }
+    let ns = if target.namespaced { "ns" } else { "\"\"" }
+    let scope = if target.namespaced { "true" } else { "false" }
+    code.push_str("pub fn ${fn_name}_type() -> mirror.runtime.SchemeType {\n")
+    code.push_str("    mirror.runtime.SchemeType {\n")
+    code.push_str("        version: \"$api_version\", kind: \"${target.kind}\",\n")
+    code.push_str("        list_kind: ${std.text.upper(fn_name)}_LIST_KIND, namespaced: $scope,\n    }\n}\n\n")
+    code.push_str("pub fn $fn_name($arg) -> mirror.runtime.TypedResource<$name> from {} fails { mirror.runtime.Error } {\n")
+    code.push_str("    ${fn_name}_type().typed<$name>($ns)?\n}\n")
+    if mode.apply {
+        code.push_str(implementation(fn_name, "${name}Apply", "ApplyConfiguration", "apply_target"))
+        if status.is_some() {
+            code.push_str(implementation(fn_name, "${name}ApplyStatus", "StatusApplyConfiguration", "status_target"))
+        }
+    }
+    if mode.fake { code.push_str(fake_registration(doc, root, target, fn_name, with_status)?) }
+    let built = std.text.Builder.finish(move code)
+    if built.len() > 8388608 { fail bad("generated code exceeds 8 MiB") }
+    built
+}

@@ -1,0 +1,155 @@
+namespace mirror.runtime
+
+priv fn cannot_acquire_informer(reader: CacheReader, resource: Resource) -> bool {
+    let owner = reader.acquire_informer(resource) ?? return true
+    CacheInformer.close(move owner)
+    false
+}
+
+test "cache informer handles share initial sync and release only their own readership" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let peer = CacheReader { feeds, id: 1 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let _ = {
+        let other = peer.acquire_informer(resource)?
+        defer CacheInformer.close(move other)
+        let a = {
+            let primary = reader.acquire_informer(resource)?
+            defer CacheInformer.close(move primary)
+            let _ = {
+                let copy = reader.acquire_informer(resource)?
+                defer CacheInformer.close(move copy)
+                assert !primary.has_synced() && !copy.wait_for_sync(0) && !other.wait_for_sync(1)
+                assert !is_ready(lifecycle) && lifecycle.pending.load(.Acquire) == 1
+                assert (try reader.get(resource, "seed")).is_err() && dynamic_listen_refused(reader, resource, 2)
+                assert !primary.wait_for_sync(1) && feeds.dynamic.state.with { mut state => state.signals.len() } == 1
+            }
+            assert dynamic_request(feeds, 1).is_none()
+            reader.index_field(resource, "metadata.name")?
+            assert dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("seed", "4")] })?.is_empty()
+            assert primary.wait_for_sync(0) && other.wait_for_sync(100) && is_ready(lifecycle)
+            assert feeds.dynamic.state.with { mut state => state.signals.is_empty() }
+            let query = CacheQuery {}
+            query.fields.insert("metadata.name", "seed")
+            assert reader.list(resource, query)?.len() == 1
+            reader.listen_dynamic(resource, 4)?
+        }
+        defer CacheListener.close(move a)
+        let b = peer.listen_dynamic(resource, 4)?
+        defer CacheListener.close(move b)
+        assert notice(a, "ADDED", "seed", "", "4")?.initial && notice(b, "ADDED", "seed", "", "4")?.initial
+        assert a.next()?.is_none() && listener_count(feeds) == 1
+        assert (try reader.get(resource, "seed")).is_err() && (try reader.index_field(resource, "spec.zone")).is_err()
+        assert dynamic_listen_refused(reader, resource, 2) && peer.get(resource, "seed")?.is_some()
+        let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+        assert !is_ready(lifecycle) && other.has_synced() && peer.get(resource, "seed")?.is_some()
+        let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+        assert notice(b, "DELETED", "seed", "4", "")?.tombstone
+    }
+    assert is_ready(lifecycle) && dynamic_request(feeds, 0).is_none()
+}
+
+test "cache informer cancellation frees its slot without waking the next generation" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, reader_item("root", "1", "null"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let _ = {
+        let first = reader.acquire_informer(resource)?
+        defer CacheInformer.close(move first)
+        provide { std.tasks.PoolTasks } {
+            let cancelled = try {
+                with_timeout(std.time.millis(20)) {
+                    let pending = try reader.acquire_informer(resource)
+                    if move pending is .Ok(peer) {
+                        defer CacheInformer.close(move peer)
+                        let _ = peer.wait_for_sync(10_000)
+                    }
+                }
+                false
+            } catch { std.tasks.Timeout { .. } => true }
+            assert cancelled
+        }
+        assert !is_ready(lifecycle)
+    }
+    assert is_ready(lifecycle) && feeds.dynamic.state.with { mut state => state.signals.is_empty() }
+    let next = reader.acquire_informer(resource)?
+    defer CacheInformer.close(move next)
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("stale", "5")] })?
+    assert !next.wait_for_sync(1) && !is_ready(lifecycle)
+    let _ = dynamic_publish(feeds, 0, 2, .Replace { items: [] })?
+    assert next.has_synced() && is_ready(lifecycle) && reader.list(resource, CacheQuery {})?.is_empty()
+}
+
+test "cache informer handle and root subscription share events without extra enqueues" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let stream = {
+        let keep = reader.acquire_informer(resource)?
+        defer CacheInformer.close(move keep)
+        assert !worker.watch_object(resource, "watched", root)?
+        let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+        assert initial.len() == 1 && initial[0].name == "root" && keep.has_synced()
+        assert worker.watch_object(resource, "watched", root)?
+        reader.listen_dynamic(resource, 4)?
+    }
+    defer CacheListener.close(move stream)
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("other", "2") })?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("watched", "3") })?.len() == 1
+    let _ = {
+        let held = reader.acquire_informer(resource)?
+        defer CacheInformer.close(move held)
+        assert held.has_synced() && worker.watch_object(resource, "", root)?
+        assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("watched", "4") })?.is_empty()
+        let _ = notice(stream, "ADDED", "other", "", "2")?
+        let _ = notice(stream, "ADDED", "watched", "", "3")?
+        let _ = notice(stream, "MODIFIED", "watched", "3", "4")?
+    }
+    assert stream.next()?.is_none() && dynamic_request(feeds, 0).is_none()
+}
+
+test "cache informer rejects invalid scopes and isolates distinct credentials and projections" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = scoped_dynamic_fixture(lifecycle, root, "dev+qa")?
+    defer close_feeds(move feeds)
+    let account = Resource { version: "v1", kind: "ConfigMap", ns: "qa" }
+    let cluster = Resource { version: "v1", kind: "Node" }
+    feeds.dynamic.options.push([WatchSource { resource: cluster.clone(), dynamic: true, options: WatchOptions { cluster: true } }])
+    feeds.dynamic.options.push([WatchSource { resource: account.clone(), dynamic: true, options: WatchOptions { metadata_only: true } }])
+    let a = CacheReader { feeds, id: 0 }
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let b = CacheReader { feeds, id: 1 }
+    let c = CacheReader { feeds, id: 2 }
+    for ns in ["", "*", "dev+qa", "admin", "../bad"] {
+        assert cannot_acquire_informer(a, Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() })
+    }
+    assert cannot_acquire_informer(a, listener_pods("dev"))
+    assert cannot_acquire_informer(b, cluster) && cannot_acquire_informer(worker, account)
+    assert is_ready(lifecycle)
+    let _ = {
+        let nodes = a.acquire_informer(cluster)?
+        defer CacheInformer.close(move nodes)
+        assert cannot_acquire_informer(b, cluster)
+        let full = a.acquire_informer(account)?
+        defer CacheInformer.close(move full)
+        let metadata = b.acquire_informer(account)?
+        defer CacheInformer.close(move metadata)
+        let private = c.acquire_informer(account)?
+        defer CacheInformer.close(move private)
+        assert lifecycle.pending.load(.Acquire) == 4
+        let _ = dynamic_publish(feeds, 1, 2, .Replace { items: [] })?
+        assert full.has_synced() && !metadata.has_synced() && !private.has_synced()
+    }
+    assert is_ready(lifecycle)
+}

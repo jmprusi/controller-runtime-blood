@@ -1,0 +1,180 @@
+namespace mirror.runtime
+
+/// Per-kind, explicit associative and set lists for in-memory apply.
+/// Dotted paths descend through parent rows. Other lists remain atomic.
+pub struct FakeApplyLists {
+    // Paths omit row selectors. An ancestor (no keys, not a set) must
+    // be a map unless also registered as an associative list.
+    priv rules: Map<str, FakeListRule> = Map.new<str, FakeListRule>(),
+}
+
+priv struct FakeListRule {
+    keys: Vec<str> = [],
+    set: bool = false,
+}
+
+pub fn FakeApplyLists.new() -> FakeApplyLists { FakeApplyLists {} }
+
+/// Call merge_list("spec.containers", "name") followed by
+/// merge_list("spec.containers.env", "name"). Order is immaterial.
+pub fn FakeApplyLists.merge_list(mut lists: FakeApplyLists, path: str, key: str) fails { Error } {
+    lists.merge_list_keys(path, [key.clone()])?
+}
+
+/// Identity spans every named column, independent of registration and
+/// JSON field order. Each column must have one type across existing and
+/// incoming rows: nonempty strings, signed integers or booleans. There is
+/// no admission/defaulting step. Supply even normally defaulted keys.
+pub fn FakeApplyLists.merge_list_keys(mut lists: FakeApplyLists, path: str, keys: Vec<str>) fails { Error } {
+    if keys.is_empty() { fail Error { message: "expected one or more list keys" } }
+    let names = keys.clone()
+    names.sort()
+    for i in 0..names.len() {
+        if !strategic_name(names[i]) || (i > 0 && names[i] == names[i-1]) {
+            fail Error { message: "invalid or repeated fake list key" }
+        }
+    }
+    register_fake_list(mut lists, path, FakeListRule { keys: names })?
+}
+
+/// Each scalar value is independently owned. Use homogeneous strings
+/// (including empty strings), signed integers or booleans.
+pub fn FakeApplyLists.set_list(mut lists: FakeApplyLists, path: str) fails { Error } {
+    register_fake_list(mut lists, path, FakeListRule { set: true })?
+}
+
+priv fn register_fake_list(mut lists: FakeApplyLists, path: str, move rule: FakeListRule) fails { Error } {
+    if path.is_empty() { fail Error { message: "invalid fake list path" } }
+    let parts = path.split(".")
+    match std.text.lower(parts[0]) {
+        "metadata" | "apiversion" | "kind" => fail Error { message: "reserved fake list path" },
+        "status" => if parts.len() == 1 { fail Error { message: "expected a nested status field" } },
+        _ => {},
+    }
+    let pointer = ""
+    for name in parts {
+        if !strategic_name(name) { fail Error { message: "expected a dotted fake list path" } }
+        if lists.rules.get_view(pointer) is .Some(parent) && (parent.set || parent.keys.contains(name)) {
+            fail Error { message: "cannot descend through a set or list key" }
+        }
+        pointer = "$pointer/$name"
+    }
+    if lists.rules.get_view(pointer) is .Some(old) && (rule.set || old.set || !old.keys.is_empty()) {
+        fail Error { message: "duplicate or conflicting fake list path" }
+    }
+    for key in rule.keys {
+        if lists.rules.contains("$pointer/$key") { fail Error { message: "list key must be a scalar" } }
+    }
+    let prefix = ""
+    for name in parts {
+        prefix = "$prefix/$name"
+        if !lists.rules.contains(prefix) { lists.rules.insert(prefix.clone(), FakeListRule {}) }
+    }
+    lists.rules.insert(move pointer, move rule)
+}
+
+// Real field names always escape '~' as '~0'. Reserve '~k' for a row's
+// canonical key selector and '~v' for a set member. Both may contain '/'.
+priv fn fake_row_path(path: str, selector: str, set: bool) -> str from {} {
+    let escaped = selector.replace("~", "~0").replace("/", "~1")
+    if set { "$path/~v$escaped" } else { "$path/~k$escaped" }
+}
+
+priv fn fake_rule_path(path: str) -> str from {} {
+    if !path.contains("/~k") && !path.contains("/~v") { return path.clone() }
+    let parts = path.split("/")
+    let fields = Vec.new<str>()
+    for i in 0..parts.len() {
+        if parts[i].starts_with("~k") || parts[i].starts_with("~v") {
+            if i + 1 == parts.len() { return "" }
+        } else { fields.push(parts[i].clone()) }
+    }
+    std.text.join(fields, "/")
+}
+
+priv fn fake_apply_list_rule(lists: FakeApplyLists, path: str, current: str) -> Option<FakeListRule> from {} fails { Error } {
+    if lists.rules.is_empty() { return .None }
+    let .Some(rule) = lists.rules.get_view(fake_rule_path(path)) else { return .None }
+    if rule.set || !rule.keys.is_empty() { return .Some(rule.to_owned()) }
+    if !current.is_empty() && !current.starts_with("{") {
+        fail Error { message: "fake list path must descend through objects or declared parent lists" }
+    }
+    .None
+}
+
+priv struct FakeApplyRows {
+    order: Vec<str> = [],
+    rows: Map<str, str> = Map.new<str, str>(),
+    columns: Vec<std.json.Kind> = [],
+}
+
+// Re-encode decoded strings, including escaped JSON characters. Never
+// convert integer keys through floating point when constructing FieldsV1.
+priv fn fake_scalar_selector(value: std.json.Cursor, set: bool, column: u64, mut columns: Vec<std.json.Kind>)
+    -> str from {} fails { Error, std.json.Bad } {
+    let kind = value.kind()?
+    if columns.len() == column { columns.push(kind) }
+    else if columns[column] != kind { fail Error { message: "inconsistent fake list key type" } }
+    if kind is .Bool { return std.json.encode(value.as_bool()?) }
+    if set && kind is .Str { return std.json.encode(value.as_str()?) }
+    let id = strategic_id(value)?
+    if kind is .Str { std.json.encode(id) } else { move id }
+}
+
+priv fn fake_row_selector(row: std.json.Cursor, rule: FakeListRule, mut columns: Vec<std.json.Kind>)
+    -> str from {} fails { Error, std.json.Bad } {
+    if rule.set { return fake_scalar_selector(row, true, 0, mut columns)? }
+    let selector = "{"
+    for i in 0..rule.keys.len() {
+        let key = rule.keys[i]
+        let value = fake_scalar_selector(row.field(key)?, false, i, mut columns)?
+        if i > 0 { selector.push(",") }
+        selector.push(std.json.encode(key))
+        selector.push(":")
+        selector.push(value)
+    }
+    selector.push("}")
+    selector
+}
+
+priv fn fake_apply_rows(raw: str, rule: FakeListRule, move columns: Vec<std.json.Kind>)
+    -> FakeApplyRows from {} fails { Error, std.json.Bad } {
+    let list = FakeApplyRows { columns }
+    if raw.is_empty() { return move list }
+    let items = document(raw)?
+    loop {
+        let .Some(row) = items.next_elem()? else { break }
+        let selector = fake_row_selector(row, rule, mut list.columns)?
+        if list.rows.contains(selector) { fail Error { message: "duplicate fake list key" } }
+        list.rows.insert(selector.clone(), fake_fragment(row)?)
+        list.order.push(move selector)
+    }
+    list
+}
+
+// Reuse ordinary field merging for each row or scalar member. Existing
+// entries retain their relative order; new keys append in request order.
+priv fn merge_apply_list(mut plan: FakeApply, path: str, rule: FakeListRule, move old: FakeApplyRows, move desired: FakeApplyRows)
+    -> str from {} fails { Error, std.json.Bad } {
+    let rows = Vec.new<str>()
+    for selector in old.order {
+        let .Some(prior) = old.rows.remove(selector) else { continue }
+        let next = desired.rows.remove(selector) ?? ""
+        let result = merge_apply_field(mut plan, fake_row_path(path, selector, rule.set), prior, next)?
+        if result.is_empty() { continue }
+        // An ordinary update can take a child without taking the keys.
+        // Keep all identity columns while any owned child remains.
+        for key in rule.keys {
+            if document(result)?.get_field(key)?.is_none() {
+                result = set_review_field(result, key, fake_fragment(document(prior)?.field(key)?)?)?
+            }
+        }
+        rows.push(move result)
+    }
+    for selector in desired.order {
+        let .Some(next) = desired.rows.remove(selector) else { continue }
+        rows.push(merge_apply_field(mut plan, fake_row_path(path, selector, rule.set), "", next)?)
+    }
+    if rows.is_empty() { return "" }
+    strategic_array(rows)
+}

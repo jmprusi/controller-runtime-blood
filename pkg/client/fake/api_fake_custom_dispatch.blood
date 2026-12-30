@@ -1,0 +1,86 @@
+namespace mirror.runtime
+
+priv fn tracker_key(store: FakeStore, key: FakeKey) -> TrackerKey from {} {
+    let descriptor = store.resources[key.id].descriptor
+    TrackerKey { version: descriptor.version.clone(), kind: descriptor.kind.clone(),
+        ns: key.ns.clone(), name: key.name.clone() }
+}
+
+// All sessions serialize on the same ScriptState. Never leave a cancelled
+// response eligible for consumption by the next operation.
+priv fn tracker_exchange(mut backend: FakeBackend, move op: TrackerRequest) -> Vec<str> from {} fails { Error } {
+    let writing = tracker_write(op.verb)
+    let request = TrackerCall { state: backend.state.clone(), op }
+    if backend.requests.try_send(move request).is_err() { fail Error { message: "object tracker stopped" } }
+    let reply = try { backend.replies.recv()? } catch {
+        std.sync.ChannelClosed { .. } => {
+            std.sync.Sink.close(backend.requests)
+            fail Error { message: "object tracker cancelled" }
+        },
+    }
+    let answer = reply?
+    if writing { backend.state = move answer.state }
+    move answer.rows
+}
+
+priv fn tracker_failure(err: Error) -> Response from {} {
+    let code = if err.code >= 400 && err.code <= 599 { err.code } else { 500u64 }
+    if !err.reason.is_empty() { return fake_failure(code, err.reason) }
+    let reason = match code {
+        400 => "BadRequest", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "NotFound", 409 => "Conflict", 422 => "Invalid",
+        429 => "TooManyRequests", 503 => "ServiceUnavailable", _ => "InternalError",
+    }
+    fake_failure(code, reason)
+}
+
+// The regular fake engine uses a request-local working set when a provider
+// owns the rows. Require one registered GVK, proper scope, a complete
+// identity, and at most one result per concrete namespace/name.
+priv fn stage_rows(store: FakeStore, key: FakeKey, move rows: Vec<str>)
+    -> Map<FakeKey, str> from {} fails { Error, std.json.Bad } {
+    let desc = store.resources[key.id].descriptor
+    let staged = Map.new<FakeKey, str>()
+    for raw in move rows {
+        let row = Object.from_json(raw)?
+        let meta = row.metadata
+        let actual = FakeKey { id: key.id, ns: meta.ns.clone(), name: meta.name.clone() }
+        if row.version != desc.version || row.kind != desc.kind || desc.namespaced == meta.ns.is_empty() ||
+           (!key.name.is_empty() && key.name != meta.name) || (!key.ns.is_empty() && key.ns != meta.ns) ||
+           staged.contains(actual) {
+            fail Error { message: "unexpected object tracker result" }
+        }
+        staged.insert(move actual, move raw)
+    }
+    staged
+}
+
+priv fn load_tracker_rows(mut store: FakeStore, key: FakeKey) -> Option<Response> from {} {
+    if store.backend.is_empty() { return .None }
+    let req = TrackerRequest { key: tracker_key(store, key), verb: if key.name.is_empty() { .List } else { .Get } }
+    let rows = try tracker_exchange(mut store.backend[0], move req)
+    if rows is .Err(err) { return .Some(tracker_failure(err)) }
+    if move rows is .Ok(images) {
+        let staged = stage_rows(store, key, move images) ?? return .Some(fake_failure(500, "InternalError"))
+        store.rows = move staged
+    }
+    .None
+}
+
+priv fn commit_tracker(mut store: FakeStore, key: FakeKey, current: str, creating: bool)
+    -> Option<Response> from {} {
+    if store.backend.is_empty() { return .None }
+    let verb: TrackerVerb = if current.is_empty() { .Delete } else if creating { .Create }
+        else if store.backend[0].patch { .Patch } else { .Update }
+    let req = TrackerRequest { verb, key: tracker_key(store, key),
+        previous: store.rows.get_cloned(key) ?? "", current: current.clone() }
+    let outcome = try tracker_exchange(mut store.backend[0], move req)
+    if outcome is .Err(err) { return .Some(tracker_failure(err)) }
+    .None
+}
+
+priv fn admit_tracker_watch(mut store: FakeStore, key: FakeKey) fails { Error } {
+    if store.backend.is_empty() { return }
+    let req = TrackerRequest { key: tracker_key(store, key), verb: .Watch }
+    let _ = tracker_exchange(mut store.backend[0], move req)?
+}

@@ -1,0 +1,125 @@
+namespace crdgen
+
+// Bind to one named GET and its collection. A list route alone is
+// insufficient to infer scope. Kubernetes also serves all-namespace lists.
+priv struct ModelKey {
+    group: str,
+    version: str,
+    kind: str,
+    subresource: str = "",
+}
+
+priv fn model_key(arg: str) -> ModelKey from {} fails { Problem } {
+    let parts = std.text.split_once(arg, ",") ?? fail bad("expected --openapi=API_VERSION,KIND")
+    let group = ""
+    let version = parts.before.clone()
+    if (try std.text.split_once(parts.before, "/")) is .Ok(gv) {
+        if !dns(gv.before, true) { fail bad("invalid OpenAPI group") }
+        group = gv.before.clone()
+        version = gv.after.clone()
+    }
+    if !dns(version, false) || !lower(version.byte(0)) { fail bad("invalid OpenAPI version") }
+    let kind = parts.after.clone()
+    let subresource = ""
+    if (try std.text.split_once(parts.after, ",")) is .Ok(sub) {
+        kind = sub.before.clone()
+        subresource = sub.after.clone()
+        if !dns(subresource, false) || !lower(subresource.byte(0)) {
+            fail bad("invalid OpenAPI subresource")
+        }
+    }
+    check_kind(kind)?
+    ModelKey { group, version, kind, subresource }
+}
+
+priv fn matches_key(doc: yaml.Doc, entry: yaml.NodeId, key: ModelKey) -> bool fails { Problem } {
+    read(doc, entry, "group")? == key.group && read(doc, entry, "version")? == key.version &&
+        read(doc, entry, "kind")? == key.kind
+}
+
+priv fn matches_action(doc: yaml.Doc, op: yaml.NodeId, key: ModelKey, action: str) -> bool fails { Problem } {
+    let .Some(verb) = doc.get(op, "x-kubernetes-action") else { return false }
+    if text(doc, verb)? != action { return false }
+    let .Some(gvk) = doc.get(op, "x-kubernetes-group-version-kind") else { return false }
+    matches_key(doc, gvk, key)?
+}
+
+priv fn verify_model(doc: yaml.Doc, node: yaml.NodeId, key: ModelKey) fails { Problem } {
+    if read(doc, node, "type")? != "object" { fail bad("expected an object schema for ${key.kind}") }
+    let kinds = field(doc, node, "x-kubernetes-group-version-kind")?
+    if doc.kind(kinds) != .Seq { fail bad("expected a sequence of resource identifiers") }
+    let next = doc.first_child(kinds)
+    while next is .Some(id) {
+        next = doc.next_child(kinds, id)
+        if matches_key(doc, id, key)? { return }
+    }
+    fail bad("response type disagrees with ${key.kind}")
+}
+
+priv fn response_model(doc: yaml.Doc, operation: yaml.NodeId) -> str from {} fails { Problem } {
+    let success = field(doc, field(doc, operation, "responses")?, "200")?
+    let json = field(doc, field(doc, success, "content")?, "application/json")?
+    let shape = field(doc, json, "schema")?
+    model_link(doc, shape)? ?? fail bad("expected a local JSON response reference")
+}
+
+priv fn openapi_root(doc: yaml.Doc) -> yaml.NodeId fails { Problem } {
+    if doc.doc_count() != 1 { fail bad("expected one OpenAPI v3 document") }
+    let root = doc.doc_root(0) ?? fail bad("missing OpenAPI document")
+    if !read(doc, root, "openapi")?.starts_with("3.0.") { fail bad("expected Kubernetes OpenAPI 3.0") }
+    root
+}
+
+priv fn openapi_schema(doc: yaml.Doc, root: yaml.NodeId, arg: str) -> Schema from {} fails { Problem } {
+    let key = model_key(arg)?
+    let base = if key.group.is_empty() { "/api/${key.version}/" } else { "/apis/${key.group}/${key.version}/" }
+    let models = field(doc, field(doc, root, "components")?, "schemas")?
+    let paths = field(doc, root, "paths")?
+    if doc.kind(paths) != .Map || doc.kind(models) != .Map { fail bad("invalid OpenAPI paths or schemas") }
+    let result: Option<Schema> = .None
+    let next = doc.first_child(paths)
+    while next is .Some(id) {
+        let path = text(doc, id)?
+        let ops = doc.next_child(paths, id) ?? fail bad("missing path operations")
+        next = doc.next_child(paths, ops)
+        if !path.starts_with(base) || !path.ends_with("/{name}") || path.len() <= base.len()+7 { continue }
+        let .Some(get) = doc.get(ops, "get") else { continue }
+        if !matches_action(doc, get, key, "get")? { continue }
+        let collection = path[0..path.len()-7].clone()
+        let segment = collection[base.len()..]
+        let namespaced = segment.starts_with("namespaces/{namespace}/")
+        let plural = if namespaced { segment[23..].clone() } else { segment.clone() }
+        if !dns(plural, false) || !lower(plural.byte(0)) { fail bad("invalid OpenAPI resource path") }
+        if result.is_some() { fail bad("ambiguous OpenAPI resource paths") }
+        let entry = field(doc, paths, collection)?
+        let list = field(doc, entry, "get")?
+        if !matches_action(doc, list, key, "list")? { fail bad("inconsistent collection operation") }
+        let reference = response_model(doc, get)?
+        let shape = field(doc, models, reference)?
+        verify_model(doc, shape, key)?
+        let list_model = field(doc, models, response_model(doc, list)?)?
+        let list_key = ModelKey { group: key.group.clone(), version: key.version.clone(), kind: "${key.kind}List" }
+        verify_model(doc, list_model, list_key)?
+        let members = field(doc, field(doc, list_model, "properties")?, "items")?
+        if read(doc, members, "type")? != "array" || model_link(doc, field(doc, members, "items")?)? != .Some(reference.clone()) {
+            fail bad("collection item schema disagrees with the named resource")
+        }
+        let status = false
+        if doc.get(paths, "$path/status") is .Some(sub) && doc.get(sub, "patch") is .Some(patch) {
+            if !matches_action(doc, patch, key, "patch")? || response_model(doc, patch)? != reference {
+                fail bad("inconsistent status operation")
+            }
+            status = true
+        }
+        result = .Some(Schema {
+            group: key.group.clone(), version: key.version.clone(), kind: key.kind.clone(), list_kind: list_key.kind.clone(),
+            namespaced, root: shape, entry: ops, models: .Some(models), status, plural,
+        })
+    }
+    if move result is .Some(found) {
+        if key.subresource.is_empty() { return move found }
+        return openapi_endpoint(doc, paths, models, base, found, key.subresource)?
+    }
+    if !key.subresource.is_empty() { fail bad("missing parent collection for subresource") }
+    openapi_action(doc, paths, models, key, base)?
+}

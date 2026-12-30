@@ -1,0 +1,107 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct CleanupFixture {}
+
+impl Reconciler for CleanupFixture {}
+impl Managed for CleanupFixture {
+    fn predicate(r: CleanupFixture) -> Predicate {
+        Predicate.operator(|obj| obj.metadata.deleting.is_some())
+    }
+}
+
+test "operators use their own eligibility and dispatch each new root version" {
+    let policy = CleanupFixture {}.predicate()
+    let item = reader_item("example", "1", "null")
+    assert !policy.changed(.None, item)?
+    item.metadata.deleting = .Some("2026-01-02T03:04:05Z")
+    assert policy.changed(.None, item)?
+    assert !policy.changed(.Some(item.clone()), item)?
+    let old = item.clone()
+    item.metadata.version = "2"
+    assert policy.changed(.Some(move old), item)?
+    let manager = Manager.new<CleanupFixture>()
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    manager.register("cleanup", Registration.new("8080", resource, "example.test/owned"), CleanupFixture {})?
+    assert (try require_annotations(manager)).is_err()
+}
+
+test "operator retries preserve the attempted UID and honor the API delay" {
+    provide { std.sys.Clock.Live } {
+        let lifecycle = new_lifecycle(1)
+        let observer = Observer { lifecycle, id: 0 }
+        let src = Source {
+            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), cached: true, policy: Predicate.operator(|_obj| true),
+        }
+        let item = reader_item("example", "1", "null")
+        let _ = src.store.update(item.clone())?
+        src.queue.add("example")
+        assert src.queue.take(0).is_some()
+        let outcome = Outcome.Retry { code: 429, floor_ms: 1000, expected: item.metadata.uid.clone() }
+        let before = std.sys.Clock.now()
+        complete(mut src, Completion { name: "example", uid: "", outcome }, observer)?
+        let deadline = src.queue.next_deadline() ?? 0
+        assert deadline >= before + 1_000_000_000 && src.queue.take(deadline).is_some()
+        let .Some(job) = prepare(mut src, "example")? else { assert false; return }
+        assert job.snapshot.is_none() && !job.uid.is_empty() && job.uid == item.metadata.uid
+    }
+}
+
+test "explicit ownership branches use earlier parents and implicit ownership extends the last branch" {
+    let manager = Manager.new<CleanupFixture>()
+    let root = Resource { version: "lab.example/v1", kind: "Person", ns: "dev" }
+    let deploy = Resource { version: "apps/v1", kind: "Deployment" }
+    let service = Resource { version: "v1", kind: "Service" }
+    let replica = Resource { version: "apps/v1", kind: "ReplicaSet" }
+    let config = Registration.new("8080", root, "")
+    config.watching = true
+    config.cached = true
+    manager.register("people", move config, CleanupFixture {})?
+    assert (try manager.owns_under("people", replica, deploy)).is_err()
+    manager.owns("people", deploy.version, deploy.kind)?
+    manager.owns_under("people", service, root)?
+    let other = deploy.clone()
+    other.ns = "other"
+    assert (try manager.owns_under("people", replica, other)).is_err()
+    assert (try manager.owns_under("people", other, root)).is_err()
+    assert (try manager.owns_under("people", service, deploy)).is_err()
+    assert (try manager.owns_under("people", root, service)).is_err()
+    manager.owns_under("people", replica, deploy)?
+    manager.owns("people", "v1", "Pod")?
+    assert manager.entries[0].parents == [0u64, 0u64, 1u64, 3u64]
+    for child in manager.entries[0].children { assert child.ns == "dev" }
+}
+
+test "owned events choose the specified ancestor even with same-name siblings" {
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, policy: Predicate.operator(|_obj| true),
+    }
+    let routes = InformerRoutes { stores: Vec.new<IndexedStore>(), parents: [0u64, 0u64, 1u64], maps: empty_mappings() }
+    let root = reader_item("person", "1", "null")
+    let owner = OwnerReference {
+        version: root.version.clone(), kind: root.kind.clone(), name: "person", uid: root.metadata.uid.clone(), controller: true,
+    }
+    let _ = src.store.update(root.clone())?
+    for kind in ["Deployment", "Service"] {
+        let middle = reader_item("app", "1", "null")
+        middle.kind = kind.clone()
+        middle.metadata.uid = kind.clone()
+        middle.metadata.owners = .Some([owner.clone()])
+        let store = IndexedStore.new(Resource { version: middle.version.clone(), kind: kind.clone(), ns: "dev" })
+        let _ = store.put(move middle)?
+        routes.stores.push(move store)
+    }
+    let child = reader_item("replica", "1", "null")
+    let link = OwnerReference { version: root.version.clone(), kind: "Service", name: "app", uid: "Service", controller: true }
+    child.metadata.owners = .Some([link.clone()])
+    route(mut src, routes, 3, child)
+    assert src.queue.pending() == 0
+    link.kind = "Deployment"
+    link.uid = "Deployment"
+    child.metadata.owners = .Some([link])
+    route(mut src, routes, 3, child)
+    assert src.queue.take(0) == .Some("person")
+    assert src.live.get_cloned("person") == .Some(root.metadata.uid.clone())
+}

@@ -1,0 +1,56 @@
+namespace mirror.workqueue
+
+/// Dispatcher-owned mutable data for one controller. The maps start empty
+/// and are independent even if registrations use identical callbacks.
+pub struct RetryState {
+    pub counts: Map<str, u64> = Map.new<str, u64>(),
+    pub values: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Called synchronously on the queue owner. When returns milliseconds for a
+/// scheduled retry. Forget ends the series. NumRequeues is informational;
+/// the attempt budget is always counted independently by the queue.
+@derive(Copy)
+pub struct RateLimiter {
+    pub when: fn(mut RetryState, str) -> u64,
+    pub forget: fn(mut RetryState, str),
+    pub num_requeues: fn(RetryState, str) -> u64,
+}
+
+/// Configure a fresh queue for one registration. When a single namespace
+/// is selected, prefix it for the callbacks only. Wildcard and selected
+/// namespace queue keys already include the namespace.
+pub fn Queue.with_limiter(policy: RetryPolicy, scope: str, limiter: Option<RateLimiter>) -> Queue from {} {
+    let q = Queue.with_policy(policy)
+    q.limiter = limiter
+    if limiter.is_some() && scope != "*" && !scope.contains("+") { q.limiter_ns = scope.clone() }
+    q
+}
+
+priv fn rate_key(q: Queue, name: str) -> str from {} {
+    if q.limiter_ns.is_empty() { name.clone() } else { "${q.limiter_ns}/$name" }
+}
+
+priv fn forget_rate(mut q: Queue, name: str) {
+    let .Some(limiter) = q.limiter else { return }
+    let forget = limiter.forget
+    let key = rate_key(q, name)
+    forget(mut q.retry_state, key)
+}
+
+pub fn Queue.num_requeues(q: Queue, name: str) -> u64 {
+    if q.limiter is .Some(limiter) {
+        let count = limiter.num_requeues
+        return count(q.retry_state, rate_key(q, name))
+    }
+    let .Some(state) = q.keys.lookup(name) else { return 0 }
+    state.limited
+}
+
+/// Invoke Forget for pending retries before discarding a canceled queue.
+pub fn Queue.forget_retries(mut q: Queue) {
+    if q.limiter.is_none() { return }
+    for key in q.keys.keys() {
+        if q.keys.lookup(key) is .Some(state) && state.limited > 0 { forget_rate(mut q, key) }
+    }
+}

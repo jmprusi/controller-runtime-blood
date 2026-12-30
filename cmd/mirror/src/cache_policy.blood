@@ -1,0 +1,285 @@
+namespace mirrorcli
+
+// The sample pairs a worker query with a secondary watch. A mapping wakes
+// affected roots even when the change only alters a label or value field.
+priv struct CachePolicy {
+    resource: mirror.runtime.Resource,
+    annotation: str,
+    root: Option<mirror.runtime.FieldPath>,
+    value: Option<mirror.runtime.FieldPath>,
+    dynamic: bool,
+    controller_uid: bool,
+    event_field: str,
+    routes: Vec<CountRoute>,
+    filters: mirror.runtime.CacheQuery,
+}
+
+priv struct CountRoute {
+    slot: str = "",
+    event: str, // Empty for explicit name subscriptions.
+    root: mirror.runtime.FieldPath,
+}
+
+priv struct CacheWatch {
+    name: str,
+    resource: mirror.runtime.Resource,
+    event: str,
+    root: str,
+    count: bool,
+    dynamic: bool,
+    controller_uid: bool,
+    extra_indexes: Vec<str>,
+}
+
+priv fn parse_cache_policy(flag: str, ns: str, annotation: str) -> (CachePolicy, CacheWatch) from {} fails { mirror.runtime.Error } {
+    let option = std.text.split_once(flag, "=") ?? fail mirror.runtime.Error { message: "expected a cache policy" }
+    let parts = option.after.split(",")
+    let collection = option.before == "--watch-collection-count" || option.before == "--watch-cluster-collection-count"
+    let cluster = option.before == "--watch-cluster-value" || option.before == "--watch-cluster-count" ||
+        option.before == "--watch-cluster-collection-count"
+    let controller_uid = option.before == "--index-controller-uid"
+    let no_paths = collection || controller_uid
+    let count = no_paths || option.before == "--cache-count" || option.before == "--watch-count" || option.before == "--watch-cluster-count"
+    let dynamic = collection || cluster || option.before == "--watch-value" || option.before == "--watch-count"
+    if dynamic && !cluster && ns.is_empty() {
+        fail mirror.runtime.Error { message: "cluster roots require an explicit cluster watch" }
+    }
+    if no_paths {
+        if parts.len() != 3 { fail mirror.runtime.Error { message: "expected a controller, version and kind" } }
+    } else if parts.len() < 5 || (!count && parts.len() != 5) {
+        fail mirror.runtime.Error { message: "invalid cache policy arguments" }
+    }
+    let filters = mirror.runtime.CacheQuery {}
+    let routes = Vec.new<CountRoute>()
+    let named = Map.new<str, bool>()
+    for i in 5..parts.len() {
+        if dynamic && parts[i].starts_with("name:") {
+            routes.push(CountRoute { event: "", root: mirror.runtime.FieldPath.parse(parts[i][5..].clone())? })
+            continue
+        }
+        let pair = std.text.split_once(parts[i], "=") ?? fail mirror.runtime.Error { message: "expected key=value" }
+        if dynamic && pair.before.starts_with("slot:") {
+            let parts = std.text.split_once(pair.before[5..], ":") ?? fail mirror.runtime.Error { message: "missing slot field" }
+            if !mirror.runtime.valid_watch_slot(parts.before) || named.contains(parts.before) {
+                fail mirror.runtime.Error { message: "invalid or duplicate watch slot" }
+            }
+            named.insert(parts.before.clone(), true)
+            let event = if parts.after == "name" { "" } else {
+                let _ = mirror.runtime.FieldPath.parse(parts.after)?
+                parts.after.clone()
+            }
+            routes.push(CountRoute { slot: parts.before.clone(), event, root: mirror.runtime.FieldPath.parse(pair.after)? })
+            continue
+        }
+        if dynamic && pair.before.starts_with("match:") {
+            let path = pair.before[6..].clone()
+            let _ = mirror.runtime.FieldPath.parse(path)?
+            routes.push(CountRoute { event: move path, root: mirror.runtime.FieldPath.parse(pair.after)? })
+            continue
+        }
+        if pair.before.starts_with("field:") {
+            let path = pair.before[6..].clone()
+            if pair.after.is_empty() || path == parts[3] || filters.fields.contains(path) {
+                fail mirror.runtime.Error { message: "empty or duplicate field filter" }
+            }
+            let _ = mirror.runtime.FieldPath.parse(path)?
+            filters.fields.insert(move path, pair.after)
+            continue
+        }
+        if filters.labels.contains(pair.before) || !mirror.runtime.valid_label(pair.before, pair.after) {
+            fail mirror.runtime.Error { message: "invalid or duplicate cache label" }
+        }
+        filters.labels.insert(pair.before, pair.after)
+    }
+    for route in routes {
+        let path = if route.event.is_empty() { "metadata.name" } else { route.event.clone() }
+        if filters.fields.contains(path) { fail mirror.runtime.Error { message: "field filter conflicts with route" } }
+    }
+    let watch = CacheWatch {
+        name: parts[0].clone(), count, dynamic, controller_uid, extra_indexes: filters.fields.keys(),
+        resource: mirror.runtime.Resource { version: parts[1].clone(), kind: parts[2].clone(), ns: if cluster { "" } else { ns.clone() } },
+        event: if no_paths { "" } else if count { parts[3].clone() } else { "metadata.name" },
+        root: if no_paths { "" } else if count { parts[4].clone() } else { parts[3].clone() },
+    }
+    let value: Option<mirror.runtime.FieldPath> = if count { Option.None } else { Option.Some(mirror.runtime.FieldPath.parse(parts[4])?) }
+    let root: Option<mirror.runtime.FieldPath> = if no_paths { Option.None } else { Option.Some(mirror.runtime.FieldPath.parse(watch.root)?) }
+    let policy = CachePolicy {
+        resource: watch.resource.clone(), annotation: annotation.clone(), dynamic: watch.dynamic,
+        root, value, controller_uid, event_field: watch.event.clone(), filters, routes,
+    }
+    (policy, watch)
+}
+
+priv fn controller_source(policy: CachePolicy, resource: mirror.runtime.Resource) -> bool {
+    policy.controller_uid && policy.resource.version == resource.version && policy.resource.kind == resource.kind
+}
+
+priv fn controller_uid_keys(item: mirror.runtime.Object) -> Vec<str> from {} {
+    let .Some(uid) = item.controller_uid() else { return Vec.new<str>() }
+    [move uid]
+}
+
+priv fn root_uid_keys(item: mirror.runtime.Object) -> Vec<str> from {} {
+    [item.metadata.uid.clone()]
+}
+
+priv fn register_cache_policy(mut manager: mirror.runtime.Manager<Mirror>, watch: CacheWatch) fails { mirror.runtime.Error } {
+    if watch.controller_uid {
+        manager.map_events(watch.name, watch.resource.version, watch.resource.kind)?
+        manager.index_callback(watch.name, watch.resource, "@controller-uid")?
+        return
+    }
+    if watch.dynamic {
+        if watch.resource.ns.is_empty() {
+            manager.allow_dynamic_cluster(watch.name, watch.resource.version, watch.resource.kind)?
+        }
+        manager.validate_watch_target(watch.name, watch.resource)?
+        // A lazy watch still validates its field before starting the manager.
+        if watch.count && !watch.root.is_empty() { let _ = mirror.runtime.FieldPath.parse(watch.event)? }
+        return
+    }
+    let paths = mirror.runtime.FieldPaths { event: watch.event, root: watch.root }
+    manager.map_fields(watch.name, watch.resource.version, watch.resource.kind, paths)?
+    if watch.count { manager.index_field(watch.name, watch.resource, watch.event)? }
+    for path in watch.extra_indexes { manager.index_field(watch.name, watch.resource, path)? }
+}
+
+priv struct CountSlot { name: str, set: mirror.runtime.WatchSet }
+
+priv fn add_count_keys(mut set: mirror.runtime.WatchSet, path: str, move keys: Vec<str>) {
+    if keys.is_empty() { return }
+    if path.is_empty() {
+        for key in move keys { set.names.push(move key) }
+    } else {
+        let values = set.fields.remove(path) ?? Vec.new<str>()
+        for key in move keys { values.push(move key) }
+        set.fields.insert(path.clone(), move values)
+    }
+}
+
+// Keep the collection alive while a route moves between slots. Register
+// all active sets, even if the initial collection list is still pending.
+priv fn watch_count_slots(reader: mirror.runtime.CacheReader, resource: mirror.runtime.Resource,
+    obj: mirror.runtime.Object, slots: Vec<CountSlot>) -> bool fails { mirror.runtime.Error } {
+    let ready = true
+    for empty in [false, true] {
+        for slot in slots {
+            if (slot.set.names.is_empty() && slot.set.fields.is_empty()) != empty { continue }
+            let synced = if slot.name.is_empty() {
+                reader.watch_set(resource, slot.set, obj)?
+            } else if empty {
+                reader.unwatch_slot(resource, slot.name, obj)?
+            } else {
+                reader.watch_set_slot(resource, slot.name, slot.set, obj)?
+            }
+            if !synced { ready = false }
+        }
+    }
+    ready
+}
+
+priv fn cached_value(policy: CachePolicy, obj: mirror.runtime.Object, reader: mirror.runtime.CacheReader)
+    -> Option<str> from {} fails { mirror.runtime.Error } {
+    let resource = policy.resource.clone()
+    if !resource.ns.is_empty() { resource.ns = obj.metadata.ns.clone() }
+    let .Some(root) = policy.root else {
+        if obj.metadata.uid.is_empty() { return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation) }
+        if policy.controller_uid {
+            let query = policy.filters.clone()
+            query.fields.insert("@controller-uid", obj.metadata.uid.clone())
+            let rows = reader.list(resource, query)?
+            return .Some("${rows.len()}")
+        }
+        let .Some(items) = reader.read_collection(resource, "", policy.filters, obj)? else {
+            return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation)
+        }
+        return .Some("${items.len()}")
+    }
+    let keys = root.values(obj)
+    if policy.value is .Some(path) {
+        let target = if keys.is_empty() { "" } else { keys[0].clone() }
+        let item = if policy.dynamic {
+            if obj.metadata.uid.is_empty() { return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation) }
+            match reader.read_object(resource, "", target, obj)? {
+                .Pending => return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation),
+                .Missing => return .None,
+                .Present { obj: row } => row,
+            }
+        } else {
+            if target.is_empty() { return .None }
+            let .Some(row) = reader.get(resource, target)? else { return .None }
+            row
+        }
+        let values = path.values(item)
+        if values.is_empty() { return .None }
+        return .Some(values[0].clone())
+    }
+    // A single static equality can start at the smallest filter bucket.
+    if !policy.dynamic && keys.len() == 1 && !policy.filters.fields.is_empty() {
+        let query = policy.filters.clone()
+        query.fields.insert(policy.event_field.clone(), keys[0].clone())
+        let items = reader.list(resource, query)?
+        return .Some("${items.len()}")
+    }
+    if policy.dynamic && policy.routes.is_empty() {
+        if obj.metadata.uid.is_empty() || !reader.watch_field(resource, policy.event_field, keys, obj)? {
+            return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation)
+        }
+    }
+    let set = mirror.runtime.WatchSet {}
+    let slots = Vec.new<CountSlot>()
+    if !keys.is_empty() { set.fields.insert(policy.event_field.clone(), move keys) }
+    for route in policy.routes {
+        let extra = route.root.values(obj)
+        if !route.slot.is_empty() {
+            let named = mirror.runtime.WatchSet {}
+            add_count_keys(mut named, route.event, move extra)
+            slots.push(CountSlot { name: route.slot.clone(), set: move named })
+        } else {
+            add_count_keys(mut set, route.event, move extra)
+        }
+    }
+    if !slots.is_empty() {
+        if obj.metadata.uid.is_empty() { return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation) }
+        let primary = set.clone()
+        for slot in slots {
+            add_count_keys(mut set, "", slot.set.names.clone())
+            for path in move slot.set.fields.keys() {
+                let .Some(values) = slot.set.fields.get_cloned(path) else { continue }
+                add_count_keys(mut set, path, move values)
+            }
+        }
+        set.validate()?
+        slots.push(CountSlot { name: "", set: move primary })
+        if !watch_count_slots(reader, resource, obj, slots)? {
+            return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation)
+        }
+    } else if policy.dynamic && !policy.routes.is_empty() {
+        if obj.metadata.uid.is_empty() || !reader.watch_set(resource, set, obj)? {
+            return mirror.runtime.lookup(obj.metadata.annotations, policy.annotation)
+        }
+    }
+    if set.names.is_empty() && set.fields.is_empty() { return .Some("0") }
+    if policy.dynamic {
+        for path in move policy.filters.fields.keys() { reader.index_field(resource, path)? }
+    }
+    let count = reader.count_matches(resource, set, policy.filters)?
+    .Some("$count")
+}
+
+test "manager indexes stay within the registered namespace and reject duplicates" {
+    let manager = mirror.runtime.Manager.new<Mirror>()
+    manager.share_informers = true
+    let resource = mirror.runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let config = mirror.runtime.Registration.new("8080", resource, "$ENABLED=true")
+    config.watching = true
+    config.cached = true
+    let registry = mirror.runtime.Registry.new()
+    register(mut registry, "message")?
+    manager.register("pods", move config, Mirror { registry })?
+    resource.ns = "prod"
+    assert (try manager.index_field("pods", resource, "spec.nodeName")).is_err()
+    resource.ns = "dev"
+    manager.index_field("pods", resource, "spec.nodeName")?
+    assert (try manager.index_field("pods", resource, "spec.nodeName")).is_err()
+}

@@ -1,0 +1,317 @@
+namespace mirror.runtime
+
+// Workers exchange owned messages with a single queue owner. Only that owner
+// mutates key states, dispatches jobs, or advances retry deadlines.
+priv enum Outcome { Done, Poll { expected: str }, Requeue { delay: u64, expected: str }, Retry { code: u64, floor_ms: u64, expected: str }, Failed { error: Error } }
+priv struct Completion { name: str, uid: str, outcome: Outcome }
+priv struct Pool {
+    observer: view Observer,
+    config: view Registration,
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Completion>,
+    limit: u64,
+}
+
+// Standalone annotation callbacks do not require Managed. Only an operator
+// reconstructs its eligibility function in a worker, using its registration.
+@derive(Copy)
+priv struct Standalone {}
+impl Managed for Standalone {
+    fn predicate(r: Standalone) -> Predicate { Predicate.operator(|_obj| true) }
+}
+
+priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bindings: Vec<Binding>, config: Registration,
+    r: R, managed: M, policy: Predicate, observer: Observer, move maps: MappingState, feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    let binding = bindings[0]
+    let workers = config.workers
+    let with_client = policy.with_client
+    let filtered = active_filters(config.event_filters) || policy.filter.is_some()
+    let pool = Pool {
+        observer, config,
+        jobs: std.sync.Channel.new<Job>(0),
+        results: std.sync.Channel.new<Completion>(0),
+        limit: workers,
+    }
+    // The dispatcher may exit before a worker finishes. Preserve queue
+    // ownership here until the entire worker scope has joined.
+    let retired: Option<Box<mirror.workqueue.ObjectQueueStorage>> = .None
+    let failure: Option<Error> = scope {
+        let tasks = fork {
+            // The leadership signal is channel closure. A canceled receiver
+            // also wakes, but must not initialize a dormant worker pool.
+            let count = if activation_for(observer) is .Some(start) {
+                let _ = start.recv() ?? ()
+                if start.is_closed() { workers } else { 0u64 }
+            } else { workers }
+            let _ = std.tasks.for_n_bounded(count, workers) { i =>
+                let api = if with_client { worker_client(bindings) } else {
+                    ApiClient { connection: binding_client(binding), discovered: Map.new<str, Discovery>() }
+                }
+                if config.reconcile_timeout_ms > 0 {
+                    timed_worker(move api, binding, pool, r, managed, with_client)
+                } else {
+                    defer ApiClient.close(move api)
+                    let operator: Option<Predicate> = if with_client { Option.Some(managed.predicate()) } else { Option.None }
+                    if with_client { api.observer = .Some(observer) }
+                    loop {
+                        let job = pool.jobs.recv() ?? break
+                        if std.tasks.scope_cancelled() { break }
+                        let started = start_attempt(observer)
+                        api.log_context = start_log(pool, job.name, started)
+                        let outcome = run_attempt(mut api, binding, observer, config.keyed, job, r, operator, false)
+                        report_attempt(pool, move job, move outcome, started, false, api.log_context)
+                        api.log_context = .None
+                    }
+                }
+                i
+            }
+        }
+        let error: Option<Error> = try {
+            // Discovered watches reconnect independently of queue workers,
+            // including while a retry waits on the server's Retry-After.
+            if bindings.len() > 1 || feeds.is_some() || config.sync_period_ms > 0 || activation_for(observer).is_some() ||
+                (config.watching && (r.schedules() || config.reconcile_qps > 0 || config.retry.qps > 0 || filtered)) {
+                dispatch_informers(managed, bindings, config.selector, pool, policy, move maps, feeds, mut retired)?
+            } else { dispatch(managed, binding, config.selector, config.watching, pool, config.cached, policy)? }
+            Option.None
+        } catch {
+            Error { message, code, reason, .. } => Option.Some(Error { message, code, reason }),
+            std.json.Bad { .. } => Option.Some(Error { message: "invalid API response" }),
+            std.sys.IoError { path, kind } => Option.Some(Error { message: "$path: $kind" }),
+        }
+        std.sync.Channel.close(pool.jobs)
+        if error.is_some() { std.tasks.Task.cancel(move tasks) }
+        else { std.tasks.Task.join_ok(move tasks) }
+        error
+    }
+    mirror.workqueue.close_queue_driver(policy.queue_driver, move retired)
+    std.sync.Channel.release(move pool.jobs)
+    std.sync.Channel.release(move pool.results)
+    if failure is .Some(err) { fail err }
+}
+
+priv fn start_attempt(observer: Observer) -> u64 needs { std.sys.Clock } {
+    worker_started(observer.lifecycle, observer.id)
+    if observer.lifecycle.measures.is_some() || observer.lifecycle.log_sink.is_some() { std.sys.Clock.now() } else { 0u64 }
+}
+
+priv fn report_attempt(pool: Pool, move job: Job, move outcome: Outcome, started: u64, expired: bool,
+    context: Option<ReconcileContext>) needs { std.sys.Clock } {
+    let observer = pool.observer
+    if observer.lifecycle.measures is .Some(meters) {
+        observe_attempt(meters[observer.id], outcome, std.sys.Clock.now().saturating_sub(started), expired)
+    }
+    worker_finished(observer.lifecycle, observer.id, outcome is .Done || outcome is .Poll { .. } || outcome is .Requeue { .. })
+    if context is .Some(info) { finish_log(observer.lifecycle, info, outcome, std.sys.Clock.now().saturating_sub(started), expired) }
+    let _ = pool.results.send(Completion { name: job.name, uid: job.uid, outcome })
+}
+
+priv struct AttemptTrace { timed: bool, uid: str = "" }
+
+priv fn run_attempt<R: Reconciler>(mut api: ApiClient, binding: Binding, observer: Observer, keyed: bool, job: Job, r: R,
+    operator: Option<Predicate>, timed: bool) -> Outcome from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator, Requests } {
+    let trace = AttemptTrace { timed }
+    try {
+        if keyed { reconcile_request(mut api, binding, job.name, job.priority, observer)? }
+        else { sync_key(mut api, binding, job, r, observer, operator, mut trace)? }
+    } catch {
+        Error { message, code, reason, is_terminal, .. } => {
+            if timed && !is_terminal && code == 0 && reason == "CacheWaitCancelled" {
+                return .Retry { code: 0, floor_ms: 0, expected: trace.uid }
+            }
+            .Failed { error: Error { message, code, reason, is_terminal } }
+        },
+        std.json.Bad { .. } => Outcome.Failed { error: Error { message: "invalid API response" } },
+        std.sys.IoError { path, kind } => {
+            if timed && kind is .Other { code } && code == std.os.ECANCELED {
+                return .Retry { code: 0, floor_ms: 0, expected: trace.uid }
+            }
+            .Failed { error: Error { message: "$path: $kind" } }
+        },
+    }
+}
+
+priv fn complete(mut src: Source, move result: Completion, observer: Observer) needs { std.sys.Clock } fails { Error } {
+    let Completion { name, uid, outcome } = move result
+    match outcome {
+        .Done => { if !src.queue.finish(name) { fail Error { message: "unexpected worker result for $name" } } },
+        .Requeue { delay, expected } => {
+            if !src.queue.finish_after(name, std.sys.Clock.now(), delay) { fail Error { message: "unexpected worker result for $name" } }
+            if !expected.is_empty() && src.queue.is_requeue(name) { src.live.insert(name, expected) }
+        },
+        .Poll { expected } => {
+            if !src.watching {
+                let _ = src.queue.finish(name)
+                fail Error { message: "rate-limited Requeue requires a watch" }
+            }
+            if !src.queue.poll_with(name, std.sys.Clock.now(), src.policy.retry_delay) {
+                fail Error { message: "unexpected worker result for $name" }
+            }
+            if !expected.is_empty() && !src.live.contains(name) { src.live.insert(name, expected) }
+        },
+        .Failed { error } => {
+            if !src.queue.finish(name) { fail Error { message: "unexpected worker result for $name" } }
+            if !src.isolate && !error.is_terminal { fail Error { message: "$name: ${error.message}", ..error } }
+        },
+        .Retry { code, floor_ms, expected } => {
+            if !src.queue.retry_with(name, std.sys.Clock.now(), floor_ms, src.policy.retry_delay) {
+                if src.isolate { return }
+                if code == 0 { fail Error { message: "$name: reconciliation timeout after ${src.attempts} attempts" } }
+                fail Error { message: "$name: HTTP $code after ${src.attempts} attempts" }
+            }
+            if !src.live.contains(name) {
+                if !expected.is_empty() { src.live.insert(name, expected) }
+                else if !uid.is_empty() { src.live.insert(name, uid) }
+            }
+            retry_scheduled(observer.lifecycle, observer.id)
+        },
+    }
+}
+
+priv fn pump(mut src: Source, pool: Pool) needs { std.sys.Clock } fails { Error } {
+    loop {
+        let .Ok(result) = pool.results.try_recv() else { break }
+        complete(mut src, move result, pool.observer)?
+    }
+    // Keep later arrivals behind retries that came due while all workers
+    // were busy or dispatch was rate limited.
+    if src.queue.next_deadline().is_some() { src.queue.promote(std.sys.Clock.now()) }
+    while src.queue.running() < pool.limit {
+        let now = std.sys.Clock.now()
+        if now < earliest_dispatch(src.gate) { break }
+        let .Some(name) = src.queue.take(now) else { break }
+        let .Some(job) = prepare(mut src, name.clone())? else {
+            let _ = src.queue.finish(name)
+            continue
+        }
+        mark_dispatched(mut src.gate, now)
+        if pool.jobs.send(move job).is_err() { fail Error { message: "worker pool closed" } }
+    }
+    check_workqueue(src.queue)?
+}
+
+priv fn drain(mut src: Source, pool: Pool, watching: bool) needs { std.sys.Clock } fails { Error } {
+    loop {
+        check_workqueue(src.queue)?
+        if watching && src.queue.drained() { return }
+        pump(mut src, pool)?
+        if src.queue.pending() == 0 || (watching && src.queue.drained()) { return }
+        if src.queue.running() == pool.limit || dispatch_deadline(src).is_none() {
+            let result = pool.results.recv() ?? fail Error { message: "worker pool closed" }
+            complete(mut src, move result, pool.observer)?
+        } else {
+            let deadline = dispatch_deadline(src) ?? 0
+            let wait = deadline.saturating_sub(std.sys.Clock.now())
+            // Cancellation closes a pending receive even when Retry-After is long.
+            let received = pool.results.recv_timeout(wait)
+            if received is .Err(.Closed) { fail Error { message: "worker pool closed" } }
+            if move received is .Ok(result) { complete(mut src, move result, pool.observer)? }
+        }
+    }
+}
+
+test "due retries claim their FIFO position while the worker is busy" {
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let config = Registration.new("8001", Resource { version: "v1", kind: "ConfigMap", ns: "dev" }, "")
+        let pool = Pool {
+            observer, config, limit: 1,
+            jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(0),
+        }
+        let src = Source {
+            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), cached: false, policy: Predicate.operator(|_obj| true),
+        }
+        enqueue(mut src, "retry")
+        enqueue(mut src, "busy")
+        assert src.queue.take(0) == .Some("retry") && src.queue.retry("retry", 0, 0)
+        assert src.queue.take(0) == .Some("busy")
+        std.sys.Clock.TestControl.advance(std.time.millis(100))
+        enqueue(mut src, "first")
+        let result = try pump(mut src, pool)
+        std.sync.Channel.release(move pool.jobs)
+        std.sync.Channel.release(move pool.results)
+        assert result.is_ok()
+        enqueue(mut src, "last")
+        enqueue_at(mut src, "urgent", 7)
+        assert src.queue.finish("busy")
+        for key in ["urgent", "first", "retry", "last"] {
+            assert src.queue.take(std.sys.Clock.now()) == .Some(key.clone())
+            assert src.queue.finish(key)
+        }
+        assert src.queue.pending() == 0
+    }
+}
+
+test "terminal errors retire only their key and no-op results can schedule live reads" {
+    provide { std.sys.Clock.Live } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let src = Source {
+            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), cached: false,
+            policy: Predicate {
+                registry: Registry.new(), eligible: |item| !item.metadata.name.is_empty(),
+                desired: |c, item| Result.Ok(lookup(item.data, c.name)),
+            },
+        }
+        src.queue.add("bad")
+        src.queue.add("peer")
+        assert src.queue.take(0) == .Some("bad")
+        let terminal = Error.terminal("invalid policy input")
+        complete(mut src, Completion { name: "bad", uid: "", outcome: .Failed { error: terminal } }, observer)?
+        assert src.queue.pending() == 1
+        assert src.queue.take(0) == .Some("peer")
+        let item = Object { data: .None }
+        item.metadata.uid = "peer-id"
+        let result = ReconcileResult { changes: Vec.new<Annotation>(), requeue_after_ms: 20 }
+        assert result.changes.is_empty()
+        let outcome = success_result(item, result.requeue_after_ms, result.requeue)
+        complete(mut src, Completion { name: "peer", uid: "", outcome }, observer)?
+        assert src.queue.drained() && src.queue.pending() == 1
+        let deadline = dispatch_deadline(src) ?? 0
+        assert deadline > 0 && src.queue.take(deadline) == .Some("peer")
+        let .Some(job) = prepare(mut src, "peer")? else { assert false; return }
+        assert job.snapshot.is_none() && job.uid == "peer-id"
+        src.live.insert("peer", "owner-followup")
+        enqueue(mut src, "peer")
+        assert src.live.get_cloned("peer") == .Some("owner-followup")
+    }
+}
+
+test "the dispatcher calls a controller delay with its scoped key, except on exhaustion" {
+    let policy = Predicate.operator(|_obj| true)
+    policy.retry_delay = .Some(|key, n| if key == "qa/app" && n == 1 { 27u64 } else { 999u64 })
+    let config = Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "*" }, "")
+    config.options(["--max-attempts=2"])?
+    validate_retry_delay(config, policy)?
+    let src = Source {
+        queue: mirror.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
+        store: ObjectStore.new("*", false), cached: true, keyed: true, isolate: true, policy,
+    }
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let now = std.sys.Clock.now()
+        src.queue.add("qa/app")
+        assert src.queue.take(now) == .Some("qa/app")
+        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        complete(mut src, Completion { name: "qa/app", uid: "", outcome: retry }, observer)?
+        assert src.queue.next_deadline() == .Some(now + 27_000_000)
+        assert src.queue.take(now + 27_000_000) == .Some("qa/app")
+        src.queue.add("qa/app")
+        let again = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        complete(mut src, Completion { name: "qa/app", uid: "", outcome: again }, observer)?
+        assert src.queue.next_deadline().is_none() && !src.queue.is_retry("qa/app")
+        assert src.queue.take(now + 27_000_000) == .Some("qa/app")
+    }
+    config.options(["--retry-fast-attempts=1"])?
+    assert (try validate_retry_delay(config, src.policy)).is_err()
+}
+
+priv fn discard_dispatcher(move src: Source) {
+    src.queue.forget_retries()
+}

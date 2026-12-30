@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+/// Transform the prepared JSON of parent resource POST and PUT only.
+/// The callback sees effective defaults and may reject before delegation.
+/// Preserve all type, metadata and status fields, including omissions.
+/// Requires metadata.name or, for a generated create, metadata.generateName.
+///
+/// Uses PoolTasks like with_interceptor. Innermost transforms run first,
+/// then all request policies inspect the final body. A failure prevents
+/// the write, though discovery may already have run. Payloads may contain
+/// sensitive application data. No credential settings are passed.
+pub fn ApiClient.with_write_transform<T>(mut api: ApiClient,
+    transform: (Operation, str) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .WriteTransform, ignore_request, ignore_reply, transform, delegate_fake, work)?
+}
+
+priv fn check_write_source(op: Operation, body: str) fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    unique_patch_keys(doc)?
+    check_transform_names(doc, false)?
+    let meta = doc.field("metadata")?
+    check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+    let identity = metadata(doc)?
+    if identity.name.is_empty() {
+        let prefix = meta.str_or("generateName", "")?
+        if op.verb != "create" || !object_name(prefix) {
+            fail Error { message: "expected a named object for write transformation" }
+        }
+    }
+}
+
+priv fn transform_write(api: ApiClient, op: Operation, body: str) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let phase = if (op.verb == "patch" || op.verb == "apply") && op.patch_type != "json" &&
+        (op.subresource.is_empty() || op.subresource == "status") { HookPhase.PatchTransform }
+    else if (op.verb == "create" || op.verb == "update") && !op.status && op.subresource.is_empty() {
+        HookPhase.WriteTransform
+    } else { return .None }
+    let latest: Option<str> = .None
+    let i = api.interceptors.len()
+    while i > 0 {
+        i -= 1
+        let gate = api.interceptors[i]
+        if gate.phase != phase { continue }
+        let raw = if move std.mem.replace(mut latest, .None) is .Some(previous) {
+            move previous
+        } else {
+            if phase == .PatchTransform { check_patch_source(op, body)? }
+            else { check_write_source(op, body)? }
+            body.clone()
+        }
+        let request = ClientReply { http_code: 0, code: 0, retry_after_ms: 0, body: raw }
+        let .Some(next) = move run_interceptor(gate, op, move request)? else {
+            fail Error { message: "missing write transformation" }
+        }
+        if phase == .PatchTransform { check_patch_replacement(op, body, next)? }
+        else { check_object_replacement(body, next)? }
+        validate_body(op, next)?
+        latest = .Some(move next)
+    }
+    move latest
+}

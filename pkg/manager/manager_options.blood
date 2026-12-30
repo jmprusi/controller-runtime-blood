@@ -1,0 +1,184 @@
+namespace mirror.runtime
+
+priv fn election_seconds(value: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > 2147483647 || value.starts_with("+") {
+        fail Error { message: "expected positive integer seconds for leader election" }
+    }
+    n
+}
+
+/// Parse manager-wide settings and return the probe address for serve.
+/// Forward the remaining controller, transport, and application flags to
+/// the registration or the application's option parser.
+pub fn Manager.options<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, args: Vec<str>,
+    mut options: Vec<str>) -> str from {} fails { Error } {
+    let address = "0"
+    let election = false
+    let has_timing = false
+    let e = LeaderElection { ns: "", id: "", identity: "" }
+    let lease_config = Kubeconfig {}
+    let seen = Map.new<str, bool>()
+    for arg in args {
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        let flag = pair.before
+        let value = pair.after
+        if seen.contains(flag) { fail Error { message: "duplicate flag: $flag" } }
+        match flag {
+            "--graceful-shutdown-timeout-ms" => {
+                let ms = std.num.parse_u64(value) ?? 0
+                if ms == 0 || ms > 300000 || value.starts_with("+") || m.graceful_shutdown_timeout_ms != 0 {
+                    fail Error { message: "expected a single --graceful-shutdown-timeout-ms between 1 and 300000" }
+                }
+                m.graceful_shutdown_timeout_ms = ms
+            },
+            "--cache-sync-timeout-ms" => {
+                cache_sync_flag(mut m, value)?
+                continue
+            },
+            "--health-check" | "--ready-check" => {
+                add_check_flag(mut m.checks, flag == "--ready-check", value)?
+                continue
+            },
+            "--share-informers" => {
+                if arg != flag { fail Error { message: "unexpected --share-informers argument" } }
+                m.share_informers = true
+            },
+            "--read-your-writes" => {
+                if arg != flag { fail Error { message: "unexpected --read-your-writes argument" } }
+                m.read_your_writes = true
+            },
+            "--watch-list" => {
+                if arg != flag { fail Error { message: "unexpected --watch-list argument" } }
+                m.watch_list = true
+            },
+            "--record-events" => {
+                if arg != flag { fail Error { message: "unexpected --record-events argument" } }
+                m.record_events = true
+            },
+            "--event-series-ms" | "--event-batch-ms" => {
+                let n = std.num.parse_u64(value) ?? 0
+                if n == 0 || value.starts_with("+") {
+                    fail Error { message: "expected a positive integer for $flag" }
+                }
+                if flag == "--event-series-ms" { m.event_series_ms = n }
+                else { m.event_batch_ms = n }
+            },
+            "--probe-compat" => {
+                if arg != flag { fail Error { message: "unexpected --probe-compat argument" } }
+                m.probe_compat = true
+            },
+            "--liveness-endpoint-name" | "--readiness-endpoint-name" => {
+                if value.is_empty() { fail Error { message: "empty probe endpoint name" } }
+                if flag == "--liveness-endpoint-name" { m.liveness_endpoint_name = value.clone() }
+                else { m.readiness_endpoint_name = value.clone() }
+            },
+            "--health-probe-bind-address" => {
+                if value.is_empty() { fail Error { message: "empty probe address" } }
+                address = value.clone()
+            },
+            "--api-watch-retries" => {
+                if m.api_watch_retries != 0 { fail Error { message: "duplicate --api-watch-retries" } }
+                m.api_watch_retries = api_retry_value(value)?
+            },
+            "--api-max-retries" => {
+                if m.api_max_retries != 0 { fail Error { message: "duplicate --api-max-retries" } }
+                m.api_max_retries = api_retry_value(value)?
+            },
+            "--api-qps" => { m.api_qps = api_rate_value(value)? },
+            "--api-burst" => { m.api_burst = api_rate_value(value)? },
+            "--rest-metrics" => {
+                if rest_enabled(m.rest_metrics) { fail Error { message: "duplicate --rest-metrics" } }
+                m.rest_metrics = parse_rest_metrics(value)?
+            },
+            "--metrics-info-path" => {
+                add_metrics_target(mut m, value, .None)?
+                continue
+            },
+            "--metrics-bind-address" => {
+                if value.is_empty() { fail Error { message: "empty metrics address" } }
+                m.metrics_address = value.clone()
+            },
+            "--metrics-auth-filter" => {
+                if arg != flag { fail Error { message: "unexpected value for --metrics-auth-filter" } }
+                m.metrics_auth_filter = true
+            },
+            "--metrics-tls-cert-file" | "--metrics-tls-key-file" | "--metrics-client-ca-file" => {
+                if value.is_empty() { fail Error { message: "empty path for $flag" } }
+                if flag == "--metrics-tls-cert-file" { m.metrics_tls.cert_file = value.clone() }
+                else if flag == "--metrics-tls-key-file" { m.metrics_tls.key_file = value.clone() }
+                else { m.metrics_tls.client_ca_file = value.clone() }
+            },
+            "--metrics-tls-reload-ms" => {
+                let ms = std.num.parse_u64(value) ?? 0
+                if ms == 0 || ms > 86_400_000 || value.starts_with("+") {
+                    fail Error { message: "expected --metrics-tls-reload-ms between 1 and 86400000" }
+                }
+                m.metrics_tls.reload_ms = ms
+            },
+            "--leader-elect" => {
+                election = true
+                if arg != "--leader-elect" { fail Error { message: "unexpected leader-elect argument" } }
+            },
+            "--leader-election-kubeconfig" | "--leader-election-context" => {
+                if value.is_empty() { fail Error { message: "missing election configuration argument" } }
+                has_timing = true
+                if flag == "--leader-election-context" { lease_config.context = value.clone() }
+                else { lease_config.path = value.clone() }
+            },
+            "--leader-election-label" => {
+                let label = std.text.split_once(value, "=") ?? fail Error { message: "expected a leader election label KEY=VALUE" }
+                if e.labels.contains(label.before) { fail Error { message: "duplicate leader election label" } }
+                e.labels.insert(label.before, label.after)
+                has_timing = true
+                continue
+            },
+            "--leader-election-lock" => {
+                has_timing = true
+                e.lock = match value {
+                    "configmap" => ElectionLock.ConfigMap,
+                    "lease" => ElectionLock.Lease,
+                    _ => fail Error { message: "expected --leader-election-lock=lease or configmap" },
+                }
+            },
+            "--leader-election-id" => { has_timing = true; e.id = value.clone() },
+            "--leader-election-warmup" => {
+                if arg != flag { fail Error { message: "unexpected election warmup argument" } }
+                has_timing = true
+                e.warmup = true
+            },
+            "--leader-election-release-on-cancel" => {
+                if arg != flag { fail Error { message: "unexpected release-on-cancel argument" } }
+                has_timing = true
+                e.release_on_cancel = true
+            },
+            "--leader-election-identity" => { has_timing = true; e.identity = value.clone() },
+            "--leader-election-namespace" => { has_timing = true; e.ns = value.clone() },
+            "--lease-duration" => { has_timing = true; e.duration = election_seconds(value)? },
+            "--renew-deadline" => { has_timing = true; e.deadline = election_seconds(value)? },
+            "--retry-period" => { has_timing = true; e.retry = election_seconds(value)? },
+            _ => { options.push(arg.clone()); continue },
+        }
+        seen.insert(flag.clone(), true)
+    }
+    validate_api_rate(m.api_qps, m.api_burst)?
+    validate_event_series(m.record_events, m.event_series_ms, m.event_batch_ms)?
+    if has_timing && !election { fail Error { message: "options require --leader-elect" } }
+    if !lease_config.path.is_empty() {
+        e.config = .Some(ElectionClientConfig { endpoint: "kubeconfig", kubeconfig: lease_config })
+    } else if !lease_config.context.is_empty() {
+        fail Error { message: "--leader-election-context requires --leader-election-kubeconfig" }
+    }
+    if election { m.elect(move e)? }
+    address
+}
+
+test "manager options preserve controller flags and reject duplicate controls" {
+    let manager = Manager.operators()
+    let options = Vec.new<str>()
+    let args: Vec<str> = ["--record-events", "--watch", "--health-probe-bind-address=127.0.0.1:8081", "--workers=3"]
+    assert manager.options(args, mut options)? == "127.0.0.1:8081"
+    assert manager.record_events && options.len() == 2 && options[0] == "--watch" && options[1] == "--workers=3"
+    assert (try manager.options(["--record-events", "--record-events"], mut options)).is_err()
+    assert (try manager.options(["--lease-duration=5"], mut options)).is_err()
+}

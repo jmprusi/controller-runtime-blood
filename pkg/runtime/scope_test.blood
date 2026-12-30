@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+test "controller wildcard scopes still require a discovered namespaced resource" {
+    let people = Resource { version: "lab.example/v1", kind: "Person", ns: "*" }
+    validate_scope(people)?
+    let discovery = Discovery { version: people.version.clone(), resources: [
+        APIResource { name: "people/status", kind: "Person", namespaced: true },
+        APIResource { name: "people", kind: "Person", namespaced: true },
+    ] }
+    let op = Operation { version: people.version.clone(), kind: people.kind.clone(), ns: "*", verb: "reconcile" }
+    assert (try validate_target(op)).is_err()
+    let resolved = resolve_resource(discovery, "/apis/lab.example/v1", op)?
+    let collection = scope_collection(people, resolved.path)?
+    assert collection == "/apis/lab.example/v1/people"
+    assert scope_object_path(people, collection, "west/sam")? == "/apis/lab.example/v1/namespaces/west/people/sam"
+    assert scope_object_path(people, collection, "east/sam")? == "/apis/lab.example/v1/namespaces/east/people/sam"
+    discovery.resources[1].namespaced = false
+    assert (try resolve_resource(discovery, "/apis/lab.example/v1", op)).is_err()
+    for key in ["name", "/name", "*/name", "Upper/name", "team.a/name", "dev/", "dev/a/b", "dev/.."] {
+        assert (try scope_object_path(people, collection, key)).is_err()
+    }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    assert scope_object_path(cm, "/api/v1/configmaps", "dev/item")? == "/api/v1/namespaces/dev/configmaps/item"
+    assert scope_key("dev", "dev", "item") == "item" && scope_key("", "", "item") == "item"
+    assert (try registration(["8000", "*"], "")).is_err()
+}
+
+test "all-namespace cache isolates name collisions, evictions and retry identities" {
+    let store = ObjectStore.new("*", false)
+    let obj = Object { data: .None }
+    obj.metadata.name = "shared"
+    obj.metadata.version = "1"
+    assert (try store.update(obj.clone())).is_err()
+    obj.metadata.ns = "one"
+    assert store.update(obj.clone())?.is_none()
+    obj.metadata.ns = "two"
+    assert store.update(obj.clone())?.is_none()
+    assert store.get_view("one/shared").is_some()
+    assert store.get_view("shared").is_none()
+    store.evict("one/shared")
+    assert store.get_view("one/shared").is_none() && store.get_view("two/shared").is_some()
+    check_get_key("*", "two/shared", obj.metadata)?
+    assert (try check_get_key("*", "one/shared", obj.metadata)).is_err()
+    assert (try check_get_key("*", "two/replacement", obj.metadata)).is_err()
+    assert (try check_key(obj.metadata, "*", true)).is_err()
+}
+
+test "selected scopes validate DNS labels, cardinality and overlap by namespace" {
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "ns-0" }
+    for i in 1..32 { target.ns = "${target.ns}+ns-$i" }
+    validate_scope(target)?
+    assert !scope_accepts(target.ns, "ns-32") && scope_accepts(target.ns, "ns-31")
+    target.ns = "${target.ns}+extra"
+    assert (try validate_scope(target)).is_err()
+    for scope in ["+dev", "dev+", "dev++qa", "dev+qa+dev", "dev+*", "dev+-", "dev+Bad", "dev+bad.name", "dev+bad/name"] {
+        target.ns = scope.clone()
+        assert (try validate_scope(target)).is_err()
+    }
+    assert scopes_overlap("qa+dev", "qa") && scopes_overlap("qa", "qa+dev")
+    assert scopes_overlap("qa+dev", "prod+dev") && scopes_overlap("dev+qa", "*")
+    assert !scopes_overlap("qa+dev", "") && !scopes_overlap("qa+dev", "prod+development")
+}
+
+test "selected scope object reads and emitted keys require a registered concrete namespace" {
+    let people = Resource { version: "lab.example/v1", kind: "Person", ns: "qa+dev" }
+    let discovery = Discovery { version: people.version.clone(), resources: [
+        APIResource { name: "people", kind: "Person", namespaced: true },
+    ] }
+    let op = Operation { version: people.version.clone(), kind: people.kind.clone(), ns: people.ns.clone(), verb: "reconcile" }
+    assert (try validate_target(op)).is_err()
+    let resolved = resolve_resource(discovery, "/apis/lab.example/v1", op)?
+    let collection = scope_collection(people, resolved.path)?
+    assert collection == "/apis/lab.example/v1/people"
+    discovery.resources[0].namespaced = false
+    assert (try resolve_resource(discovery, "/apis/lab.example/v1", op)).is_err()
+    for key in ["name", "a/name", "prod/name", "qa+dev/name", "dev/qa/name"] {
+        assert (try scope_object_path(people, collection, key)).is_err()
+        assert (try people.request_key(key)).is_err()
+    }
+    let index = FieldIndex.new(object_name_key)
+    index.scope = people.ns.clone()
+    for ns in ["qa", "dev"] {
+        let key = scope_key(people.ns, ns, "same")
+        let req = people.request_key(key)?
+        assert req.ns == ns && req.name == "same"
+        assert scope_object_path(people, collection, key)? == "/apis/lab.example/v1/namespaces/$ns/people/same"
+        let obj = Object { data: .None }
+        obj.metadata.name = "same"
+        obj.metadata.ns = ns.clone()
+        let _ = index.put(obj)
+    }
+    assert index.lookup("dev/same") == ["dev/same"]
+    assert index.lookup("qa/same") == ["qa/same"]
+}

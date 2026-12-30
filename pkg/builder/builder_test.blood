@@ -1,0 +1,242 @@
+namespace mirror.runtime
+
+priv fn builder_resource(kind: str) -> Resource from {} {
+    Resource { version: "v1", kind: kind.clone(), ns: "dev" }
+}
+
+priv fn request_plan() -> ControllerBuilder from {} {
+    let c = Registration.requests("8001", builder_resource("ConfigMap"), "active=yes")
+    c.watching = true
+    ControllerBuilder.new(move c)
+}
+
+@derive(Copy)
+priv struct BuilderPolicy {}
+impl Reconciler for BuilderPolicy {}
+impl Managed for BuilderPolicy {
+    fn predicate(p: BuilderPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_mapping(p: BuilderPolicy, source: Resource) -> Option<fn(Object) -> Vec<RequestKey>> {
+        if source.kind != "ServiceAccount" { return .None }
+        .Some(builder_target)
+    }
+    fn request_handler(p: BuilderPolicy, source: Resource) -> Option<fn(ObjectEvent) -> Vec<RequestKey>> {
+        if source.kind != "Service" { return .None }
+        .Some(builder_deleted)
+    }
+    fn index_keys(p: BuilderPolicy, source: Resource, name: str) -> Option<fn(Object) -> Vec<str>> {
+        if name != "@key" { return .None }
+        .Some(object_name_key)
+    }
+    fn mapping(p: BuilderPolicy, source: Resource) -> Option<EventMapper> {
+        .Some(EventMapper { event_keys: object_name_key, root_keys: object_name_key })
+    }
+}
+
+priv fn builder_target(obj: Object) -> Vec<RequestKey> from {} {
+    let name = lookup(obj.metadata.labels, "target") ?? return []
+    [RequestKey { ns: obj.metadata.ns.clone(), name }]
+}
+
+priv fn builder_deleted(event: ObjectEvent) -> Vec<RequestKey> from {} {
+    if !(event.kind is .Deleted) { return [] }
+    let .Some(obj) = event.old else { return [] }
+    [RequestKey { ns: obj.metadata.ns.clone(), name: "deleted-${obj.metadata.name}" }]
+}
+
+test "controller builder composes primary selection, sibling and nested owners, metadata and predicates" {
+    let m = Manager.new<BuilderPolicy>()
+    m.share_informers = true
+    let secret = builder_resource("Secret")
+    let pod = builder_resource("Pod")
+    let account = builder_resource("ServiceAccount")
+    let service = builder_resource("Service")
+    let plan = request_plan()
+    plan.config.workers = 2
+    plan.config.event_filters.add("generation")?
+    plan.cache_sync_timeout_ms = 2700
+    plan.election = .Some(.Warm)
+    plan.owns(secret)
+    plan.owns(pod)
+    plan.owns_under(builder_resource("Event"), pod)
+    plan.match_every_owner(pod)
+    // Options and indexes do not depend on route declaration order.
+    plan.watch_metadata(account)
+    plan.watch_filter(account, "labels")
+    plan.index_field(account, "metadata.name")
+    plan.index_callback(pod, "@key")
+    plan.watches(account, .Requests)
+    plan.watches(service, .Handler)
+    assert m.entries.is_empty() && m.sync_timeouts.is_empty()
+    plan.complete(mut m, BuilderPolicy {})?
+    assert m.entries.len() == 1 && m.sync_timeouts.get_cloned("configmap") == .Some(2700)
+    let e = m.entries[0]
+    assert e.name == "configmap" && e.config.workers == 2 && e.config.selector == "active=yes"
+    assert e.election is .Some(.Warm) && e.config.event_filters.generation
+    assert e.children.len() == 3 && e.parents[0] == 0 && e.parents[1] == 0 && e.parents[2] == 2
+    assert e.every_owner == 4 && e.watch_filters.len() == 1 && e.watch_filters[0].filters.fields.labels
+    assert e.indexes.len() == 2 && !e.indexes[0].callback && e.indexes[1].callback
+    assert watch_options(e.sources, account) is .Some(opts) && opts.metadata_only
+    assert e.mappings.len() == 2 && e.mappings[0].direct && e.mappings[1].handler
+    let maps = prepare_mappings(e.mappings, e.reconciler)?
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, policy: e.reconciler.predicate(),
+    }
+    let old = reader_item("sa", "1", "null")
+    old.kind = "ServiceAccount"
+    let labels = Map.new<str, str>()
+    labels.insert("target", "old")
+    old.metadata.labels = .Some(labels.clone())
+    let next = old.clone()
+    next.metadata.version = "2"
+    let update = ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) }
+    assert !e.config.event_filters.matches(update)
+    maps.predicates.push(SecondaryPredicate { filters: e.watch_filters[0].filters })
+    assert !admit_secondary(maps, 1, update)
+    labels.insert("target", "new")
+    next.metadata.labels = .Some(move labels)
+    assert admit_secondary(maps, 1, ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) })
+    route_secondary(mut src, mut maps, 1, .Some(old), .Some(next))?
+    assert src.queue.take(0) == .Some("new") && src.queue.finish("new")
+    assert src.queue.take(0) == .Some("old") && src.queue.finish("old")
+    let .Handler { handler } = maps.routes[1] else { assert false; return }
+    let svc = reader_item("svc", "2", "null")
+    svc.kind = "Service"
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Added, current: .Some(svc) })
+    assert src.queue.pending() == 0
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Deleted, old: .Some(svc) })
+    assert src.queue.take(0) == .Some("deleted-svc")
+}
+
+test "controller builder rolls back late failures and preserves previous controllers and manager settings" {
+    let m = Manager.requests()
+    m.share_informers = true
+    m.metrics_address = "127.0.0.1:8002"
+    m.set_cache_sync_timeout("prior", 100)?
+    m.set_cache_sync_timeout("reserved", 200)?
+    let original = request_plan()
+    original.name = "prior"
+    original.complete(mut m, RequestController {})?
+    assert (try original.complete(mut m, RequestController {})).is_err()
+    let route = builder_resource("Service")
+    for mode in ["owner", "callback", "handler", "filter", "index", "scope", "projection", "timeout", "duplicate"] {
+        let b = request_plan()
+        b.name = if mode == "duplicate" { "reserved" } else { "another" }
+        b.cache_sync_timeout_ms = if mode == "timeout" { 86400001 } else { 1000 }
+        b.election = .Some(.All)
+        b.owns(builder_resource("Secret"))
+        b.watches(route, .RequestField { path: "metadata.name" })
+        b.index_field(route, "metadata.name")
+        b.watch_metadata(route)
+        match mode {
+            "owner" => b.owns(builder_resource("Secret")),
+            "callback" => b.watches(builder_resource("Pod"), .Requests),
+            "handler" => b.watches(builder_resource("Pod"), .Handler),
+            "filter" => b.watch_filter(route, "bogus"),
+            "index" => b.index_field(route, "metadata.name"),
+            "scope" => b.watch_metadata(Resource { version: "v1", kind: "Service", ns: "other" }),
+            "projection" => b.strip_status(route),
+            _ => {},
+        }
+        assert (try b.complete(mut m, RequestController {})).is_err()
+        assert m.entries.len() == 1 && m.entries[0].name == "prior"
+        assert m.entries[0].sources.is_empty() && m.entries[0].election.is_none()
+        assert m.sync_timeouts.len() == 2 && m.sync_timeouts.get_cloned("reserved") == .Some(200)
+        assert m.metrics_address == "127.0.0.1:8002" && m.share_informers
+    }
+    let fixed = request_plan()
+    fixed.name = "another"
+    fixed.cache_sync_timeout_ms = 1000
+    fixed.complete(mut m, RequestController {})?
+    assert m.entries.len() == 2 && m.sync_timeouts.get_cloned("another") == .Some(1000)
+}
+
+test "controller builder compiles field handlers and indexes with namespace-specific cache options" {
+    let m = Manager.requests()
+    m.share_informers = true
+    let root = Resource { version: "v1", kind: "Pod", ns: "dev+qa" }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev+qa" }
+    let service = Resource { version: "v1", kind: "Service", ns: "dev+qa" }
+    let b = ControllerBuilder.new(Registration.requests("8001", root, "team=blue"))
+    b.name = "targets"
+    b.config.watching = true
+    let fields = RequestEventFields.new()
+    fields.add("delete", "spec.groups")?
+    b.watches(cm, .RequestField { path: "spec.groups" })
+    b.watches(service, .EventFields { fields })
+    b.watch_metadata(root)
+    b.strip_managed_fields(cm)
+    b.strip_status(cm)
+    b.index_field(cm, "spec.groups")
+    b.select_namespace_watch(cm, "qa", WatchSelectors { label: "tier=qa" })
+    b.select_watch(cm, WatchSelectors { label: "tier=main", field: "metadata.name!=old" })
+    b.complete(mut m, RequestController {})?
+    let entry = m.entries[0]
+    assert entry.name == "targets" && entry.config.selector == "team=blue"
+    assert watch_options(entry.sources, root) is .Some(opts) && opts.metadata_only
+    let .Some(options) = watch_options(entry.sources, cm) else { assert false; return }
+    assert options.strip_managed_fields && options.transform is .StripStatus
+    let qa = namespace_filters(entry, cm, "qa", options.selectors)
+    assert qa.label == "tier=qa" && qa.field == "metadata.name!=old"
+    assert namespace_filters(entry, cm, "dev", options.selectors).label == "tier=main"
+    let maps = prepare_mappings(entry.mappings, entry.reconciler)?
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev+qa", false), cached: true, keyed: true, policy: entry.reconciler.predicate(),
+    }
+    let item = reader_item("source", "1", r#"["worker","worker"]"#)
+    route_secondary(mut src, mut maps, 1, .None, .Some(item))?
+    assert src.queue.take(0) == .Some("dev/worker") && src.queue.finish("dev/worker")
+    let .Handler { handler } = maps.routes[1] else { assert false; return }
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Added, current: .Some(item) })
+    assert src.queue.pending() == 0
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Deleted, old: .Some(item) })
+    assert src.queue.take(0) == .Some("dev/worker")
+}
+
+test "controller builder supports object joins and refuses malformed declarations atomically" {
+    let m = Manager.new<BuilderPolicy>()
+    let b = ControllerBuilder.new(Registration.new("8001", builder_resource("Pod"), ""))
+    b.watches(builder_resource("Service"), .Fields { event: "metadata.name", root: "spec.service" })
+    b.watches(builder_resource("ConfigMap"), .Events)
+    assert (try b.complete(mut m, BuilderPolicy {})).is_err()
+    b.config.cached = true
+    b.config.watching = true
+    b.config.workers = 0
+    assert (try b.complete(mut m, BuilderPolicy {})).is_err()
+    b.config.workers = 1
+    b.name = "Invalid"
+    assert (try b.complete(mut m, BuilderPolicy {})).is_err()
+    assert m.entries.is_empty()
+    b.name = "joins"
+    b.complete(mut m, BuilderPolicy {})?
+    let maps = prepare_mappings(m.entries[0].mappings, BuilderPolicy {})?
+    assert maps.pairs.len() == 2 && maps.routes.len() == 2
+    b.name = "bad-join"
+    b.watches(Resource { version: "v1", kind: "Event", ns: "other" }, .Events)
+    assert (try b.complete(mut m, BuilderPolicy {})).is_err()
+    assert m.entries.len() == 1 && m.entries[0].name == "joins"
+}
+
+test "controller builder accepts borrowed policies and never changes other registrations sharing a watch" {
+    let inbox = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move inbox)
+    let m = Manager.new<BuilderBorrow>()
+    m.share_informers = true
+    let b = request_plan()
+    b.complete(mut m, BuilderBorrow { inbox })?
+    b.name = "second"
+    b.watch_metadata(b.config.resource.clone())
+    b.complete(mut m, BuilderBorrow { inbox })?
+    assert m.entries.len() == 2 && m.entries[0].sources.is_empty()
+    assert m.entries[1].sources.len() == 1 && m.entries[1].sources[0].options.metadata_only
+    assert inbox.send("key").is_ok()
+    assert m.entries[0].reconciler.inbox.try_recv() is .Ok(key) && key == "key"
+}
+
+@derive(Copy)
+priv struct BuilderBorrow { inbox: view std.sync.Channel<str> }
+impl Reconciler for BuilderBorrow {}
+impl Managed for BuilderBorrow {
+    fn predicate(p: BuilderBorrow) -> Predicate { Predicate.operator(|_obj| true) }
+}

@@ -1,0 +1,40 @@
+namespace mirror.runtime
+
+/// Default registration for an Operator layer. Route requests by the name
+/// passed to reconcile. Custom predicates and event mappers can instead
+/// implement Managed and return Predicate.operator from their predicate.
+pub struct OperatorController {}
+
+impl Managed for OperatorController {
+    fn predicate(controller: OperatorController) -> Predicate {
+        Predicate.operator(|_obj| true)
+    }
+}
+impl Reconciler for OperatorController {}
+
+/// Register arbitrary kinds on one manager without declaring annotation
+/// policies, a placeholder reconciler or a separate host for each kind.
+pub fn Manager.operators() -> Manager<OperatorController> {
+    Manager.new<OperatorController>()
+}
+
+pub fn Manager.register_operator(mut m: Manager<OperatorController>, name: str, move config: Registration)
+    fails { Error } {
+    m.register(name, move config, OperatorController {})?
+}
+
+test "operator manager accepts multiple kinds and includes deletion events" {
+    let manager = Manager.operators()
+    let deployment = Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }
+    let job = Resource { version: "batch/v1", kind: "Job", ns: "dev" }
+    manager.register_operator("web", Registration.new("8001", deployment, "app=web"))?
+    manager.register_operator("jobs", Registration.new("8001", job, ""))?
+    assert manager.entries.len() == 2 && manager.entries[0].config.selector == "app=web"
+    assert (try manager.register_operator("web", Registration.new("8001", job, ""))).is_err()
+    let policy = manager.entries[0].reconciler.predicate()
+    let obj = Object { data: .None }
+    obj.metadata.deleting = .Some("2026-01-01T00:00:00Z")
+    assert policy.changed(.None, obj)?
+    assert policy.with_client && reads_cache(policy)
+    assert (try require_annotations(manager)).is_err()
+}

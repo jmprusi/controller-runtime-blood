@@ -1,0 +1,8 @@
+Package {
+    name: "mirror",
+    caps: [.Fs],
+    test_caps: [.Clock, .Scheduler, .Net],
+    deps: [Dep { name: "mirror.workqueue", caps: [] },
+           Dep { name: "tls", caps: [.Fs] }, Dep { name: "http", caps: [] },
+           Dep { name: "yaml", caps: [] }],
+}

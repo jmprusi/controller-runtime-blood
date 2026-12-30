@@ -1,0 +1,18 @@
+namespace mirror.runtime
+
+test "create or patch rejects empty and protected intent without weakening array replacement" {
+    for raw in ["{}", r#"{"spec":{"nested":{}}}"#, r#"{"metadata":{"labels":{}}}"#] {
+        assert !validate_desired_fields(document(raw)?)?
+    }
+    for raw in ["[]", "null", r#"{"metadata":{"managedFields":[]}}"#, r#"{"metadata":{"ownerReferences":[]}}"#,
+        r#"{"metadata":{"finalizers":["mine"]}}"#, r#"{"metadata":{"resourceVersion":"9"}}"#, r#"{"metadata":{"uid":"old"}}"#,
+        r#"{"spec":{"foo":true,"other":{"value":null}}}"#, r#"{"spec":{"items":[{"x":0,"\u0078":1}]}}"#,
+        r#"{"Kind":"Greeting"}"#, r#"{"sta\u0074us":{"ready":true}}"#] {
+        let invalid: Option<bool> = try validate_desired_fields(document(raw)?)
+        assert invalid.is_none()
+    }
+    for raw in [r#"{"items":[]}"#, r#"{"items":[{"value":null},null]}"#, r#"{"enabled":false}"#,
+        r#"{"spec":{"value":0},"metadata":{"annotations":{}}}"#] {
+        assert validate_desired_fields(document(raw)?)?
+    }
+}

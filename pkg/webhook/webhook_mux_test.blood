@@ -1,0 +1,106 @@
+namespace mirror.runtime
+
+test "webhook mux keeps exact registered methods, path cap and distinct metrics" {
+    let mux = WebhookMux.new()
+    mux.register("POST", "/check", "post")?
+    mux.register("GET", "/check", "get")?
+    mux.register("GET", "/v1/-._~", "get")?
+    let post = match_webhook(mux, "POST", "/check")
+    let get = match_webhook(mux, "GET", "/check")
+    assert post.name == "post" && get.name == "get" && post.status == 0
+    let wrong_method = match_webhook(mux, "PUT", "/check")
+    let wrong_path = match_webhook(mux, "POST", "/Check")
+    assert wrong_method.status == 405 && wrong_path.status == 404
+    assert (try mux.register("GET", "/check", "other")).is_err()
+    assert (try mux.register("get", "/get", "get")).is_err()
+    assert (try mux.register("TRACE", "/put", "put")).is_err()
+    assert (try mux.register("POST", "/check2", "invalid/name")).is_err()
+    assert (try mux.register("POST", "/check2", "")).is_err()
+    for path in ["", "/", "/healthz", "check", "//a", "/a/..", "/a/./b", "/a/", "/a?b", "/a#b", "/%2f", "/a b", "/{name}"] {
+        assert (try mux.register("GET", path, "app")).is_err()
+    }
+    assert mux.paths() == ["/check", "/v1/-._~"]
+    for i in 3..32 { mux.register("POST", "/app/$i", "post")? }
+    assert (try mux.register("GET", "/extra", "one")).is_err()
+}
+
+test "webhook started checker is local to one active listener and resets on stop" {
+    let a = WebhookStarted.new()
+    let b = WebhookStarted.new()
+    assert !a.is_started() && (try a.started_checker()).is_err()
+    mark_webhook_started(.Some(a))?
+    a.started_checker()?
+    assert a.is_started() && !b.is_started()
+    assert (try mark_webhook_started(.Some(a))).is_err()
+    assert a.is_started()
+    mark_webhook_stopped(.Some(a))
+    assert !a.is_started() && (try a.started_checker()).is_err()
+    mark_webhook_started(.Some(a))?
+    mark_webhook_stopped(.Some(a))
+    assert !b.is_started()
+}
+
+priv layer CheckRoute: WebhookHTTP {
+    fn review(request: WebhookRequest, body: str) -> WebhookResponse fails { Error, std.json.Bad } {
+        if !request.started { return WebhookResponse { code: 503, body: "" } }
+        WebhookResponse { code: 200, body: request.route.clone() }
+    }
+}
+
+test "webhook application receives the trusted dispatch name and a snapshot of the listener state" {
+    let state = WebhookStarted.new()
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "", started: .Some(state) }
+    provide { CheckRoute } {
+        let (before, _) = dispatch_webhook(cfg, .None, ReviewHead {}, "demo", "")?
+        assert before.code == 503
+        mark_webhook_started(cfg.started)?
+        let (active, _) = dispatch_webhook(cfg, .None, ReviewHead {}, "demo", "")?
+        assert active.code == 200 && active.body == "demo"
+        mark_webhook_stopped(cfg.started)
+        let (after, _) = dispatch_webhook(cfg, .None, ReviewHead {}, "demo", "")?
+        assert after.code == 503
+    }
+}
+
+test "webhook mux selects the most specific method and exposes only matched parameter segments" {
+    let pattern = "/v1/{ns}/items/{item_id}"
+    for reverse in [true, false] {
+        let mux = WebhookMux.new()
+        if reverse { mux.register("GET", "/v1/dev/items/default", "default")? }
+        mux.register("GET", pattern, "item")?
+        mux.register("GET", "/v1/dev/items/{id}", "dev")?
+        mux.register("PATCH", pattern, "edit")?
+        if !reverse { mux.register("GET", "/v1/dev/items/default", "default")? }
+        assert match_webhook(mux, "GET", "/v1/dev/items/default").name == "default"
+        assert match_webhook(mux, "HEAD", "/v1/dev/items/default").name == "default"
+        assert match_webhook(mux, "GET", "/v1/dev/items/one").name == "dev"
+        assert match_webhook(mux, "PATCH", "/v1/dev/items/default").name == "edit"
+        let wrong = match_webhook(mux, "OPTIONS", "/v1/dev/items/default")
+        assert wrong.status == 405 && wrong.pattern == "/v1/dev/items/default"
+        let path = "/v1/prod/items/row-1"
+        let found = match_webhook(mux, "GET", path)
+        assert found.status == 0 && found.name == "item" && found.pattern == pattern
+        let request = WebhookRequest { method: "GET", path, pattern: found.pattern, host: "" }
+        assert request.path_value("ns") == "prod" && request.path_value("item_id") == "row-1"
+        assert request.path_value("id").is_empty()
+        assert mux.paths().len() == 3
+        for item in ["", "..", ".", "a/b", "%2f", "é", "{id}"] {
+            let miss = match_webhook(mux, "GET", "/v1/dev/items/$item")
+            assert miss.status == 404 && miss.pattern.is_empty()
+        }
+    }
+}
+
+test "webhook mux rejects ambiguous patterns without changing the table" {
+    let mux = WebhookMux.new()
+    mux.register("GET", "/v1/{ns}/items/{item_id}", "item")?
+    mux.register("GET", "/v1/dev/items/{id}", "dev")?
+    for path in [
+        "/v1/{a}/items/{b}", "/v1/{n}/items/fixed", "/{n}/dev/items/{id}",
+        "/a/{}", "/a/{1a}", "/a/{x.y}", "/a/name{x}", "/a/{x}/{x}",
+        "/a/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}",
+    ] {
+        assert (try mux.register("GET", path, "bad")).is_err()
+    }
+    assert mux.paths() == ["/v1/{ns}/items/{item_id}", "/v1/dev/items/{id}"]
+}

@@ -1,0 +1,113 @@
+namespace bloodenvtest
+
+test "envtest accepts one absolute executable and bounded duration, no forwarded flags" {
+    let plan = arguments(["/assets", "/work/envtest", "/bin/test-fixture"])?
+    assert plan.timeout_ms == 30_000
+    assert arguments(["/assets", "/work/d", "/bin/f", "--timeout-ms=1"])?.timeout_ms == 1
+    assert arguments(["/assets", "/work/d", "/bin/f", "--timeout-ms=300000"])?.timeout_ms == 300000
+    for bit in ["", "-c", "--timeout-ms=", "--timeout-ms=+1", "--timeout-ms=0", "--timeout-ms=-1",
+                "--timeout-ms=300001", "--timeout-ms=999999999999999999999", "--kubeconfig=/x"] {
+        assert (try arguments(["/assets", "/work/d", "/bin/f", bit.clone()])).is_err()
+    }
+    for path in ["", "/", "not-absolute", "./bin", "/work//d", "/work/./d", "/work/../x", "/tmp/bad\n", "/tmp/d/"] {
+        assert (try arguments([path.clone(), "/work/d", "/bin/f"])).is_err()
+        assert (try arguments(["/assets", path.clone(), "/bin/f"])).is_err()
+        assert (try arguments(["/assets", "/work/d", path.clone()])).is_err()
+    }
+}
+
+test "envtest private workspace uses separate serving and issuer keys and only public trust plus token for test" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("test", 0o700)?
+        let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
+        prepare("test", now)?
+        let client = std.sys.Fs.list("test/client")?
+        assert client.len() == 2
+        let ca = std.sys.Fs.read("test/client/ca.crt")?
+        let _ = tls.TrustStore.from_pem(ca.view_of())?
+        let cert = std.sys.Fs.read("test/server/tls.crt")?
+        let sa = std.sys.Fs.read("test/server/sa.crt")?
+        assert ca != cert && ca != sa && sa != cert
+        let a = std.sys.Fs.read("test/server/tls.key")?
+        defer a.zeroize()
+        let b = std.sys.Fs.read("test/server/sa.key")?
+        defer b.zeroize()
+        assert !a.is_empty() && !b.is_empty() && a != b
+        let token = std.sys.Fs.read("test/client/token")?
+        defer token.zeroize()
+        let csv = std.sys.Fs.read("test/server/tokens.csv")?
+        defer csv.zeroize()
+        assert token.len() == 44 && csv.len() > token.len()
+        assert std.bytes.eq(csv.view_of()[..token.len()], token.view_of())
+        assert std.bytes.eq(csv.view_of()[token.len()..], ",blood-envtest,1,system:masters\n")
+        assert (try write_new("test/client/token", "overwrite")).is_err()
+        let repeated: Option<()> = try prepare("test", now)
+        assert repeated.is_none()
+    }
+}
+
+test "envtest server argv contains paths only and requires loopback RBAC" {
+    let args = api_args("/work/fixture", 1234, 5678)
+    assert args.contains("--endpoint-reconciler-type=none")
+    assert args.contains("--bind-address=127.0.0.1")
+    assert args.contains("--advertise-address=127.0.0.1")
+    assert args.contains("--secure-port=1234")
+    assert args.contains("--etcd-servers=http://127.0.0.1:5678")
+    assert args.contains("--authorization-mode=RBAC")
+    assert args.contains("--token-auth-file=/work/fixture/server/tokens.csv")
+    assert args.contains("--service-account-issuer=https://127.0.0.1:1234")
+    assert args.contains("--tls-private-key-file=/work/fixture/server/tls.key")
+    for arg in args { assert !arg.contains("AlwaysAllow") && !arg.starts_with("--disable-admission") }
+}
+
+test "envtest rejects unsuccessful or truncated probes and reports child exit categories" {
+    assert successful("HTTP/1.1 200 OK\r\n")
+    for reply in ["", "HTTP/1.1 200", "HTTP/1.1 2000", "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 401 Unauthorized"] {
+        assert !successful(reply)
+    }
+    assert exited("test", .Code { code: 17 }).message == "test exited with code 17"
+    assert exited("test", .Signal { number: 9 }).message == "test exited on signal 9"
+    assert interrupted(.Int).code == 130 && interrupted(.Term).code == 143
+}
+
+test "envtest rejects unsafe startup images and interpreter scripts before spawn" {
+    assert safe_mode(0o755) && safe_mode(0o500)
+    for mode in [0o000u16, 0o644u16, 0o4777u16, 0o4755u16, 0o2755u16, 0o757u16] {
+        assert !safe_mode(mode)
+    }
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("assets", 0o700)?
+        assert (try executable("assets", "test")).is_err()
+        assert (try executable("assets/missing", "etcd")).is_err()
+        write_new("assets/empty", "")?
+        write_new("assets/script", "#!/bin/sh\nexit 0")?
+        write_new("assets/image", [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+        assert image_header([0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0])
+        assert image_header([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert !image_header([0x7f, 0x45, 0x4c, 0x46])
+        assert !image_header("echo command-without-interpreter")
+        assert !image_header([0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 0, 0, 0, 0, 6, 0, 0, 0])
+        assert direct_image("assets/image")
+        assert !direct_image("assets/empty")
+        assert !direct_image("assets/script")
+        assert (try executable("assets/script", "test")).is_err()
+        assert !std.sys.Fs.exists("workspace")?
+    }
+}
+
+test "envtest signal and startup deadlines interrupt the supervisor through controlled failures" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed } {
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        check_signal(watcher)?
+        std.sys.Signals.Test.inject(.Term)
+        let signal: Option<()> = try check_signal(watcher)
+        assert signal.is_none()
+        let deadline: Option<()> = try pause(watcher, 0, "etcd")
+        assert deadline.is_none()
+        std.sys.Signals.Test.inject(.Int)
+        let waiting: Option<()> = try pause(watcher, 1000000000, "kube-apiserver")
+        assert waiting.is_none()
+        check_signal(watcher)?
+    }
+}

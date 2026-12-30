@@ -1,0 +1,215 @@
+/// Opt-in TLS 1.3 client authentication for the pinned, unaudited Blood TLS
+/// package. The anonymous step API still declines CertificateRequest.
+namespace tls
+
+/// One validated identity. Reuse the server's linear shared-key lifecycle,
+/// PEM parser and certificate-flight encoders, with client usage policy.
+pub linear struct ClientIdentity {
+    priv cfg: std.sync.Shared<SharedServerConfig>,
+    priv subject: [u8; 32],
+}
+
+pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8], now: std.time.Timestamp)
+    -> ClientIdentity fails { ServerConfigError } {
+    let chain = cfg_chain_pem(chain_pem)?
+    let public = cfg_chain_key_for(chain, true)?
+    let when = x509_seconds(now)
+    let subject: [u8; 32] = [0; 32]
+    for i in 0..chain.len() {
+        for j in 0..i {
+            if std.bytes.eq(chain[i], chain[j]) {
+                fail ServerConfigError.BadChain { fault: .BadEncoding, depth: i.to_u8() }
+            }
+        }
+        let cert = cfg_cert(chain[i].view_of(), i.to_u8())?
+        if i == 0 { subject = std.crypto.sha256(span_bytes(chain[i].view_of(), cert.subject)) }
+        if x509_out_of_date(cert, when) is .Some(fault) {
+            fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+        }
+    }
+    let key = ServerKey.from_pem(key_pem)?
+    if !key.matches(public, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    let id = ServerIdentity { chain, key, names: [] }
+    let cfg = srv_share_config(ServerConfig { identities: [move id] })
+    ClientIdentity { cfg: std.sync.Shared.new<SharedServerConfig>(move cfg), subject }
+}
+
+/// Retain the identity without making another private key copy.
+pub fn ClientIdentity.duplicate(id: ClientIdentity) -> ClientIdentity {
+    ClientIdentity { cfg: std.sync.Shared.share<SharedServerConfig>(id.cfg), subject: id.subject }
+}
+
+/// Wipe the private key when releasing the final handle.
+pub fn ClientIdentity.wipe(move id: ClientIdentity) {
+    let ClientIdentity { cfg, .. } = move id
+    srv_release_config(move cfg)
+}
+
+/// Digest of the validated leaf's exact DER Subject, including all organizations.
+pub fn ClientIdentity.subject_fingerprint(id: ClientIdentity) -> [u8; 32] { id.subject }
+
+/// Cache isolation uses the complete length-delimited public chain, not PEM formatting.
+pub fn ClientIdentity.fingerprint(id: ClientIdentity) -> [u8; 32] {
+    std.sync.Shared.with<SharedServerConfig, [u8; 32]>(id.cfg, |cfg: SharedServerConfig| -> [u8; 32] {
+        let wire = std.bytes.Bytes.new()
+        srv_push_certificate(cfg, 0, mut wire)
+        std.crypto.sha256(wire.view_of())
+    })
+}
+
+@derive(Copy)
+priv struct ClientAuth { identity: view ClientIdentity, seed: view [u8; 32] }
+
+/// Invoke on every step of a client-authenticated connection. Supply a fresh
+/// independent 32-byte cryptographic random seed per connection for signing.
+/// No credentials are retained in a suspended handshake.
+pub fn TlsHandshake.step_authenticated(move hs: TlsHandshake, mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes, identity: ClientIdentity, seed: [u8; 32]) -> Progress fails { Error } {
+    hs_step(move hs, mut rx, mut tx, .Some(ClientAuth { identity, seed }))?
+}
+
+// RFC 8446 sections 4.2.4 and 4.4.2.3. Compare exact DER DistinguishedNames
+// against each supplied certificate's issuer, including an omitted root.
+priv fn client_authorities(chain: Vec<Vec<u8>>, certs: Vec<Cert>, msg: [u8], body: HsReader)
+    fails { RuleBroken } {
+    let input = body
+    let list = hs_vec(mut input, msg, 2)?
+    hs_done(input)?
+    let accepted = false
+    while list.at < list.end {
+        let name = hs_vec(mut list, msg, 2)?
+        if hs_left(name) == 0 { fail RuleBroken { rule: .Decode } }
+        for i in 0..chain.len() {
+            if span_bytes(chain[i].view_of(), certs[i].issuer).eq(msg[name.at..name.end]) { accepted = true }
+        }
+    }
+    if !accepted { fail RuleBroken { rule: .NoCommonSignature } }
+}
+
+// RFC 8446 section 4.2.3. The certificate signature list is separate
+// from CertificateVerify. PKCS#1 v1.5 is permitted only on certificates.
+priv fn client_cert_code(code: u16, alg: SigAlg, issuer: Option<PublicKey>) -> bool {
+    if alg is .RsaPkcs1 { hash } {
+        return code == match hash {
+            .Sha256 => SIG_CERT_ONLY[0]
+            .Sha384 => SIG_CERT_ONLY[1]
+            .Sha512 => SIG_CERT_ONLY[2]
+        }
+    }
+    let .Some(scheme) = SigScheme.from_code(code) else { return false }
+    if scheme.alg() != alg { return false }
+    // The final certificate often omits its issuer. Check the precise
+    // issuer key type whenever the chain supplies it.
+    if issuer is .Some(key) { return scheme.takes(key) }
+    true
+}
+
+priv fn client_cert_algorithms(chain: Vec<Vec<u8>>, certs: Vec<Cert>, msg: [u8], list: HsReader)
+    fails { RuleBroken } {
+    for i in 0..certs.len() {
+        let issuer: Option<PublicKey> = .None
+        if i + 1 < certs.len() { issuer = .Some(certs[i + 1].key) }
+        else if certs[i].ca && x509_self_issued(certs[i], chain[i]) { continue }
+        let codes = list
+        let accepted = false
+        while codes.at < codes.end {
+            let code = hs_u16(mut codes, msg)?
+            if client_cert_code(code, certs[i].sig_alg, issuer) { accepted = true; break }
+        }
+        if !accepted { fail RuleBroken { rule: .NoCommonSignature } }
+    }
+}
+
+// hs_on_certificate_request already checks the context, extension framing,
+// uniqueness and mandatory signature_algorithms before hashing the message.
+priv fn client_select(id: SharedServerIdentity, msg: [u8], when: i64) -> SigScheme fails { RuleBroken } {
+    if msg.len < 4 { fail RuleBroken { rule: .MissingExtension } }
+    let certs = Vec.new<Cert>()
+    for der in id.chain {
+        let cert = Cert.parse(der.view_of()) ?? fail RuleBroken { rule: .InternalError }
+        if x509_out_of_date(cert, when).is_some() { fail RuleBroken { rule: .NoCommonSignature } }
+        certs.push(cert)
+    }
+    let r = hs_body(msg)
+    let _ = hs_vec(mut r, msg, 1)?
+    let exts = hs_vec(mut r, msg, 2)?
+    let schemes = ServerSchemes {}
+    let signatures: Option<HsReader> = .None
+    let cert_signatures: Option<HsReader> = .None
+    while exts.at < exts.end {
+        let ty = hs_u16(mut exts, msg)?
+        let body = hs_vec(mut exts, msg, 2)?
+        if ty == 13 {
+            let list = hs_read_codes(msg, body, 2)?
+            signatures = .Some(list)
+            while list.at < list.end {
+                let code = hs_u16(mut list, msg)?
+                if SigScheme.from_code(code) is .Some(scheme) { srv_record_scheme(mut schemes, scheme) }
+            }
+        } else if ty == 47 {
+            client_authorities(id.chain, certs, msg, body)?
+        } else if ty == 48 {
+            let filters = hs_vec(mut body, msg, 2)?
+            hs_done(body)?
+            if hs_left(filters) != 0 { fail RuleBroken { rule: .UnsupportedExtension } }
+        } else if ty == 50 {
+            cert_signatures = .Some(hs_read_codes(msg, body, 2)?)
+        }
+    }
+    let offered = signatures ?? fail RuleBroken { rule: .MissingExtension }
+    client_cert_algorithms(id.chain, certs, msg, cert_signatures ?? offered)?
+    srv_pick_scheme(id.key.kind, schemes) ?? fail RuleBroken { rule: .NoCommonSignature }
+}
+
+// Sign a fork of the transcript. The application traffic secrets still use
+// ClientHello..server Finished. Only the client's Finished includes our proof.
+priv fn client_sign(fl: Flight, auth: ClientAuth, mut proof: std.bytes.Bytes) fails { RuleBroken } {
+    let msg = fl.client_request.view_of()
+    let when = x509_seconds(fl.now)
+    let choice = std.sync.Shared.with<SharedServerConfig, Result<SigScheme, RuleBroken>>(auth.identity.cfg,
+        |cfg: SharedServerConfig| -> Result<SigScheme, RuleBroken> {
+            try client_select(cfg.identities[0], msg, when)
+        })
+    let scheme = match choice {
+        .Ok(s) => s,
+        .Err(err) => fail err,
+    }
+    std.sync.Shared.with<SharedServerConfig, ()>(auth.identity.cfg, |cfg: SharedServerConfig| -> () {
+        srv_push_certificate(cfg, 0, mut proof)
+    })
+    let transcript = fl.transcript.fork()
+    transcript.update(proof.view_of())
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    let n = transcript.alg().len()
+    transcript.finish_into_wipe(mut digest)
+    tls.internal.disarm_sha2(move transcript)
+    let input: [u8; 162] = [0; 162]
+    defer zeroize_bytes(mut input)
+    let len = certificate_verify_input_into(.Client, digest[0..n], mut input)
+    let signed = std.sync.Shared.with<SharedServerConfig, bool>(auth.identity.cfg, |cfg: SharedServerConfig| -> bool {
+        (try srv_push_certificate_verify_signed(cfg, 0, scheme, input[0..len], auth.seed, mut proof)).is_ok()
+    })
+    if !signed { fail RuleBroken { rule: .InternalError } }
+}
+
+// Never release a certificate until the existing peer path, hostname,
+// CertificateVerify and Finished checks pass. Errors take the normal flight
+// abort path, including the alert and zeroization of all traffic secrets.
+priv fn client_flight_record(mut fl: Flight, mut wait: HsWait, src: [u8], auth: Option<ClientAuth>,
+    mut proof: std.bytes.Bytes) -> HsFlightTook from {} {
+    fl.signing = auth.is_some()
+    let require_h2 = fl.cfg.alpn.len() == 1 && fl.cfg.alpn[0] == "h2"
+    let took = hs_flight_record(mut fl, mut wait, src)
+    if auth is .Some(signer) && took is .Verified { peer, .. } {
+        if require_h2 && peer.alpn != .Some("h2") {
+            return .Stop { error: .Protocol { rule: .NoApplicationProtocol, at: .Finished } }
+        }
+        let result = try client_sign(fl, signer, mut proof)
+        if result is .Err(err) { return .Stop { error: .Protocol { rule: err.rule, at: .Finished } } }
+    }
+    move took
+}

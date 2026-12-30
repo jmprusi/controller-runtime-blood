@@ -1,0 +1,46 @@
+namespace mirror.runtime
+
+priv layer ExampleChecks: HealthChecks {
+    fn check(name: str, ready: bool, status: ProbeStatus) -> bool {
+        if name != "work" || status.controller("other").is_some() { return false }
+        if !ready { return status.pending == 0 }
+        let .Some(c) = status.controller("work") else { return false }
+        status.leader && c.synced && c.active == 0 && c.success > c.errors
+    }
+}
+
+test "custom probes see a snapshot, stay separate and cannot override cache readiness" {
+    let manager = Manager.operators()
+    manager.register_operator("work", Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""))?
+    manager.add_readyz_check("work", .Custom)?
+    manager.add_healthz_check("work", .Custom)?
+    assert (try require_builtin_checks(manager.checks)).is_err()
+    assert (try manager.add_readyz_check("work", .Ping)).is_err()
+    assert (try manager.add_healthz_check("bad/name", .Custom)).is_err()
+    let state = managed_lifecycle(manager)
+    provide { ExampleChecks } {
+        assert probe_result("/readyz?verbose", state) == ("503 Service Unavailable", "[-]work failed\nnot ready\n")
+        assert probe_result("/healthz/work", state) == ("200 OK", "ok\n")
+        set_ready(state, 0, true)
+        worker_started(state, 0)
+        worker_finished(state, 0, true)
+        add_pending(state)
+        assert probe_result("/readyz/work", state) == ("200 OK", "ok\n")
+        assert probe_result("/readyz", state) == ("503 Service Unavailable", "not ready\n")
+        assert probe_result("/healthz?verbose=1", state) == ("503 Service Unavailable", "[-]work failed\nnot healthy\n")
+        sub_pending(state)
+        assert probe_result("/readyz", state) == ("200 OK", "ok\n")
+        worker_started(state, 0)
+        assert probe_result("/readyz/work", state) == ("503 Service Unavailable", "not ready\n")
+        worker_finished(state, 0, false)
+        assert probe_result("/readyz/work", state) == ("503 Service Unavailable", "not ready\n")
+    }
+}
+
+test "check validation rejects unknown registration before discovery" {
+    let manager = Manager.requests()
+    manager.add_healthz_check("test", .Controller { name: "missing" })?
+    require_builtin_checks(manager.checks)?
+    let state = managed_lifecycle(manager)
+    assert (try validate_checks(state.checks.health, state)).is_err()
+}

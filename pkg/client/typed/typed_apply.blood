@@ -1,0 +1,54 @@
+namespace mirror.runtime
+
+/// Only user-managed name/value maps belong to an apply configuration.
+/// The binding and object name determine the target. An observation supplies
+/// the revision and UID for a status apply.
+@derive(std.Json)
+pub struct ApplyMetadata {
+    @std.Json(omit_empty) pub labels: Option<Map<str, str>> = .None,
+    @std.Json(omit_empty) pub annotations: Option<Map<str, str>> = .None,
+}
+
+/// Implement these traits on sparse intent types, never a GET response.
+/// The descriptor pairs an intent with its exact version, kind and scope.
+pub trait ApplyConfiguration {
+    fn apply_target(intent: Self) -> SchemeType from {};
+}
+
+pub trait StatusApplyConfiguration {
+    fn status_target(intent: Self) -> SchemeType from {};
+}
+
+priv fn check_apply_target(target: Resource, descriptor: SchemeType, name: str) fails { Error } {
+    if target.kind != descriptor.kind || target.version != descriptor.version ||
+        target.ns.is_empty() == descriptor.namespaced {
+        fail Error { message: "apply configuration belongs to a different resource" }
+    }
+    target.validate_key(name)?
+}
+
+/// Submit only the configured fields. A dry-run creation may have no
+/// resourceVersion. It cannot be used for a subsequent conditional write.
+pub fn ApiClient.apply_typed<T: std.Json, C: ApplyConfiguration + std.Json>(mut api: ApiClient,
+    binding: TypedResource<T>, name: str, intent: C, options: ApplyOptions) -> TypedObject<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    check_apply_target(binding.target, intent.apply_target(), name)?
+    let obj = api.apply_object(binding.target, name, std.json.encode(intent), options)?
+    let value = std.json.decode<T>(obj.raw)?
+    TypedObject { observed: obj, value }
+}
+
+/// Use the server identity and revision, ignoring changes in the decoded view.
+/// Keep the returned observation for the next update, even after force.
+pub fn ApiClient.apply_typed_status<T: std.Json, C: StatusApplyConfiguration + std.Json>(mut api: ApiClient,
+    observed: TypedObject<T>, status: C, options: ApplyOptions) -> TypedObject<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let descriptor = status.status_target()
+    let current = observed.observed
+    let binding = descriptor.typed<T>(current.metadata.ns)?
+    let _ = binding.decode(current)?
+    let obj = api.apply_status(current, std.json.encode(status), options)?
+    binding.observe(move obj)?
+}

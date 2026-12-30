@@ -1,0 +1,293 @@
+namespace mirror.runtime
+
+priv const INJECTED_POD: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"synthetic","resourceVersion":"1234"},"spec":{"groups":"test","exact":9007199254740993}}"#
+
+priv fn injected_pods() -> Resource from {} { Resource { version: "v1", kind: "Pod", ns: "dev" } }
+
+test "fake interceptor nested handlers delegate or reject and release each scope" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let session = fake.tracker().session()
+    defer ApiFake.close(move session)
+    assert fake_exchange(fake, "POST", POD_PATH, r#"{"metadata":{"name":"b"}}"#)?.code == 201
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = session.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_fake_interceptor<bool>({ op, body =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            if op.verb == "get" && op.name == "a" && body.is_empty() {
+                return .Reply(FakeReply { status: 200, body: INJECTED_POD })
+            }
+            FakeDecision.Delegate
+        }) { mut outer =>
+            let nested = try outer.with_fake_interceptor<bool>({ op, _body =>
+                if op.name == "blocked" {
+                    return .Reject { error: Error { code: 429, message: "pause", retry_after_ms: 75, is_terminal: true } }
+                }
+                FakeDecision.Delegate
+            }) { mut inner =>
+                let binding = injected_pods().typed<CachedFields>() ?? return false
+                let result = inner.get_typed(binding, "a") ?? return false
+                let .Some(item) = result else { return false }
+                let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "get", name: "blocked" }
+                if !check_rejection(mut inner, op, "") { return false }
+                let stored = inner.get_object(injected_pods(), "b") ?? return false
+                stored.is_some() && item.value.spec.groups == "test" && item.observed.raw == INJECTED_POD
+            }
+            nested is .Ok(done) && done && outer.interceptors.len() == 1
+        }?
+        assert ok && calls.load(.Acquire) == 2 && api.interceptors.is_empty()
+        assert api.get_object(injected_pods(), "a")?.is_none()
+    }
+}
+
+priv fn reply_for_write(op: Operation, data: str) -> FakeDecision from {} {
+    if op.verb == "create" && op.manager == "owner" && data == WATCH_POD {
+        return .Reply(FakeReply { status: 201, body: INJECTED_POD })
+    }
+    if op.verb == "patch" && data == r#"{"spec":{"exact":9007199254740993}}"# {
+        return .Reply(FakeReply { status: 429, retry_after_ms: 3000,
+            body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","code":429}"# })
+    }
+    if op.verb == "delete" && data.contains("DeleteOptions") && data.contains("synthetic") {
+        return .Reply(FakeReply { status: 204 })
+    }
+    if op.verb == "update" && op.status && data.contains("Pending") {
+        return .Reply(FakeReply { status: 200, body: data.replace("Pending", "Running") })
+    }
+    .Reject { error: Error { message: "unexpected fake operation" } }
+}
+
+priv fn check_fake_writes(mut api: ApiClient) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+    let raw = api.execute(op, WATCH_POD) ?? return false
+    if raw != INJECTED_POD { return false }
+    op.verb = "patch"
+    op.name = "a"
+    let limited = try {
+        let _ = api.execute(op, r#"{"spec":{"exact":9007199254740993}}"#)?
+        false
+    } catch {
+        Error { code: 429, http_code: 429, retry_after_ms: 3000, reason, .. } => reason == "TooManyRequests",
+        Error { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => false,
+    }
+    op.verb = "update"
+    op.status = true
+    let data = INJECTED_POD.replace(r#""spec":"#, r#""status":{"phase":"Pending"},"spec":"#)
+    let updated = api.execute(op, data) ?? return false
+    op.verb = "delete"
+    op.status = false
+    op.precondition_uid = "synthetic"
+    let removed = api.execute(op, "") ?? return false
+    limited && updated.contains("Running") && removed.is_empty()
+}
+
+test "fake interceptor synthetic writes and status errors leave tracker and watches untouched" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let seen = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move seen) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { field_owner: "owner" }) { mut scoped =>
+            let ok = scoped.with_response_interceptor<bool>({ op, reply =>
+                let _ = seen.fetch_add(1, .SeqCst)
+                if op.verb == "patch" && reply.http_code != 429 { return reject_call(op, reply.body) }
+                ClientDecision.Proceed
+            }) { mut outer =>
+                let attempts = try outer.with_fake_interceptor<bool>(reply_for_write) { mut inner =>
+                    check_fake_writes(mut inner)
+                }
+                attempts is .Ok(passed) && passed
+            }?
+            assert ok && seen.load(.Acquire) == 4 && scoped.interceptors.is_empty()
+        }?
+        assert api.get_object(injected_pods(), "a")?.is_none() && stream.try_next()?.is_none()
+        let created = api.execute(Operation { verb: "create", version: "v1", kind: "Pod", ns: "dev" }, WATCH_POD)?
+        assert created.contains("fake-1")
+        let _ = expect_fake_event(stream, "ADDED", "dev", "a")?
+    }
+}
+
+test "fake interceptor responses on typed list pages and projected reads honor defaults and filters" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let page = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"42\"},\"items\":[$INJECTED_POD]}"
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { ns: "dev" }) { mut scoped =>
+            let ok = scoped.with_fake_interceptor<bool>({ op, body =>
+                if op.ns == "dev" && body.is_empty() {
+                    if op.verb == "list" && op.label_selector == "tier=test" {
+                        if op.continuation == "next" { return .Reply(FakeReply { status: 200, body: page.clone() }) }
+                        return .Reply(FakeReply { status: 200, body: r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42","continue":"next"},"items":[]}"# })
+                    }
+                    if op.verb == "get" && op.metadata_only { return .Reply(FakeReply { status: 200, body: INJECTED_POD }) }
+                }
+                FakeDecision.Reject { error: Error { message: "missing selector or scope" } }
+            }) { mut inner =>
+                let binding = injected_pods().typed<CachedFields>() ?? return false
+                let rows = inner.list_typed(binding, ListOptions { label_selector: "tier=test" }) ?? return false
+                let result = inner.get_metadata(injected_pods(), "a") ?? return false
+                let .Some(meta) = result else { return false }
+                rows.items.len() == 1 && rows.resource_version == "42" && rows.items[0].value.spec.groups == "test" &&
+                    meta.metadata.uid == "synthetic" && !meta.raw.contains("spec")
+            }?
+            assert ok
+        }?
+    }
+}
+
+test "fake interceptor cannot run work on a live or scripted client" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ran = false
+        let rejected = try api.with_fake_interceptor<bool>(delegate_fake) { mut _inner => ran = true; true }
+        assert rejected.is_err() && !ran && api.interceptors.is_empty()
+        // A transport without a script is a live client. Use an empty,
+        // disconnected endpoint and never perform a request in this test.
+        api.script = .None
+        let live = try api.with_fake_interceptor<bool>(delegate_fake) { mut _inner => ran = true; true }
+        assert live.is_err() && !ran && api.interceptors.is_empty()
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "fake interceptor keeps namespace GVK and raw body checks ahead of callbacks" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_fake_interceptor<bool>({ _op, _body =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            FakeDecision.Reply(FakeReply { status: 201, body: INJECTED_POD })
+        }) { mut outer =>
+            let create = Operation { version: "v1", kind: "Pod", verb: "create", ns: "dev" }
+            for bad in [
+                "{} extra", WATCH_POD.replace("dev", "qa"), WATCH_POD.replace("Pod", "Other"),
+                WATCH_POD.replace(r#""name":"#, r#""n\u0061me":"b","name":"#),
+            ] {
+                let sent: Option<str> = try outer.execute(create, bad)
+                if sent.is_some() { return false }
+            }
+            create.kind = "Other"
+            let unknown: Option<str> = try outer.execute(create, "{}")
+            if unknown.is_some() { return false }
+            let denied = try outer.with_interceptor<bool>(reject_call) { mut protected =>
+                let op = Operation { version: "v1", kind: "Pod", verb: "create", ns: "dev" }
+                check_rejection(mut protected, op, WATCH_POD)
+            }
+            denied is .Ok(done) && done
+        }?
+        assert ok && calls.load(.Acquire) == 0 && api.interceptors.is_empty()
+    }
+}
+
+test "fake interceptor denies malformed replies inconsistent statuses and mismatched identity" {
+    let examples = [
+        FakeReply { status: 200, body: "{}" },
+        FakeReply { status: 200, body: INJECTED_POD.replace("dev", "qa") },
+        FakeReply { status: 200, body: INJECTED_POD.replace("Pod", "Node") },
+        FakeReply { status: 200, body: INJECTED_POD.replace("v1", "v2") },
+        FakeReply { status: 200, body: INJECTED_POD.replace("synthetic", "") },
+        FakeReply { status: 200, body: INJECTED_POD.replace("1234", "") },
+        FakeReply { status: 200, body: INJECTED_POD.replace(r#""a""#, r#""other""#) },
+        FakeReply { status: 200, body: INJECTED_POD.replace(r#""uid":"#, r#""u\u0069d":"other","uid":"#) },
+        FakeReply { status: 200, body: r#"{"kind":"Status","status":"Success"}"# },
+        FakeReply { status: 204 }, FakeReply { status: 301 }, FakeReply { status: 600 },
+        FakeReply { status: 403, body: r#"{"kind":"Status","status":"Failure","reason":"NotFound"}"# },
+        FakeReply { status: 404, body: r#"{"kind":"Status","status":"Failure","reason":"Forbidden"}"# },
+        FakeReply { status: 404, body: r#"{"kind":"Status","status":"Failure","code":500}"# },
+        FakeReply { status: 404, body: INJECTED_POD },
+    ]
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        for i in 0..examples.len() {
+            let reply = examples[i].clone()
+            let refused = api.with_fake_interceptor<bool>({ _op, _body =>
+                FakeDecision.Reply(reply.clone())
+            }) { mut inner =>
+                let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "get", name: "a" }
+                let response: Option<Response> = try execute_request(mut inner, op, "")
+                response.is_none()
+            }?
+            assert refused && api.interceptors.is_empty()
+        }
+        let missing = api.with_fake_interceptor<bool>({ _op, _body =>
+            FakeDecision.Reply(FakeReply { status: 404, body: r#"{"kind":"Status","status":"Failure","reason":"NotFound","code":404}"# })
+        }) { mut inner =>
+            let result = inner.get_object(injected_pods(), "a") ?? return false
+            result.is_none()
+        }?
+        assert missing
+    }
+}
+
+test "fake interceptor verifies list registration and membership even on raw list" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let page = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[$INJECTED_POD]}"
+    let rows = [page.replace("PodList", "NodeList"), page.replace("dev", "other"),
+                page.replace(INJECTED_POD, "$INJECTED_POD,$INJECTED_POD")]
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            let refused = api.with_fake_interceptor<bool>({ _op, _body =>
+                FakeDecision.Reply(FakeReply { status: 200, body: row.clone() })
+            }) { mut inner =>
+                let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "list" }
+                let response: Option<str> = try inner.execute(op, "")
+                response.is_none()
+            }?
+            assert refused
+        }
+        let ok = api.with_fake_interceptor<bool>({ _op, _body =>
+            FakeDecision.Reply(FakeReply { status: 200, body: r#"{"apiVersion":"v1","kind":"Roster","metadata":{"resourceVersion":"1"},"items":[]}"# })
+        }) { mut inner =>
+            let list = inner.list_objects(Resource { version: "v1", kind: "Node", ns: "" }, ListOptions { list_kind: "Roster" }) ?? return false
+            list.kind == "Roster" && list.items.is_empty()
+        }?
+        assert ok
+    }
+}
+
+test "fake interceptor uses the discovered scale GVK and refuses changed UID on update" {
+    let fake = ApiFake.new([scalable_fake("Deployment")])?
+    defer ApiFake.close(move fake)
+    let scale = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"a","namespace":"dev","uid":"u","resourceVersion":"42"},"spec":{"replicas":7},"status":{"replicas":3}}"#
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_fake_interceptor<bool>({ op, _body =>
+            if op.subresource != "scale" { return FakeDecision.Delegate }
+            let response = if op.verb == "update" { scale.replace(r#""u""#, r#""other""#) } else { scale.clone() }
+            FakeDecision.Reply(FakeReply { status: 200, body: response })
+        }) { mut inner =>
+            let workload = Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }
+            let fetched = inner.get_scale(workload, "a") ?? return false
+            let .Some(snapshot) = fetched else { return false }
+            let op = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", name: "a", verb: "update", subresource: "scale" }
+            let denied: Option<str> = try inner.execute(op, scale)
+            snapshot.desired == 7 && snapshot.current == 3 && denied.is_none()
+        }?
+        assert ok
+    }
+}

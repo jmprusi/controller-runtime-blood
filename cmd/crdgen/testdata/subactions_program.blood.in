@@ -1,0 +1,48 @@
+namespace greeting
+
+priv fn run_subactions(path: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = mirror.runtime.Kubeconfig { path: path.clone(), server_options: true }
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer mirror.runtime.ApiClient.close(move api)
+    let request = PodBindingV1Request { target: PodBindingV1ObjectReference { kind: .Some("Node"), name: .Some("fixture-node") } }
+    let bound = api.submit_typed(pod_binding_v1(ns)?, request, mirror.runtime.ActionOptions {
+        name: "waiting", field_validation: "Strict",
+    })?
+    if bound.status != "Success" { fail mirror.runtime.Error { message: "missing binding acknowledgement" } }
+    let evict = PodEvictionV1Request { delete_options: .Some(PodEvictionV1DeleteOptions { grace_period_seconds: .Some(0) }) }
+    for name in ["preview", "spare"] {
+        let saved = api.submit_typed(pod_eviction_v1(ns)?, evict, mirror.runtime.ActionOptions {
+            name: name.clone(), field_validation: "Strict", dry_run: name == "preview",
+        })?
+        if saved.status != "Success" { fail mirror.runtime.Error { message: "missing eviction acknowledgement" } }
+    }
+    let token = ServiceAccountTokenV1Request { spec: .Some(ServiceAccountTokenV1Spec {
+        audiences: .Some(["urn:operator:fixture"]), expiration_seconds: .Some(600),
+    }) }
+    let issued = api.submit_typed(service_account_token_v1(ns)?, token, mirror.runtime.ActionOptions {
+        name: "fixture", field_validation: "Strict",
+    })?
+    if !(issued.status.token is .Some(value) && !value.is_empty() &&
+        issued.status.expiration_timestamp is .Some(expiration) && !expiration.is_empty()) {
+        fail mirror.runtime.Error { message: "incomplete TokenRequest response" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        // Never echo token values, response bodies or server diagnostics.
+        try {
+            run_subactions(args[0], args[1])?
+            0
+        } catch {
+            mirror.runtime.Error { .. } => 1,
+            std.sys.IoError { .. } => 3,
+            std.json.Bad { .. } => 4,
+        }
+    }
+}

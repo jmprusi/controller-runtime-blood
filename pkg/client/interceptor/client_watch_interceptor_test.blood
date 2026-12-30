@@ -1,0 +1,209 @@
+namespace mirror.runtime
+
+priv const WATCH_TEST_ROW: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"u","resourceVersion":"17","labels":{"tier":"test"}},"spec":{"groups":"private","unprojected":9007199254740993},"status":{"ready":true}}"#
+priv const WATCH_TEST_MARK: str = r#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"Pod","metadata":{"resourceVersion":"23","annotations":{"k8s.io/initial-events-end":"true"}}}}"#
+priv const WATCH_TEST_ERROR: str = r#"{"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","code":410,"reason":"Expired"}}"#
+
+priv struct WatchMask {
+    visits: view std.sync.Atomic<u64>,
+    replacement: Option<str> = .None,
+    deny: bool = false,
+    reject: bool = false,
+}
+
+priv fn count_watch_visit(visits: std.sync.Atomic<u64>) { let _ = visits.fetch_add(1, .SeqCst) }
+
+impl WatchInterceptor for WatchMask {
+    fn before(h: WatchMask, op: Operation) -> ClientDecision {
+        if h.deny || op.ns != "dev" || op.verb != "watch" || op.kind != "Pod" {
+            return .Reject { error: Error { code: 403, message: "denied watch" } }
+        }
+        .Proceed
+    }
+    fn event(h: WatchMask, event_type: str, obj: Object) -> WatchDecision {
+        count_watch_visit(h.visits)
+        if h.reject { return .Reject { error: Error { reason: "Blocked", code: 403, message: "denied event" } } }
+        if obj.metadata.name == "skip" { return .Drop }
+        if h.replacement is .Some(raw) { return .Replace { raw: raw.clone() } }
+        if obj.raw.contains("private") { return .Replace { raw: obj.raw.replace("private", "redacted") } }
+        .Keep
+    }
+}
+
+priv fn watch_frame(action: str, raw: str) -> str from {} {
+    "{\"type\":\"$action\",\"object\":$raw}"
+}
+
+priv fn watch_script(events: str, query: str) -> ApiScript fails { Error } {
+    let discovery = r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["watch"]}]}"#
+    ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        ApiStep { method: "GET", path: "$POD_PATH?$query", reply: events.clone() },
+    ])?
+}
+
+priv fn hook_watch_op() -> Operation {
+    Operation { version: "v1", kind: "Pod", verb: "watch", ns: "dev" }
+}
+
+test "watch interceptor rejects a watch before discovery or fake registration" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let visits = std.sync.Atomic.new<u64>(0)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let typed = target.typed<CachedFields>()?
+    let denied = WatchMask { visits, deny: true }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        try {
+            let stream = ApiClient.watch_with(script.client(), hook_watch_op(), WatchMask { visits, deny: true })?
+            InterceptedWatch.close(move stream)
+            assert false
+        } catch { Error { code, .. } => assert code == 403, err => fail err }
+        try {
+            let stream = ApiClient.watch_typed_with(script.client(), typed, WatchQuery {}, move denied)?
+            InterceptedTypedWatch.close(move stream)
+            assert false
+        } catch { Error { code, .. } => assert code == 403, err => fail err }
+    }
+    try {
+        let stream = fake.watch_with(target, WatchMask { visits, deny: true })?
+        InterceptedFakeWatch.close(move stream)
+        assert false
+    } catch { Error { code, .. } => assert code == 403 }
+    assert fake.script.state.with { mut state => state.fake.watchers.is_empty() }
+    assert script.verify()?.is_empty() && visits.load(.SeqCst) == 0
+}
+
+test "watch interceptor typed transformation preserves raw observations and bypasses bookmarks and sticky ERROR" {
+    let skip = watch_frame("ADDED", WATCH_TEST_ROW.replace(r#""name":"a""#, r#""name":"skip""#))
+    let added = watch_frame("ADDED", WATCH_TEST_ROW)
+    let updated = watch_frame("MODIFIED", WATCH_TEST_ROW.replace("17", "24"))
+    let deleted = watch_frame("DELETED", WATCH_TEST_ROW.replace("17", "25"))
+    let script = watch_script("$skip$added$WATCH_TEST_MARK$updated$deleted$WATCH_TEST_ERROR$added",
+        "labelSelector=team%3Dblue&resourceVersion=17&watch=true&allowWatchBookmarks=true")?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    let typed = Resource { version: "v1", kind: "Pod", ns: "dev" }.typed<CachedFields>()?
+    let query = WatchQuery { label_selector: "team=blue", resource_version: "17", allow_watch_bookmarks: true }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let stream = ApiClient.watch_typed_with(script.client(), typed, query, WatchMask { visits })?
+        defer InterceptedTypedWatch.close(move stream)
+        assert visits.load(.Acquire) == 0
+        let .Some(.Added { item }) = stream.next()? else { assert false; return }
+        assert item.value.spec.groups == "redacted" && item.observed.raw.contains("9007199254740993")
+        assert item.observed.raw == WATCH_TEST_ROW.replace("private", "redacted") && visits.load(.Acquire) == 2
+        let .Some(.Bookmark { resource_version, initial_end }) = stream.next()? else { assert false; return }
+        assert resource_version == "23" && initial_end && visits.load(.Acquire) == 2
+        assert stream.next()? is .Some(.Modified { item: now }) && now.observed.metadata.version == "24"
+        assert stream.next()? is .Some(.Deleted { item: last }) && last.observed.metadata.version == "25"
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false }
+                catch { Error { code, reason, .. } => assert code == 410 && reason == "Expired" }
+        }
+    }
+    assert script.verify()?.len() == 2 && visits.load(.Acquire) == 4
+}
+
+test "watch interceptor protects type metadata revision and status and rejects malformed originals before delegation" {
+    let added = watch_frame("ADDED", WATCH_TEST_ROW)
+    let visits = std.sync.Atomic.new<u64>(0)
+    let invalid = [
+        WATCH_TEST_ROW.replace("Pod", "Other"), WATCH_TEST_ROW.replace("v1", "v2"),
+        WATCH_TEST_ROW.replace("dev", "qa"), WATCH_TEST_ROW.replace(r#""name":"a""#, r#""name":"b""#),
+        WATCH_TEST_ROW.replace(r#""uid":"u""#, r#""uid":"u2""#), WATCH_TEST_ROW.replace("17", "18"),
+        WATCH_TEST_ROW.replace("test", "other"), WATCH_TEST_ROW.replace("true", "false"),
+        WATCH_TEST_ROW.replace(r#""metadata":"#, r#""MetaData":{},"metadata":"#),
+        WATCH_TEST_ROW.replace(r#""spec":"#, r#""sp\u0065c":{},"spec":"#),
+        "", "{}", "[]",
+    ]
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        for replacement in invalid {
+            let script = watch_script("$added$added", "watch=true")?
+            defer ApiScript.close(move script)
+            let hook = WatchMask { visits, replacement: .Some(replacement.clone()) }
+            let stream = ApiClient.watch_with(script.client(), hook_watch_op(), move hook)?
+            defer InterceptedWatch.close(move stream)
+            for i in 0..2 { assert (try stream.next()).is_err() }
+        }
+        for malformed in [added.replace("dev", "qa"), added.replace(r#""uid":"u""#, r#""uid":"""#),
+            added.replace(r#""object":"#, r#""object":{},"object":"#)] {
+            let script = watch_script("$malformed$added", "watch=true")?
+            defer ApiScript.close(move script)
+            let stream = ApiClient.watch_with(script.client(), hook_watch_op(), WatchMask { visits })?
+            defer InterceptedWatch.close(move stream)
+            for i in 0..2 { assert (try stream.next()).is_err() }
+        }
+    }
+    assert visits.load(.Acquire) == invalid.len()
+}
+
+test "watch interceptor sees only projected metadata and cannot restore a full payload" {
+    let added = watch_frame("ADDED", WATCH_TEST_ROW)
+    let script = watch_script("$added$WATCH_TEST_MARK", "watch=true")?
+    defer ApiScript.close(move script)
+    let other = watch_script(added, "watch=true")?
+    defer ApiScript.close(move other)
+    let visits = std.sync.Atomic.new<u64>(0)
+    let op = hook_watch_op()
+    op.metadata_only = true
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let stream = ApiClient.watch_with(script.client(), op, WatchMask { visits })?
+        defer InterceptedWatch.close(move stream)
+        let .Some(row) = stream.next()? else { assert false; return }
+        assert row.contains("PartialObjectMetadata") && !row.contains("private") && !row.contains("spec")
+        assert stream.next()? is .Some(mark) && mark.contains("BOOKMARK")
+        assert stream.next()?.is_none() && visits.load(.Acquire) == 1
+        let hook = WatchMask { visits, replacement: .Some(WATCH_TEST_ROW) }
+        let guarded = ApiClient.watch_with(other.client(), op, move hook)?
+        defer InterceptedWatch.close(move guarded)
+        assert (try guarded.next()).is_err() && visits.load(.Acquire) == 2
+    }
+}
+
+@derive(Copy)
+priv struct AllowEvents {}
+
+impl WatchInterceptor for AllowEvents {
+    fn event(h: AllowEvents, event_type: str, obj: Object) -> WatchDecision { .Keep }
+}
+
+test "watch interceptor leaves ordinary payloads untouched and typed decode failures cannot skip to the next event" {
+    let bad = watch_frame("MODIFIED", WATCH_TEST_ROW.replace(r#""private""#, "false"))
+    let good = watch_frame("ADDED", WATCH_TEST_ROW)
+    let stream_rows = "$bad$good"
+    let raw = watch_script(stream_rows, "watch=true")?
+    defer ApiScript.close(move raw)
+    let typed = watch_script(stream_rows, "watch=true")?
+    defer ApiScript.close(move typed)
+    let binding = Resource { version: "v1", kind: "Pod", ns: "dev" }.typed<CachedFields>()?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let wire = ApiClient.watch_with(raw.client(), hook_watch_op(), AllowEvents {})?
+        defer InterceptedWatch.close(move wire)
+        assert wire.next()? == .Some(bad.clone()) && wire.next()? == .Some(good.clone())
+        assert wire.next()?.is_none()
+        let stream = ApiClient.watch_typed_with(typed.client(), binding, WatchQuery {}, AllowEvents {})?
+        defer InterceptedTypedWatch.close(move stream)
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false }
+                catch { Error { message, .. } => assert message == "invalid typed watch event" }
+        }
+    }
+}
+
+test "watch interceptor keeps caller rejection sticky even when later data is already available" {
+    let first = watch_frame("ADDED", WATCH_TEST_ROW)
+    let script = watch_script("$first$first", "watch=true")?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let stream = ApiClient.watch_with(script.client(), hook_watch_op(), WatchMask { visits, reject: true })?
+        defer InterceptedWatch.close(move stream)
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false }
+                catch { Error { code, reason, .. } => assert code == 403 && reason == "Blocked" }
+        }
+    }
+    assert visits.load(.SeqCst) == 1
+}

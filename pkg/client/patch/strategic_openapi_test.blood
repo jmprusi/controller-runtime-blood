@@ -1,0 +1,64 @@
+namespace mirror.runtime
+
+// Includes both forms of Kubernetes references. One schema array has
+// structural list metadata but no strategic directive, so it is replaced.
+priv const OPENAPI_POD: str = r#"{"openapi":"3.0.0","components":{"schemas":{
+  "io.k8s.api.core.v1.Pod":{"x-kubernetes-group-version-kind":[{"group":"","version":"v1","kind":"Pod"}],"properties":{"spec":{"allOf":[{"$ref":"\u0023/components/schemas/Spec"}]}}},
+  "Spec":{"type":"object","properties":{
+    "containers":{"type":"array","x-kubernetes-patch-strategy":"merge","x-kubernetes-patch-merge-key":"name","items":{"$ref":"\u0023/components/schemas/Container"}},
+    "mode":{"type":"object","x-kubernetes-patch-strategy":"unknown"},
+    "flags":{"type":"array","x-kubernetes-patch-strategy":"unsupported","items":{"type":"string"}}
+  }},
+  "Container":{"type":"object","properties":{
+    "name":{"type":"string"},
+    "args":{"type":"array","x-kubernetes-list-type":"set","items":{"type":"string"}},
+    "env":{"type":"array","x-kubernetes-patch-strategy":"merge","x-kubernetes-patch-merge-key":"name","items":{"type":"object","properties":{"name":{"type":"string"}}}},
+    "ports":{"type":"array","x-kubernetes-patch-strategy":"merge","x-kubernetes-patch-merge-key":"containerPort","items":{"type":"object","properties":{"containerPort":{"type":"integer"}}}}
+  }}
+}}}"#
+
+test "OpenAPI v3 strategic metadata produces the same Pod edits as the explicit policies" {
+    let script = ApiScript.new([ApiStep { method: "GET", path: "/openapi/v3/api/v1", reply: OPENAPI_POD.clone() }])?
+    defer ApiScript.close(move script)
+    let schema = provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.strategic_schema("v1", "Pod")?
+    }
+    let calls = script.verify()?
+    assert calls.len() == 1 && calls[0].accept == "application/json"
+    let declared = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    for edit in [old.raw.replace("first", "changed"), old.raw.replace("8080", "8000"),
+        old.raw.replace("old", "new"), old.raw.replace(STRATEGIC_SIDES, r#"{"name":"side"}"#)] {
+        assert schema.patch(old, edit, true)? == declared.patch(old, edit, true)?
+    }
+}
+
+test "OpenAPI v3 rejects duplicate, external, cyclic and mismatched built-in types" {
+    for invalid in [
+        OPENAPI_POD.replace("3.0.0","2.0.0"),
+        OPENAPI_POD.replace("io.k8s.api.core.v1.Pod","org.example.v1.Pod"),
+        OPENAPI_POD.replace(r#""kind":"Pod""#,r#""kind":"Other""#),
+        OPENAPI_POD.replace(r#""kind":"Pod""#,r#""kind":"Pod","kind":"Pod""#),
+        OPENAPI_POD.replace(r#"\u0023/components/schemas/Spec"#, "https://example.invalid/remote"),
+        OPENAPI_POD.replace("schemas/Spec","schemas/Unknown"),
+        OPENAPI_POD.replace("schemas/Spec","schemas/io.k8s.api.core.v1.Pod"),
+        OPENAPI_POD.replace(r#""x-kubernetes-patch-merge-key":"containerPort""#,r#""x-kubernetes-patch-merge-key":"missing""#),
+    ] {
+        let parsed: Option<StrategicSchema> = try StrategicSchema.from_openapi_v3("v1", "Pod", invalid)
+        assert parsed.is_none()
+    }
+}
+
+test "OpenAPI v3 preserves unchanged unsupported directives and rejects edits and removals" {
+    let schema = StrategicSchema.from_openapi_v3("v1", "Pod", OPENAPI_POD)?
+    let payload = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"uid","resourceVersion":"1"},"spec":{"mode":{"id":"a"},"flags":["one"]}}"#
+    let obj = Object.from_json(payload)?
+    assert schema.patch(obj, payload, false)? == "{}"
+    for edit in [payload.replace("one","two"), payload.replace(r#","flags":["one"]"#,""), payload.replace(r#""id":"a""#,r#""id":"b""#)] {
+        let patch: Option<str> = try schema.patch(obj, edit, false)
+        assert patch.is_none()
+    }
+    assert (try schema.replace_list("spec.flags")).is_err()
+}

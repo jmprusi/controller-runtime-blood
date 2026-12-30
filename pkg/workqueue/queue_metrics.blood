@@ -1,0 +1,141 @@
+namespace mirror.workqueue
+
+// Integer cutoffs for the twelve finite exponential buckets. Repeated
+// floating-point multiplication makes 10us and 100us just below the exact
+// nanosecond boundary in the upstream Prometheus histogram.
+priv const QUEUE_NS: [u64; 12] = [
+    10, 100, 1000, 9999, 99999, 1_000_000, 10_000_000, 100_000_000,
+    1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000,
+]
+
+pub struct QueueDuration {
+    pub counts: [u64; 13] = [0; 13],
+    pub seconds: u64 = 0,
+    pub nanos: u64 = 0,
+}
+
+pub struct QueueSnapshot {
+    pub adds: u64 = 0,
+    pub retries: u64 = 0,
+    pub classes: u64 = 0,
+    pub priorities: [i32; 25] = [0; 25],
+    pub depth: [u64; 26] = [0; 26],
+    pub wait: QueueDuration = QueueDuration {},
+    pub work: QueueDuration = QueueDuration {},
+    pub longest: u64 = 0,
+    pub unfinished: u64 = 0,
+}
+
+/// A registration's bounded metrics. The manager runs at most 32 workers.
+pub struct QueueMetrics {
+    priv stats: QueueSnapshot = QueueSnapshot {},
+    priv started: [u64; 32] = [0; 32],
+    priv active: u64 = 0,
+}
+
+pub fn QueueMetrics.new() -> QueueMetrics { QueueMetrics {} }
+
+/// Call only after the dispatcher and its worker pool have joined. Empty
+/// the gauges without fabricating completions for canceled work.
+pub fn QueueMetrics.retire(mut m: QueueMetrics) {
+    m.stats.depth = [0u64; 26]
+    m.active = 0
+    m.started = [0u64; 32]
+}
+
+pub fn QueueMetrics.snapshot(m: QueueMetrics) -> QueueSnapshot from {} {
+    let v = m.stats.clone()
+    let now = std.sync.wait_clock_ns()
+    for i in 0..32 {
+        if m.active & (1u64 << i) == 0 { continue }
+        let age = now.saturating_sub(m.started[i])
+        v.longest = std.num.max(v.longest, age)
+        v.unfinished = v.unfinished.saturating_add(age)
+    }
+    move v
+}
+
+/// Record a duration in nanoseconds using the upstream exponential bucket bounds.
+pub fn duration_observe(mut h: QueueDuration, elapsed: u64) {
+    let index = 0u64
+    while index < 12 && elapsed > QUEUE_NS[index] { index += 1 }
+    h.counts[index] += 1
+    h.nanos += elapsed % 1_000_000_000
+    h.seconds += elapsed / 1_000_000_000 + h.nanos / 1_000_000_000
+    h.nanos %= 1_000_000_000
+}
+
+priv fn depth_class(mut stats: QueueSnapshot, priority: i32) -> u64 {
+    for i in 0..std.num.min(25u64, stats.classes) {
+        if stats.priorities[i] == priority { return i }
+    }
+    if stats.classes >= 25 { stats.classes = 26; return 25 }
+    let i = stats.classes
+    stats.priorities[i] = priority
+    stats.classes += 1
+    i
+}
+
+priv fn ready_metric(mut q: Queue, name: str, priority: i32, prior: Option<u64>) {
+    let .Some(m) = q.metrics else { return }
+    let index = m.with { mut value =>
+        if prior is .Some(old) { value.stats.depth[old] -= 1 }
+        else { value.stats.adds += 1 }
+        let index = depth_class(mut value.stats, priority)
+        value.stats.depth[index] += 1
+        index
+    }
+    let _ = q.keys.modify(name) { mut entry =>
+        entry.metric_slot = index
+        if prior.is_none() { entry.stamp = std.sync.wait_clock_ns() }
+    }
+}
+
+priv fn begin_metric(mut q: Queue, name: str) {
+    let .Some(m) = q.metrics else { return }
+    let .Some(entry) = q.keys.lookup(name) else { return }
+    let slot = m.with { mut value =>
+        value.stats.depth[entry.metric_slot] -= 1
+        let now = std.sync.wait_clock_ns()
+        duration_observe(mut value.stats.wait, now.saturating_sub(entry.stamp))
+        let index = 0u64
+        while value.active & (1u64 << index) != 0 { index += 1 }
+        value.active |= 1u64 << index
+        value.started[index] = now
+        index
+    }
+    let _ = q.keys.modify(name) { mut state => state.metric_slot = slot }
+}
+
+priv fn end_metric(q: Queue, slot: u64) {
+    let .Some(m) = q.metrics else { return }
+    m.with { mut value =>
+        let duration = std.sync.wait_clock_ns().saturating_sub(value.started[slot])
+        duration_observe(mut value.stats.work, duration)
+        value.active ^= 1u64 << slot
+    }
+}
+
+/// One meter per registration. As in the controller worker pool, take
+/// allows at most 32 simultaneous dispatches on a measured queue.
+pub fn Queue.with_metrics(policy: RetryPolicy, scope: str, limiter: Option<RateLimiter>,
+    meter: std.sync.Mutex<QueueMetrics>) -> Queue from { meter } {
+    let q = Queue.with_limiter(policy, scope, limiter)
+    q.metrics = .Some(meter)
+    move q
+}
+
+/// Discard an expired LIST's partial queue before any worker was started.
+pub fn Queue.discard_snapshot(mut q: Queue) {
+    if q.active > 0 || !q.delayed.is_empty() { return }
+    // A managed driver receives complete shared snapshots only.
+    if q.has_driver() { q.broken = true; return }
+    if q.metrics is .Some(m) { m.with { mut v => v.stats.depth = [0u64; 26] } }
+    reset_custom(mut q)
+    reset_timers(mut q)
+    q.keys = Map.new<str, State>()
+    q.ready = std.VecDeque.new<str>()
+    q.ranked.clear()
+    q.fifo_priority = 0
+    q.sequence = 0
+}

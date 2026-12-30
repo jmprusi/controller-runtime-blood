@@ -1,0 +1,89 @@
+namespace mirror.runtime
+
+// Check decoded keys so a Unicode escape cannot hide a duplicate member.
+// Values stay in their original wire representation, including large numbers.
+priv fn unique_patch_keys(doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let cursor = doc
+    match doc.kind()? {
+        .Object => {
+            let seen = Map.new<str, bool>()
+            loop {
+                let .Some(field) = cursor.next_field()? else { break }
+                let key = field.key_str()?
+                if seen.contains(key) { fail Error { message: "duplicate merge patch field" } }
+                seen.insert(move key, true)
+                unique_patch_keys(field.value)?
+            }
+        },
+        .Array => {
+            loop {
+                let .Some(item) = cursor.next_elem()? else { break }
+                unique_patch_keys(item)?
+            }
+        },
+        _ => {},
+    }
+}
+
+// Append only fields the caller controls. Identity restrictions apply to
+// top-level metadata, never to an embedded object such as a Pod template.
+priv fn append_patch_fields(mut out: std.text.Builder, doc: std.json.Cursor, metadata: bool)
+    fails { Error, std.json.Bad } {
+    let cursor = doc
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if metadata {
+            if key == "name" || key == "namespace" || key == "generateName" || key == "uid" || key == "resourceVersion" {
+                fail Error { message: "observed patch cannot set metadata.$key" }
+            }
+        } else {
+            if key == "metadata" { continue }
+            if key == "apiVersion" || key == "kind" { fail Error { message: "observed patch cannot set $key" } }
+        }
+        let raw = std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid merge patch value" }
+        out.push_str(",")
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(raw)
+    }
+}
+
+priv fn observed_patch(obj: Object, changes: str) -> str from {} fails { Error, std.json.Bad } {
+    require_revision(obj)?
+    validate_op(obj.operation("patch"))?
+    let doc = document(changes)?
+    if !(doc.kind()? is .Object) { fail Error { message: "expected a merge patch object" } }
+    unique_patch_keys(doc)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"metadata\":{\"resourceVersion\":")
+    out.push_str(std.json.encode(obj.metadata.version))
+    if doc.get_field("metadata")? is .Some(meta) {
+        if !(meta.kind()? is .Object) { fail Error { message: "expected a metadata object" } }
+        append_patch_fields(mut out, meta, true)?
+    }
+    out.push_str("}")
+    append_patch_fields(mut out, doc, false)?
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+/// Send one JSON object merge patch conditional on the observed revision.
+/// A conflict goes back to the caller for a fresh read and recomputation.
+pub fn ApiClient.patch_observed(mut api: ApiClient, obj: Object, changes: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let _ = apply_observed(mut api, obj, changes, false)?
+}
+
+// Keep the HTTP response available until a child reconciler has distinguished
+// a missing object from a discovery failure or an inconsistent Status.
+priv fn apply_observed(mut api: ApiClient, obj: Object, changes: str, allow_missing: bool) -> Option<str> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let body = observed_patch(obj, changes)?
+    let op = obj.operation("patch")
+    let reply = execute_request(mut api, op, body)?
+    if allow_missing && object_not_found(reply) { return .None }
+    .Some(checked_execution(api, op, move reply)?)
+}

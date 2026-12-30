@@ -1,0 +1,184 @@
+namespace mirror.runtime
+
+/// A singular or plural resource name. A detached RESTMapper treats an empty
+/// group or version as a wildcard. On ApiClient the group is exact (empty
+/// selects core), and an empty version searches that group's served versions.
+pub struct RESTResource { pub resource: str, pub group: str = "", pub version: str = "" }
+
+priv struct MapperEntry { mapping: RESTMapping, singular: str }
+
+priv struct MapperVersion {
+    group: str,
+    version: str,
+    preferred: bool,
+    kinds: Map<str, u64> = Map.new<str, u64>(),
+    resources: Map<str, u64> = Map.new<str, u64>(),
+    entries: Vec<MapperEntry> = [],
+}
+
+/// A detached discovery snapshot. Register one resource list per group/version.
+/// Groups and their versions retain registration order for plural lookups.
+/// A single lookup gives priority to core v1, then to the preferred version
+/// in the first matching group. Create a fresh mapper to refresh the snapshot.
+pub struct RESTMapper { priv versions: Vec<MapperVersion> }
+
+pub fn RESTMapper.new() -> RESTMapper { RESTMapper { versions: [] } }
+
+/// Add one complete APIResourceList atomically. Subresources and short names
+/// are outside this index. Reject conflicting aliases within a single version.
+pub fn RESTMapper.add_discovery(mut mapper: RESTMapper, raw: str, preferred: bool) fails { Error, std.json.Bad } {
+    unique_patch_keys(document(raw)?)?
+    let list = std.json.decode<Discovery>(raw)?
+    add_mapper_version(mut mapper, list, preferred)?
+}
+
+/// Import a group/version already fetched by this client, with no I/O.
+/// Later ApiClient invalidation does not affect a detached mapper.
+pub fn RESTMapper.add_cached(mut mapper: RESTMapper, api: ApiClient, api_version: str, preferred: bool) fails { Error } {
+    let .Some(list) = api.discovered.get_view(api_version) else {
+        fail Error { message: "no cached discovery for $api_version" }
+    }
+    add_mapper_version(mut mapper, list, preferred)?
+}
+
+priv fn add_mapper_version(mut mapper: RESTMapper, list: Discovery, preferred: bool) fails { Error } {
+    let index = index_mapper_version(list, preferred)?
+    let position = mapper.versions.len()
+    for i in 0..mapper.versions.len() {
+        let existing = mapper.versions[i]
+        if existing.group != index.group { continue }
+        if existing.version == index.version || (preferred && existing.preferred) {
+            fail Error { message: "duplicate discovery version or conflicting preference" }
+        }
+        position = i + 1
+    }
+    mapper.versions.insert(position, move index) ?? fail Error { message: "invalid mapper insertion" }
+}
+
+priv fn index_mapper_version(list: Discovery, preferred: bool) -> MapperVersion from {} fails { Error } {
+    if (!list.kind.is_empty() && list.kind != "APIResourceList") ||
+       (!list.api_version.is_empty() && list.api_version != "v1") {
+        fail Error { message: "expected a v1 APIResourceList" }
+    }
+    validate_target(Operation { verb: "reconcile", version: list.version.clone(), kind: "List" })?
+    let group = scheme_group(list.version)
+    let parts = std.text.split_once(list.version, "/") ?? std.text.Pair { before: "", after: list.version.clone() }
+    let index = MapperVersion { group, version: parts.after, preferred }
+    for item in list.resources {
+        if item.name.contains("/") { continue }
+        let lower = std.text.lower(item.kind)
+        let singular = if item.singular.is_empty() { lower.clone() } else { item.singular.clone() }
+        if !resource_name(item.name) || !resource_name(singular) || !resource_name(lower) ||
+           (!item.group.is_empty() && item.group != index.group) ||
+           (!item.version.is_empty() && item.version != index.version) {
+            fail Error { message: "invalid root discovery resource" }
+        }
+        add_mapper_entry(mut index, item.kind, item.name, singular, item.namespaced, true)?
+        // client-go synthesizes these aliases even though discovery does not
+        // advertise list kinds as independent REST endpoints.
+        add_mapper_entry(mut index, "${item.kind}List", "${lower}lists", "${lower}list", item.namespaced, false)?
+    }
+    add_mapper_entry(mut index, "List", "lists", "list", false, false)?
+    move index
+}
+
+priv fn add_mapper_entry(mut index: MapperVersion, kind: str, plural: str, singular: str, namespaced: bool, alias: bool)
+    fails { Error } {
+    let lower = std.text.lower(kind)
+    if index.kinds.contains(kind) || (alias && index.kinds.contains(lower)) ||
+       index.resources.contains(plural) || index.resources.contains(singular) {
+        fail Error { message: "conflicting discovery alias for $kind" }
+    }
+    let gv = if index.group.is_empty() { index.version.clone() } else { "${index.group}/${index.version}" }
+    let mapping = RESTMapping { api_version: gv, group: index.group.clone(), version: index.version.clone(),
+        kind: kind.clone(), resource: plural.clone(), namespaced }
+    let pos = index.entries.len()
+    index.kinds.insert(kind.clone(), pos)
+    if alias { index.kinds.insert(move lower, pos) }
+    index.resources.insert(plural.clone(), pos)
+    if plural != singular { index.resources.insert(singular.clone(), pos) }
+    index.entries.push(MapperEntry { mapping, singular: singular.clone() })
+}
+
+priv fn preferred_mapping(mapper: RESTMapper, candidates: Vec<RESTMapping>) -> RESTMapping from {} {
+    for item in candidates {
+        if item.group.is_empty() && item.version == "v1" { return item.clone() }
+    }
+    for index in mapper.versions {
+        if index.group != candidates[0].group || !index.preferred { continue }
+        for item in candidates {
+            if item.group == index.group && item.version == index.version { return item.clone() }
+        }
+        break
+    }
+    candidates[0].clone()
+}
+
+/// An empty group here means core. Versions are unqualified, e.g. ["v1"].
+/// Filter by the requested versions but preserve discovery order.
+pub fn RESTMapper.rest_mappings(mapper: RESTMapper, group: str, kind: str, versions: Vec<str>)
+    -> Vec<RESTMapping> from {} fails { Error } {
+    let results = Vec.new<RESTMapping>()
+    let specific = false
+    for v in versions { if !v.is_empty() && v != "__internal" { specific = true } }
+    for index in mapper.versions {
+        if index.group != group || (specific && !versions.contains(index.version)) { continue }
+        let .Some(i) = index.kinds.get_cloned(kind) else { continue }
+        let item = index.entries[i].mapping.clone()
+        item.kind = kind.clone()
+        results.push(move item)
+    }
+    if results.is_empty() { fail Error { reason: "NoKindMatch", message: "no discovery mapping for kind $kind" } }
+    move results
+}
+
+/// Explicit version order takes precedence over the discovered preference.
+pub fn RESTMapper.rest_mapping(mapper: RESTMapper, group: str, kind: str, versions: Vec<str>)
+    -> RESTMapping from {} fails { Error } {
+    let matches = mapper.rest_mappings(group, kind, versions)?
+    for v in versions {
+        for item in matches { if item.version == v { return item.clone() } }
+    }
+    preferred_mapping(mapper, matches)
+}
+
+/// Reverse lookups return complete mappings so callers have the canonical
+/// plural, kind and scope together. A group prefix matches only when the
+/// version is unspecified. Resource matching is case-insensitive.
+pub fn RESTMapper.resources_for(mapper: RESTMapper, query: RESTResource)
+    -> Vec<RESTMapping> from {} fails { Error } {
+    let key = std.text.lower(query.resource)
+    let specific = !query.version.is_empty() && query.version != "__internal"
+    let results = Vec.new<RESTMapping>()
+    for index in mapper.versions {
+        if specific && index.version != query.version { continue }
+        if !query.group.is_empty() && index.group != query.group &&
+           (specific || !index.group.starts_with(query.group)) { continue }
+        let .Some(i) = index.resources.get_cloned(key) else { continue }
+        results.push(index.entries[i].mapping.clone())
+    }
+    if results.is_empty() { fail Error { reason: "NoResourceMatch", message: "no discovery mapping for resource $key" } }
+    move results
+}
+
+pub fn RESTMapper.resource_for(mapper: RESTMapper, query: RESTResource) -> RESTMapping from {} fails { Error } {
+    preferred_mapping(mapper, mapper.resources_for(query)?)
+}
+
+pub fn RESTMapper.kinds_for(mapper: RESTMapper, query: RESTResource) -> Vec<RESTMapping> from {} fails { Error } {
+    mapper.resources_for(query)?
+}
+
+pub fn RESTMapper.kind_for(mapper: RESTMapper, query: RESTResource) -> RESTMapping from {} fails { Error } {
+    mapper.resource_for(query)?
+}
+
+/// Like the multi-mapper, take the first discovery match, without applying
+/// version priorities. A singular input maps to the same singular name.
+pub fn RESTMapper.resource_singularizer(mapper: RESTMapper, resource: str) -> str from {} fails { Error } {
+    let key = std.text.lower(resource)
+    for index in mapper.versions {
+        if index.resources.get_cloned(key) is .Some(i) { return index.entries[i].singular.clone() }
+    }
+    fail Error { reason: "NoResourceMatch", message: "no singular discovery mapping for $key" }
+}

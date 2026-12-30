@@ -1,0 +1,120 @@
+namespace mirror.runtime
+
+/// An exact HTTP expectation for a scripted client. Include discovery
+/// requests in order. A watch body contains a finite sequence of events.
+pub struct ApiStep {
+    pub method: str,
+    pub path: str,
+    pub status: u64 = 200,
+    pub reply: str = "",
+    pub retry_after_ms: u64 = 0,
+    pub interrupted: bool = false,
+}
+
+/// The request after discovery and serialization, without credentials.
+pub struct RecordedRequest {
+    pub method: str,
+    pub path: str,
+    pub media: str,
+    pub accept: str,
+    pub body: str,
+}
+
+priv linear struct ScriptState {
+    steps: Vec<ApiStep>,
+    calls: Vec<RecordedRequest> = Vec.new<RecordedRequest>(),
+    failed: bool = false,
+    fake: FakeStore = FakeStore {},
+}
+
+/// An in-memory sequence of expected requests. Scripts have no live endpoint,
+/// filesystem paths or bearer token. A mismatch fails even if the caller
+/// catches the original error, and never falls through to a network client.
+pub linear struct ApiScript {
+    priv state: std.sync.Mutex<ScriptState>,
+    // Only borrowed ApiFake sessions redirect their dispatch. Never hold a
+    // session lock and a tracker lock together or while invoking user code.
+    priv tracker: Option<view std.sync.Mutex<ScriptState>> = .None,
+}
+
+priv fn script_state(script: ApiScript) -> view std.sync.Mutex<ScriptState> from { script } {
+    if script.tracker is .Some(shared) { return shared }
+    script.state
+}
+
+pub fn ApiScript.new(move steps: Vec<ApiStep>) -> ApiScript fails { Error } {
+    for step in steps {
+        if step.method != "GET" && step.method != "POST" && step.method != "PUT" &&
+            step.method != "PATCH" && step.method != "DELETE" {
+            fail Error { message: "invalid scripted method" }
+        }
+        if !step.path.starts_with("/") || step.status < 200 || step.status > 599 {
+            fail Error { message: "invalid scripted path or response status" }
+        }
+    }
+    ApiScript { state: std.sync.Mutex.new(ScriptState { steps }) }
+}
+
+pub fn ApiScript.close(move script: ApiScript) {
+    let ApiScript { state, .. } = move script
+    let ScriptState { fake, .. } = std.sync.Mutex.into_inner(move state)
+    let FakeStore { watchers, backend, .. } = move fake
+    std.Vec.drain_with(move watchers) { move watcher => release_fake_sink(move watcher) }
+    std.Vec.drain_with(move backend) { move driver => close_fake_backend(move driver) }
+}
+
+/// The returned client owns a fresh discovery cache. All of its HTTP
+/// exchanges are served by this script, including error responses.
+pub fn ApiScript.client(script: ApiScript) -> ApiClient from { script } {
+    let connection = connectable(Endpoint { authority: "", addresses: Vec.new<std.sys.SocketAddr>(), token: "", config: .None })
+    ApiClient { connection, script: .Some(script), discovered: Map.new<str, Discovery>() }
+}
+
+/// Verify all expected requests were made in order, and return a detached
+/// recording so a test can inspect request bodies and content types.
+pub fn ApiScript.verify(script: ApiScript) -> Vec<RecordedRequest> from {} fails { Error } {
+    script_state(script).with { mut state =>
+        if state.failed { fail Error { message: "unexpected request in API script" } }
+        if state.calls.len() != state.steps.len() {
+            fail Error { message: "API script expected ${state.steps.len()} requests, received ${state.calls.len()}" }
+        }
+        state.calls.clone()
+    }
+}
+
+priv fn scripted_reply(script: ApiScript, req: WireRequest) -> Response from {} fails { Error } {
+    script_state(script).with { mut state =>
+        if !state.fake.resources.is_empty() { return fake_reply(mut state.fake, req) }
+        let index = state.calls.len()
+        if state.failed || index >= state.steps.len() {
+            state.failed = true
+            fail Error { message: "unexpected request after API script ended" }
+        }
+        let step = state.steps[index]
+        if req.method != step.method || req.path != step.path {
+            state.failed = true
+            fail Error { message: "API request ${index+1} did not match the scripted method and path" }
+        }
+        state.calls.push(RecordedRequest {
+            method: req.method.to_owned(), path: req.path.to_owned(), media: req.media.to_owned(),
+            accept: req.accept.to_owned(), body: req.body.to_owned(),
+        })
+        if step.interrupted { fail interrupted_exchange("scripted connection interrupted") }
+        api_response(step.status, step.reply.clone(), step.retry_after_ms)
+    }
+}
+
+/// Decode one observed object for a direct reconciler call. As for a live
+/// GET, require a concrete name, version, kind, UID and resourceVersion.
+pub fn Object.from_json(raw: str) -> Object from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let resource = Resource {
+        version: doc.field("apiVersion")?.as_str()?, kind: doc.field("kind")?.as_str()?,
+        ns: doc.field("metadata")?.str_or("namespace", "")?,
+    }
+    let obj = resource_object(doc, resource, false)?
+    resource.validate_key(obj.metadata.name)?
+    require_revision(obj)?
+    move obj
+}

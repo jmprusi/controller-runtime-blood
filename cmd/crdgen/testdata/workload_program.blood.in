@@ -1,0 +1,78 @@
+namespace greeting
+
+// Minimal consumer generated from the same API server's two OpenAPI
+// documents. The service account cannot GET either kind or run a Pod.
+priv fn workload() -> DeploymentV1Apply from {} {
+    let labels = Map.new<str, str>()
+    labels.insert("app", "demo")
+    let selector = DeploymentV1ApplyLabelSelector { match_labels: .Some(labels.clone()) }
+    let container = DeploymentV1ApplyContainer { name: .Some("operator"), image: .Some("example.invalid/operator:v1") }
+    let template = DeploymentV1ApplyPodTemplateSpec {
+        metadata: .Some(DeploymentV1ApplyObjectMeta { labels: .Some(move labels) }),
+        spec: .Some(DeploymentV1ApplyPodSpec { containers: .Some([move container]) }),
+    }
+    let spec = DeploymentV1ApplySpec {
+        replicas: .Some(0), selector: .Some(move selector), template: .Some(move template),
+    }
+    DeploymentV1Apply { spec: .Some(move spec) }
+}
+
+priv fn check_workload(item: DeploymentV1) fails { mirror.runtime.Error } {
+    if item.spec.replicas != .Some(0) ||
+        !(item.spec.strategy is .Some(strategy) && strategy.type_field == .Some("RollingUpdate")) ||
+        !(item.spec.template.spec is .Some(pod) && pod.containers.len() == 1 &&
+            pod.containers[0].image_pull_policy == .Some("IfNotPresent")) {
+        fail mirror.runtime.Error { message: "lost replica count or server defaults" }
+    }
+}
+
+priv fn apply_models(path: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    // The schema model has literal dollar keys and a recursive child.
+    let sample = CustomResourceDefinitionV1ApplyJSONSchemaProps {
+        json_ref: .Some("local"), json_schema: .Some("draft"),
+    }
+    let raw = std.json.encode(sample)
+    if !raw.contains(r#""$ref":"local""#) || !raw.contains(r#""$schema":"draft""#) {
+        fail mirror.runtime.Error { message: "lost JSON schema wire fields" }
+    }
+    let shape = std.json.decode<CustomResourceDefinitionV1JSONSchemaProps>(r#"{"$ref":"local","allOf":[{"type":"object"}]}"#)?
+    if shape.json_ref != .Some("local") || !(shape.all_of is .Some(children) && children.len() == 1) {
+        fail mirror.runtime.Error { message: "lost recursive schema value" }
+    }
+    let api = mirror.runtime.ApiClient.from_kubeconfig(mirror.runtime.Kubeconfig { path: path.clone() })?
+    defer mirror.runtime.ApiClient.close(move api)
+    let options = mirror.runtime.ApplyOptions { field_manager: "model-writer" }
+    let data = Map.new<str, str>()
+    data.insert("region", "west")
+    data.insert("empty", "")
+    let cm = api.apply_typed(config_map_v1(ns)?, "settings", ConfigMapV1Apply { data: .Some(move data) }, options)?
+    if !(cm.value.data is .Some(fields) && fields.get_cloned("empty") == .Some("")) {
+        fail mirror.runtime.Error { message: "empty value omitted" }
+    }
+    let binding = deployment_v1(ns)?
+    let saved = api.apply_typed(binding, "demo", workload(), options)?
+    check_workload(saved.value)?
+    let rows = api.list_typed(binding, mirror.runtime.ListOptions {})?
+    if rows.items.len() != 1 || rows.items[0].observed.metadata.uid != saved.observed.metadata.uid {
+        fail mirror.runtime.Error { message: "unexpected deployment list" }
+    }
+    check_workload(rows.items[0].value)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        try {
+            apply_models(args[0], args[1])?
+            0
+        } catch {
+            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O failure"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid response"); 1 },
+        }
+    }
+}

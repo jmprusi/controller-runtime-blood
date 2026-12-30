@@ -1,0 +1,162 @@
+namespace mirror.runtime
+
+// Keep the scraper credential separate from the manager's authenticated
+// API transport. Review errors must never be rendered in a scrape or log.
+priv const METRICS_REVIEW_LIMIT: u64 = 256 * 1024
+priv const TOKEN_API: str = "authentication.k8s.io/v1"
+priv const ACCESS_API: str = "authorization.k8s.io/v1"
+
+priv fn review_failure() -> Error { Error { message: "metrics authorization failed" } }
+
+priv fn review_endpoint(config: Registration) -> PreparedEndpoint from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let source = try { registration_endpoint(config)? } catch {
+        std.sys.IoError { .. } | Error { .. } => fail review_failure(),
+    }
+    errdefer drop_endpoint(move source)
+    if source.endpoint.config.is_none() ||
+        (source.endpoint.token.is_empty() && source.endpoint.client_identity.is_empty()) {
+        fail Error { message: "metrics authorization requires an authenticated HTTPS API client" }
+    }
+    move source
+}
+
+// RFC 6750 b64token. A nonempty suffix of '=' padding is optional.
+priv fn scrape_token(header: str) -> str from {} {
+    let first = skip_ows(header, 0)
+    if header.len() <= first + 7 { return "" }
+    for i in first..first + 7 { if header.byte(i) >= 128 { return "" } }
+    if std.text.lower(header[first..first + 7]) != "bearer " { return "" }
+    let start = first + 7
+    while start < header.len() && header.byte(start) == ' ' { start += 1 }
+    let end = header.len()
+    while end > start && (header.byte(end - 1) == ' ' || header.byte(end - 1) == '\t') { end -= 1 }
+    if end == start || end - start > 8192 || header.byte(start) == '=' { return "" }
+    let padding = false
+    for i in start..end {
+        let c = header.byte(i)
+        if c == '=' { padding = true; continue }
+        if padding || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') { return "" }
+    }
+    header[start..end].clone()
+}
+
+priv struct ScrapeHeaders { seen: bool = false, invalid: bool = false, token: str = "" }
+
+priv fn scrape_header(mut headers: ScrapeHeaders, line: str) {
+    let .Ok(field) = try std.text.split_once(line, ":") else { headers.invalid = true; return }
+    if field.before.is_empty() { headers.invalid = true; return }
+    for i in 0..field.before.len() {
+        if !http_token_char(field.before.byte(i)) { headers.invalid = true; return }
+    }
+    if std.text.lower(field.before) != "authorization" { return }
+    if headers.seen { headers.invalid = true; return }
+    headers.seen = true
+    headers.token = scrape_token(field.after)
+}
+
+priv fn review_status(body: str, version: str, kind: str) -> std.json.Cursor from body fails { Error, std.json.Bad } {
+    let reply = document(body)?
+    unique_patch_keys(reply)?
+    if reply.field("apiVersion")?.as_str()? != version || reply.field("kind")?.as_str()? != kind {
+        fail review_failure()
+    }
+    let status = reply.field("status")?
+    if !(status.kind()? is .Object) { fail review_failure() }
+    status
+}
+
+priv fn review_strings(doc: std.json.Cursor) -> bool fails { Error, std.json.Bad } {
+    if !(doc.kind()? is .Array) { fail review_failure() }
+    let items = doc
+    let any = false
+    loop {
+        let .Some(element) = items.next_elem()? else { break }
+        if !(element.kind()? is .Str) { fail review_failure() }
+        any = true
+    }
+    any
+}
+
+// Only the authenticated identity is copied. The URL and verb are set by the registered route,
+// independent of query parameters, request headers and the upstream body.
+priv fn metrics_subject(body: str, path: str) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let status = review_status(body, TOKEN_API, "TokenReview")?
+    if status.get_field("error")? is .Some(msg) && !msg.as_str()?.is_empty() { fail review_failure() }
+    if status.get_field("audiences")? is .Some(items) { let _ = review_strings(items)? }
+    let .Some(auth) = status.get_field("authenticated")? else { return .None }
+    if !auth.as_bool()? { return .None }
+    let user = status.field("user")?
+    let name = user.field("username")?.as_str()?
+    if name.is_empty() { fail review_failure() }
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":\"$ACCESS_API\",\"kind\":\"SubjectAccessReview\",\"spec\":{")
+    out.push_str("\"nonResourceAttributes\":{\"verb\":\"get\",\"path\":${std.json.encode(path)}},\"user\":")
+    out.push_str(std.json.encode(name))
+    if user.get_field("uid")? is .Some(uid) && !uid.as_str()?.is_empty() {
+        out.push_str(",\"uid\":")
+        out.push_str(review_raw(uid)?)
+    }
+    if user.get_field("groups")? is .Some(groups) && review_strings(groups)? {
+        out.push_str(",\"groups\":")
+        out.push_str(review_raw(groups)?)
+    }
+    if user.get_field("extra")? is .Some(extra) {
+        if !(extra.kind()? is .Object) { fail review_failure() }
+        let fields = extra
+        let any = false
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let _ = review_strings(field.value)?
+            any = true
+        }
+        if any {
+            out.push_str(",\"extra\":")
+            out.push_str(review_raw(extra)?)
+        }
+    }
+    out.push_str("}}")
+    .Some(std.text.Builder.finish(move out))
+}
+
+priv fn metrics_decision(body: str) -> u64 fails { Error, std.json.Bad } {
+    let status = review_status(body, ACCESS_API, "SubjectAccessReview")?
+    if status.get_field("evaluationError")? is .Some(msg) && !msg.as_str()?.is_empty() { fail review_failure() }
+    if status.get_field("reason")? is .Some(reason) { let _ = reason.as_str()? }
+    let allowed = status.field("allowed")?.as_bool()?
+    if status.get_field("denied")? is .Some(denied) && denied.as_bool()? && allowed { fail review_failure() }
+    if allowed { 200 } else { 403 }
+}
+
+priv fn post_review(mut client: Client, path: str, body: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error, std.sys.IoError } {
+    if body.len() > METRICS_REVIEW_LIMIT { fail review_failure() }
+    let reply = bounded_request(mut client, WireRequest { method: "POST", path, media: "application/json", body }, .Review)?
+    move reply.body
+}
+
+priv fn review_scrape(endpoint: Endpoint, identity: std.sync.Mutex<Option<tls.ClientIdentity>>, token: str, path: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error, std.sys.IoError, std.json.Bad } {
+    let connection = connect_identity(endpoint.clone(), identity.with { mut item => retained_identity(item) })
+    defer close_client(move connection)
+    let request = "{\"apiVersion\":\"$TOKEN_API\",\"kind\":\"TokenReview\",\"spec\":{\"token\":${std.json.encode(token)}}}"
+    let answer = post_review(mut connection, "/apis/$TOKEN_API/tokenreviews", request)?
+    let .Some(access) = metrics_subject(answer, path)? else { return 401 }
+    metrics_decision(post_review(mut connection, "/apis/$ACCESS_API/subjectaccessreviews", access)?)?
+}
+
+priv fn authorize_scrape(api: PreparedEndpoint, headers: ScrapeHeaders, path: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    if headers.invalid || headers.token.is_empty() { return 401 }
+    check_scrape(api.endpoint, api.identity, headers.token, path)
+}
+
+priv fn check_scrape(endpoint: Endpoint, identity: std.sync.Mutex<Option<tls.ClientIdentity>>, token: str, path: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(3000)) { review_scrape(endpoint, identity, token, path)? }
+    } catch {
+        std.tasks.Timeout { .. } | Error { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => 500,
+    }
+}

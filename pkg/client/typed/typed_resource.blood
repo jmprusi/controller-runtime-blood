@@ -1,0 +1,142 @@
+namespace mirror.runtime
+
+/// A binding for the fields an operator reads. A view can omit unknown
+/// fields. The original observation remains the authority for writes.
+pub struct TypedResource<T> {
+    priv target: Resource,
+    priv list_kind: str = "",
+}
+
+pub struct TypedObject<T> {
+    pub observed: Object,
+    pub value: T,
+}
+
+pub struct TypedList<T> {
+    pub api_version: str,
+    pub kind: str,
+    pub resource_version: str,
+    pub continuation: str,
+    pub items: Vec<TypedObject<T>>,
+}
+
+pub fn Resource.typed<T: std.Json>(target: Resource) -> TypedResource<T> from {} fails { Error } {
+    validate_scope(target)?
+    TypedResource { target: target.clone() }
+}
+
+pub fn TypedResource.resource<T: std.Json>(binding: TypedResource<T>) -> Resource from {} {
+    binding.target.clone()
+}
+
+/// Bind the list kind declared in a CRD, including a non-default list name.
+/// A conflicting call-site option fails before sending discovery or LIST.
+pub fn TypedResource.with_list_kind<T: std.Json>(binding: TypedResource<T>, name: str)
+    -> TypedResource<T> from {} fails { Error } {
+    if name.is_empty() { fail Error { message: "expected a list kind" } }
+    validate_list_kind(binding.target.kind, name)?
+    TypedResource { target: binding.target.clone(), list_kind: name.clone() }
+}
+
+/// Read only the fields declared by T without discarding the original JSON.
+/// List items may legally omit their GVK. Trust the decoding client's
+/// collection identity in that case, but reject explicit conflicting types.
+pub fn TypedResource.decode<T: std.Json>(binding: TypedResource<T>, obj: Object) -> T from {}
+    fails { Error, std.json.Bad } {
+    let target = binding.target
+    if obj.version != target.version || obj.kind != target.kind ||
+        !scope_accepts(target.ns, obj.metadata.ns) || !object_name(obj.metadata.name) {
+        fail Error { message: "object does not belong to typed resource" }
+    }
+    require_revision(obj)?
+    let doc = document(obj.raw)?
+    unique_patch_keys(doc)?
+    match_identity(doc, "apiVersion", target.version)?
+    match_identity(doc, "kind", target.kind)?
+    let meta = doc.field("metadata")?
+    if meta.field("name")?.as_str()? != obj.metadata.name || meta.str_or("namespace", "")? != obj.metadata.ns ||
+        meta.field("uid")?.as_str()? != obj.metadata.uid || meta.field("resourceVersion")?.as_str()? != obj.metadata.version {
+        fail Error { message: "typed resource has inconsistent metadata" }
+    }
+    std.json.decode<T>(obj.raw)?
+}
+
+pub fn TypedResource.observe<T: std.Json>(binding: TypedResource<T>, move obj: Object) -> TypedObject<T> from {}
+    fails { Error, std.json.Bad } {
+    let value = binding.decode(obj)?
+    TypedObject { observed: obj, value }
+}
+
+/// Use a concrete namespace for a live GET. Empty is for a cluster-scoped
+/// resource. An absent object has the same semantics as get_object.
+pub fn ApiClient.get_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, name: str)
+    -> Option<TypedObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    binding.target.validate_key(name)?
+    if binding.target.ns.is_empty() && !api.defaults.ns.is_empty() {
+        // Empty typed scope denotes a cluster kind, even under a namespace
+        // default. Do not interpret a namespaced 404 as cluster absence.
+        let _ = resolve_target(mut api, Operation { verb: "get", version: binding.target.version.clone(),
+            kind: binding.target.kind.clone(), name: name.clone() })?
+    }
+    let .Some(obj) = api.get_object(binding.target, name)? else { return .None }
+    .Some(binding.observe(move obj)?)
+}
+
+priv fn typed_page<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, options: ListOptions, all: bool)
+    -> TypedList<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if options.metadata_only || selected_scope(binding.target.ns) {
+        fail Error { message: "typed list requires a full object collection in one scope" }
+    }
+    let target = binding.target.clone()
+    if target.ns == "*" { target.ns = "" }
+    let query = options.clone()
+    if !binding.list_kind.is_empty() {
+        if !query.list_kind.is_empty() && query.list_kind != binding.list_kind {
+            fail Error { message: "list kind differs from typed binding" }
+        }
+        query.list_kind = binding.list_kind.clone()
+    }
+    let list = read_pages(mut api, target, query, all, .Some(binding.target.ns.clone()))?
+    let ObjectList { api_version, kind, continuation, resource_version, items, .. } = move list
+    let decoded = Vec.new<TypedObject<T>>()
+    for item in move items { decoded.push(binding.observe(move item)?) }
+    TypedList { api_version, kind, continuation, resource_version, items: decoded }
+}
+
+/// Decode one page, preserving its continuation token.
+pub fn ApiClient.list_typed_page<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, options: ListOptions)
+    -> TypedList<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    typed_page(mut api, binding, options, false)?
+}
+
+/// Return a complete typed snapshot. Any decoding error fails the list.
+pub fn ApiClient.list_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, options: ListOptions)
+    -> TypedList<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    typed_page(mut api, binding, options, true)?
+}
+
+/// Read a typed object from the existing static or dynamic cache. This
+/// does not create an informer or make a fallback network request.
+pub fn CacheReader.get_typed<T: std.Json>(reader: CacheReader, binding: TypedResource<T>, name: str)
+    -> Option<TypedObject<T>> from {} fails { Error, std.json.Bad } {
+    binding.target.validate_key(name)?
+    let .Some(obj) = reader.get(binding.target, name)? else { return .None }
+    .Some(binding.observe(move obj)?)
+}
+
+/// A cache query can span physical feeds. It has no aggregate revision.
+pub fn CacheReader.list_typed<T: std.Json>(reader: CacheReader, binding: TypedResource<T>, query: CacheQuery)
+    -> Vec<TypedObject<T>> from {} fails { Error, std.json.Bad } {
+    let objects = reader.list(binding.target, query)?
+    let items = Vec.new<TypedObject<T>>()
+    for obj in move objects { items.push(binding.observe(move obj)?) }
+    items
+}

@@ -1,0 +1,352 @@
+namespace mirror.runtime
+
+priv const DEFAULTS_DISCOVERY: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true},{"name":"greetings/status","kind":"Greeting","namespaced":true,"verbs":["patch","update"]},{"name":"greetings/scale","group":"autoscaling","version":"v1","kind":"Scale","namespaced":true,"verbs":["get"]},{"name":"greetings/eviction","group":"policy","version":"v1","kind":"Eviction","namespaced":true,"verbs":["create"]}]}"#
+priv const DEFAULTS_CORE: str = r#"{"groupVersion":"v1","resources":[{"name":"nodes","kind":"Node","namespaced":false}]}"#
+priv const DEFAULTS_SUBJECT: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","resourceVersion":"3","uid":"u"}}"#
+priv const DEFAULTS_NODE: str = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node","uid":"n","resourceVersion":"1"}}"#
+priv const DEFAULTS_PATH: str = "/apis/lab.example/v1/namespaces/dev/greetings"
+priv const DEFAULTS_PATCH: str = r#"{"spec":{"answer":9007199254740993123}}"#
+
+priv fn defaults_policy() -> ClientDefaults { ClientDefaults { ns: "dev", field_owner: "controller", dry_run: true } }
+priv fn defaults_resource() -> Resource { Resource { version: "lab.example/v1", kind: "Greeting" } }
+priv fn defaults_discovery() -> ApiStep { ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: DEFAULTS_DISCOVERY } }
+
+test "client defaults constrain named reads and collection pages while leaving cluster reads alone" {
+    let list = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"4"},"items":[]}"#
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?labelSelector=color%3Dblue", reply: list },
+        ApiStep { method: "GET", path: "/api/v1", reply: DEFAULTS_CORE },
+        ApiStep { method: "GET", path: "/api/v1/nodes/node", reply: DEFAULTS_NODE },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x/scale", reply: "{}" },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result = api.with_defaults<str>(defaults_policy()) { mut scoped =>
+            let .Some(obj) = scoped.get_object(defaults_resource(), "x")? else { fail Error { message: "missing example" } }
+            let target = defaults_resource()
+            target.ns = "other"
+            let page = scoped.list_page(target, ListOptions { label_selector: "color=blue" })?
+            assert page.items.is_empty()
+            let node = Resource { version: "v1", kind: "Node" }
+            assert scoped.get_object(node, "node")? is .Some(found) && found.metadata.ns.is_empty()
+            let scale = Operation { version: target.version.clone(), kind: target.kind.clone(), name: "x", verb: "get", subresource: "scale" }
+            let _ = scoped.execute(scale, "")?
+            obj.metadata.ns.clone()
+        }?
+        assert result == "dev"
+    }
+    assert script.verify()?.len() == 6
+}
+
+priv fn defaults_op(verb: str) -> Operation from {} {
+    let name = if verb == "create" || verb == "delete-collection" || verb == "list" { "" } else { "x" }
+    Operation { verb: verb.clone(), kind: "Greeting", version: "lab.example/v1", name }
+}
+
+test "client defaults scope write bodies manager overrides apply status and alternate subresources" {
+    let dry = "?dryRun=All&fieldManager=controller"
+    let preview = DEFAULTS_SUBJECT.replace(r#""resourceVersion":"3","#, "")
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "POST", path: "$DEFAULTS_PATH$dry", reply: preview.clone() },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=explicit", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x$dry", reply: preview },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x$dry", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status?dryRun=All&fieldManager=status-owner", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x/status$dry", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status$dry", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "POST", path: "$DEFAULTS_PATH/x/eviction$dry", reply: "{}" },
+        ApiStep { method: "GET", path: "/api/v1", reply: DEFAULTS_CORE },
+        ApiStep { method: "PATCH", path: "/api/v1/nodes/node$dry", reply: DEFAULTS_NODE },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            let draft = r#"{"metadata":{"name":"x","namespace":""},"spec":{"n":9007199254740993123}}"#
+            let _ = scoped.execute(defaults_op("create"), draft)?
+            let update = defaults_op("update")
+            update.ns = "dev"
+            update.manager = "explicit"
+            let _ = scoped.execute(update, DEFAULTS_SUBJECT)?
+            let options = ApplyOptions {}
+            let applied = scoped.apply_object(defaults_resource(), "x", DEFAULTS_PATCH, options)?
+            assert applied.metadata.ns == "dev" && applied.metadata.version.is_empty()
+            let patch = defaults_op("patch")
+            let _ = scoped.execute(patch, DEFAULTS_PATCH)?
+            patch.status = true
+            patch.manager = "status-owner"
+            let _ = scoped.execute(patch, r#"{"status":{"ready":true}}"#)?
+            update.status = true
+            update.manager = ""
+            let _ = scoped.execute(update, DEFAULTS_SUBJECT)?
+            let _ = scoped.apply_status(Object.from_json(DEFAULTS_SUBJECT)?, r#"{"ready":true}"#, options)?
+            let create = defaults_op("create")
+            create.name = "x"
+            create.subresource = "eviction"
+            let _ = scoped.execute(create, r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"x"}}"#)?
+            let _ = scoped.execute(Operation { verb: "patch", version: "v1", kind: "Node", name: "node" }, DEFAULTS_PATCH)?
+        }?
+    }
+    let calls = script.verify()?
+    for i in [1u64, 2u64, 3u64, 6u64, 7u64] {
+        assert document(calls[i].body)?.field("metadata")?.field("namespace")?.as_str()? == "dev"
+    }
+    assert calls[1].body.contains("9007199254740993123") && calls[4].body == DEFAULTS_PATCH
+    assert calls[3].media == "application/apply-patch+yaml" && calls[7].media == calls[3].media
+    assert calls[10].body == DEFAULTS_PATCH
+}
+
+test "client defaults delete guards are retained and collection namespace wins over explicit options" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "DELETE", path: "$DEFAULTS_PATH/x", reply: "{}" },
+        ApiStep { method: "DELETE", path: "$DEFAULTS_PATH?labelSelector=color%3Dblue", reply: "{}" },
+        ApiStep { method: "GET", path: "/api/v1", reply: DEFAULTS_CORE },
+        ApiStep { method: "DELETE", path: "/api/v1/nodes/node", reply: "{}" },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            scoped.delete_observed(Object.from_json(DEFAULTS_SUBJECT)?)?
+            let batch = defaults_op("delete-collection")
+            batch.ns = "other"
+            batch.label_selector = "color=blue"
+            let _ = scoped.execute(batch, "")?
+            let _ = scoped.execute(Operation { verb: "delete", kind: "Node", version: "v1", name: "node" }, "")?
+        }?
+    }
+    let calls = script.verify()?
+    for i in [1u64, 2u64, 4u64] {
+        let opts = document(calls[i].body)?
+        assert review_raw(opts.field("dryRun")?)? == r#"["All"]"#
+        assert opts.field("kind")?.as_str()? == "DeleteOptions" && opts.get_field("fieldManager")?.is_none()
+    }
+    let guards = document(calls[1].body)?.field("preconditions")?
+    assert guards.field("uid")?.as_str()? == "u" && guards.field("resourceVersion")?.as_str()? == "3"
+}
+
+test "client defaults reject foreign named operations and invalid or conflicting scopes" {
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for policy in [ClientDefaults { ns: "dev+qa" }, ClientDefaults { ns: "*" }, ClientDefaults { field_owner: " " }, ClientDefaults { field_owner: "x\ny" }] {
+            let invalid = try api.with_defaults<bool>(policy) { mut _ => true }
+            assert invalid.is_err()
+        }
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            for verb in ["get", "create", "update", "delete", "patch", "apply"] {
+                let op = defaults_op(verb)
+                op.ns = "other"
+                let body = if has_body(op) { "{}" } else { "" }
+                let refused: Option<str> = try scoped.execute(op, body)
+                assert refused.is_none()
+            }
+            let sub = defaults_op("patch")
+            sub.status = true
+            sub.ns = "other"
+            let foreign: Option<str> = try scoped.execute(sub, "{}")
+            assert foreign.is_none()
+            let invalid_body: Option<str> = try scoped.execute(defaults_op("create"), DEFAULTS_SUBJECT.replace("dev", "other"))
+            assert invalid_body.is_none()
+            let nested = try scoped.with_defaults<bool>(ClientDefaults { ns: "other" }) { mut _ => true }
+            assert nested.is_err()
+        }?
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "client defaults compose owners keep dry runs sticky and restore on failure and success" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=inner", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=override", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=controller", status: 409, reply: "{}" },
+        ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/other/greetings/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result: Option<()> = try api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            scoped.with_defaults<()>(ClientDefaults { field_owner: "inner" }) { mut inner =>
+                let patch = defaults_op("patch")
+                let _ = inner.execute(patch, DEFAULTS_PATCH)?
+                patch.manager = "override"
+                let _ = inner.execute(patch, DEFAULTS_PATCH)?
+            }?
+            let _ = scoped.execute(defaults_op("patch"), DEFAULTS_PATCH)?
+        }
+        assert result.is_none()
+        let patch = defaults_op("patch")
+        patch.ns = "other"
+        let _ = api.execute(patch, DEFAULTS_PATCH)?
+    }
+    assert script.verify()?.len() == 5
+}
+
+@derive(Copy, std.Json)
+priv struct ScopedView { spec: ScopedSpec }
+@derive(Copy, std.Json)
+priv struct ScopedSpec { answer: u64 }
+
+test "client defaults keep typed cluster and namespace bindings exact on writes and reads" {
+    let desired = ScopedView { spec: ScopedSpec { answer: 42 } }
+    let raw = set_review_field(DEFAULTS_SUBJECT, "spec", std.json.encode(desired.spec))?
+    let preview = raw.replace(r#""resourceVersion":"3","#, "")
+    let page = "{\"apiVersion\":\"lab.example/v1\",\"kind\":\"GreetingList\",\"metadata\":{\"resourceVersion\":\"4\"},\"items\":[$raw]}"
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "/api/v1", reply: DEFAULTS_CORE },
+        ApiStep { method: "POST", path: "$DEFAULTS_PATH?dryRun=All&fieldManager=controller", reply: preview },
+        ApiStep { method: "GET", path: DEFAULTS_PATH, reply: page },
+        ApiStep { method: "POST", path: "/api/v1/nodes?dryRun=All&fieldManager=controller",
+            reply: set_review_field(DEFAULTS_NODE, "spec", std.json.encode(desired.spec))? },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            for resource in [defaults_resource(), Resource { version: "v1", kind: "Node", ns: "dev" },
+                             Resource { version: "lab.example/v1", kind: "Greeting", ns: "other" }] {
+                let bound = resource.typed<ScopedView>()?
+                let invalid: Option<TypedObject<ScopedView>> = try scoped.create_typed(bound, "x", desired, CreateOptions {})
+                let wrong: Option<Option<TypedObject<ScopedView>>> = try scoped.get_typed(bound, "x")
+                let bad_list: Option<TypedList<ScopedView>> = try scoped.list_typed(bound, ListOptions {})
+                assert invalid.is_none() && wrong.is_none() && bad_list.is_none()
+            }
+            let target = defaults_resource()
+            target.ns = "dev"
+            let typed = target.typed<ScopedView>()?
+            let created = scoped.create_typed(typed, "x", desired, CreateOptions {})?
+            assert created.value.spec.answer == 42 && created.observed.metadata.version.is_empty()
+            target.ns = "*"
+            let wildcard = target.typed<ScopedView>()?
+            let list = scoped.list_typed(wildcard, ListOptions {})?
+            assert list.items.len() == 1 && list.items[0].observed.metadata.ns == "dev"
+            let node = Resource { version: "v1", kind: "Node" }.typed<ScopedView>()?
+            assert scoped.create_typed(node, "node", desired, CreateOptions {})?.observed.metadata.ns.is_empty()
+        }?
+    }
+    assert script.verify()?.len() == 5
+}
+
+test "client defaults scope metadata-only reads, all pages and foreign response rejection" {
+    let first = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"5","continue":"next"},"items":[]}"#
+    let second = "{\"apiVersion\":\"lab.example/v1\",\"kind\":\"GreetingList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":[$DEFAULTS_SUBJECT]}"
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?limit=1", reply: first },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?continue=next&limit=1", reply: second.clone() },
+        ApiStep { method: "GET", path: DEFAULTS_PATH, reply: second.replace("dev", "other") },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT.replace("dev", "other") },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            let .Some(item) = scoped.get_metadata(defaults_resource(), "x")? else { fail Error { message: "missing example" } }
+            assert item.metadata.ns == "dev" && item.raw.contains("PartialObjectMetadata")
+            let get = defaults_op("get")
+            get.metadata_only = true
+            assert scoped.execute(get, "")?.contains("PartialObjectMetadata")
+            let options = ListOptions { metadata_only: true, limit: 1 }
+            let list = scoped.list_objects(defaults_resource(), options)?
+            assert list.items.len() == 1 && list.items[0].metadata.ns == "dev"
+            let foreign: Option<ObjectList> = try scoped.list_objects(defaults_resource(), ListOptions {})
+            let invalid: Option<Option<Object>> = try scoped.get_object(defaults_resource(), "x")
+            assert foreign.is_none() && invalid.is_none()
+        }?
+    }
+    let calls = script.verify()?
+    assert calls[1].accept == METADATA_ACCEPT && calls[2].accept == METADATA_ACCEPT
+    assert calls[3].accept == METADATA_LIST_ACCEPT && calls[4].accept == METADATA_LIST_ACCEPT
+}
+
+priv fn scoped_mutator(item: Object) -> Result<str, Error> {
+    if item.metadata.ns != "dev" || !item.metadata.uid.is_empty() || !item.raw.contains(r#""namespace":"dev""#) {
+        return .Err(Error { message: "wrong creation scaffold" })
+    }
+    .Ok(DEFAULTS_PATCH)
+}
+
+test "client defaults bind both mutation scaffolds and dry-run creation acknowledgments" {
+    let preview = DEFAULTS_SUBJECT.replace(r#""resourceVersion":"3","#, "")
+    let read = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 }
+    let create = ApiStep { method: "POST", path: "$DEFAULTS_PATH?dryRun=All&fieldManager=controller", reply: preview }
+    let script = ApiScript.new([defaults_discovery(), read.clone(), create.clone(), read, create])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut scoped =>
+            let a = scoped.create_or_update_with(defaults_resource(), "x", scoped_mutator)?
+            let b = scoped.create_or_patch_with(defaults_resource(), "x", scoped_mutator)?
+            assert a.operation == .Created && b.operation == .Created
+            assert a.object.metadata.version.is_empty() && b.object.metadata.version.is_empty()
+        }?
+    }
+    let calls = script.verify()?
+    assert calls[2].body == calls[4].body && calls[2].body.contains("9007199254740993123")
+}
+
+test "client defaults recompute the namespace after refreshing stale discovery" {
+    let old = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"old","kind":"Old","namespaced":false}]}"#
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: old },
+        ApiStep { method: "GET", path: "/apis/lab.example/v1/old/x", status: 404 },
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.set_refresh_on_miss(true)
+        let old_kind = Resource { version: "lab.example/v1", kind: "Old" }
+        assert api.get_object(old_kind, "x")?.is_none()
+        let result = api.with_defaults<Option<Object>>(defaults_policy()) { mut scoped =>
+            scoped.get_object(defaults_resource(), "x")?
+        }?
+        assert result is .Some(item) && item.metadata.ns == "dev"
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "client defaults on a stateful fake cannot leak dry run or change stored data" {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "greetings", status: true }])?
+    defer ApiFake.close(move fake)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let create = defaults_op("create")
+        create.ns = "dev"
+        let original = api.execute(create, r#"{"metadata":{"name":"x"}}"#)?
+        let exists = api.with_defaults<bool>(ClientDefaults { ns: "dev", dry_run: true }) { mut scoped =>
+            let _ = scoped.execute(defaults_op("patch"), DEFAULTS_PATCH)?
+            let _ = scoped.execute(defaults_op("delete"), "")?
+            let _ = scoped.execute(defaults_op("delete-collection"), "")?
+            let .Some(observed) = scoped.get_object(defaults_resource(), "x")? else { return false }
+            observed.raw == original
+        }?
+        assert exists
+        let remove = defaults_op("delete")
+        remove.ns = "dev"
+        let _ = api.execute(remove, "")?
+        assert api.get_object(Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }, "x")?.is_none()
+    }
+}

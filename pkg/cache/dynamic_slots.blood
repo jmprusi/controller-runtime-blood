@@ -1,0 +1,147 @@
+namespace mirror.runtime
+
+/// Named watches coexist with each other and with the unnamed watch.
+/// Use a nonempty DNS label, unique within this root and watched resource.
+pub fn valid_watch_slot(slot: str) -> bool { valid_name(slot, false) }
+
+/// Validate a combined request before applying a group of slot changes.
+pub fn WatchSet.validate(set: WatchSet) fails { Error } {
+    let _ = watch_keys(set)?
+}
+
+pub fn CacheReader.watch_object_slot(reader: CacheReader, resource: Resource, slot: str, name: str, root: Object)
+    -> bool fails { Error } {
+    reader.watch_set_slot(resource, slot, WatchSet { names: [name.clone()] }, root)?
+}
+
+pub fn CacheReader.watch_field_slot(reader: CacheReader, resource: Resource, slot: str, path: str,
+    values: Vec<str>, root: Object) -> bool fails { Error } {
+    let set = WatchSet {}
+    set.fields.insert(path.clone(), values.clone())
+    reader.watch_set_slot(resource, slot, set, root)?
+}
+
+/// Atomically replace only this slot. An empty set unsubscribes.
+pub fn CacheReader.watch_set_slot(reader: CacheReader, resource: Resource, slot: str, set: WatchSet, root: Object)
+    -> bool fails { Error } {
+    if !valid_watch_slot(slot) { fail Error { message: "invalid watch slot name" } }
+    watch_slot(reader, resource, slot, set, root)?
+}
+
+pub fn CacheReader.unwatch_slot(reader: CacheReader, resource: Resource, slot: str, root: Object)
+    -> bool fails { Error } {
+    reader.watch_set_slot(resource, slot, WatchSet {}, root)?
+}
+
+@derive(Eq, Hash)
+priv struct DynamicEdge { root: DynamicRoot, slot: str }
+
+priv struct DynamicSlot {
+    keys: Vec<WatchKeys> = Vec.new<WatchKeys>(),
+    revision: u64 = 0,
+}
+
+priv fn slot_revision(dep: Dependency, name: str) -> u64 {
+    if name.is_empty() { return dep.primary.revision }
+    let .Some(slot) = dep.named.get_view(name) else { return 0 }
+    slot.revision
+}
+
+// A root ticket survives changes to individual slots. A notification remains
+// valid when any one of the slots which originally matched is still current.
+priv fn active_slot(dep: Dependency, trigger: DynamicTrigger) -> bool {
+    if trigger.slots.is_empty() { return dep.primary.revision == trigger.revision }
+    for name in trigger.slots.keys_view() {
+        if trigger.slots.lookup(name) == .Some(slot_revision(dep, name)) { return true }
+    }
+    false
+}
+
+priv fn unlink_slot(mut source: DynamicSource, root: DynamicRoot, name: str, slot: DynamicSlot) {
+    let edge = DynamicEdge { root: root.clone(), slot: name.clone() }
+    for group in slot.keys {
+        if group.collection {
+            let _ = source.members.remove(edge)
+            continue
+        }
+        for value in group.values {
+            let key = DynamicMatch { path: group.path.clone(), value: value.clone() }
+            let .Some(bucket) = source.by_match.remove(key) else { continue }
+            if move remove_member(move bucket, edge) is .Some(rest) {
+                source.by_match.insert(move key, move rest)
+            }
+        }
+    }
+}
+
+priv fn release_dynamic_root(mut source: DynamicSource, id: u64) {
+    let count = source.active_roots.remove(id) ?? return
+    if count > 1 { source.active_roots.insert(id, count - 1) }
+}
+
+priv fn detach(mut source: DynamicSource, mut inbox: DynamicInbox, root: DynamicRoot) {
+    let .Some(old) = source.by_root.remove(root) else { return }
+    release_dynamic_root(mut source, root.id)
+    remove_pending(mut inbox, source.generation, old.revision)
+    unlink_slot(mut source, root, "", old.primary)
+    for name in old.named.keys_view() {
+        let .Some(slot) = old.named.get_view(name) else { continue }
+        unlink_slot(mut source, root, name, slot)
+    }
+}
+
+priv fn attach(mut source: DynamicSource, mut inbox: DynamicInbox, root: DynamicRoot, uid: str,
+    name: str, keys: Vec<WatchKeys>) -> bool fails { Error } {
+    for group in keys {
+        if !group.path.is_empty() { index_store_field(mut source.store, group.path)? }
+    }
+    if source.by_root.get_view(root) is .Some(previous) {
+        if previous.uid != uid { detach(mut source, mut inbox, root) }
+        else if name.is_empty() {
+            if previous.primary.keys == keys { return keys.is_empty() || source.ready }
+        } else if previous.named.get_view(name) is .Some(slot) {
+            if slot.keys == keys { return source.ready }
+        } else if keys.is_empty() { return true }
+    }
+    let dep = source.by_root.remove(root) ?? Dependency { uid: uid.clone(), revision: 0 }
+    let existing = dep.revision != 0
+    let old = if name.is_empty() { std.mem.replace(mut dep.primary, DynamicSlot {}) }
+              else { dep.named.remove(name) ?? DynamicSlot {} }
+    if old.revision != 0 {
+        unlink_slot(mut source, root, name, old)
+        if dep.named.is_empty() && dep.primary.revision == 0 {
+            remove_pending(mut inbox, source.generation, dep.revision)
+            dep.revision = 0
+        } else {
+            remove_pending_slot(mut inbox, source.generation, dep.revision, name)
+        }
+    }
+    if !keys.is_empty() {
+        source.revision += 1
+        if dep.revision == 0 { dep.revision = source.revision }
+        source.requested = source.requested | (1u64 << root.id)
+        let edge = DynamicEdge { root: root.clone(), slot: name.clone() }
+        for group in keys {
+            if group.collection {
+                source.members.insert(edge.clone(), true)
+                continue
+            }
+            for value in group.values {
+                let key = DynamicMatch { path: group.path.clone(), value: value.clone() }
+                let bucket = add_member(source.by_match.remove(key), edge)
+                source.by_match.insert(move key, move bucket)
+            }
+        }
+        let slot = DynamicSlot { revision: source.revision, keys: keys.clone() }
+        if name.is_empty() { dep.primary = move slot }
+        else { dep.named.insert(name.clone(), move slot) }
+    }
+    if dep.revision != 0 {
+        if !existing {
+            let count = source.active_roots.lookup(root.id) ?? 0
+            source.active_roots.insert(root.id, count + 1)
+        }
+        source.by_root.insert(root.clone(), move dep)
+    } else if existing { release_dynamic_root(mut source, root.id) }
+    keys.is_empty() || source.ready
+}

@@ -1,0 +1,131 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct ExplicitMapper {}
+
+priv fn group_keys(obj: Object) -> Vec<str> from {} {
+    path_keys(obj, ["spec", "groups"]) ?? Vec.new<str>()
+}
+
+impl Reconciler for ExplicitMapper {}
+impl Managed for ExplicitMapper {
+    fn predicate(r: ExplicitMapper) -> Predicate { Predicate.operator(|_obj| true) }
+    fn mapping(r: ExplicitMapper, resource: Resource) -> Option<EventMapper> {
+        if resource.kind != "ConfigMap" { return .None }
+        .Some(EventMapper { event_keys: group_keys, root_keys: group_keys })
+    }
+}
+
+test "explicit mappings reject duplicate kinds and expose only the selected reader scope" {
+    let manager = Manager.new<ExplicitMapper>()
+    let root = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "shared" }
+    let config = Registration.new("8080", root, "")
+    config.watching = true
+    config.cached = true
+    manager.register("pods", move config, ExplicitMapper {})?
+    let paths = FieldPaths { event: "metadata.name", root: "spec.config" }
+    manager.map_fields_from("pods", target, paths)?
+    for ns in ["", "*", "dev"] {
+        let other = Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        assert (try manager.map_fields_from("pods", other, paths)).is_err()
+        assert (try manager.index_field("pods", other, "spec.node")).is_err()
+    }
+    assert (try manager.owns("pods", "v1", "ConfigMap")).is_err()
+    assert (try manager.map_fields("pods", "v1", "ConfigMap", paths)).is_err()
+    manager.owns("pods", "v1", "Secret")?
+    for kind in ["Pod", "Secret"] {
+        let conflict = Resource { version: "v1", kind: kind.clone(), ns: "shared" }
+        assert (try manager.map_fields_from("pods", conflict, paths)).is_err()
+    }
+    manager.index_field("pods", target, "spec.node")?
+    assert (try manager.index_field("pods", target, "spec.node")).is_err()
+
+    let pod = reader_item("pod", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let store = new_reader_store(target, ["spec.node"])?
+    let config_map = dynamic_item("same", "1")
+    config_map.metadata.ns = "shared"
+    change_reader(mut store, config_map, false)?
+    let feeds = dynamic_fixture(lifecycle, pod)?
+    feeds.stores.push_linear(std.sync.Mutex.new(move store))
+    feeds.sources.push(Feed {
+        resource: target.clone(), controller: "pods", selector: "", version: "1",
+        subscribers: Vec.new<Subscription>(), readable: true,
+    })
+    feeds.slots[0].push(1)
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(pod) }
+    let query = CacheQuery {}
+    query.fields.insert("spec.node", "west")
+    assert reader.list(target, query)?.len() == 1
+    for ns in ["dev", "*", ""] {
+        let other = Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        assert (try reader.list(other, CacheQuery {})).is_err()
+    }
+    let local = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert (try reader.watch_object(local, "same", pod)).is_err()
+}
+
+priv fn scoped_mapping_item(kind: str, ns: str, group: str) -> Object from {} {
+    let item = reader_item("same", "1", "[\"$group\",\"$group\",\"\"]")
+    item.metadata.ns = ns.clone()
+    item.metadata.uid = "$ns-$kind"
+    item.kind = kind.clone()
+    item
+}
+
+test "explicit wildcard joins fan out across namespaces and retain independent owners and relist identities" {
+    let manager = Manager.new<ExplicitMapper>()
+    let root = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let child = Resource { version: "v1", kind: "Secret", ns: "*" }
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    let config = Registration.new("8080", root, "")
+    config.watching = true
+    config.cached = true
+    let policy = ExplicitMapper {}
+    manager.register("pods", move config, policy)?
+    manager.owns("pods", "v1", "Secret")?
+    manager.map_events_from("pods", target)?
+    let maps = prepare_mappings(manager.entries[0].mappings, policy)?
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("*", false), cached: true, policy: policy.predicate(),
+    }
+    let routes = InformerRoutes {
+        stores: [IndexedStore.new(child), IndexedStore.new(target)], parents: [0u64], maps,
+    }
+    let a = scoped_mapping_item("Pod", "a", "red")
+    let b = scoped_mapping_item("Pod", "b", "red")
+    let c = scoped_mapping_item("Pod", "c", "blue")
+    let x = scoped_mapping_item("ConfigMap", "x", "red")
+    let y = scoped_mapping_item("ConfigMap", "y", "blue")
+    replace_level(mut src, mut routes, .None, 0, [a.clone(), b.clone()])?
+    change_object(mut src, mut routes, .None, 2, x.clone(), false)?
+    assert src.live.len() == 2 && src.live.get_cloned("a/same") == .Some("a-Pod") && src.live.get_cloned("b/same") == .Some("b-Pod")
+    src.live = Map.new<str, str>()
+    change_object(mut src, mut routes, .None, 2, y.clone(), false)?
+    assert src.live.is_empty()
+    change_object(mut src, mut routes, .None, 0, c.clone(), false)?
+    assert src.live.len() == 1 && src.live.get_cloned("c/same") == .Some("c-Pod")
+    src.live = Map.new<str, str>()
+    x.metadata.uid = "stale"
+    change_object(mut src, mut routes, .None, 2, move x, true)?
+    assert src.live.is_empty()
+    replace_level(mut src, mut routes, .None, 2, [y])?
+    assert src.live.len() == 2 && src.live.contains("a/same") && src.live.contains("b/same")
+    assert routes.stores[1].get_view("y/same").is_some() && routes.stores[1].get_view("x/same").is_none()
+    src.live = Map.new<str, str>()
+    let update = scoped_mapping_item("ConfigMap", "y", "red")
+    update.metadata.version = "2"
+    change_object(mut src, mut routes, .None, 2, update.clone(), false)?
+    assert src.live.len() == 3
+    src.live = Map.new<str, str>()
+    let owned = scoped_mapping_item("Secret", "a", "red")
+    owned.metadata.owners = .Some([OwnerReference { version: "v1", kind: "Pod", name: "same", uid: "b-Pod", controller: true }])
+    change_object(mut src, mut routes, .None, 1, move owned, false)?
+    assert src.live.is_empty()
+    replace_level(mut src, mut routes, .None, 0, [b, c])?
+    change_object(mut src, mut routes, .None, 2, move update, true)?
+    assert src.live.len() == 1 && src.live.contains("b/same")
+}

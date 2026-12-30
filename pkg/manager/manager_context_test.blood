@@ -1,0 +1,67 @@
+namespace mirror.runtime
+
+test "manager context values are isolated per run, preserve missing vs empty and stay out of public logs" {
+    let sink = std.sync.Channel.new<ReconcileLog>(2)
+    defer std.sync.Channel.release(move sink)
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let resource = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    manager.register_request("context", Registration.requests("8001", resource, ""))?
+    manager.context_values.insert("tenant", "private-tenant")
+    manager.context_values.insert("optional", "")
+    let lifecycle = managed_lifecycle(manager)
+    lifecycle.log_sink = .Some(.Direct { sink })
+    lifecycle.log_fields.insert("tenant", "public")
+    manager.context_values.insert("tenant", "other-run")
+    let next = managed_lifecycle(manager)
+    assert next.context_values.get_cloned("tenant") == .Some("other-run")
+    let observer = Observer { lifecycle, id: 0 }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        assert api.context_value("tenant").is_none()
+        api.observer = .Some(observer)
+        assert api.context_value("missing").is_none()
+        assert api.context_value("optional") == .Some("")
+        assert api.context_value("tenant") == .Some("private-tenant")
+        api.log_context = start_attempt_log(observer, "dev", "key", 22)
+        assert api.log_reconcile("visible", Map.new<str, str>())
+    }
+    for event in ["start", "application"] {
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        assert record.event == event
+        assert record.fields.get_cloned("tenant") == .Some("public")
+        assert !std.json.encode(record).contains("private-tenant")
+    }
+}
+
+test "manager context values reach typed retries without logs or metrics" {
+    let manager = Manager.requests()
+    manager.share_informers = true
+    manager.context_values.insert("tenant", "dev")
+    let route = manager.register_typed<str>("partition", route_source("8001"), TypedController {})?
+    let lifecycle = managed_lifecycle(manager)
+    let observer = Observer { lifecycle, id: 1, name: "partition" }
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    assert input.send(TypedRequest { key: "key" }).is_ok()
+    std.sync.Channel.close(input)
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.typed_observer = .Some(observer)
+        let result = try route.run_managed_with_context(api, input, "partition") { _key, logger =>
+            if logger.context_value("tenant") != .Some("dev") || logger.context_value("missing").is_some() ||
+                logger.reconcile_context().is_some() { Result.Err(Error.terminal("unexpected scoped values")) }
+            else if count.fetch_add(1, .SeqCst) == 0 { Result.Ok(ReconcileResult { requeue_after_ms: 1 }) }
+            else { Result.Ok(ReconcileResult {}) }
+        }
+        assert result is .Err(err) && err.message == "typed input closed while manager running"
+        assert count.load(.SeqCst) == 2
+    }
+}

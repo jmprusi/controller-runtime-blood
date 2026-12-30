@@ -1,0 +1,567 @@
+namespace mirrorcli
+
+priv const ENABLED: str = "mirror.blood.dev/enabled"
+priv const MESSAGE: str = "mirror.blood.dev/message"
+
+priv fn eligible(cm: mirror.runtime.Object) -> bool {
+    cm.metadata.deleting.is_none() && (mirror.runtime.lookup(cm.metadata.labels, ENABLED) ?? "") == "true"
+}
+
+priv fn desired(c: mirror.runtime.Controller, obj: mirror.runtime.Object) -> Result<Option<str>, mirror.runtime.Error> {
+    if obj.raw.is_empty() { return .Ok(mirror.runtime.lookup(obj.data, c.name)) }
+    let field = if obj.version == "v1" && obj.kind == "ConfigMap" { "data" } else { "spec" }
+    let root = std.json.Cursor.new(obj.raw)
+    try {
+        let .Some(fields) = root.opt_field(field)? else { return .Ok(.None) }
+        Result.Ok(fields.opt_str(c.name)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "$field.${c.name} must be a string or null" }),
+    }
+}
+
+priv struct Mirror {
+    queue_capacity: u64 = 0,
+    with_client: bool = false,
+    registry: mirror.runtime.Registry,
+    verify_after_ms: u64 = 0,
+    cache_policy: Option<CachePolicy> = .None,
+}
+impl mirror.runtime.Managed for Mirror {
+    fn mapping(r: Mirror, resource: mirror.runtime.Resource) -> Option<mirror.runtime.EventMapper> {
+        if r.cache_policy is .Some(policy) && controller_source(policy, resource) {
+            return .Some(mirror.runtime.EventMapper { event_keys: controller_uid_keys, root_keys: root_uid_keys })
+        }
+        .None
+    }
+    fn index_keys(r: Mirror, resource: mirror.runtime.Resource, alias: str) -> Option<fn(mirror.runtime.Object) -> Vec<str>> {
+        if alias == "@controller-uid" && r.cache_policy is .Some(policy) && controller_source(policy, resource) {
+            return .Some(controller_uid_keys)
+        }
+        .None
+    }
+    fn predicate(r: Mirror) -> mirror.runtime.Predicate {
+        let policy = if r.with_client { mirror.runtime.Predicate.operator(|_obj| true) }
+        else { mirror.runtime.Predicate {
+            registry: r.registry.clone(), eligible, desired,
+            compact_seed: r.cache_policy.is_none(), use_cache_reader: r.cache_policy.is_some(),
+        } }
+        if r.queue_capacity != 0 {
+            policy.queue_driver = .Some(mirror.workqueue.ObjectQueueDriver.bounded_fifo(r.queue_capacity))
+        }
+        policy
+    }
+}
+
+impl mirror.runtime.Reconciler for Mirror {
+    fn schedules(r: Mirror) -> bool { r.verify_after_ms > 0 }
+    fn reconcile_cached(r: Mirror, cm: mirror.runtime.Object, reader: mirror.runtime.CacheReader)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error } {
+        let .Some(policy) = r.cache_policy else { return r.reconcile(cm)? }
+        let changes = Vec.new<mirror.runtime.Annotation>()
+        if eligible(cm) {
+            let value = cached_value(policy, cm, reader)?
+            if value != mirror.runtime.lookup(cm.metadata.annotations, policy.annotation) {
+                changes.push(mirror.runtime.Annotation { key: policy.annotation.clone(), value })
+            }
+        }
+        let delay = if changes.is_empty() { 0u64 } else { r.verify_after_ms }
+        mirror.runtime.ReconcileResult { changes, requeue_after_ms: delay }
+    }
+    fn reconcile(r: Mirror, cm: mirror.runtime.Object) -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error } {
+        let changes = if eligible(cm) { r.registry.changes(cm, desired)? } else { Vec.new<mirror.runtime.Annotation>() }
+        let delay = if changes.is_empty() { 0u64 } else { r.verify_after_ms }
+        mirror.runtime.ReconcileResult { changes, requeue_after_ms: delay }
+    }
+}
+
+priv fn register(mut registry: mirror.runtime.Registry, name: str) fails { mirror.runtime.Error } {
+    if name != "message" && name != "owner" {
+        fail mirror.runtime.Error { message: "unknown controller: $name" }
+    }
+    registry.register(mirror.runtime.Controller { name: name.clone(), annotation: "mirror.blood.dev/$name" })?
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let registry = mirror.runtime.Registry.new()
+    let remaining = Vec.new<str>()
+    let flags: u64 = if !args.is_empty() && args[0] == "reconcile" { 4 } else { 2 }
+    for i in 0..args.len() {
+        if i >= flags && args[i].starts_with("--controller=") {
+            register(mut registry, args[i][13..])?
+        } else {
+            remaining.push(args[i].clone())
+        }
+    }
+    if registry.is_empty() { register(mut registry, "message")? }
+    let policy = mirror.runtime.Predicate { registry: registry.clone(), eligible, desired, compact_seed: true }
+    let config = mirror.runtime.registration(remaining, "$ENABLED=true")?
+    mirror.runtime.resync(config, Mirror { registry, verify_after_ms: config.verify_after_ms }, policy)?
+}
+
+priv fn bookmark_value(raw: str) -> bool fails { mirror.runtime.Error } {
+    match raw {
+        "true" => true,
+        "false" => false,
+        _ => fail mirror.runtime.Error { message: "expected true or false for watch bookmarks" },
+    }
+}
+
+// Split only the controller, version, kind and optional namespace.
+// Label sets and field selector escapes must reach Kubernetes unchanged.
+priv fn configure_watch(mut manager: mirror.runtime.Manager<Mirror>, watches: Vec<CacheWatch>, flag: str)
+    fails { mirror.runtime.Error } {
+    let bad = mirror.runtime.Error { message: "expected a controller, API version, kind and optional selector" }
+    let option = std.text.split_once(flag, "=") ?? fail bad
+    let first = std.text.split_once(option.after, ",") ?? fail bad
+    let second = std.text.split_once(first.after, ",") ?? fail bad
+    let name = first.before
+    let version = second.before
+    let projected = option.before == "--metadata-only"
+    let last = try std.text.split_once(second.after, ",")
+    let kind = if last is .Ok(spec) { spec.before.clone() } else { second.after.clone() }
+    let dynamic = for watch in watches {
+        if watch.dynamic && watch.name == name && watch.resource.version == version && watch.resource.kind == kind { break true }
+    } else { false }
+    if option.before == "--strip-managed-fields" {
+        if last.is_ok() { fail bad }
+        if dynamic { manager.strip_dynamic_managed_fields(name, version, kind)? }
+        else { manager.strip_managed_fields(name, version, kind)? }
+        return
+    }
+    if option.before == "--retain-managed-fields" {
+        if last.is_ok() { fail bad }
+        if dynamic { manager.retain_dynamic_managed_fields(name, version, kind)? }
+        else { manager.retain_managed_fields(name, version, kind)? }
+        return
+    }
+    if option.before == "--strip-status" {
+        if last.is_ok() { fail bad }
+        if dynamic { manager.strip_dynamic_status(name, version, kind)? }
+        else { manager.strip_status(name, version, kind)? }
+        return
+    }
+    if projected {
+        if last.is_ok() { fail bad }
+        if dynamic { manager.watch_dynamic_metadata(name, version, kind)? }
+        else { manager.watch_metadata(name, version, kind)? }
+        return
+    }
+    let .Ok(filter) = last else { fail bad }
+    if option.before == "--watch-bookmarks" {
+        let enabled = bookmark_value(filter.after)?
+        if dynamic { manager.set_dynamic_watch_bookmarks(name, version, kind, enabled)? }
+        else { manager.set_watch_bookmarks(name, version, kind, enabled)? }
+        return
+    }
+    if option.before == "--namespace-watch-bookmarks" {
+        let pair = std.text.split_once(filter.after, ",") ?? fail bad
+        manager.set_namespace_watch_bookmarks(name, version, kind, pair.before, bookmark_value(pair.after)?)?
+        return
+    }
+    if option.before == "--namespace-transform" {
+        let pair = std.text.split_once(filter.after, ",") ?? fail bad
+        let mode: mirror.runtime.NamespaceTransform = match pair.after {
+            "retain" => .Retain,
+            "strip-managed-fields" => .StripManagedFields,
+            "strip-status" => .StripStatus,
+            "strip-both" => .StripBoth,
+            _ => fail mirror.runtime.Error { message: "invalid namespace transform" },
+        }
+        manager.set_namespace_transform(name, version, kind, pair.before, mode)?
+        return
+    }
+    let selectors = mirror.runtime.WatchSelectors {}
+    if option.before == "--namespace-label-selector" || option.before == "--namespace-field-selector" {
+        let scoped = std.text.split_once(filter.after, ",") ?? fail bad
+        if option.before == "--namespace-label-selector" { selectors.label = scoped.after.clone() }
+        else { selectors.field = scoped.after.clone() }
+        manager.select_namespace_watch(name, version, kind, scoped.before, move selectors)?
+        return
+    }
+    if option.before == "--watch-label-selector" { selectors.label = filter.after.clone() }
+    else { selectors.field = filter.after.clone() }
+    if dynamic { manager.select_dynamic_watch(name, version, kind, move selectors)? }
+    else { manager.select_watch(name, version, kind, move selectors)? }
+}
+
+priv fn manage(args: Vec<str>, logs: Option<view mirror.runtime.ManagerLogs>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let usage = "usage: mirror manager ENDPOINT --controller=NAME,API_VERSION,KIND,NAMESPACE,POLICY ..."
+    if args.len() < 3 { fail mirror.runtime.Error { message: usage } }
+    let specs = Vec.new<str>()
+    let ownership = Vec.new<str>()
+    let owner_versions = Vec.new<str>()
+    let every_owners = Vec.new<str>()
+    let source_flags = Vec.new<str>()
+    let mappings = Vec.new<str>()
+    let readers = Map.new<str, str>()
+    let event_filters = Map.new<str, mirror.runtime.EventFilters>()
+    let queue_drivers = Map.new<str, u64>()
+    let watch_filters = Vec.new<str>()
+    let controller_elections = Vec.new<str>()
+    let selectors = Map.new<str, mirror.runtime.LabelSelector>()
+    let remaining = Vec.new<str>()
+    let monitors = Map.new<str, Monitor>()
+    let stop_after = 0u64
+    let manager = mirror.runtime.Manager.new<Mirror>()
+    manager.cli_logs = logs
+    for i in 2..args.len() {
+        let arg = args[i]
+        if arg.starts_with("--controller=") { specs.push(arg[13..].clone()) }
+        else if arg.starts_with("--stop-after-ms=") {
+            let value = arg[16..]
+            let ms = std.num.parse_u64(value) ?? 0
+            if stop_after != 0 || value.starts_with("+") || ms == 0 || ms > 86_400_000 {
+                fail mirror.runtime.Error { message: "expected a single --stop-after-ms between 1 and 86400000" }
+            }
+            stop_after = ms
+        }
+        else if arg.starts_with("--controller-election=") { controller_elections.push(arg[22..].clone()) }
+        else if arg.starts_with("--monitor-on-stop=") { add_stop_monitor(mut manager, mut monitors, arg[18..].clone())? }
+        else if arg.starts_with("--monitor-object=") { add_monitor(mut manager, mut monitors, "", arg[17..].clone())? }
+        else if arg.starts_with("--monitor-after=") {
+            let pair = std.text.split_once(arg[16..], ",") ?? fail mirror.runtime.Error { message: "expected a parent monitor" }
+            if pair.before.is_empty() { fail mirror.runtime.Error { message: "expected a parent monitor" } }
+            add_monitor(mut manager, mut monitors, pair.before, pair.after)?
+        }
+        else if arg.starts_with("--default-watch-bookmarks=") {
+            if manager.default_enable_watch_bookmarks.is_some() { fail mirror.runtime.Error { message: "duplicate --default-watch-bookmarks" } }
+            manager.default_enable_watch_bookmarks = .Some(bookmark_value(arg[26..])?)
+        }
+        else if arg == "--default-strip-managed-fields" {
+            if manager.default_strip_managed_fields { fail mirror.runtime.Error { message: "duplicate --default-strip-managed-fields" } }
+            manager.default_strip_managed_fields = true
+        }
+        else if arg.starts_with("--metadata-only=") || arg.starts_with("--strip-managed-fields=") ||
+                arg.starts_with("--watch-bookmarks=") || arg.starts_with("--namespace-watch-bookmarks=") ||
+                arg.starts_with("--retain-managed-fields=") || arg.starts_with("--namespace-transform=") ||
+                arg.starts_with("--namespace-label-selector=") || arg.starts_with("--namespace-field-selector=") ||
+                arg.starts_with("--strip-status=") || arg.starts_with("--watch-label-selector=") ||
+                arg.starts_with("--watch-field-selector=") { source_flags.push(arg.clone()) }
+        else if arg.starts_with("--match-every-owner=") { every_owners.push(arg[20..].clone()) }
+        else if arg.starts_with("--owner-version=") { owner_versions.push(arg[16..].clone()) }
+        else if arg.starts_with("--owns=") || arg.starts_with("--owns-from=") { ownership.push(arg.clone()) }
+        else if arg.starts_with("--map=") || arg.starts_with("--map-from=") { mappings.push(arg.clone()) }
+        else if arg.starts_with("--watch-filter=") { watch_filters.push(arg[15..].clone()) }
+        else if arg.starts_with("--queue-driver=") {
+            let parts = arg[15..].clone().split(",")
+            if parts.len() != 3 || parts[1] != "bounded-fifo" || queue_drivers.contains(parts[0]) {
+                fail mirror.runtime.Error { message: "expected one --queue-driver=NAME,bounded-fifo,CAPACITY per controller" }
+            }
+            let capacity = std.num.parse_u64(parts[2]) ?? 0
+            if parts[2].starts_with("+") || capacity == 0 || capacity > 100_000 {
+                fail mirror.runtime.Error { message: "workqueue capacity must be between 1 and 100000" }
+            }
+            queue_drivers.insert(parts[0].clone(), capacity)
+        }
+        else if arg.starts_with("--event-filter=") {
+            let pair = std.text.split_once(arg[15..], ",") ?? fail mirror.runtime.Error { message: "expected --event-filter=CONTROLLER,FILTER" }
+            let filters = event_filters.remove(pair.before) ?? mirror.runtime.EventFilters {}
+            filters.add(pair.after)?
+            event_filters.insert(pair.before.clone(), move filters)
+        }
+        else if arg.starts_with("--cache-selector=") {
+            let pair = std.text.split_once(arg[17..], ",") ?? fail mirror.runtime.Error { message: "expected --cache-selector=CONTROLLER,SELECTOR" }
+            if pair.before.is_empty() || selectors.contains(pair.before) {
+                fail mirror.runtime.Error { message: "invalid or duplicate --cache-selector" }
+            }
+            selectors.insert(pair.before, mirror.runtime.LabelSelector.parse(pair.after)?)
+        }
+        else if arg.starts_with("--index-controller-uid=") ||
+                arg.starts_with("--cache-count=") || arg.starts_with("--cache-value=") ||
+                arg.starts_with("--watch-value=") || arg.starts_with("--watch-count=") ||
+                arg.starts_with("--watch-cluster-value=") || arg.starts_with("--watch-cluster-count=") ||
+                arg.starts_with("--watch-collection-count=") || arg.starts_with("--watch-cluster-collection-count=") {
+            let option = std.text.split_once(arg, "=") ?? fail mirror.runtime.Error { message: usage }
+            let spec = std.text.split_once(option.after, ",") ?? fail mirror.runtime.Error { message: usage }
+            if readers.contains(spec.before) { fail mirror.runtime.Error { message: "duplicate cache policy" } }
+            readers.insert(spec.before, arg.clone())
+        }
+        else { remaining.push(arg.clone()) }
+    }
+    if specs.is_empty() { fail mirror.runtime.Error { message: usage } }
+    let options = Vec.new<str>()
+    let flags = Vec.new<str>()
+    let webhook = greeting.webhook_options(remaining, mut flags)?
+    let address = manager.options(flags, mut options)?
+    if !readers.is_empty() && !manager.share_informers {
+        fail mirror.runtime.Error { message: "cache policies require --share-informers" }
+    }
+    let registered = Vec.new<CacheWatch>()
+    let greetings = Vec.new<str>()
+    let read_delay = 0u64
+    let bounded = for flag in options { if flag.starts_with("--max-attempts=") { break true } } else { false }
+    for spec in specs {
+        let parts = spec.split(",")
+        if parts.len() != 5 || parts[3].is_empty() { fail mirror.runtime.Error { message: usage } }
+        let resource = mirror.runtime.Resource {
+            version: parts[1].clone(), kind: parts[2].clone(),
+            ns: if parts[3] == "-" { "" } else { parts[3].clone() },
+        }
+        let queue_capacity = queue_drivers.remove(parts[0]) ?? 0
+        let keyed = parts[4] == "requests"
+        let writer = parts[4] == "greeting"
+        let selector = if keyed || writer { "" } else { "$ENABLED=true" }
+        let config = mirror.runtime.Registration.new(args[1], resource, selector)
+        config.options(options)?
+        if stop_after != 0 && !config.watching { fail mirror.runtime.Error { message: "--stop-after-ms requires --watch" } }
+        if event_filters.remove(parts[0]) is .Some(filters) {
+            if !config.watching || !config.cached {
+                fail mirror.runtime.Error { message: "--event-filter requires --watch and --cache" }
+            }
+            config.event_filters = filters
+        }
+        let registry = mirror.runtime.Registry.new()
+        if keyed || writer {
+            if !config.cached { fail mirror.runtime.Error { message: "manager requests and greeting require --cache" } }
+            if readers.contains(parts[0]) { fail mirror.runtime.Error { message: "cache policies require an annotation controller" } }
+            if config.verify_after_ms > 0 && (writer || !config.watching) {
+                fail mirror.runtime.Error { message: "unexpected --verify-after-ms" }
+            }
+            if keyed {
+                config.by_key()
+                if !bounded { config.retry.attempts = 0 }
+                read_delay = config.verify_after_ms
+            } else {
+                if resource.version != "lab.example/v1" || resource.kind != "Greeting" || resource.ns.is_empty() {
+                    fail mirror.runtime.Error { message: "greeting requires a namespaced lab.example/v1 Greeting" }
+                }
+                for scope in greetings {
+                    if mirror.runtime.scopes_overlap(scope, resource.ns) {
+                        fail mirror.runtime.Error { message: "overlapping greeting controllers" }
+                    }
+                }
+                greetings.push(resource.ns.clone())
+            }
+            manager.register(parts[0], move config, Mirror { registry, with_client: true, queue_capacity })?
+            continue
+        }
+        register(mut registry, parts[4])?
+        let verify_after_ms = config.verify_after_ms
+        let cache_policy: Option<CachePolicy> = if readers.remove(parts[0]) is .Some(flag) {
+            let (policy, watch) = parse_cache_policy(flag, config.resource.ns, "mirror.blood.dev/${parts[4]}")?
+            if watch.count { policy.filters.selector = selectors.remove(parts[0]) }
+            registered.push(move watch)
+            Option.Some(move policy)
+        } else { Option.None }
+        manager.register(parts[0], move config, Mirror { registry, verify_after_ms, cache_policy, queue_capacity })?
+    }
+    if !queue_drivers.is_empty() { fail mirror.runtime.Error { message: "unknown controller for workqueue" } }
+    if !event_filters.is_empty() { fail mirror.runtime.Error { message: "unknown event filter controller" } }
+    if !readers.is_empty() { fail mirror.runtime.Error { message: "unknown cache policy controller" } }
+    if !selectors.is_empty() {
+        fail mirror.runtime.Error { message: "--cache-selector requires a registered cache or watch count policy" }
+    }
+    for arg in ownership {
+        if arg.starts_with("--owns-from=") {
+            let parts = arg[12..].clone().split(",")
+            if (parts.len() != 4 && parts.len() != 6) || parts[3].is_empty() {
+                fail mirror.runtime.Error { message: "expected --owns-from=CONTROLLER,API_VERSION,KIND,SCOPE[,PARENT_VERSION,PARENT_KIND]" }
+            }
+            let child = mirror.runtime.Resource {
+                version: parts[1].clone(), kind: parts[2].clone(),
+                ns: if parts[3] == "-" { "" } else { parts[3].clone() },
+            }
+            if parts.len() == 6 {
+                let parent = mirror.runtime.Resource { version: parts[4].clone(), kind: parts[5].clone() }
+                manager.owns_from(parts[0], child, .Some(parent))?
+            } else { manager.owns_from(parts[0], child, .None)? }
+            continue
+        }
+        let parts = arg[7..].clone().split(",")
+        if parts.len() == 5 {
+            let child = mirror.runtime.Resource { version: parts[1].clone(), kind: parts[2].clone() }
+            let parent = mirror.runtime.Resource { version: parts[3].clone(), kind: parts[4].clone() }
+            manager.owns_under(parts[0], child, parent)?
+        } else if parts.len() == 3 {
+            manager.owns(parts[0], parts[1], parts[2])?
+        } else { fail mirror.runtime.Error { message: "expected --owns=CONTROLLER,API_VERSION,KIND[,PARENT_VERSION,PARENT_KIND]" } }
+    }
+    for spec in every_owners {
+        let parts = spec.split(",")
+        if parts.len() != 3 {
+            fail mirror.runtime.Error { message: "expected --match-every-owner=CONTROLLER,CHILD_VERSION,CHILD_KIND" }
+        }
+        manager.match_every_owner(parts[0], parts[1], parts[2])?
+    }
+    for spec in owner_versions {
+        let parts = spec.split(",")
+        if parts.len() != 4 {
+            fail mirror.runtime.Error { message: "expected --owner-version=CONTROLLER,API_VERSION,KIND,REFERENCE_VERSION" }
+        }
+        manager.allow_owner_version(parts[0], parts[1], parts[2], parts[3])?
+    }
+    for arg in mappings {
+        if arg.starts_with("--map-from=") {
+            let parts = arg[11..].clone().split(",")
+            if parts.len() != 6 || parts[3].is_empty() {
+                fail mirror.runtime.Error { message: "expected --map-from=CONTROLLER,API_VERSION,KIND,SCOPE,EVENT_FIELD,ROOT_FIELD" }
+            }
+            let resource = mirror.runtime.Resource {
+                version: parts[1].clone(), kind: parts[2].clone(),
+                ns: if parts[3] == "-" { "" } else { parts[3].clone() },
+            }
+            let paths = mirror.runtime.FieldPaths { event: parts[4], root: parts[5] }
+            manager.map_fields_from(parts[0], resource, paths)?
+            continue
+        }
+        let parts = arg[6..].clone().split(",")
+        if parts.len() != 5 { fail mirror.runtime.Error { message: "expected --map=CONTROLLER,API_VERSION,KIND,EVENT_FIELD,ROOT_FIELD" } }
+        let paths = mirror.runtime.FieldPaths { event: parts[3], root: parts[4] }
+        manager.map_fields(parts[0], parts[1], parts[2], paths)?
+    }
+    for watch in registered { register_cache_policy(mut manager, watch)? }
+    for spec in controller_elections {
+        let bad = mirror.runtime.Error { message: "expected --controller-election=NAME,all|leader|warm" }
+        let pair = std.text.split_once(spec, ",") ?? fail bad
+        let mode = if pair.after == "all" { mirror.runtime.ControllerElection.All }
+            else if pair.after == "leader" { mirror.runtime.ControllerElection.Leader }
+            else if pair.after == "warm" { mirror.runtime.ControllerElection.Warm }
+            else { fail bad }
+        manager.set_controller_election(pair.before, mode)?
+    }
+    for spec in watch_filters {
+        let parts = spec.split(",")
+        if parts.len() != 4 { fail mirror.runtime.Error { message: "expected --watch-filter=CONTROLLER,API_VERSION,KIND,FILTER" } }
+        manager.watch_filter(parts[0], parts[1], parts[2], parts[3])?
+    }
+    for flag in source_flags { configure_watch(mut manager, registered, flag)? }
+    let (slots, needed) = monitor_slots(monitors)?
+    let control = mirror.runtime.ManagerControl.new(slots)?
+    defer mirror.runtime.ManagerControl.close(move control)
+    let handle = control.handle()
+    if needed || stop_after != 0 { manager.handle = .Some(handle) }
+    provide { greeting.GreetingOperator(false, false), requests.ReadKey(read_delay), Monitors(monitors) } {
+        if stop_after == 0 {
+            serve_manager(move manager, address, move webhook, logs)?
+        } else {
+            scope {
+                let timer = fork {
+                    if (try std.tasks.sleep(std.time.millis(stop_after.to_i64()))).is_ok() { let _ = handle.stop() }
+                }
+                defer std.tasks.Task.cancel(move timer)
+                serve_manager(move manager, address, move webhook, logs)?
+            }
+        }
+    }
+}
+
+priv fn serve_manager(move manager: mirror.runtime.Manager<Mirror>, address: str,
+    move webhook: Option<mirror.runtime.WebhookServer>, logs: Option<view mirror.runtime.ManagerLogs>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals,
+            mirror.runtime.Operator, mirror.runtime.Requests, mirror.runtime.Runnables }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    if move webhook is .Some(cfg) {
+        let state = mirror.runtime.WebhookStarted.new()
+        cfg.started = .Some(state)
+        cfg.cli_logs = logs
+        provide { greeting.GreetingWebhookHTTP, greeting.GreetingStarted } {
+            mirror.runtime.Manager.serve_mixed_with_webhook_requests(move manager, address, cfg)?
+        }
+    } else { mirror.runtime.Manager.serve_mixed_with_runnables(move manager, address)? }
+}
+
+priv fn logged_manager(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let remaining = Vec.new<str>()
+    let logs = std.sync.Channel.new<mirror.runtime.ManagerLog>(256)
+    defer std.sync.Channel.release(move logs)
+    let options = mirror.runtime.manager_log_options(args, mut remaining, logs)?
+    scope {
+        let writer = fork { mirror.runtime.write_manager_logs(logs) }
+        defer { std.sync.Channel.close(logs); std.tasks.Task.join_ok(move writer) }
+        manage(remaining, .Some(options))?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
+              std.sys.SystemProcess, std.sys.Signals.Live } {
+        let status_json = false
+        let logging = false
+        try {
+            let args = std.os.args()
+            logging = !args.is_empty() && (args[0] == "operator" || args[0] == "manager" || args[0] == "assignments") && mirror.runtime.log_requested(args)
+            if !args.is_empty() && (args[0] == "client" || args[0] == "manager" || args[0] == "reconcile" || args[0] == "operator" || args[0] == "rollout" || args[0] == "requests" || args[0] == "assignments") {
+                args = mirror.runtime.cluster_args(args, 1)?
+            }
+            if !args.is_empty() && args[0] == "client" {
+                for arg in args { if arg == "--status-json" { status_json = true } }
+                mirror.runtime.run_client_command(args)?
+            }
+            else if !args.is_empty() && args[0] == "webhook" {
+                logging = mirror.runtime.admission_log_requested(args)
+                greeting.run_cli(args, 0)?
+            }
+            else if !args.is_empty() && args[0] == "operator" { greeting.run_cli(args, 1)? }
+            else if !args.is_empty() && args[0] == "rollout" { rollout.run(args, 1)? }
+            else if !args.is_empty() && args[0] == "assignments" { stream.managed_cli(args, 1)? }
+            else if !args.is_empty() && args[0] == "requests" { requests.run(args, 1)? }
+            else if !args.is_empty() && args[0] == "manager" {
+                if logging { logged_manager(args)? }
+                else { manage(args, .None)? }
+            }
+            else { run(args)? }
+            0
+        } catch {
+            mirror.runtime.Error { message, code, http_code, reason, status_message, details, .. } => {
+                if logging { mirror.runtime.log_failure() }
+                else if status_json && http_code != 0 {
+                    let err = mirror.runtime.Error { message, code, http_code, reason, status_message, details }
+                    std.sys.Stdio.eprintln(err.status_json())
+                } else { std.sys.Stdio.eprintln("mirror: $message") }
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                if logging { mirror.runtime.log_failure() }
+                else { std.sys.Stdio.eprintln("mirror: $path: $kind") }
+                1
+            },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("mirror: invalid JSON"); 1 },
+        }
+    }
+}
+
+test "predicate tracks identity and message presence, ignoring unrelated changes" {
+    let registry = mirror.runtime.Registry.new()
+    register(mut registry, "message")?
+    let policy = mirror.runtime.Predicate { registry, eligible, desired }
+    let current = std.json.decode<mirror.runtime.Object>(
+        r#"{"metadata":{"labels":{"mirror.blood.dev/enabled":"true"}},"data":{"message":""}}"#
+    )?
+    assert policy.changed(.None, current)?
+    let old = Option.Some(current.clone())
+    current.metadata.version = "2"
+    current.metadata.annotations = .Some(Map.new<str, str>())
+    assert !policy.changed(old, current)?
+    current.metadata.uid = "replacement"
+    assert policy.changed(old, current)?
+    current.metadata.uid = ""
+    current.data = .None
+    assert !policy.changed(old, current)?
+    let annotations = Map.new<str, str>()
+    annotations.insert(MESSAGE.clone(), "")
+    current.metadata.annotations = .Some(annotations)
+    assert policy.changed(old, current)?
+    current.metadata.deleting = .Some("2026-01-01T00:00:00Z")
+    assert !policy.changed(old, current)?
+}
+
+test "manager rejects overlapping annotation ownership across different policies" {
+    let manager = mirror.runtime.Manager.new<Mirror>()
+    let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let config = mirror.runtime.Registration.new("8080", resource, "$ENABLED=true")
+    let first = mirror.runtime.Registry.new()
+    first.register(mirror.runtime.Controller { name: "message", annotation: MESSAGE.clone() })?
+    manager.register("dev-message", config.clone(), Mirror { registry: first })?
+    let second = mirror.runtime.Registry.new()
+    second.register(mirror.runtime.Controller { name: "other", annotation: MESSAGE.clone() })?
+    assert (try manager.register("dev-other", config.clone(), Mirror { registry: second.clone() })).is_err()
+    config.resource.ns = "prod"
+    manager.register("prod-other", move config, Mirror { registry: second })?
+}

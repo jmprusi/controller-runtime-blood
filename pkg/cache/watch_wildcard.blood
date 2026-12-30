@@ -1,0 +1,75 @@
+namespace mirror.runtime
+
+// A wildcard with local overrides has a single logical queue and one
+// independently versioned stream per override, plus the residual stream.
+priv struct WatchPartitions { names: Vec<str>, physical: bool, excluded: str = "" }
+
+priv fn namespace_overrides<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource)
+    -> Vec<str> from {} {
+    let names = Vec.new<str>()
+    for key in entry.namespace_selectors.keys() {
+        if key.version == resource.version && key.kind == resource.kind && key.ns != "*" {
+            names.push(key.ns.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn watch_partitions<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource)
+    -> WatchPartitions from {} {
+    if selected_scope(resource.ns) { return WatchPartitions { names: resource.ns.split("+"), physical: true } }
+    if resource.ns == "*" && !entry.namespace_selectors.is_empty() {
+        let names = namespace_overrides(entry, resource)
+        let excluded = std.text.join(names, "+")
+        let physical = !names.is_empty() || entry.namespace_selectors.contains(namespace_selector_key(resource, "*"))
+        names.push("*")
+        return WatchPartitions { names, physical, excluded }
+    }
+    WatchPartitions { names: [resource.ns.clone()], physical: false }
+}
+
+// Compute the final selector before either handoff or informer sharing.
+// Kubernetes intersects field selectors. Put exclusions first in lexical
+// order, as in controller-runtime's namespaceAllSelector.
+priv fn partition_filters<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, binding: Binding,
+    ns: str, excluded: str) -> WatchSelectors from {} {
+    let filters = namespace_filters(entry, binding.resource, ns, binding.selectors)
+    if ns == "*" && !excluded.is_empty() {
+        let names = excluded.replace("+", ",metadata.namespace!=")
+        let prefix = "metadata.namespace!=$names"
+        filters.field = if filters.field.is_empty() { prefix.clone() } else { "$prefix,${filters.field}" }
+    }
+    filters
+}
+
+priv fn excluded_namespace(excluded: str, ns: str) -> bool {
+    !excluded.is_empty() && scope_accepts(excluded, ns)
+}
+
+// Query each selected physical store only once. Never wait for the fallback
+// when all requested namespaces have their own consistency barriers.
+priv fn list_partitioned(reader: CacheReader, resource: Resource, query: CacheQuery, fallback: u64, excluded: str)
+    -> Vec<Object> from {} fails { Error } {
+    let residual = resource.ns == "*" || for ns in resource.ns.split("+") {
+        if !excluded_namespace(excluded, ns) { break true }
+    } else { false }
+    let items = Vec.new<Object>()
+    if residual {
+        let id = reader.id
+        wait_cache(reader, fallback, "")?
+        items = reader.feeds.stores[fallback].with { mut store => list_scoped(store, id, resource.ns, query)? }
+    }
+    let target = resource.clone()
+    for ns in move excluded.split("+") {
+        if !scope_accepts(resource.ns, ns) { continue }
+        target.ns = move ns
+        let rows = list_source(reader, target, query)?
+        for item in move rows { items.push(move item) }
+    }
+    items.sort_by { a, b =>
+        if a.metadata.ns == b.metadata.ns { a.metadata.name.cmp(b.metadata.name) }
+        else { "${a.metadata.ns}/".cmp("${b.metadata.ns}/") }
+    }
+    items
+}

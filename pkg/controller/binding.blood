@@ -1,0 +1,111 @@
+namespace mirror.runtime
+
+// One immutable discovery result per controller scope. Workers open separate
+// connections using the same CA, credentials, addresses and collection path.
+priv struct Binding {
+    max_retries: u64 = 0,
+    watch_retries: u64 = 0,
+    rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>> = .None,
+    excluded: str = "",
+    rest: Option<view std.sync.Mutex<RestCounters>> = .None,
+    watch_errors: Option<WatchSink> = .None,
+    identity: Option<view std.sync.Mutex<Option<tls.ClientIdentity>>> = .None,
+    owner_versions: Vec<OwnerVersion> = [],
+    transform: CacheTransform = .None,
+    metadata_only: bool = false,
+    strip_managed_fields: bool = false,
+    bookmarks: bool = true,
+    selectors: WatchSelectors = WatchSelectors {},
+    list_page_size: u64 = 0,
+    resource: Resource,
+    legacy: bool,
+    endpoint: Endpoint,
+    collection: str,
+    discovery: Option<Discovery> = .None,
+}
+
+priv fn bind_resource(settings: PreparedEndpoint, resource: Resource, legacy: bool, list_page_size: u64,
+    rest: Option<view std.sync.Mutex<RestCounters>>, rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>, max_retries: u64)
+    -> Binding from { settings, rest, rate }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = Operation { version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(), verb: "reconcile" }
+    if legacy { validate_target(op)? } else { validate_scope(resource)? }
+    let connection = connect_observed(settings.endpoint.clone(), settings.identity.with { mut item => retained_identity(item) }, rest)
+    connection.max_retries = max_retries
+    if rate is .Some(bucket) { install_api_rate(mut connection, bucket.share()) }
+    let api = ApiClient { connection, discovered: Map.new<str, Discovery>() }
+    defer ApiClient.close(move api)
+    let collection = if legacy {
+        if op.version != "v1" || op.kind != "ConfigMap" || op.ns.is_empty() || api.connection.endpoint.config.is_some() {
+            fail Error { message: "static mapping requires a loopback ConfigMap scope" }
+        }
+        "/api/v1/namespaces/${op.ns}/configmaps"
+    } else {
+        scope_collection(resource, resolve(mut api, op)?)?
+    }
+    let discovery = api.discovered.remove(resource.version)
+    Binding { max_retries, rate, rest, resource: resource.clone(), legacy, list_page_size, endpoint: settings.endpoint.clone(), identity: .Some(settings.identity), collection, discovery }
+}
+
+priv fn binding_client(binding: Binding) -> Client from {} {
+    let client = unthrottled_client(binding)
+    client.max_retries = binding.max_retries
+    client.watch_retries = binding.watch_retries
+    if binding.rate is .Some(rate) { install_api_rate(mut client, rate.share()) }
+    move client
+}
+
+priv fn unthrottled_client(binding: Binding) -> Client from {} {
+    let identity = if binding.identity is .Some(slot) { slot.with { mut item => retained_identity(item) } }
+        else { Option.None<tls.ClientIdentity> }
+    connect_observed(binding.endpoint.clone(), move identity, binding.rest)
+}
+
+// Each worker has one reusable connection. Seed it from the manager's
+// authenticated discovery before allowing any callback to issue operations.
+priv fn worker_client(bindings: Vec<Binding>) -> ApiClient from {} {
+    let discovered = Map.new<str, Discovery>()
+    for binding in bindings {
+        if binding.discovery is .Some(list) && !discovered.contains(list.version) {
+            discovered.insert(list.version.clone(), list.clone())
+        }
+    }
+    ApiClient { connection: binding_client(bindings[0]), discovered, owner_versions: bindings[0].owner_versions.clone() }
+}
+
+priv fn binding_list(binding: Binding, mut client: Client, selector: str, continuation: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    if selected_scope(binding.resource.ns) { fail Error { message: "expected a physical namespace binding" } }
+    let query = ""
+    watch_query(mut query, binding.selectors, selector)
+    if binding.list_page_size > 0 { query_param(mut query, "limit", "${binding.list_page_size}") }
+    query_param(mut query, "continue", continuation)
+    if binding.metadata_only {
+        let path = "${binding.collection}$query"
+        return request(mut client, WireRequest { method: "GET", path, accept: METADATA_LIST_ACCEPT })?
+    }
+    exchange(mut client, "list", "${binding.collection}$query", "")?
+}
+
+priv fn binding_get(binding: Binding, mut client: Client, key: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let path = scope_object_path(binding.resource, binding.collection, key)?
+    exchange(mut client, "get", path, "")?
+}
+
+priv fn binding_patch(binding: Binding, mut client: Client, key: str, body: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let path = scope_object_path(binding.resource, binding.collection, key)?
+    exchange(mut client, "patch", path, body)?
+}
+
+priv fn binding_watch_path(binding: Binding, selector: str, version: str) -> str fails { Error } {
+    if selected_scope(binding.resource.ns) { fail Error { message: "expected a physical namespace binding" } }
+    let query = ""
+    watch_query(mut query, binding.selectors, selector)
+    query_param(mut query, "watch", "true")
+    if binding.bookmarks { query_param(mut query, "allowWatchBookmarks", "true") }
+    query_param(mut query, "resourceVersion", version)
+    "${binding.collection}$query"
+}

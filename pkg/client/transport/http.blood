@@ -1,0 +1,139 @@
+namespace mirror.runtime
+
+// Keep the raw HTTP status alongside the controller's effective Status code.
+// Only an actual HTTP 404 can prove that a dependent is absent.
+priv struct Response { code: u64, body: str, retry_after_ms: u64 = 0, http_code: u64 = 0 }
+
+@derive(std.Json)
+priv struct Status {
+    kind: str,
+    @std.Json(rename: "apiVersion") version: str = "v1",
+    status: str = "",
+    reason: str = "",
+    code: u64 = 0,
+}
+
+// Inspect the kind first so the normal ConfigMap path does not need
+// another full decode. A Status failure may arrive with HTTP 200.
+priv fn api_status(body: [u8]) -> Option<Status> from {} {
+    let kind = std.json.Cursor.new(body).str_or("kind", "") ?? ""
+    if kind != "Status" { return .None }
+    let status = std.json.decode_bytes<Status>(body) ?? return .None
+    if status.version != "v1" { return .None }
+    .Some(status)
+}
+
+priv fn check_format(header: str) fails { Error } {
+    let media = std.text.lower(header.split(";")[0].trim())
+    if !media.is_empty() && media != "application/json" && media != "application/yaml" {
+        fail Error { message: "unsupported API content type: $media" }
+    }
+}
+
+priv fn success(move r: Response, url: str) -> str from {} fails { Error } {
+    if r.code < 200 || r.code >= 300 {
+        fail Error { message: "$url: HTTP ${r.code}" }
+    }
+    move r.body
+}
+
+@derive(Copy)
+priv enum ResponsePolicy { API, Review, OpenAPI }
+
+priv fn response_limit(policy: ResponsePolicy) -> u64 {
+    match policy {
+        .API => 128 * 1024 * 1024,
+        .Review => METRICS_REVIEW_LIMIT,
+        .OpenAPI => OPENAPI_BODY_LIMIT,
+    }
+}
+
+priv fn request(mut client: Client, req: WireRequest) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    bounded_request(mut client, req, .API)?
+}
+
+priv fn bounded_request(mut client: Client, req: WireRequest, policy: ResponsePolicy) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let limit = response_limit(policy)
+    let options = if client.rest is .Some(m) { m.options } else { RESTMetricOptions {} }
+    let start = if options.duration { std.sync.wait_clock_ns() } else { 0u64 }
+    let request_size: Option<u64> = if options.request_size { .Some(req.body.len()) } else { .None }
+    let response_size: Option<u64> = .None
+    let method = if client.rest.is_some() { req.method.to_owned() } else { "" }
+    defer {
+        if options.duration || options.response_size { finish_rest(client, method, start, response_size) }
+    }
+    let retries = if req.method == "GET" && req.body.is_empty() && !(policy is .Review) { client.max_retries } else { 0u64 }
+    let attempt = RESTAttempt { size: request_size }
+    loop {
+        let result = bounded_attempt(mut client, req, policy, limit, method, attempt, retries > 0,
+            options.response_size, mut response_size)?
+        match move result {
+            .Reply(response) => return move response,
+            .Wait { seconds } => {
+                wait_api_retry(mut client.slot, seconds, std.u64.MAX)?
+                retries -= 1
+                attempt.retry = true
+            },
+        }
+    }
+}
+
+priv enum APIReadAttempt { Reply(Response), Wait { seconds: u64 } }
+
+priv fn bounded_attempt(mut client: Client, req: WireRequest, policy: ResponsePolicy, limit: u64,
+    method: str, attempt: RESTAttempt, may_retry: bool, measure_size: bool, mut response_size: Option<u64>) -> APIReadAttempt from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    wait_for_rest(mut client, method)?
+    let deadline = timeout()
+    let fd = if client.rest.is_none() { connect(mut client)? } else { connect_sized(mut client, method, attempt, std.u64.MAX)? }
+    errdefer std.sys.Net.close_quiet(move fd)
+    // A schema is accepted only after validating the complete JSON document,
+    // including endpoints that serve it as a generic octet stream.
+    let t = if policy is .OpenAPI { measured_headers(mut client, fd, req, deadline, false, attempt)? }
+        else { begin_sized(mut client, fd, req, deadline, attempt)? }
+    if may_retry && read_retry_delay(t.headers) is .Some(seconds) {
+        // Discard the failed response without reading its body. A partial
+        // reply must not stall the retry or be reused as a new response.
+        std.sys.Net.close_quiet(move fd)
+        return .Wait { seconds }
+    }
+    if policy is .Review {
+        if (t.headers.code != 200 && t.headers.code != 201) || std.text.lower(t.headers.media.split(";")[0].trim()) != "application/json" {
+            fail review_failure()
+        }
+    }
+    if t.headers.gzip && !(policy is .API) {
+        t.decoder = Decoder { stream: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit }) }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let eof = false
+    loop {
+        decode_body(mut t, mut bytes, eof)?
+        if bytes.len() > limit { fail Error { message: "oversized API response" } }
+        if t.phase is .Done { break }
+        eof = receive_transfer(mut client, fd, mut t, deadline)? == 0
+    }
+    if measure_size && (!bytes.is_empty() || (t.headers.code >= 200 && t.headers.code < 300)) {
+        response_size = .Some(bytes.len())
+    }
+    let payload = std.bytes.Bytes.into_str(move bytes) ?? fail Error { message: "invalid UTF-8 response" }
+    if t.headers.close || (client.endpoint.http2 && (!client.rx.is_empty() || !client.tunnel.rx.is_empty())) {
+        std.sys.Net.close_quiet(move fd)
+    } else {
+        let old = std.mem.replace(mut client.idle, Option.Some(move fd))
+        if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+    }
+    .Reply(api_response(t.headers.code, move payload, t.headers.retry_after_ms))
+}
+
+// Scripts exercise exactly the same Status interpretation as a live call.
+priv fn api_response(http_code: u64, move payload: str, retry_after_ms: u64) -> Response {
+    let code = http_code
+    if api_status(payload) is .Some(status) && status.status == "Failure" {
+        if status.reason == "NotFound" { code = 404 }
+        else if status.code != 0 { code = status.code }
+    }
+    Response { code, http_code, body: payload, retry_after_ms }
+}

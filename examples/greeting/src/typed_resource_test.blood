@@ -1,0 +1,149 @@
+namespace greeting
+
+@derive(std.Json)
+priv struct SampleSpec { message: str }
+@derive(std.Json)
+priv struct SampleGreeting { spec: SampleSpec }
+
+priv const TYPED_API: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true}]}"#
+priv const TYPED_PATH: str = "/apis/lab.example/v1/namespaces/dev/greetings"
+priv const SAMPLE_VIEW: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"first","namespace":"dev","uid":"uid-1","resourceVersion":"12"},"spec":{"message":"hello","unknown":9007199254740993123}}"#
+
+test "offline Greeting typed projection leaves the observed revision and all unowned fields intact" {
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    let kind = target.typed<SampleGreeting>()?
+    let root = mirror.runtime.Object.from_json(SAMPLE_VIEW)?
+    let fields = kind.decode(root)?
+    assert fields.spec.message == "hello" && kind.resource().kind == "Greeting"
+    let view = kind.observe(move root)?
+    assert view.observed.metadata.uid == "uid-1" && view.observed.raw == SAMPLE_VIEW
+    let bad = view.observed.clone()
+    bad.metadata.version = "11"
+    let mismatch: Option<SampleGreeting> = try kind.decode(bad)
+    assert mismatch.is_none()
+    for raw in [
+        SAMPLE_VIEW.replace("dev", "qa"), SAMPLE_VIEW.replace("Greeting", "Other"), SAMPLE_VIEW.replace("/v1", "/v2"),
+        SAMPLE_VIEW.replace("\"hello\"", "true"), SAMPLE_VIEW.replace("message", "another"),
+    ] {
+        let obj = mirror.runtime.Object.from_json(raw)?
+        let invalid: Option<SampleGreeting> = try kind.decode(obj)
+        assert invalid.is_none()
+    }
+}
+
+test "offline Greeting typed reads work across pages and treat only object 404 as absent" {
+    let kind = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }.typed<SampleGreeting>()?
+    let first = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"13","continue":"next"},"items":[{"metadata":{"namespace":"dev","name":"zero","uid":"id0","resourceVersion":"2"},"spec":{"message":"older"}}]}"#
+    let second = "{\"apiVersion\":\"lab.example/v1\",\"kind\":\"GreetingList\",\"metadata\":{\"resourceVersion\":\"13\"},\"items\":[$SAMPLE_VIEW]}"
+    let steps: Vec<mirror.runtime.ApiStep> = [
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: TYPED_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH/first", reply: SAMPLE_VIEW },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH/missing", status: 404 },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH?limit=1", reply: first.clone() },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH?limit=1", reply: first },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH?continue=next&limit=1", reply: second },
+    ]
+    let script = mirror.runtime.ApiScript.new(move steps)?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let .Some(one) = api.get_typed(kind, "first")? else { assert false; return }
+        assert one.value.spec.message == "hello" && one.observed.raw == SAMPLE_VIEW
+        assert api.get_typed(kind, "missing")?.is_none()
+        let options = mirror.runtime.ListOptions { limit: 1 }
+        let page = api.list_typed_page(kind, options)?
+        assert page.items.len() == 1 && page.continuation == "next" && page.items[0].observed.kind == "Greeting"
+        let all = api.list_typed(kind, options)?
+        assert all.items.len() == 2 && all.continuation.is_empty() && all.resource_version == "13"
+        assert all.items[0].value.spec.message == "older" && all.items[1].value.spec.message == "hello"
+        assert all.items[1].observed.raw == SAMPLE_VIEW
+    }
+    assert script.verify()?.len() == 6
+}
+
+test "offline Greeting typed watch keeps bookmarks separate from typed objects" {
+    let kind = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "*" }.typed<SampleGreeting>()?
+    let initial = "{\"type\":\"ADDED\",\"object\":$SAMPLE_VIEW}"
+    let mark = r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"14","annotations":{"k8s.io/initial-events-end":"true"}}}}"#
+    let edited = SAMPLE_VIEW.replace("\"12\"", "\"15\"").replace("hello", "updated")
+    let next = "{\"type\":\"MODIFIED\",\"object\":$edited}"
+    let gone = "{\"type\":\"DELETED\",\"object\":$edited}"
+    let error = r#"{"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","code":410,"reason":"Expired"}}"#
+    let path = "/apis/lab.example/v1/greetings?resourceVersionMatch=NotOlderThan&watch=true&allowWatchBookmarks=true&sendInitialEvents=true"
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: TYPED_API },
+        mirror.runtime.ApiStep { method: "GET", path, reply: "$initial\n$mark\n$next\n$gone\n$error\n" },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        let stream = mirror.runtime.ApiClient.watch_typed(move api, kind, mirror.runtime.WatchQuery { send_initial_events: true })?
+        defer mirror.runtime.TypedWatch.close(move stream)
+        let .Some(.Added { item: first }) = move stream.next()? else { assert false; return }
+        assert first.observed.metadata.ns == "dev" && first.value.spec.message == "hello"
+        let .Some(.Bookmark { resource_version, initial_end }) = move stream.next()? else { assert false; return }
+        assert resource_version == "14" && initial_end
+        let .Some(.Modified { item: newer }) = move stream.next()? else { assert false; return }
+        assert newer.observed.metadata.version == "15" && newer.value.spec.message == "updated"
+        let .Some(.Deleted { item: removed }) = move stream.next()? else { assert false; return }
+        assert removed.observed.metadata.uid == "uid-1"
+        try {
+            let _ = stream.next()?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, reason, .. } => { assert code == 410 && reason == "Expired" },
+            err => fail err,
+        }
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "offline Greeting typed collection validates scope before making a global request" {
+    let kind = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting" }.typed<SampleGreeting>()?
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: TYPED_API },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let none: Option<mirror.runtime.TypedList<SampleGreeting>> = try api.list_typed(kind, mirror.runtime.ListOptions {})
+        assert none.is_none()
+        let metadata: Option<mirror.runtime.TypedList<SampleGreeting>> = try api.list_typed(kind, mirror.runtime.ListOptions { metadata_only: true })
+        assert metadata.is_none()
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "offline Greeting generated binding patches spec and then status at separate revisions" {
+    let discovery = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true,"verbs":["get","patch"]},{"name":"greetings/status","kind":"Greeting","namespaced":true,"verbs":["patch"]}]}"#
+    let updated = SAMPLE_VIEW.replace("\"12\"", "\"13\"").replace("hello", "updated")
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: discovery },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH/first", reply: SAMPLE_VIEW },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$TYPED_PATH/first", status: 204 },
+        mirror.runtime.ApiStep { method: "GET", path: "$TYPED_PATH/first", reply: updated.clone() },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$TYPED_PATH/first/status", status: 204 },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let binding = greeting_v1("dev")?
+        let .Some(item) = api.get_typed(binding, "first")? else { assert false; return }
+        assert !api.merge_typed(binding, item.observed, item.value)?
+        item.value.spec.message = "updated"
+        assert api.merge_typed(binding, item.observed, item.value)?
+        assert item.observed.raw == SAMPLE_VIEW
+        let .Some(fresh) = api.get_typed(binding, "first")? else { assert false; return }
+        assert fresh.value.spec.message == "updated" && fresh.observed.raw == updated
+        fresh.value.status = .Some(GreetingV1Status {
+            ready: .Some(true), reason: .None, observed_generation: .None, conditions: .None,
+        })
+        assert api.merge_status_typed(binding, fresh.observed, fresh.value)?
+    }
+    let calls = script.verify()?
+    assert calls[2].body == r#"{"metadata":{"resourceVersion":"12"},"spec":{"message":"updated"}}"#
+    assert calls[4].body == r#"{"metadata":{"resourceVersion":"13"},"status":{"ready":true}}"#
+}

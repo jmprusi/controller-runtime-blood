@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func wantsManagerLogs(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	switch args[0] {
+	case "webhook":
+		return slices.Contains(args[1:], "--log-admission")
+	case "operator", "manager", "assignments":
+		return slices.Contains(args[1:], "--log-reconciles") || slices.Contains(args[1:], "--log-watch-errors") || slices.Contains(args[1:], "--log-admission")
+	}
+	return false
+}
+
+type managerLogOptions struct {
+	reconciles, watches, admissions bool
+	fields                          map[string]string
+}
+
+func logOptions(args []string) ([]string, managerLogOptions, error) {
+	flags := make([]string, 0, len(args))
+	fields := make(map[string]string)
+	opts := managerLogOptions{fields: fields}
+	for _, arg := range args {
+		if arg == "--log-reconciles" && !opts.reconciles {
+			opts.reconciles = true
+			continue
+		}
+		if arg == "--log-watch-errors" && !opts.watches {
+			opts.watches = true
+			continue
+		}
+		if arg == "--log-admission" && !opts.admissions {
+			opts.admissions = true
+			continue
+		}
+		if item, ok := strings.CutPrefix(arg, "--log-field="); ok {
+			key, value, found := strings.Cut(item, "=")
+			if _, dup := fields[key]; dup || !found || len(fields) == 16 {
+				return nil, managerLogOptions{}, fmt.Errorf("invalid log field")
+			}
+			fields[key] = value
+			continue
+		}
+		if strings.HasPrefix(arg, "--log-reconciles") || strings.HasPrefix(arg, "--log-watch-errors") || strings.HasPrefix(arg, "--log-admission") {
+			return nil, managerLogOptions{}, fmt.Errorf("invalid log flag")
+		}
+		flags = append(flags, arg)
+	}
+	if (!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0)) || logTags(fields, nil) == nil ||
+		(opts.admissions && (len(flags) == 0 || flags[0] == "assignments" || flags[0] == "webhook" && (opts.reconciles || opts.watches))) {
+		return nil, managerLogOptions{}, fmt.Errorf("invalid reconcile log flags")
+	}
+	return flags, opts, nil
+}
+
+// Only the CLI owns stderr. A busy collector drops records after 256
+// pending lines. A blocked stderr cannot extend shutdown by more than 250ms.
+func runLogged(args []string) bool {
+	signal.Ignore(syscall.SIGPIPE)
+	flags, opts, err := logOptions(args)
+	// One ordered queue and one stderr writer for all structured streams.
+	records := make(chan any, 256)
+	ctx := context.Background()
+	if opts.reconciles {
+		ctx = context.WithValue(ctx, cliLoggerKey{}, &reconcileLogger{cli: records, fields: opts.fields})
+	}
+	if opts.watches {
+		ctx = context.WithValue(ctx, watchErrorsKey{}, watchErrorSink{cli: records})
+	}
+	if opts.admissions {
+		ctx = context.WithValue(ctx, admissionLogsKey{}, (chan<- any)(records))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		writer := json.NewEncoder(os.Stderr)
+		for record := range records {
+			if writer.Encode(record) != nil {
+				return
+			}
+		}
+	}()
+	if err == nil {
+		err = run(ctx, flags)
+	}
+	if err != nil {
+		offerLog[any](records, map[string]string{"event": "failure"})
+	}
+	close(records)
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+	}
+	return err == nil
+}

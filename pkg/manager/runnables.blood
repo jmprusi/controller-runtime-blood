@@ -1,0 +1,144 @@
+namespace mirror.runtime
+
+/// Each registered name gets a single task with its own API client, using
+/// the first controller's endpoint and credentials. A normal return finishes
+/// only this task. Use cancellable waits such as std.tasks.sleep.
+pub shareable service Runnables {
+    fn run(name: str, mut api: ApiClient) fails { Error, std.sys.IoError, std.json.Bad };
+}
+
+// Ordinary tasks use entry zero. A typed worker pool must use the
+// credentials of its own source even in a multi-cluster manager.
+priv struct Runnable { name: str, needs_leader: bool, shutdown: bool = false, entry: u64 = 0, typed_workers: u64 = 0 }
+
+priv layer NoRunnables: Runnables {
+    fn run(name: str, mut api: ApiClient) fails { Error } {
+        fail Error { message: "runnable $name requires a Runnables layer" }
+    }
+}
+
+priv fn require_no_runnables(tasks: Vec<Runnable>, extra: u64) fails { Error } {
+    if !tasks.is_empty() || extra > 0 { fail Error { message: "registered tasks require a Runnables layer" } }
+}
+
+/// Run after controller discovery. A leader-only task waits for election
+/// when enabled. Supply a Runnables layer when starting this manager.
+pub fn Manager.add_runnable<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str, needs_leader: bool)
+    fails { Error } {
+    check_runnable(m.runnables, name)?
+    m.runnables.push(Runnable { name: name.clone(), needs_leader })
+}
+
+priv fn check_runnable(tasks: Vec<Runnable>, name: str) fails { Error } {
+    if !valid_name(name, false) { fail Error { message: "invalid runnable name" } }
+    if tasks.len() >= 32 { fail Error { message: "manager supports at most 32 runnables" } }
+    for task in tasks {
+        if task.name == name { fail Error { message: "duplicate runnable $name" } }
+    }
+}
+
+priv fn invoke_runnable(name: str, binding: Binding, lifecycle: Lifecycle, typed_id: Option<u64>, handle: Option<ManagerHandle>)
+    needs { std.sys.Net, std.sys.Poll, Runnables } fails { Error } {
+    defer { if typed_id is .Some(id) { retire_queue(lifecycle, id) } }
+    let observer = Observer { lifecycle, id: typed_id ?? 0, name: name.clone() }
+    let api = ApiClient {
+        manager: handle, connection: binding_client(binding), discovered: Map.new<str, Discovery>(),
+        runnable_context: .Some(lifecycle.context_values),
+    }
+    if typed_id.is_some() && (lifecycle.measures.is_some() || lifecycle.log_sink.is_some() || !lifecycle.context_values.is_empty()) {
+        api.typed_observer = .Some(observer)
+    }
+    defer ApiClient.close(move api)
+    try { Runnables.run(name, mut api)? } catch {
+        Error { message, code, reason, .. } => fail Error { message: "runnable $name: $message", code, reason },
+        std.sys.IoError { kind, .. } => fail Error { message: "runnable $name: $kind" },
+        std.json.Bad { .. } => fail Error { message: "runnable $name: invalid API response" },
+    }
+}
+
+// A raw source can fill the typed input before any object projection.
+// Wait for this registration's first dispatch, never global readiness or
+// a later relist. Cancellation must not initialize a dormant worker.
+priv fn runnable_active(task: Runnable, lifecycle: Lifecycle, election: bool, gate: std.sync.Channel<()>) -> bool {
+    if task.needs_leader && election && (try gate.recv()).is_err() { return false }
+    if task.typed_workers == 0 { return true }
+    lifecycle.typed_activation[task.entry].wait_cancel(.None) && !std.tasks.scope_cancelled()
+}
+
+// One group covers discovery-independent background work, lease renewal
+// and controllers. all_n joins finite tasks, cancelling peers on first error.
+// The unbounded gate receives one token per leader task on acquisition.
+priv fn run_background<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lease: Binding,
+    lifecycle: Lifecycle, release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, Runnables } fails { Error } {
+    let count = m.runnables.len()
+    let gate = std.sync.Channel.new<()>(0)
+    defer std.sync.Channel.release(move gate)
+    let size = count + handle_limit(m.handle) + 1
+    let result = std.tasks.all_n<(), Error>(size, size) { i =>
+        if i == count { try run_elected(m, bindings, lease, lifecycle, .Some(gate), release) }
+        else if i > count { try run_added_task(m.handle, bindings[0][0], lifecycle) }
+        else {
+            let task = m.runnables[i]
+            if task.shutdown || !runnable_active(task, lifecycle, m.election.is_some(), gate) { Result.Ok(()) }
+            else {
+                let id = Option.None<u64>
+                if task.typed_workers > 0 {
+                    let slot = m.entries.len()
+                    for j in 0..i {
+                        if m.runnables[j].typed_workers > 0 { slot += 1 }
+                    }
+                    id = .Some(slot)
+                }
+                try run_managed_task(task, bindings[task.entry][0], lifecycle, id, m.handle)
+            }
+        }
+    }
+    if move result is .Err(err) { fail err }
+}
+
+/// Run annotation controllers alongside custom background tasks.
+pub fn Manager.run_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Runnables }
+    fails { Error } {
+    require_annotations(m)?
+    provide { NoOperator, NoRequests } { Manager.run_mixed_with_runnables(move m)? }
+}
+
+pub fn Manager.serve_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Runnables } fails { Error, std.sys.IoError } {
+    require_annotations(m)?
+    provide { NoOperator, NoRequests } { Manager.serve_mixed_with_runnables(move m, address)? }
+}
+
+/// Run controller and request callbacks with named background tasks.
+pub fn Manager.run_mixed_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, Runnables } fails { Error } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { run_checked_runnables(m, 0)? }
+}
+
+pub fn Manager.serve_mixed_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, Runnables } fails { Error, std.sys.IoError } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { serve_checked_runnables(m, address)? }
+}
+
+/// Check a concrete API resource and object name before scheduling work.
+/// Whether discovery reports this scope as namespaced is checked at run time.
+pub fn Resource.validate_key(target: Resource, name: str) fails { Error } {
+    validate_op(Operation {
+        verb: "get", version: target.version.clone(), kind: target.kind.clone(),
+        ns: target.ns.clone(), name: name.clone(),
+    })?
+}
+
+/// Only return a recognized Kubernetes reason, never arbitrary server text.
+pub fn Error.safe_reason(err: Error) -> str from {} {
+    let safe = metadata_error(err)
+    move safe.reason
+}

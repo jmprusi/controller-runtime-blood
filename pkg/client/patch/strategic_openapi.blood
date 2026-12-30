@@ -1,0 +1,152 @@
+namespace mirror.runtime
+
+// Index the component slices once. Retaining cursors inside this function
+// avoids copying entire OpenAPI documents for each nested PodTemplateSpec.
+priv struct OpenAPIModels {
+    positions: Map<str, u64> = Map.new<str, u64>(),
+    nodes: Vec<std.json.Cursor> = Vec.new<std.json.Cursor>(),
+}
+
+priv fn openapi_matches(node: std.json.Cursor, version: str, kind: str) -> bool fails { Error, std.json.Bad } {
+    let .Some(types) = node.opt_field("x-kubernetes-group-version-kind")? else { return false }
+    loop {
+        let .Some(row) = types.next_elem()? else { break }
+        let group = row.str_or("group", "")?
+        let v = row.str_or("version", "")?
+        if row.str_or("kind", "")? != kind { continue }
+        if group.is_empty() {
+            if version == "v1" && v == "v1" { return true }
+        } else if "$group/$v" == version { return true }
+    }
+    false
+}
+
+priv fn openapi_link(node: std.json.Cursor) -> Option<str> from {} fails { Error, std.json.Bad } {
+    if node.get_field("allOf")? is .Some(sequence) {
+        let choices = sequence
+        let item = choices.next_elem()? ?? fail Error { message: "empty OpenAPI allOf" }
+        let name = item.field(r#"$ref"#)?.as_str()?
+        if choices.next_elem()?.is_some() || node.get_field(r#"$ref"#)?.is_some() ||
+            node.get_field("properties")?.is_some() {
+            fail Error { message: "unsupported composed OpenAPI schema" }
+        }
+        return .Some(name)
+    }
+    let .Some(link) = node.get_field(r#"$ref"#)? else { return .None }
+    .Some(link.as_str()?)
+}
+
+priv fn openapi_type(models: OpenAPIModels, node: std.json.Cursor) -> std.json.Cursor from { models, node }
+    fails { Error, std.json.Bad } {
+    let current = node
+    for _i in 0..24 {
+        let .Some(name) = openapi_link(current)? else { return current }
+        let prefix = "#/components/schemas/"
+        if !name.starts_with(prefix) || current.get_field("properties")?.is_some() {
+            fail Error { message: "expected a local OpenAPI component" }
+        }
+        let pos = models.positions.lookup(name[prefix.len()..]) ?? fail Error { message: "missing OpenAPI component" }
+        current = models.nodes[pos]
+    }
+    fail Error { message: "cyclic or excessive OpenAPI reference chain" }
+}
+
+priv fn openapi_fields(mut schema: StrategicSchema, models: OpenAPIModels, node: std.json.Cursor, parent: str,
+    depth: u64, mut budget: u64) fails { Error, std.json.Bad } {
+    if depth > 48 { fail Error { message: "excessive OpenAPI schema depth" } }
+    let resolved = openapi_type(models, node)?
+    let .Some(fields) = resolved.opt_field("properties")? else { return }
+    loop {
+        let .Some(entry) = fields.next_field()? else { break }
+        if budget == 0 { fail Error { message: "excessive OpenAPI schema size" } }
+        budget -= 1
+        let key = entry.key_str()?
+        if parent.is_empty() && (key == "kind" || key == "apiVersion" || key == "metadata" || key == "status") { continue }
+        if !strategic_name(key) { fail Error { message: "invalid OpenAPI property name" } }
+        let path = strategic_path(parent, key)
+        let prop = entry.value
+        let strategy = prop.str_or("x-kubernetes-patch-strategy", "")?
+        let merge_key = prop.str_or("x-kubernetes-patch-merge-key", "")?
+        let child = openapi_type(models, prop)?
+        if child.str_or("type", "")? == "array" {
+            let item = child.field("items")?
+            if strategy.is_empty() && merge_key.is_empty() {
+                // A replacement array is atomic, even if its item schema
+                // contains other lists or structural list-map metadata.
+                schema.replace_list(path)?
+            } else if strategy == "merge" && merge_key.is_empty() {
+                let element = openapi_type(models, item)?
+                match element.str_or("type", "")? {
+                    "string" => schema.merge_strings(path)?,
+                    "integer" => schema.merge_integers(path)?,
+                    "number" => {
+                        let format = element.str_or("format", "")?
+                        if format.is_empty() || format == "float" || format == "double" {
+                            schema.merge_numbers(path)?
+                        } else { schema.restricted.insert(path.clone(), true) }
+                    },
+                    "boolean" => schema.merge_booleans(path)?,
+                    _ => { schema.restricted.insert(path.clone(), true) },
+                }
+            } else if (strategy == "merge" || strategy == "merge,retainKeys" || strategy == "retainKeys,merge") && !merge_key.is_empty() {
+                let row = openapi_type(models, item)?
+                let props = row.field("properties")?
+                if props.get_field(merge_key)?.is_none() {
+                    fail Error { message: "missing OpenAPI strategic merge key" }
+                }
+                schema.merge_list(path, merge_key)?
+                if strategy != "merge" { schema.retain_keys(path)? }
+                openapi_fields(mut schema, models, row, path, depth + 1, mut budget)?
+            } else {
+                // Other strategies cannot safely be treated as replacements.
+                schema.restricted.insert(path.clone(), true)
+            }
+        } else if strategy == "retainKeys" && merge_key.is_empty() && child.str_or("type", "")? == "object" {
+            schema.retain_keys(path)?
+            openapi_fields(mut schema, models, child, path, depth + 1, mut budget)?
+        } else if !strategy.is_empty() || !merge_key.is_empty() {
+            schema.restricted.insert(path.clone(), true)
+        } else if child.get_field("properties")?.is_some() {
+            openapi_fields(mut schema, models, child, path, depth + 1, mut budget)?
+        }
+    }
+}
+
+/// Read the Kubernetes strategic metadata of one built-in kind, not the
+/// structural list semantics used by server-side apply. No external URL or
+/// file reference is followed. The returned policies own all their strings.
+pub fn StrategicSchema.from_openapi_v3(version: str, kind: str, body: str) -> StrategicSchema from {}
+    fails { Error, std.json.Bad } {
+    let schema = StrategicSchema.new(version, kind)?
+    let doc = document(body)?
+    if !doc.str_or("openapi", "")?.starts_with("3.") { fail Error { message: "expected OpenAPI v3" } }
+    let components = doc.field("components")?.field("schemas")?
+    unique_patch_keys(components)?
+    let models = OpenAPIModels {}
+    let root: Option<u64> = .None
+    loop {
+        let .Some(entry) = components.next_field()? else { break }
+        let name = entry.key_str()?
+        if name.starts_with("io.k8s.api.") && openapi_matches(entry.value, version, kind)? {
+            if root.is_some() { fail Error { message: "ambiguous OpenAPI type" } }
+            root = .Some(models.nodes.len())
+        }
+        models.positions.insert(move name, models.nodes.len())
+        models.nodes.push(entry.value)
+    }
+    let pos = root ?? fail Error { message: "missing built-in OpenAPI type" }
+    let budget = 8192u64
+    openapi_fields(mut schema, models, models.nodes[pos], "", 0, mut budget)?
+    move schema
+}
+
+/// Fetch one group's JSON schema via the client's authenticated transport.
+/// No index or server-provided URL is needed. Retain the result for reuse.
+pub fn ApiClient.strategic_schema(mut api: ApiClient, version: str, kind: str) -> StrategicSchema from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    validate_target(Operation { verb: "patch", version: version.clone(), kind: kind.clone() })?
+    let path = if version == "v1" { "/openapi/v3/api/v1" } else { "/openapi/v3/apis/$version" }
+    let reply = api_request(mut api, WireRequest { method: "GET", path, accept: "application/json" })?
+    StrategicSchema.from_openapi_v3(version, kind, checked_body(move reply)?)?
+}

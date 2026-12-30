@@ -1,0 +1,56 @@
+namespace greeting
+
+test "offline Greeting create or patch does not add ownership and returns the server observation" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings"
+    let get = mirror.runtime.ApiStep { method: "GET", path: "$path/hello", reply: INPUT_ROOT }
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$path/hello", status: 404 },
+        mirror.runtime.ApiStep { method: "POST", path: path.clone(), status: 201, reply: INPUT_ROOT },
+        get.clone(), get,
+        mirror.runtime.ApiStep { method: "PATCH", path: "$path/hello", reply: INPUT_ROOT.replace("Hello from Blood", "new").replace("12", "13") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    let desired = r#"{"spec":{"message":"Hello from Blood"}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let created = api.create_or_patch(target, "hello", desired)?
+        assert created.operation == .Created && created.object.raw == INPUT_ROOT
+        let steady = api.create_or_patch(target, "hello", desired)?
+        assert steady.operation == .Unchanged && steady.object.metadata.uid == "owner"
+        let updated = api.create_or_patch(target, "hello", r#"{"spec":{"message":"new"}}"#)?
+        assert updated.operation == .Updated && updated.object.metadata.version == "13"
+    }
+    let calls = script.verify()?
+    assert calls[2].body == r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev"},"spec":{"message":"Hello from Blood"}}"#
+    assert calls[5].body == r#"{"metadata":{"resourceVersion":"12"},"spec":{"message":"new"}}"#
+}
+
+test "offline Greeting create or patch replaces whole arrays and refuses a different UID" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings/hello"
+    let input = INPUT_ROOT.replace(r#""message":"Hello from Blood""#, r#""items":[{"a":1,"b":null}]"#)
+    let get = mirror.runtime.ApiStep { method: "GET", path: path.clone(), reply: input.clone() }
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        get.clone(), get.clone(),
+        mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), reply: input.replace(r#"[{"a":1,"b":null}]"#, "[]") },
+        get, mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), reply: input.replace("owner", "new-uid") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let same = api.create_or_patch(target, "hello", r#"{"spec":{"items":[{"b":null,"a":1.0}]}}"#)?
+        assert same.operation == .Unchanged
+        let empty = api.create_or_patch(target, "hello", r#"{"spec":{"items":[]}}"#)?
+        assert empty.operation == .Updated
+        let replaced: Option<mirror.runtime.CreateOrPatchResult> = try api.create_or_patch(target, "hello", r#"{"spec":{"items":[{"a":1}]}}"#)
+        assert replaced.is_none()
+    }
+    let calls = script.verify()?
+    assert calls[3].body == r#"{"metadata":{"resourceVersion":"12"},"spec":{"items":[]}}"#
+    assert calls[5].body == r#"{"metadata":{"resourceVersion":"12"},"spec":{"items":[{"a":1}]}}"#
+}

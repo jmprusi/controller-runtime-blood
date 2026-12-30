@@ -1,0 +1,23 @@
+namespace mirror.runtime
+
+test "changing an older owner reference needs an explicit version grant and preserves opaque fields" {
+    let owner = Object.from_json(r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"kai","namespace":"dev","uid":"original","resourceVersion":"41"}}"#)?
+    let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"site","namespace":"dev","uid":"child","resourceVersion":"42","ownerReferences":[{"apiVersion":"lab.example/v1beta1","kind":"Greeting","name":"kai","uid":"original","controller":true,"blockOwnerDeletion":true,"ext":9007199254740993}]}}"#
+    let child = Object.from_json(raw)?
+    let options = OwnerOptions { controller: true }
+    let aliases = Vec.new<OwnerVersion>()
+    let set: Option<Option<str>> = try owner_delta(aliases, owner, child, options, false)
+    let remove: Option<Option<str>> = try owner_delta(aliases, owner, child, options, true)
+    assert set.is_none() && remove.is_none()
+    aliases.push(OwnerVersion { resource: Resource { version: owner.version.clone(), kind: owner.kind.clone(), ns: "dev" },
+        level: 0, reference: "lab.example/v1beta1" })
+    let delta = owner_delta(aliases, owner, child, options, false)? ?? ""
+    assert delta.contains(r#""apiVersion":"lab.example/v1""#)
+    assert delta.contains(r#""ext":9007199254740993"#)
+    assert delta.contains(r#""blockOwnerDeletion":true"#)
+    assert (owner_delta(aliases, owner, child, options, true)? ?? "") == r#"{"metadata":{"ownerReferences":[]}}"#
+    assert child.raw == raw
+    child.metadata.version = "43"
+    let stale: Option<Option<str>> = try owner_delta(aliases, owner, child, options, true)
+    assert stale.is_none()
+}

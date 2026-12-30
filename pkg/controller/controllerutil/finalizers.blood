@@ -1,0 +1,87 @@
+namespace mirror.runtime
+
+/// A callback can request both writes even when cleanup fails. An error
+/// leaves the key installed so that the next reconciliation can retry it.
+pub struct FinalizerResult {
+    pub updated: bool = false,
+    pub status_updated: bool = false,
+    pub error: Option<Error> = .None,
+}
+
+pub struct FinalizerFailure { pub key: str, pub error: Error }
+
+/// Persist requested changes before handling failures. The registry does
+/// not write or retry on its own. Each failure retains the original Error.
+pub struct FinalizerReport {
+    pub updated: bool = false,
+    pub status_updated: bool = false,
+    pub errors: Vec<FinalizerFailure> = [],
+}
+
+/// One named cleanup step. An effectful dispatcher may call run after an
+/// external operation, or supply a failure without running the local step.
+pub struct Finalizer<T> {
+    pub key: str,
+    priv callback: fn(mut Metadata, mut T) -> FinalizerResult,
+}
+
+pub fn Finalizer.run<T>(entry: Finalizer<T>, mut metadata: Metadata, mut state: T) -> FinalizerResult from {} {
+    let callback = entry.callback
+    callback(mut metadata, mut state).clone()
+}
+
+/// T carries the object's mutable application fields, including status.
+/// Supply the same metadata and state to all callbacks in one pass.
+/// Callbacks should be idempotent and independent of registration order.
+pub struct Finalizers<T> { priv entries: Vec<Finalizer<T>> }
+
+pub fn Finalizers.new<T>() -> Finalizers<T> { Finalizers { entries: [] } }
+
+pub fn Finalizers.register<T>(mut registry: Finalizers<T>, key: str,
+    callback: fn(mut Metadata, mut T) -> FinalizerResult) fails { Error } {
+    for i in 0..registry.entries.len() {
+        let entry = registry.entries[i]
+        if entry.key == key { fail Error { message: "finalizer for key $key already registered" } }
+    }
+    registry.entries.push(Finalizer { key: key.clone(), callback })
+}
+
+/// Ensure registered keys while live. During deletion, run only installed
+/// callbacks, removing successful keys and continuing past failed ones.
+pub fn Finalizers.finalize<T: std.Storable>(registry: Finalizers<T>, mut metadata: Metadata, mut state: T)
+    -> FinalizerReport from {} {
+    registry.finalize_with(mut metadata, mut state) { entry, mut meta, mut fields =>
+        entry.run(mut meta, mut fields)
+    }
+}
+
+/// The call-site closure can use the caller's effects, including an API
+/// client. Convert cleanup failures to FinalizerResult.error so subsequent
+/// keys can still make progress and request object or status writes.
+pub fn Finalizers.finalize_with<T: std.Storable>(registry: Finalizers<T>, mut metadata: Metadata, mut state: T,
+    invoke: (Finalizer<T>, mut Metadata, mut T) -> FinalizerResult from {}) -> FinalizerReport from {} {
+    let report = FinalizerReport {}
+    for i in 0..registry.entries.len() {
+        let entry = registry.entries[i]
+        let installed = metadata.finalizers.contains(entry.key)
+        let deleting = metadata.deleting is .Some(stamp) && stamp != "0001-01-01T00:00:00Z"
+        if !deleting {
+            if !installed {
+                metadata.finalizers.push(entry.key.clone())
+                report.updated = true
+            }
+            continue
+        }
+        if !installed { continue }
+        let result = invoke(registry.entries[i], mut metadata, mut state)
+        report.status_updated = report.status_updated || result.status_updated
+        if move result.error is .Some(err) {
+            report.updated = report.updated || result.updated
+            report.errors.push(FinalizerFailure { key: entry.key.clone(), error: err })
+        } else {
+            report.updated = true
+            metadata.finalizers.retain { key => key != entry.key }
+        }
+    }
+    report
+}

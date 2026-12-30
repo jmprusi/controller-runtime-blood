@@ -1,0 +1,68 @@
+namespace mirror.runtime
+
+/// Read a complete collection in lexical key order. Static entries use
+/// their registered indexes. Otherwise the first read subscribes to all
+/// members unless this registration explicitly enabled a live bypass.
+/// Queries filter local results only. None means initial sync or stale UID.
+/// The slot replaces a prior read_through or list_through dependency.
+pub fn CacheReader.list_through(reader: CacheReader, mut api: ApiClient, resource: Resource, slot: str,
+    query: CacheQuery, root: Object) -> Option<Vec<Object>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let worker: Option<ReadWorker> = if api.observer is .Some(observer) {
+        .Some(ReadWorker { id: observer.id, endpoint: api.connection.endpoint })
+    } else { .None }
+    let plan = plan_collection(reader, worker, resource, slot, query, root)?
+    match move plan {
+        .Local { result } => result,
+        .Live { key, observed, store } => {
+            // Check discovery against this exact scope before fetching any
+            // page. Empty cannot broaden to an all-namespaces list.
+            let page = read_pages(mut api, resource, ListOptions {}, true, .Some(resource.ns.clone()))?
+            for item in page.items { change_reader(mut store, item, false)? }
+            let rows = list_reader(store, query)?
+            finish_collection(reader.feeds, key, observed, move rows)
+        },
+    }
+}
+
+priv enum CollectionPlan {
+    Local { result: Option<Vec<Object>> },
+    Live { key: DynamicRoot, observed: ObservedRoot, store: ReaderStore },
+}
+
+priv fn plan_collection(reader: CacheReader, worker: Option<ReadWorker>, resource: Resource, slot: str,
+    query: CacheQuery, root: Object) -> CollectionPlan from {} fails { Error } {
+    let observed = observed_worker(reader, root)?
+    let route = read_route(reader, worker, resource, slot)?
+    let private_slot = "@$slot"
+    let feeds = reader.feeds
+    let key = dynamic_root(feeds, reader.id, root)
+    if route is .Live {
+        // Validate every index before moving the old dependency or doing I/O.
+        // Preserve the registered field requirements for a static watch.
+        // Callback indexes run on the producer and cannot filter live data.
+        if !query.fields.is_empty() && reader_slot(reader, resource) is .Some(index) {
+            let valid = feeds.stores[index].with { mut cached => (try resolve_fields(cached, reader.id, query)).is_ok() }
+            if !valid { fail Error { message: "unregistered cache field index" } }
+        }
+        let store = new_reader_store(resource, query.fields.keys())?
+        if !move_read(feeds, key, observed, private_slot, resource)? { return .Local { result: .None } }
+        return .Live { key, observed, store }
+    }
+    if route is .Dynamic && !subscribe_collection(reader, resource, private_slot, query.fields.keys(), root)? {
+        return .Local { result: .None }
+    }
+    let rows = reader.list(resource, query)?
+    if route is .Static && !move_read(feeds, key, observed, private_slot, resource)? {
+        return .Local { result: .None }
+    }
+    .Local { result: finish_collection(feeds, key, observed, move rows) }
+}
+
+priv fn finish_collection(feeds: SharedFeeds, key: DynamicRoot, observed: ObservedRoot, move rows: Vec<Object>)
+    -> Option<Vec<Object>> from {} {
+    let active = feeds.dynamic.state.with { mut state => worker_current(state, feeds, key, observed) }
+    if !active { return .None }
+    .Some(move rows)
+}

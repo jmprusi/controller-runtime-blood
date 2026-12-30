@@ -1,0 +1,300 @@
+namespace mirror.runtime
+
+priv fn apply_widget() -> Resource from {} {
+    Resource { version: "lab.example/v1", kind: "Widget", ns: "dev" }
+}
+
+priv fn widget_store() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    ApiFake.new([FakeResource { descriptor, plural: "widgets", status: true, apply: true }])?
+}
+
+priv fn applied_fields(obj: Object, raw: str) fails { Error, std.json.Bad } {
+    let fields = fake_fields(obj.raw)?
+    for name in ["metadata", "kind", "apiVersion"] { let _ = fields.remove(name) }
+    assert child_matches(document(fake_object(fields))?, document(raw)?, true)?
+}
+
+priv fn widget_conflict(mut api: ApiClient, fields: str, owner: ApplyOptions) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = api.apply_object(apply_widget(), "sample", fields, owner)?
+        false
+    } catch {
+        Error { code, reason, .. } => code == 409 && reason == "Conflict",
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn status_conflict(mut api: ApiClient, observed: Object, status: str, owner: ApplyOptions) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = api.apply_status(observed, status, owner)?
+        false
+    } catch {
+        Error { code, reason, .. } => code == 409 && reason == "Conflict",
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "fake apply maps share ownership across clients and force transfers only conflicting fields" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let watch = fake.watch(widget)?
+    defer FakeWatch.close(move watch)
+    let first = r#"{"spec":{"nested":{"color":"red","a":"one","shared":"same"},"gone":true}}"#
+    let second = r#"{"spec":{"nested":{"b":"two","shared":"same"}}}"#
+    let conflict = r#"{"spec":{"nested":{"color":"blue","shared":"changed","b":"partial"}}}"#
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let a = fake.client()
+        defer ApiClient.close(move a)
+        let b = fake.client()
+        defer ApiClient.close(move b)
+        let original = a.apply_object(widget, "sample", first, alpha)?
+        assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == original.raw
+        let together = b.apply_object(widget, "sample", second, beta)?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == together.raw
+        applied_fields(together, r#"{"spec":{"nested":{"a":"one","b":"two","color":"red","shared":"same"},"gone":true}}"#)?
+        assert widget_conflict(mut b, conflict, beta)
+        assert watch.try_next()?.is_none()
+        assert a.get_object(widget, "sample")? is .Some(saved) && saved.raw == together.raw
+        let fewer = a.apply_object(widget, "sample", r#"{"spec":{"nested":{"color":"red"}}}"#, alpha)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        applied_fields(fewer, r#"{"spec":{"nested":{"b":"two","color":"red","shared":"same"}}}"#)?
+        beta.force = true
+        let transferred = b.apply_object(widget, "sample", conflict, beta)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        applied_fields(transferred, conflict)?
+        assert widget_conflict(mut a, first, alpha)
+        assert watch.try_next()?.is_none()
+        a.delete_observed(transferred)?
+        let _ = expect_fake_event(watch, "DELETED", "dev", "sample")?
+        assert fake.script.state.with { mut state => state.fake.owners.is_empty() }
+        let recreated = a.apply_object(widget, "sample", first, alpha)?
+        assert recreated.metadata.uid != original.metadata.uid
+        let _ = expect_fake_event(watch, "ADDED", "dev", "sample")?
+        applied_fields(recreated, first)?
+    }
+}
+
+test "fake apply lists are atomic and dry runs preview without storing objects or changing ownership" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let watch = fake.watch(widget)?
+    defer FakeWatch.close(move watch)
+    let first = r#"{"spec":{"items":[{"name":"a","value":"x"},{"name":"b"}]}}"#
+    let second = r#"{"spec":{"items":[{"name":"a","value":"y"}]}}"#
+    let alpha = ApplyOptions { field_manager: "alpha", dry_run: true }
+    let beta = ApplyOptions { field_manager: "beta", dry_run: true }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let preview = api.apply_object(widget, "sample", first, alpha)?
+        assert preview.metadata.version.is_empty()
+        assert api.get_object(widget, "sample")?.is_none() && watch.try_next()?.is_none()
+        alpha.dry_run = false
+        let original = api.apply_object(widget, "sample", first, alpha)?
+        assert original.metadata.version == "1"
+        let _ = expect_fake_event(watch, "ADDED", "dev", "sample")?
+        let same = api.apply_object(widget, "sample", first, alpha)?
+        assert same.raw == original.raw
+        assert widget_conflict(mut api, second, beta)
+        beta.force = true
+        let changed = api.apply_object(widget, "sample", second, beta)?
+        applied_fields(changed, second)?
+        assert api.get_object(widget, "sample")? is .Some(saved) && saved.raw == original.raw
+        beta.dry_run = false
+        beta.force = false
+        assert widget_conflict(mut api, second, beta)
+        assert watch.try_next()?.is_none()
+        beta.force = true
+        let live = api.apply_object(widget, "sample", second, beta)?
+        assert live.metadata.version == "2"
+        applied_fields(live, second)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+    }
+}
+
+test "fake apply status ownership is independent from spec and force cannot bypass the observed revision" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let watch = fake.watch(widget)?
+    defer FakeWatch.close(move watch)
+    let writer = ApplyOptions { field_manager: "writer" }
+    let observer = ApplyOptions { field_manager: "observer" }
+    let other = ApplyOptions { field_manager: "other" }
+    let ready = r#"{"state":"ok"}"#
+    let failed = r#"{"state":"bad"}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let created = api.apply_object(widget, "sample", r#"{"spec":{"message":"hello"}}"#, writer)?
+        let _ = expect_fake_event(watch, "ADDED", "dev", "sample")?
+        let observed = api.apply_status(created, ready, observer)?
+        applied_fields(observed, r#"{"spec":{"message":"hello"},"status":{"state":"ok"}}"#)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        assert status_conflict(mut api, observed, failed, other)
+        other.force = true
+        assert status_conflict(mut api, created, failed, other)
+        assert watch.try_next()?.is_none()
+        let transferred = api.apply_status(observed, failed, other)?
+        applied_fields(transferred, r#"{"spec":{"message":"hello"},"status":{"state":"bad"}}"#)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        let changed = api.apply_object(widget, "sample", r#"{"spec":{"message":"world"}}"#, writer)?
+        applied_fields(changed, r#"{"spec":{"message":"world"},"status":{"state":"bad"}}"#)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        assert status_conflict(mut api, changed, ready, observer)
+        let cleared = api.apply_status(changed, "{}", other)?
+        applied_fields(cleared, r#"{"spec":{"message":"world"},"status":{}}"#)?
+        assert changed.metadata.generation == cleared.metadata.generation
+    }
+}
+
+test "fake apply both managers must omit a shared value before removal" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta with/slash & plus+" }
+    let original = r#"{"spec":{"nested":{"a/b~c":"same","items":[1,2],"a":{"b~c":"separate"}}},"metadata":{"labels":{"example.io/key":"here"}}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let _ = api.apply_object(widget, "sample", original, alpha)?
+        let _ = api.apply_object(widget, "sample", original, beta)?
+        let change = r#"{"spec":{"nested":{"a/b~c":"wrong"}}}"#
+        assert widget_conflict(mut api, change, alpha)
+        let retained = api.apply_object(widget, "sample", "{}", beta)?
+        applied_fields(retained, r#"{"spec":{"nested":{"a/b~c":"same","items":[1,2],"a":{"b~c":"separate"}}}}"#)?
+        assert lookup(retained.metadata.labels, "example.io/key") == .Some("here")
+        beta.dry_run = true
+        assert widget_conflict(mut api, change, beta)
+        let gone = api.apply_object(widget, "sample", "{}", alpha)?
+        applied_fields(gone, "{}")?
+        assert lookup(gone.metadata.labels, "example.io/key").is_none()
+    }
+}
+
+test "fake apply ordinary writes keep unchanged owners and claim changed leaves even for a same named manager" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let manager = ApplyOptions { field_manager: "alpha" }
+    let fields = r#"{"spec":{"color":"red","unchanged":"a"}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let initial = api.apply_object(widget, "sample", fields, manager)?
+        let op = initial.operation("patch")
+        op.manager = "alpha"
+        let _ = api.execute(op, r#"{"spec":{"color":"green"}}"#)?
+        assert widget_conflict(mut api, fields, manager)
+        let changed = api.apply_object(widget, "sample", r#"{"spec":{"unchanged":"b"}}"#, manager)?
+        applied_fields(changed, r#"{"spec":{"color":"green","unchanged":"b"}}"#)?
+        api.delete_observed(changed)?
+        let create = Operation { version: "lab.example/v1", kind: "Widget", ns: "dev", verb: "create" }
+        let _ = api.execute(create, r#"{"metadata":{"name":"sample"},"spec":{"color":"blue","id":9007199254740993}}"#)?
+        assert widget_conflict(mut api, fields, manager)
+        manager.force = true
+        let owned = api.apply_object(widget, "sample", fields, manager)?
+        applied_fields(owned, r#"{"spec":{"color":"red","unchanged":"a","id":9007199254740993}}"#)?
+        assert owned.raw.contains("9007199254740993")
+    }
+}
+
+priv fn widget_wire(fake: ApiFake, suffix: str, body: str) -> Response from {} fails { Error } {
+    let path = "/apis/lab.example/v1/namespaces/dev/widgets/sample$suffix"
+    scripted_reply(fake.script, WireRequest { method: "PATCH", media: "application/apply-patch+yaml", path, body })?
+}
+
+test "fake apply rejects unsupported options, methods and identities before changing any state" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let watch = fake.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let doc = r#"{"apiVersion":"lab.example/v1","kind":"Widget","metadata":{"name":"sample","namespace":"dev"},"spec":{"color":"red"}}"#
+    let valid = "?fieldManager=writer"
+    for query in ["", "?force=true", "?fieldManager=", "?fieldManager=%0a", "?fieldManager=%gg",
+                  "?fieldManager=a&field%4Danager=b", "?fieldManager=a&force=true&force=false",
+                  "?fieldManager=a&force=maybe", "?fieldManager=writer&dryRun=all",
+                  "?fieldManager=a&fieldValidation=Strict", "?fieldManager=writer&dryRun=All&unknown=x"] {
+        assert widget_wire(fake, query, doc)?.code == 400
+    }
+    for raw in [doc.replace("sample", "other"), doc.replace("dev", "qa"), doc.replace("Widget", "Other"),
+                doc.replace("lab.example/v1", "lab.example/v2"), doc.replace(r#""red""#, "null"),
+                doc.replace(r#""red""#, r#""a","\u0063olor":"b""#), doc.replace(r#""name":"sample""#, r#""name":"sample","managedFields":[]"#)] {
+        assert widget_wire(fake, valid, raw)?.code == 422
+    }
+    assert widget_wire(fake, "/status$valid", doc)?.code == 404
+    assert watch.try_next()?.is_none()
+    let initial = widget_wire(fake, valid, doc)?
+    assert initial.code == 201 && Object.from_json(initial.body)?.metadata.version == "1"
+    let _ = expect_fake_event(watch, "ADDED", "dev", "sample")?
+    let stale = doc.replace(r#""name":"sample""#, r#""name":"sample","resourceVersion":"999""#)
+    assert widget_wire(fake, "$valid&force=true", stale)?.code == 409
+    assert widget_wire(fake, valid, doc.replace(r#""red""#, r#"{"nested":true}"#))?.code == 422
+    assert widget_wire(fake, valid, doc)?.body == initial.body
+    assert watch.try_next()?.is_none()
+}
+
+test "fake apply metadata and ordinary status updates do not erase unrelated ownership" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let owner = ApplyOptions { field_manager: "owner" }
+    let operator = ApplyOptions { field_manager: "operator" }
+    let alpha = r#"{"spec":{"count":5},"metadata":{"labels":{"example.io/key":"here"}}}"#
+    let beta = r#"{"spec":{"count":6},"metadata":{"labels":{"example.io/key":"there"}}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let root = api.apply_object(widget, "sample", alpha, owner)?
+        operator.dry_run = true
+        let draft = api.apply_status(root, r#"{"ready":false}"#, operator)?
+        assert draft.metadata.version == root.metadata.version
+        applied_fields(draft, r#"{"spec":{"count":5},"status":{"ready":false}}"#)?
+        assert api.get_object(widget, "sample")? is .Some(row) && row.raw == root.raw
+        operator.dry_run = false
+        let live = api.apply_status(root, r#"{"ready":true}"#, operator)?
+        let patch = live.operation("patch")
+        patch.status = true
+        let raw = api.execute(patch, r#"{"status":{"ready":false}}"#)?
+        let edited = Object.from_json(raw)?
+        assert status_conflict(mut api, edited, r#"{"ready":true}"#, operator)
+        assert widget_conflict(mut api, beta, operator)
+        let changed = api.apply_object(widget, "sample", beta, owner)?
+        assert lookup(changed.metadata.labels, "example.io/key") == .Some("there")
+        applied_fields(changed, r#"{"spec":{"count":6},"status":{"ready":false}}"#)?
+        let other = widget.clone()
+        other.ns = "other"
+        let separate = api.apply_object(other, "sample", alpha, operator)?
+        assert separate.metadata.ns == "other" && separate.metadata.uid != changed.metadata.uid
+        assert api.get_object(widget, "sample")? is .Some(row) && row.raw == changed.raw
+    }
+}
+
+test "fake apply requires explicit opt in per kind and never treats other methods as apply" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let body = r#"{"apiVersion":"lab.example/v1","kind":"Widget","metadata":{"name":"sample","namespace":"dev"}}"#
+    let path = "/apis/lab.example/v1/namespaces/dev/widgets"
+    let request = WireRequest { method: "POST", path, body, media: "application/apply-patch+yaml" }
+    assert scripted_reply(fake.script, request)?.code == 405
+    let collection = "$path?fieldManager=writer"
+    let wrong = WireRequest { method: "PATCH", path: collection, body, media: "application/apply-patch+yaml" }
+    assert scripted_reply(fake.script, wrong)?.code == 405
+    assert fake_exchange(fake, "GET", "$path/sample", "")?.code == 404
+    let plain = watch_store()?
+    defer ApiFake.close(move plain)
+    let pod = "$POD_PATH/a?fieldManager=writer"
+    let unsupported = WireRequest { method: "PATCH", path: pod, body: WATCH_POD, media: "application/apply-patch+yaml" }
+    assert scripted_reply(plain.script, unsupported)?.code == 405
+    assert fake_exchange(plain, "GET", "$POD_PATH/a", "")?.code == 404
+}

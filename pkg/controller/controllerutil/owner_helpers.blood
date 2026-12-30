@@ -1,0 +1,155 @@
+namespace mirror.runtime
+
+// Keep the full reference alongside its routing projection. The latter
+// cannot represent blockOwnerDeletion, absent controller or extra fields.
+priv struct DetachedOwner { link: OwnerReference, raw: str }
+
+/// Detached owner-reference edits, without API calls. As in controllerutil,
+/// references match by API group, kind and name, regardless of UID or version.
+/// Use ApiClient.set_owner_reference for a UID-checked live update instead.
+pub struct OwnerReferences {
+    priv original: str,
+    priv resource: Resource,
+    priv entries: Vec<DetachedOwner>,
+    priv edited: bool = false,
+}
+
+/// Start from a draft. The subject needs a GVK, but no UID or revision.
+pub fn OwnerReferences.from_json(raw: str) -> OwnerReferences from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let target = Resource { version: doc.field("apiVersion")?.as_str()?, kind: doc.field("kind")?.as_str()?,
+        ns: doc.field("metadata")?.str_or("namespace", "")? }
+    detached_owners(doc, target, .None)?
+}
+
+/// Start from an observation, including a LIST row with inherited GVK.
+/// Refuse to silently discard earlier edits made only in the decoded view.
+pub fn OwnerReferences.from_object(child: Object) -> OwnerReferences from {} fails { Error, std.json.Bad } {
+    let target = Resource { version: child.version.clone(), kind: child.kind.clone(), ns: child.metadata.ns.clone() }
+    detached_owners(document(child.raw)?, target, .Some(child.metadata))?
+}
+
+priv fn detached_owners(doc: std.json.Cursor, target: Resource, expected: Option<view Metadata>)
+    -> OwnerReferences from {} fails { Error, std.json.Bad } {
+    unique_patch_keys(doc)?
+    validate_target(Operation { verb: "reconcile", version: target.version.clone(), kind: target.kind.clone(), ns: target.ns.clone() })?
+    let parsed = resource_object(doc, target, true)?
+    if expected is .Some(meta) {
+        let before = std.json.encode(parsed.metadata)
+        let supplied = std.json.encode(meta)
+        if !child_matches(document(before)?, document(supplied)?, true)? {
+            fail Error { message: "detached owner metadata does not match the document" }
+        }
+    }
+    let entries = Vec.new<DetachedOwner>()
+    if doc.field("metadata")?.opt_field("ownerReferences")? is .Some(list) {
+        let items = list
+        loop {
+            let .Some(item) = items.next_elem()? else { break }
+            let _ = item.opt_bool("blockOwnerDeletion")?
+            let link = std.json.decode_bytes<OwnerReference>(item.raw()?)?
+            entries.push(DetachedOwner { link, raw: review_raw(item)? })
+        }
+    }
+    OwnerReferences { original: parsed.raw.clone(), resource: target.clone(), entries }
+}
+
+priv fn detached_matches(ref: OwnerReference, owner: Object) -> bool {
+    if (try std.text.split_once(ref.version, "/")) is .Ok(pair) && pair.after.contains("/") { return false }
+    ref.name == owner.metadata.name && ref.kind == owner.kind && scheme_group(ref.version) == scheme_group(owner.version)
+}
+
+priv fn detached_index(refs: OwnerReferences, owner: Object) -> Option<u64> fails { Error } {
+    if owner.kind.is_empty() || owner.version.is_empty() || owner.version.ends_with("/") {
+        fail Error { message: "owner requires an explicit API version and kind" }
+    }
+    if (try std.text.split_once(owner.version, "/")) is .Ok(pair) && pair.after.contains("/") {
+        fail Error { message: "invalid owner API version" }
+    }
+    for i in 0..refs.entries.len() {
+        if detached_matches(refs.entries[i].link, owner) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn OwnerReferences.has_owner_reference(refs: OwnerReferences, owner: Object) -> bool fails { Error } {
+    detached_index(refs, owner)?.is_some()
+}
+
+pub fn OwnerReferences.controller_reference(refs: OwnerReferences) -> Option<OwnerReference> from {} {
+    for entry in refs.entries {
+        if entry.link.controller { return .Some(entry.link.clone()) }
+    }
+    .None
+}
+
+pub fn OwnerReferences.has_controller_reference(refs: OwnerReferences) -> bool {
+    refs.controller_reference().is_some()
+}
+
+/// Upsert the controller, defaulting blockOwnerDeletion to true. A competing
+/// controller produces Error.reason == "AlreadyOwned" and leaves refs intact.
+pub fn OwnerReferences.set_controller_reference(mut refs: OwnerReferences, owner: Object, block: Option<bool>)
+    fails { Error, std.json.Bad } {
+    let options = OwnerOptions { controller: true, block_owner_deletion: .Some(block ?? true) }
+    upsert_detached(mut refs, owner, options)?
+}
+
+/// Replace any matching reference, including its controller flag. None omits
+/// blockOwnerDeletion. Some(false) explicitly makes this nonblocking.
+pub fn OwnerReferences.set_owner_reference(mut refs: OwnerReferences, owner: Object, block: Option<bool>)
+    fails { Error, std.json.Bad } {
+    upsert_detached(mut refs, owner, OwnerOptions { block_owner_deletion: block })?
+}
+
+priv fn upsert_detached(mut refs: OwnerReferences, owner: Object, options: OwnerOptions) fails { Error, std.json.Bad } {
+    if !owner.metadata.ns.is_empty() && owner.metadata.ns != refs.resource.ns {
+        fail Error { message: "namespaced owner must share the dependent namespace" }
+    }
+    let index = detached_index(refs, owner)?
+    if options.controller && refs.controller_reference() is .Some(existing) && !detached_matches(existing, owner) {
+        fail Error { reason: "AlreadyOwned", message: "already owned by another ${existing.kind} controller ${existing.name}" }
+    }
+    let out = std.text.Builder.new()
+    append_owner_link(mut out, owner, options, .None)?
+    let link = OwnerReference { version: owner.version.clone(), kind: owner.kind.clone(), name: owner.metadata.name.clone(),
+        uid: owner.metadata.uid.clone(), controller: options.controller }
+    let replacement = DetachedOwner { link, raw: std.text.Builder.finish(move out) }
+    if index is .Some(i) { refs.entries[i] = move replacement }
+    else { refs.entries.push(move replacement) }
+    refs.edited = true
+}
+
+pub fn OwnerReferences.remove_controller_reference(mut refs: OwnerReferences, owner: Object) fails { Error } {
+    remove_detached(mut refs, owner, true)?
+}
+
+/// Remove the first matching reference, including a controller. Missing
+/// references are errors. Removal, unlike assignment, does not check scope.
+pub fn OwnerReferences.remove_owner_reference(mut refs: OwnerReferences, owner: Object) fails { Error } {
+    remove_detached(mut refs, owner, false)?
+}
+
+priv fn remove_detached(mut refs: OwnerReferences, owner: Object, controller: bool) fails { Error } {
+    let i = detached_index(refs, owner)? ?? fail Error { message: "missing owner reference" }
+    if controller && !refs.entries[i].link.controller { fail Error { message: "owner is not the controller" } }
+    let _ = refs.entries.remove(i) ?? fail Error { message: "missing owner reference" }
+    refs.edited = true
+}
+
+/// Return a new local object with matching metadata and raw JSON. Only
+/// metadata.ownerReferences changes. This never updates the original object.
+pub fn OwnerReferences.materialize(refs: OwnerReferences) -> Object from {} fails { Error, std.json.Bad } {
+    let original = document(refs.original)?
+    if !refs.edited { return resource_object(original, refs.resource, true)? }
+    let out = std.text.Builder.new()
+    out.push_str("[")
+    for i in 0..refs.entries.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(refs.entries[i].raw)
+    }
+    out.push_str("]")
+    let meta = set_review_field(review_raw(original.field("metadata")?)?, "ownerReferences", std.text.Builder.finish(move out))?
+    let raw = set_review_field(refs.original, "metadata", meta)?
+    resource_object(document(raw)?, refs.resource, true)?
+}

@@ -1,0 +1,47 @@
+namespace mirror.runtime
+
+/// Subscribe to every member of a filtered dynamic feed. An empty slot
+/// selects the unnamed dependency. Detach with unwatch_slot or an empty
+/// watch_set for the unnamed slot.
+pub fn CacheReader.watch_collection(reader: CacheReader, resource: Resource, slot: str, root: Object)
+    -> bool fails { Error } {
+    watch_collection_fields(reader, resource, slot, [], root)?
+}
+
+priv fn watch_collection_fields(reader: CacheReader, resource: Resource, slot: str, indexes: Vec<str>,
+    root: Object) -> bool fails { Error } {
+    if !slot.is_empty() && !valid_watch_slot(slot) { fail Error { message: "invalid watch slot name" } }
+    subscribe_collection(reader, resource, slot, indexes, root)?
+}
+
+priv fn subscribe_collection(reader: CacheReader, resource: Resource, slot: str, indexes: Vec<str>,
+    root: Object) -> bool fails { Error } {
+    for path in indexes { let _ = field_path(path)? }
+    let keys: Vec<WatchKeys> = [WatchKeys { path: "", values: [], collection: true }]
+    watch_groups(reader, resource, slot, keys, indexes, root)?
+}
+
+/// Subscribe before reading the latest complete snapshot. None means a
+/// cold start or stale root. Some([]) confirms an empty result. During a
+/// relist the previous snapshot stays readable until atomically replaced.
+/// Local filters only affect the rows returned. Any member can wake the root.
+pub fn CacheReader.read_collection(reader: CacheReader, resource: Resource, slot: str, query: CacheQuery,
+    root: Object) -> Option<Vec<Object>> from {} fails { Error } {
+    if !watch_collection_fields(reader, resource, slot, query.fields.keys(), root)? { return .None }
+    .Some(reader.list(resource, query)?)
+}
+
+pub enum ObjectRead { Pending, Missing, Present { obj: Object } }
+
+/// Subscribe to a single name, then read the latest complete snapshot.
+/// Pending indicates a cold start or stale root. An empty name detaches
+/// the slot and returns Missing. Empty slot selects the unnamed watch.
+pub fn CacheReader.read_object(reader: CacheReader, resource: Resource, slot: str, name: str, root: Object)
+    -> ObjectRead from {} fails { Error } {
+    let ready = if slot.is_empty() { reader.watch_object(resource, name, root)? }
+        else { reader.watch_object_slot(resource, slot, name, root)? }
+    if !ready { return .Pending }
+    if name.is_empty() { return .Missing }
+    let .Some(obj) = reader.get(resource, name)? else { return .Missing }
+    .Present { obj }
+}

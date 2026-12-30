@@ -1,0 +1,21 @@
+namespace mirror.runtime
+
+/// Read an application value from the manager that invoked this callback.
+/// A standalone client or a pooled transport has no manager scope.
+pub fn ApiClient.context_value(api: ApiClient, key: str) -> Option<str> from {} {
+    if api.observer is .Some(o) { return o.lifecycle.context_values.get_cloned(key) }
+    if api.runnable_context is .Some(values) { return values.get_cloned(key) }
+    .None
+}
+
+/// The same read-only values are available while publishing source keys.
+pub fn RequestEmitter.context_value(emitter: RequestEmitter, key: str) -> Option<str> from {} {
+    if emitter.context_values is .Some(values) { return values.get_cloned(key) }
+    .None
+}
+
+/// Typed handlers can read manager values when logging is disabled as well.
+pub fn ReconcileLogger.context_value(logger: ReconcileLogger, key: str) -> Option<str> from {} {
+    if logger.observer is .Some(o) { return o.lifecycle.context_values.get_cloned(key) }
+    .None
+}

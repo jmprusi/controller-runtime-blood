@@ -1,0 +1,190 @@
+namespace mirror.runtime
+
+priv struct WatchOptions {
+    bookmarks: Option<bool> = .None,
+    cluster: bool = false,
+    bypass: bool = false,
+    transform: CacheTransform = .None,
+    metadata_only: bool = false,
+    strip_managed_fields: bool = false,
+    retain: bool = false,
+    selectors: WatchSelectors = WatchSelectors {},
+}
+
+priv struct WatchSource {
+    resource: Resource,
+    dynamic: bool,
+    options: WatchOptions,
+}
+
+// A wildcard registration uses these options in each concrete namespace.
+priv fn watch_options(sources: Vec<WatchSource>, resource: Resource) -> Option<view WatchOptions> from { sources } {
+    for source in sources {
+        if same_kind(source.resource, resource) { return .Some(source.options) }
+    }
+    .None
+}
+
+priv fn configure_binding(mut binding: Binding, sources: Vec<WatchSource>, default_strip: bool) {
+    if watch_options(sources, binding.resource) is .Some(options) {
+        binding.bookmarks = options.bookmarks ?? binding.bookmarks
+        binding.metadata_only = options.metadata_only
+        binding.strip_managed_fields = effective_strip(options, default_strip)
+        binding.transform = options.transform
+        binding.selectors = options.selectors.clone()
+    } else { binding.strip_managed_fields = default_strip }
+}
+
+priv fn watches_kind<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource) -> bool {
+    static_resource(entry, resource).is_some()
+}
+
+priv fn static_resource<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource)
+    -> Option<view Resource> from { entry } {
+    if same_kind(entry.config.resource, resource) { return .Some(entry.config.resource) }
+    for child in entry.children {
+        if same_kind(child, resource) { return .Some(child) }
+    }
+    for mapping in entry.mappings {
+        if same_kind(mapping.resource, resource) { return .Some(mapping.resource) }
+    }
+    .None
+}
+
+/// Request PartialObjectMetadata on an owned or mapped watch. Only keyed
+/// controllers may also select their root. Full fallback responses are
+/// projected before reaching indexes, predicates, or the cache.
+pub fn Manager.watch_metadata<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    select_metadata(mut m, name, Resource { version: version.clone(), kind: kind.clone() }, false)?
+}
+
+/// Set the representation for future CacheReader.watch_* subscriptions.
+/// This neither creates a subscription nor changes other registrations.
+pub fn Manager.watch_dynamic_metadata<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    select_metadata(mut m, name, Resource { version: version.clone(), kind: kind.clone() }, true)?
+}
+
+/// Permit one registration to request this cluster-scoped dependency.
+/// The first subscription still verifies scope through discovery. A grant
+/// alone neither starts a stream nor exposes a different controller's cache.
+pub fn Manager.allow_dynamic_cluster<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    configure_source(mut m, name, move resource, true, WatchOptions { cluster: true })?
+}
+
+priv fn cluster_granted(sources: Vec<WatchSource>, resource: Resource) -> bool {
+    if watch_options(sources, resource) is .Some(options) { return options.cluster }
+    false
+}
+
+priv fn select_metadata<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move resource: Resource, dynamic: bool) fails { Error } {
+    configure_source(mut m, name, move resource, dynamic, WatchOptions { metadata_only: true })?
+}
+
+priv fn configure_source<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move resource: Resource, dynamic: bool, move options: WatchOptions) fails { Error } {
+    validate_scope(resource)?
+    if !options.cluster && !options.bypass && !options.retain && !watch_projection(options) {
+        fail Error { message: "empty watch selectors" }
+    }
+    validate_selectors(options.selectors)?
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        if watches_kind(m.entries[i], resource) == dynamic {
+            fail Error { message: "controller $name: unexpected watch source ${resource.kind}" }
+        }
+        let config = m.entries[i].config
+        if !(options.transform is .None) && (config.legacy || options.metadata_only) {
+            fail Error { message: "cache transforms require full discovered objects" }
+        }
+        if options.transform is .Callback && m.entries[i].reconciler.transform(resource).is_none() {
+            fail Error { message: "controller $name has no cache transform for ${resource.kind}" }
+        }
+        if options.bypass && !m.entries[i].reconciler.predicate().with_client {
+            fail Error { message: "controller $name: cache bypass requires a worker API client" }
+        }
+        if options.bypass && !dynamic {
+            if same_kind(config.resource, resource) && !config.selector.is_empty() {
+                fail Error { message: "controller $name: static bypass conflicts with root selector" }
+            }
+            for key in m.entries[i].namespace_selectors.keys() {
+                if key.version == resource.version && key.kind == resource.kind {
+                    fail Error { message: "controller $name: static bypass conflicts with namespace selector" }
+                }
+            }
+        }
+        if options.metadata_only && same_kind(config.resource, resource) && !config.keyed {
+            fail Error { message: "metadata-only roots require a keyed request controller" }
+        }
+        if options.metadata_only {
+            for key in m.entries[i].namespace_transforms.keys_view() {
+                if key.version == resource.version && key.kind == resource.kind &&
+                    m.entries[i].namespace_transforms.get_view(key) is .Some(p) && !(p.transform is .None) {
+                    fail Error { message: "cache transforms require full objects" }
+                }
+            }
+        }
+        let cluster = options.cluster || cluster_granted(m.entries[i].sources, resource)
+        if dynamic && (!reads_cache(m.entries[i].reconciler.predicate()) || (config.resource.ns.is_empty() && !cluster)) {
+            fail Error { message: "dynamic source requires a cache reader and a namespaced root or an explicit cluster grant" }
+        }
+        for source in mut m.entries[i].sources {
+            if !same_kind(source.resource, resource) { continue }
+            if source.dynamic != dynamic { fail Error { message: "controller $name: conflicting watch types" } }
+            if (source.options.retain || options.retain) &&
+                ((source.options.retain && options.retain) || source.options.strip_managed_fields || options.strip_managed_fields ||
+                !(source.options.transform is .None) || !(options.transform is .None) || source.options.bypass || options.bypass) {
+                fail Error { message: "controller $name: explicit retention conflicts with another transform or bypass" }
+            }
+            if (source.options.bypass || options.bypass) && (watch_projection(options) || watch_projection(source.options)) {
+                fail Error { message: "controller $name: cache bypass conflicts with watch projections or selectors" }
+            }
+            if (source.options.metadata_only || options.metadata_only) &&
+                (!(source.options.transform is .None) || !(options.transform is .None)) {
+                fail Error { message: "cache transforms require full objects" }
+            }
+            if (source.options.bypass && options.bypass) || (source.options.cluster && options.cluster) || (source.options.metadata_only && options.metadata_only) ||
+                (!(source.options.transform is .None) && !(options.transform is .None)) ||
+                (source.options.bookmarks.is_some() && options.bookmarks.is_some()) ||
+                (source.options.strip_managed_fields && options.strip_managed_fields) ||
+                (!source.options.selectors.label.is_empty() && !options.selectors.label.is_empty()) ||
+                (!source.options.selectors.field.is_empty() && !options.selectors.field.is_empty()) {
+                fail Error { message: "duplicate watch option for $name" }
+            }
+            if options.cluster { source.options.cluster = true }
+            if options.bypass { source.options.bypass = true }
+            if options.bookmarks.is_some() { source.options.bookmarks = options.bookmarks }
+            if options.retain { source.options.retain = true }
+            if options.metadata_only { source.options.metadata_only = true }
+            if !(options.transform is .None) { source.options.transform = options.transform }
+            if options.strip_managed_fields { source.options.strip_managed_fields = true }
+            if !options.selectors.label.is_empty() { source.options.selectors.label = options.selectors.label.clone() }
+            if !options.selectors.field.is_empty() { source.options.selectors.field = options.selectors.field.clone() }
+            return
+        }
+        m.entries[i].sources.push(WatchSource { resource, dynamic, options })
+        return
+    }
+    fail Error { message: "unknown controller $name for watch" }
+}
+
+priv fn validate_sources<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, shared: bool) fails { Error } {
+    for source in entry.sources {
+        if source.options.bookmarks.is_some() && !shared {
+            fail Error { message: "watch bookmarks require shared informers" }
+        }
+        if source.options.retain && !shared {
+            fail Error { message: "controller ${entry.name}: explicit retention requires shared informers" }
+        }
+        if source.options.bypass && !shared {
+            fail Error { message: "controller ${entry.name}: cache bypass requires shared informers" }
+        }
+        if source.dynamic && (!shared || watches_kind(entry, source.resource)) {
+            fail Error { message: "controller ${entry.name}: dynamic options require shared informers and a distinct kind" }
+        }
+    }
+}

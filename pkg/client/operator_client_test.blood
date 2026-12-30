@@ -1,0 +1,64 @@
+namespace mirror.runtime
+
+priv fn test_owner() -> Object {
+    let root = Object { version: "lab.example/v1", kind: "Greeting", data: .None }
+    root.metadata.name = "kai"
+    root.metadata.ns = "dev"
+    root.metadata.uid = "owner"
+    root.metadata.version = "revision+\"/="
+    root
+}
+
+test "operator helpers preserve finalizer order and remove only the requested key" {
+    let obj = test_owner()
+    obj.metadata.finalizers = ["one", "mine", "two", "mine"]
+    assert finalizer_change(obj, "mine", true)?.is_none()
+    assert finalizer_change(obj, "absent", false)?.is_none()
+    let encoded = finalizer_change(obj, "mine", false)? ?? ""
+    let meta = document(encoded)?.field("metadata")?
+    assert meta.field("resourceVersion")?.as_str()? == obj.metadata.version
+    let keys = std.json.decode_bytes<Vec<str>>(meta.field("finalizers")?.raw()?)?
+    assert keys.len() == 2 && keys[0] == "one" && keys[1] == "two"
+    obj.metadata.finalizers = ["mine"]
+    let empty = finalizer_change(obj, "mine", false)? ?? ""
+    assert empty.contains(r#""finalizers":[]"#)
+    obj.metadata.deleting = .Some("2026-01-01T00:00:00Z")
+    assert (try finalizer_change(obj, "late", true)).is_err()
+    obj.metadata.uid = ""
+    assert (try finalizer_change(obj, "mine", false)).is_err()
+}
+
+test "operator status requires an object and preserves numbers and opaque revisions" {
+    let obj = test_owner()
+    let data = r#"{"count":123456789012345678901234567890,"nested":{"a":false}}"#
+    let encoded = status_change(obj, data)?
+    let result = document(encoded)?
+    assert result.field("metadata")?.field("resourceVersion")?.as_str()? == obj.metadata.version
+    assert std.bytes.to_str(result.field("status")?.raw()?)? == data
+    for invalid in ["", "false", "null", "[]", "{} {}"] {
+        let written: Option<str> = try status_change(obj, invalid)
+        assert written.is_none()
+    }
+    obj.metadata.version = ""
+    let unbound: Option<str> = try status_change(obj, data)
+    assert unbound.is_none()
+}
+
+test "operator ownership rejects replacements, ambiguous controllers and cross-namespace references" {
+    let root = test_owner()
+    let child = Object { data: .None }
+    child.metadata.ns = "dev"
+    let owner = root.controller_reference()?
+    child.metadata.owners = .Some([owner.clone()])
+    assert child.controlled_by(root)
+    child.metadata.ns = "prod"
+    assert !child.controlled_by(root)
+    child.metadata.ns = "dev"
+    child.metadata.owners = .Some([owner.clone(), owner.clone()])
+    assert !child.controlled_by(root)
+    child.metadata.owners = .Some([owner])
+    root.metadata.uid = "replacement"
+    assert !child.controlled_by(root)
+    root.metadata.uid = ""
+    assert (try root.controller_reference()).is_err()
+}

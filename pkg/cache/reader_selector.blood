@@ -1,0 +1,122 @@
+namespace mirror.runtime
+
+/// A parsed, nonempty Kubernetes label selector. Parsing is independent of
+/// informer state, so a controller can reuse one selector for every query.
+pub struct LabelSelector { priv terms: Vec<LabelTerm> }
+
+priv struct LabelTerm { key: str, op: LabelOp }
+priv enum LabelOp {
+    Exists, Absent,
+    Member { values: Map<str, bool>, negated: bool },
+    Compare { limit: i64, greater: bool },
+}
+
+pub fn LabelSelector.matches(selector: LabelSelector, obj: Object) -> bool {
+    for term in selector.terms {
+        let value: Option<view str> = if obj.metadata.labels is .Some(labels) {
+            labels.get_view(term.key)
+        } else { Option.None }
+        match term.op {
+            .Exists => if value.is_none() { return false },
+            .Absent => if value.is_some() { return false },
+            .Member { values, negated } => {
+                // Equality requires presence even when the expected value
+                // is empty. Inequality also matches an absent label.
+                let member = value is .Some(v) && values.contains(v)
+                if member == negated { return false }
+            },
+            .Compare { limit, greater } => {
+                let .Some(v) = value else { return false }
+                let n = std.num.parse_i64(v) ?? return false
+                if greater { if n <= limit { return false } }
+                else if n >= limit { return false }
+            },
+        }
+    }
+    true
+}
+
+priv struct LabelParser { words: Vec<str>, pos: u64 = 0 }
+
+priv fn label_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+priv fn label_symbol(b: u8) -> bool {
+    b == '=' || b == '!' || b == '(' || b == ')' || b == ',' || b == '>' || b == '<'
+}
+
+// Treat in and notin as ordinary identifiers except in operator position.
+priv fn label_words(text: str) -> Vec<str> from {} {
+    let words = Vec.new<str>()
+    let pos = 0u64
+    while pos < text.len() {
+        let start = pos
+        let b = text.byte(pos)
+        pos += 1
+        if label_space(b) { continue }
+        if label_symbol(b) {
+            if (b == '=' || b == '!') && pos < text.len() && text.byte(pos) == '=' { pos += 1 }
+        } else {
+            while pos < text.len() && !label_space(text.byte(pos)) && !label_symbol(text.byte(pos)) {
+                pos += 1
+            }
+        }
+        words.push(text[start..pos].clone())
+    }
+    words
+}
+
+priv fn LabelParser.take(mut p: LabelParser, word: str) -> bool {
+    if p.pos >= p.words.len() || p.words[p.pos] != word { return false }
+    p.pos += 1
+    true
+}
+
+priv fn LabelParser.word(mut p: LabelParser) -> str from {} {
+    if p.pos >= p.words.len() { return "" }
+    p.pos += 1
+    p.words[p.pos - 1].clone()
+}
+
+priv fn LabelParser.value(mut p: LabelParser) -> str from {} fails { Error } {
+    if p.pos >= p.words.len() || p.words[p.pos] == "," || p.words[p.pos] == ")" { return "" }
+    let value = p.word()
+    if !label_part(value) { fail Error { message: "invalid label value in selector" } }
+    value
+}
+
+priv fn LabelParser.operation(mut p: LabelParser, absent: bool) -> LabelOp from {} fails { Error } {
+    if absent { return .Absent }
+    if p.pos == p.words.len() || p.words[p.pos] == "," { return .Exists }
+    let op = p.word()
+    if op == ">" || op == "<" {
+        let limit = std.num.parse_i64(p.value()?) ?? fail Error { message: "expected a decimal integer in selector" }
+        return .Compare { limit, greater: op == ">" }
+    }
+    let values = Map.new<str, bool>()
+    if op == "in" || op == "notin" {
+        if !p.take("(") { fail Error { message: "expected '(' in selector" } }
+        // An empty set literal contains one empty string, as do missing
+        // values between two commas or before the closing parenthesis.
+        loop {
+            values.insert(p.value()?, true)
+            if p.take(")") { break }
+            if !p.take(",") { fail Error { message: "expected ',' or ')' in selector" } }
+        }
+    } else if op == "=" || op == "==" || op == "!=" {
+        values.insert(p.value()?, true)
+    } else { fail Error { message: "invalid label selector operator" } }
+    .Member { values, negated: op == "!=" || op == "notin" }
+}
+
+pub fn LabelSelector.parse(text: str) -> LabelSelector from {} fails { Error } {
+    let p = LabelParser { words: label_words(text) }
+    let terms = Vec.new<LabelTerm>()
+    loop {
+        let absent = p.take("!")
+        let key = p.word()
+        if !valid_label(key, "") { fail Error { message: "expected a label key in selector" } }
+        terms.push(LabelTerm { key, op: p.operation(absent)? })
+        if p.pos == p.words.len() { break }
+        if !p.take(",") { fail Error { message: "expected ',' between label requirements" } }
+    }
+    LabelSelector { terms }
+}

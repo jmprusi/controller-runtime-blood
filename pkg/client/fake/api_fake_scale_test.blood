@@ -1,0 +1,110 @@
+namespace mirror.runtime
+
+priv fn scalable_fake(kind: str) -> FakeResource from {} {
+    let name = std.text.lower(kind)
+    let version = if kind == "ReplicationController" { "v1" } else { "apps/v1" }
+    FakeResource {
+        descriptor: SchemeType { version, kind: kind.clone(), namespaced: true },
+        plural: "${name}s", status: true, subresources: ["scale"],
+    }
+}
+
+test "fake scale get update conflict apply and parent watch for all four workloads" {
+    for kind in ["Deployment", "StatefulSet", "ReplicaSet", "ReplicationController"] {
+        let entry = scalable_fake(kind)
+        let version = entry.descriptor.version.clone()
+        let resource = Resource { ns: "dev", kind: kind.clone(), version: version.clone() }
+        let base = "${fake_prefix(version)}/namespaces/dev/${entry.plural}"
+        let fake = ApiFake.new([entry])?
+        defer ApiFake.close(move fake)
+        let selector = if kind == "ReplicationController" { r#"{"app":"demo"}"# } else { r#"{"matchLabels":{"app":"demo"}}"# }
+        let raw = "{\"metadata\":{\"name\":\"demo\",\"labels\":{\"keep\":\"yes\"}},\"spec\":{\"selector\":$selector,\"extra\":9007199254740993}}"
+        assert fake_exchange(fake, "POST", base, raw)?.code == 201
+        assert fake_exchange(fake, "PATCH", "$base/demo/status", r#"{"status":{"replicas":2}}"#)?.code == 200
+        let stream = fake.watch(resource)?
+        defer FakeWatch.close(move stream)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = fake.client()
+            defer ApiClient.close(move api)
+            assert api.get_scale(resource, "absent")?.is_none()
+            let .Some(before) = api.get_scale(resource, "demo")? else { assert false; return }
+            assert before.current == 2 && before.desired == 1 && before.selector == "app=demo"
+            assert before.version == "2" && !before.uid.is_empty()
+            let dry = api.update_scale(before, 4, true)?
+            assert dry.desired == 4 && dry.version == before.version && stream.try_next()?.is_none()
+            let zero = api.update_scale(before, 0, false)?
+            assert zero.desired == 0 && zero.current == 2 && zero.uid == before.uid && zero.version == "3"
+            let parent = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+            assert parent.metadata.version == zero.version && parent.metadata.generation == 2
+            assert parent.raw.contains("9007199254740993") && parent.raw.contains("\"keep\":\"yes\"")
+            let conflict = try {
+                let _ = api.update_scale(before, 8, false)?
+                false
+            } catch {
+                Error { code: 409, .. } => true,
+                err => fail err,
+            }
+            assert conflict && stream.try_next()?.is_none()
+            let options = ApplyOptions { field_manager: "scaler", force: true, dry_run: true }
+            let preview = api.apply_scale(resource, "demo", 7, options)?
+            assert preview.desired == 7 && preview.version == "3" && stream.try_next()?.is_none()
+            options.dry_run = false
+            let last = api.apply_scale(resource, "demo", 7, options)?
+            assert last.version == "4" && last.current == 2 && last.desired == 7 && last.uid == before.uid
+            let updated = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+            assert updated.metadata.generation == 3 && updated.raw.contains("9007199254740993")
+            assert updated.raw.contains("\"keep\":\"yes\"") && stream.try_next()?.is_none()
+            let .Some(final) = api.get_scale(resource, "demo")? else { assert false; return }
+            assert last.version == final.version && final.desired == 7 && final.current == 2
+        }
+    }
+}
+
+test "fake scale validates identity count and guard before commit and isolates metadata and status" {
+    let fake = ApiFake.new([scalable_fake("Deployment")])?
+    defer ApiFake.close(move fake)
+    let base = "/apis/apps/v1/namespaces/dev/deployments"
+    let path = "$base/demo/scale"
+    let raw = r#"{"metadata":{"name":"demo"},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"worker"},"matchExpressions":[{"key":"tier","operator":"In","values":["red","blue"]}]}}}"#
+    assert fake_exchange(fake, "POST", base, raw)?.code == 201
+    let before = fake_exchange(fake, "GET", "$base/demo", "")?
+    for body in [
+        r#"{"spec":{"replicas":-1}}"#, r#"{"spec":{"replicas":2147483648}}"#,
+        r#"{"spec":{"replicas":1.5}}"#, r#"{"spec":{"replicas":1,"replicas":2}}"#,
+        r#"{"metadata":{"name":"other"},"spec":{"replicas":1}}"#,
+        r#"{"metadata":{"namespace":"qa"},"spec":{"replicas":1}}"#,
+    ] {
+        assert fake_exchange(fake, "PUT", path, body)?.code == 422
+        assert fake_exchange(fake, "GET", "$base/demo", "")?.body == before.body
+    }
+    assert fake_exchange(fake, "PUT", path, r#"{"metadata":{"uid":"replaced"},"spec":{"replicas":3}}"#)?.code == 409
+    assert fake_exchange(fake, "PATCH", "$path?unsafe=option", r#"{"spec":{"replicas":1}}"#)?.code == 405
+    let patched = fake_exchange(fake, "PATCH", path, r#"{"spec":{"replicas":6},"status":{"replicas":99},"metadata":{"labels":{"overwrite":"yes"}}}"#)?
+    assert patched.code == 200
+    let op = scale_operation("get", Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }, "demo")
+    let scale = decode_scale(op, patched.body, "")?
+    assert scale.selector == "app=worker,tier in (blue,red)" && scale.current == 0 && scale.desired == 6
+    let result = fake_patch_request(fake, path, r#"[{"op":"replace","path":"/spec/replicas","value":2}]"#)?
+    assert result.code == 200 && decode_scale(op, result.body, scale.uid)?.desired == 2
+    let after = fake_exchange(fake, "GET", "$base/demo", "")?
+    assert !after.body.contains("overwrite") && !after.body.contains("99")
+    assert (try scale_body(op, 2147483648, .None)).is_err()
+    let renamed = scale.clone()
+    renamed.version = ""
+    assert (try scale_body(op, 0, .Some(renamed))).is_err()
+}
+
+test "fake scale client rejects wrong wire identities duplicate fields and missing revisions" {
+    let op = scale_operation("get", Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }, "demo")
+    let raw = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"namespace":"dev","name":"demo","uid":"original","resourceVersion":"42"},"spec":{},"status":{"replicas":0}}"#
+    let valid = decode_scale(op, raw, "original")?
+    assert valid.current == 0 && valid.desired == 0 && valid.selector.is_empty()
+    for doc in [
+        raw.replace("autoscaling/v1","apps/v1"), raw.replace("Scale","Deployment"), raw.replace("dev","qa"),
+        raw.replace("demo","other"), raw.replace("original","changed"), raw.replace("42",""),
+        raw.replace("\"spec\":{}", "\"spec\":{},\"spec\":{}"), raw.replace(":0", ":-1"),
+    ] {
+        let checked: Option<Scale> = try decode_scale(op, doc, "original")
+        assert checked.is_none()
+    }
+}

@@ -1,0 +1,310 @@
+namespace mirror.runtime
+
+priv const PUT_ITEM: str = "/apis/lab.example/v1/namespaces/dev/items/demo"
+
+priv fn typed_put_discovery() -> ApiStep {
+    ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"items","kind":"Item","namespaced":true,"verbs":["get","update"]},{"name":"items/status","kind":"Item","namespaced":true,"verbs":["update"]}]}"# }
+}
+
+priv fn run_typed_updates(mut scoped: ApiClient, source: str, saved: str, next: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let binding = merge_view_binding()?
+    let observed = Object.from_json(source)?
+    observed.raw = source.replace(r#""apiVersion":"lab.example/v1","kind":"Item","#, "")
+    let desired = binding.decode(observed)?
+    desired.spec.child = .Some(MergeViewChild { visible: "after" })
+    desired.spec.extra = .None
+    let options = UpdateOptions { field_validation: "Strict" }
+    let full = scoped.update_typed(binding, observed, desired, options)? ?? fail Error { message: "expected update" }
+    assert full.observed.raw == saved && full.observed.metadata.version == "19"
+    assert full.value.spec.child is .Some(child) && child.visible == "after" && full.value.spec.extra.is_none()
+    assert scoped.update_typed(binding, full.observed, full.value, options)?.is_none()
+    full.value.status.ready = false
+    let health = UpdateOptions { field_manager: "health" }
+    let ack = scoped.update_status_typed(binding, full.observed, full.value, health)? ?? fail Error { message: "expected status" }
+    assert !ack.value.status.ready && ack.observed.raw == next && ack.observed.metadata.version == "20"
+    assert scoped.update_status_typed(binding, ack.observed, ack.value, health)?.is_none()
+}
+
+test "typed update overlays nested partial edits reconstitutes LIST type and chains full status PUT" {
+    let source = TYPED_MERGE_RAW.replace(r#""ready":true"#, r#""ready":true,"opaque":9007199254740993"#)
+    let parent = source.replace(r#""before","hidden""#, r#""after","hidden""#).replace(r#","extra":"remove""#, "")
+    let saved = parent.replace(r#""18""#, r#""19""#)
+    let status = saved.replace(r#""ready":true"#, r#""ready":false"#)
+    let next = status.replace(r#""19""#, r#""20""#)
+    let script = ApiScript.new([
+        typed_put_discovery(),
+        ApiStep { method: "PUT", path: "$PUT_ITEM?fieldManager=writer&fieldValidation=Strict", reply: saved.clone() },
+        ApiStep { method: "PUT", path: "$PUT_ITEM/status?fieldManager=health", reply: next.clone() },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { field_owner: "writer", ns: "dev" }) { mut scoped =>
+            run_typed_updates(mut scoped, source, saved, next)?
+        }?
+    }
+    let calls = script.verify()?
+    assert calls.len() == 3 && calls[1].media == "application/json" && calls[2].media == "application/json"
+    assert child_matches(document(calls[1].body)?, document(parent)?, true)?
+    assert child_matches(document(calls[2].body)?, document(status)?, true)?
+    assert calls[1].body.contains("9007199254740993") && !calls[1].body.contains("synthetic")
+}
+
+test "typed update rejects mixed lossy and reserved edits and invalid identity before discovery" {
+    let binding = merge_view_binding()?
+    let observed = Object.from_json(TYPED_MERGE_RAW)?
+    let projection = binding.decode(observed)?
+    for i in 0..7 {
+        let desired = projection.clone()
+        match i {
+            0 => desired.metadata.labels.insert("app", "updated"),
+            1 => desired.spec.items.clear(),
+            2 => desired.spec.items[0].visible = "hidden",
+            3 => desired.spec.child = .None,
+            4 => desired.spec.value = .None,
+            5 => desired.metadata.generation = 4,
+            _ => desired.status.ready = false,
+        }
+        let invalid: Option<Option<str>> = try typed_update_body(binding, observed, desired, false)
+        assert invalid.is_none()
+        desired.status.ready = false
+        if i != 6 {
+            let mixed: Option<Option<str>> = try typed_update_body(binding, observed, desired, true)
+            assert mixed.is_none()
+        }
+    }
+    let desired = projection.clone()
+    desired.spec.names = ["changed"]
+    for raw in [
+        TYPED_MERGE_RAW.replace("lab.example/v1", "lab.example/v2"),
+        TYPED_MERGE_RAW.replace("original", "other"),
+        TYPED_MERGE_RAW.replace("demo", "other"),
+        TYPED_MERGE_RAW.replace("dev", "qa"),
+        TYPED_MERGE_RAW.replace("18", "19"),
+        TYPED_MERGE_RAW.replace(r#""status":"#, r#""Status":null,"status":"#),
+        TYPED_MERGE_RAW.replace(r#""name":"#, r#""Name":"other","name":"#),
+        TYPED_MERGE_RAW.replace(r#""value":"#, r#""v\u0061lue":null,"value":"#),
+    ] {
+        observed.raw = raw.clone()
+        let invalid: Option<Option<str>> = try typed_update_body(binding, observed, desired, false)
+        assert invalid.is_none()
+    }
+}
+
+test "typed update materializes the first status and guards against deleting unobserved values" {
+    let binding = Resource { version: "lab.example/v1", kind: "Item", ns: "*" }.typed<MergeStatusView>()?
+    let slot = r#","status":{"ready":true}"#
+    for initial in ["", r#","status":null"#] {
+        let observed = Object.from_json(TYPED_MERGE_RAW.replace(slot, initial))?
+        let desired = binding.decode(observed)?
+        desired.status = .Some(MergeStatusFields { ready: true })
+        let .Some(body) = typed_update_body(binding, observed, desired, true)? else { assert false; return }
+        assert child_matches(document(TYPED_MERGE_RAW)?, document(body)?, true)?
+    }
+    let status = r#","status":{"ready":true,"detail":{"visible":"old","opaque":null},"items":[{"visible":"first","unknown":true}]}"#
+    let observed = Object.from_json(TYPED_MERGE_RAW.replace(slot, status))?
+    for i in 0..4 {
+        let desired = binding.decode(observed)?
+        let .Some(fields) = desired.status.clone() else { assert false; return }
+        match i {
+            0 => fields.detail = .None,
+            1 => fields.items.clear(),
+            2 => fields.detail = .Some(MergeViewChild { visible: "new" }),
+            _ => {},
+        }
+        desired.status = .Some(move fields)
+        if i == 3 { desired.status = .None }
+        if i == 2 {
+            let .Some(body) = typed_update_body(binding, observed, desired, true)? else { assert false; return }
+            assert child_matches(document(observed.raw.replace(r#""old","opaque""#, r#""new","opaque""#))?, document(body)?, true)?
+        } else {
+            let invalid: Option<Option<str>> = try typed_update_body(binding, observed, desired, true)
+            assert invalid.is_none()
+        }
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct PutScale { replicas: u64 }
+@derive(Copy, std.Json)
+priv struct PutHealth { readyReplicas: u64 }
+@derive(Copy, std.Json)
+priv struct PutDeployment {
+    spec: PutScale,
+    @std.Json(omit_empty) status: Option<PutHealth> = .None,
+}
+
+priv fn typed_stale(mut api: ApiClient, binding: TypedResource<PutDeployment>, obj: Object, desired: PutDeployment, status: bool)
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        if status { let _ = api.update_status_typed(binding, obj, desired, UpdateOptions {})? }
+        else { let _ = api.update_typed(binding, obj, desired, UpdateOptions {})? }
+        false
+    } catch {
+        Error { code, reason, .. } => code == 409 && reason == "Conflict",
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "typed update fake parent and status reject stale revisions and preserve hidden fields" {
+    let descriptor = SchemeType { version: "apps/v1", kind: "Deployment", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "deployments", status: true }])?
+    defer ApiFake.close(move fake)
+    let target = Resource { ns: "dev", kind: "Deployment", version: "apps/v1" }
+    let binding = target.typed<PutDeployment>()?
+    let initial = r#"{"metadata":{"name":"demo","labels":{"app":"demo"}},"spec":{"replicas":2,"template":{"spec":{"containers":[{"name":"app","image":"example:v1"}]}}}}"#
+    let status = r#"{"status":{"readyReplicas":1,"observedGeneration":9007199254740993}}"#
+    let options = UpdateOptions { field_manager: "health" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let other = fake.client()
+        defer ApiClient.close(move other)
+        let create = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", verb: "create" }
+        let _ = api.execute(create, initial)?
+        let patch = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", verb: "patch", name: "demo", status: true }
+        let _ = api.execute(patch, status)?
+        let original = api.get_typed(binding, "demo")? ?? fail Error { message: "expected deployment" }
+        let watch = fake.watch(target)?
+        defer FakeWatch.close(move watch)
+        let parent = original.value
+        parent.spec.replicas = 4
+        let health = original.value
+        health.status = .Some(PutHealth { readyReplicas: 2 })
+        let dry = UpdateOptions { dry_run: true }
+        assert api.update_typed(binding, original.observed, parent, dry)?.is_none()
+        assert api.update_status_typed(binding, original.observed, health, dry)?.is_none()
+        assert watch.try_next()?.is_none()
+        let saved = api.update_typed(binding, original.observed, parent, options)? ?? fail Error { message: "expected parent write" }
+        assert saved.value.spec.replicas == 4 && saved.value.status is .Some(old) && old.readyReplicas == 1
+        assert typed_stale(mut other, binding, original.observed, health, true)
+        saved.value.status = health.status
+        let ack = api.update_status_typed(binding, saved.observed, saved.value, options)? ?? fail Error { message: "expected status write" }
+        parent.spec.replicas = 5
+        assert typed_stale(mut other, binding, saved.observed, parent, false)
+        let observed = other.get_typed(binding, "demo")? ?? fail Error { message: "expected stored deployment" }
+        assert observed.observed.raw == ack.observed.raw && observed.observed.metadata.uid == original.observed.metadata.uid
+        assert ack.value.spec.replicas == 4 && ack.value.status is .Some(next) && next.readyReplicas == 2
+        assert ack.observed.raw.contains("9007199254740993") && ack.observed.raw.contains("example:v1")
+        assert lookup(ack.observed.metadata.labels, "app") == .Some("demo")
+        assert expect_fake_event(watch, "MODIFIED", "dev", "demo")?.raw == saved.observed.raw
+        assert expect_fake_event(watch, "MODIFIED", "dev", "demo")?.raw == ack.observed.raw
+        assert watch.try_next()?.is_none()
+    }
+}
+
+test "typed update scopes dry run to both PUTs and returns the server previews" {
+    let projected = TYPED_MERGE_RAW.replace(r#""value":"set""#, r#""value":"preview""#)
+    let health = TYPED_MERGE_RAW.replace(r#""ready":true"#, r#""ready":false"#)
+    let script = ApiScript.new([
+        typed_put_discovery(),
+        ApiStep { method: "PUT", path: "$PUT_ITEM?dryRun=All&fieldManager=writer", reply: projected },
+        ApiStep { method: "PUT", path: "$PUT_ITEM/status?dryRun=All&fieldManager=writer", reply: health },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { dry_run: true, field_owner: "writer" }) { mut scoped =>
+            let binding = merge_view_binding()?
+            let observed = Object.from_json(TYPED_MERGE_RAW)?
+            let parent = binding.decode(observed)?
+            parent.spec.value = .Some("preview")
+            let health = binding.decode(observed)?
+            health.status.ready = false
+            let a = scoped.update_typed(binding, observed, parent, UpdateOptions {})? ?? fail Error { message: "missing parent preview" }
+            let b = scoped.update_status_typed(binding, observed, health, UpdateOptions {})? ?? fail Error { message: "missing status preview" }
+            assert a.value.spec.value == .Some("preview") && a.observed.metadata.version == "18" && a.value.status.ready
+            assert b.value.spec.value == .Some("set") && !b.value.status.ready
+        }?
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "typed update rejects malformed or unrelated acknowledgments without replay" {
+    let v = TYPED_MERGE_RAW
+    let bad = [
+        v.replace("original", "other"), v.replace("dev", "other"), v.replace("demo", "other"),
+        v.replace("lab.example/v1", "lab.example/v2"), v.replace("Item", "Other"),
+        v.replace(r#""18""#, r#""""#), v.replace(r#""uid":"#, r#""UID":"other","uid":"#),
+        v.replace(r#""value":"#, r#""v\u0061lue":null,"value":"#), v.replace(r#""ready":true"#, r#""ready":"bad""#),
+    ]
+    let steps: Vec<ApiStep> = [typed_put_discovery()]
+    for raw in bad { steps.push(ApiStep { method: "PUT", path: PUT_ITEM, reply: raw.clone() }) }
+    let script = ApiScript.new(move steps)?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let binding = merge_view_binding()?
+        let observed = Object.from_json(v)?
+        let desired = binding.decode(observed)?
+        desired.spec.names = ["changed"]
+        for _raw in bad {
+            let result: Option<Option<TypedObject<MergeView>>> = try api.update_typed(binding, observed, desired, UpdateOptions {})
+            assert result.is_none()
+        }
+    }
+    assert script.verify()?.len() == bad.len()+1
+}
+
+test "typed update refuses invalid options and missing status support without delegating" {
+    let discovery = typed_put_discovery()
+    discovery.reply = discovery.reply.replace(r#"["update"]"#, r#"["patch"]"#)
+    let script = ApiScript.new([discovery])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let binding = merge_view_binding()?
+        let observed = Object.from_json(TYPED_MERGE_RAW)?
+        let desired = binding.decode(observed)?
+        assert api.update_typed(binding, observed, desired, UpdateOptions {})?.is_none()
+        assert api.update_status_typed(binding, observed, desired, UpdateOptions {})?.is_none()
+        desired.status.ready = false
+        for options in [UpdateOptions { field_manager: "bad\nname" }, UpdateOptions { field_validation: "None" }, UpdateOptions {}] {
+            let denied: Option<Option<TypedObject<MergeView>>> = try api.update_status_typed(binding, observed, desired, options)
+            assert denied.is_none()
+        }
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "typed update scope cannot be rebound by defaults or a converted type" {
+    let script = ApiScript.new([typed_put_discovery()])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { ns: "dev" }) { mut scoped =>
+            for ns in ["", "other"] {
+                let binding = Resource { ns: ns.clone(), version: "lab.example/v1", kind: "Item" }.typed<MergeView>()?
+                let raw = if ns.is_empty() { TYPED_MERGE_RAW.replace(r#""namespace":"dev","#, "") } else { TYPED_MERGE_RAW.replace("dev", ns) }
+                let obj = Object.from_json(raw)?
+                let desired = binding.decode(obj)?
+                desired.spec.names = ["changed"]
+                let denied: Option<Option<TypedObject<MergeView>>> = try scoped.update_typed(binding, obj, desired, UpdateOptions {})
+                assert denied.is_none()
+            }
+        }?
+        let observed = Object.from_json(TYPED_MERGE_RAW)?
+        let mismatch = Resource { ns: "dev", version: "lab.example/v1beta1", kind: "Item" }.typed<MergeView>()?
+        let desired = merge_view_binding()?.decode(observed)?
+        desired.spec.names = ["changed"]
+        let denied: Option<Option<TypedObject<MergeView>>> = try api.update_typed(mismatch, observed, desired, UpdateOptions {})
+        assert denied.is_none()
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "typed update projection-only removals do not change unrelated nulls or introduce stored values" {
+    let original = document(r#"{"untouched":null,"nested":{"a":1.0,"other":null}}"#)?
+    let changes = document(r#"{"absent":null,"nested":{"a":1,"missing":null}}"#)?
+    let out = std.text.Builder.new()
+    assert !overlay_fields(mut out, original, changes, true)?
+    assert std.text.Builder.finish(move out) == r#"{"untouched":null,"nested":{"a":1.0,"other":null}}"#
+}

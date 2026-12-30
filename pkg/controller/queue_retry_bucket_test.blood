@@ -1,0 +1,25 @@
+namespace mirror.runtime
+
+test "terminal outcomes consume no retry bucket capacity" {
+    let config = Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    config.options(["--retry-qps=1", "--retry-burst=1"])?
+    let src = Source {
+        queue: mirror.workqueue.Queue.with_policy(config.retry), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, isolate: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let now = std.sys.Clock.now()
+        src.queue.add("bad")
+        assert src.queue.take(now) == .Some("bad")
+        let failed = Outcome.Failed { error: Error.terminal("invalid policy input") }
+        complete(mut src, Completion { name: "bad", uid: "", outcome: failed }, observer)?
+        src.queue.add("retry")
+        assert src.queue.take(now) == .Some("retry")
+        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        complete(mut src, Completion { name: "retry", uid: "", outcome: retry }, observer)?
+        assert src.queue.next_deadline() == .Some(now + 100_000_000)
+    }
+}

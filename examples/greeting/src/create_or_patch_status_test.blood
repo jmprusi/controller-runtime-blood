@@ -1,0 +1,79 @@
+namespace greeting
+
+priv fn greeting_and_status(obj: mirror.runtime.Object) -> Result<str, mirror.runtime.Error> {
+    if obj.metadata.uid.is_empty() {
+        if obj.metadata.name != "hello" || obj.metadata.ns != "dev" || !obj.metadata.version.is_empty() {
+            return .Err(mirror.runtime.Error { message: "unexpected scaffold" })
+        }
+        return .Ok(r#"{"spec":{"message":"Hello from Blood"},"status":{"ready":true}}"#)
+    }
+    if obj.metadata.uid != "owner" || obj.metadata.version != "12" || obj.raw != INPUT_ROOT {
+        return .Err(mirror.runtime.Error { message: "unexpected observation" })
+    }
+    .Ok(r#"{"spec":{"message":"changed"},"status":{"ready":true}}"#)
+}
+
+test "offline Greeting create or patch callback omits status on create and advances the revision between patches" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings"
+    let changed = INPUT_ROOT.replace("Hello from Blood", "changed").replace("12", "13")
+    let ready = changed.replace("13", "14").replace(r#""spec":"#, r#""status":{"ready":true},"spec":"#)
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$path/hello", status: 404 },
+        mirror.runtime.ApiStep { method: "POST", path: path.clone(), status: 201, reply: INPUT_ROOT },
+        mirror.runtime.ApiStep { method: "GET", path: "$path/hello", reply: INPUT_ROOT },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$path/hello", reply: changed.clone() },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$path/hello/status", reply: ready.clone() },
+        mirror.runtime.ApiStep { method: "GET", path: "$path/hello", reply: ready.clone() },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$path/hello/status", reply: changed.replace("13", "15") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let created = api.create_or_patch_with(target, "hello", greeting_and_status)?
+        assert created.operation == .Created && created.object.raw == INPUT_ROOT
+        let updated = api.create_or_patch_with(target, "hello", greeting_and_status)?
+        assert updated.operation == .UpdatedStatus && updated.object.raw == ready
+        let cleared = api.create_or_patch_with_status(target, "hello", r#"{"status":null}"#)?
+        assert cleared.operation == .UpdatedStatusOnly && cleared.object.metadata.version == "15"
+    }
+    let calls = script.verify()?
+    assert calls[2].body == r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev"},"spec":{"message":"Hello from Blood"}}"#
+    assert calls[4].body == r#"{"metadata":{"resourceVersion":"12"},"spec":{"message":"changed"}}"#
+    assert calls[5].body == r#"{"metadata":{"resourceVersion":"13"},"status":{"ready":true}}"#
+    assert calls[7].body == r#"{"metadata":{"resourceVersion":"14"},"status":null}"#
+}
+
+test "offline Greeting create or patch returns callback errors and never replays a partially successful write" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings/hello"
+    let get = mirror.runtime.ApiStep { method: "GET", path: path.clone(), reply: INPUT_ROOT }
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        get.clone(), get,
+        mirror.runtime.ApiStep { method: "PATCH", path, reply: INPUT_ROOT.replace("Hello from Blood", "changed").replace("12", "13") },
+        mirror.runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello/status", status: 409 },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        try {
+            let _ = api.create_or_patch_with(target, "hello", |_obj| .Err(mirror.runtime.Error { message: "policy error" }))?
+            assert false
+        } catch {
+            mirror.runtime.Error { message, .. } => { assert message == "policy error" },
+            err => fail err,
+        }
+        try {
+            let _ = api.create_or_patch_with(target, "hello", greeting_and_status)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, .. } => { assert code == 409 },
+            err => fail err,
+        }
+    }
+    let _ = script.verify()?
+}

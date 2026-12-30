@@ -1,0 +1,110 @@
+namespace mirror.runtime
+
+/// A one-run fan-out for application events shared by keyed controllers.
+/// Allocate one slot per Managed.source before starting the manager. A
+/// subscriber may attach after distribution begins without losing its prefix.
+/// Every slot, including an unattached one, applies backpressure when full.
+pub struct ChannelFanout<T> {
+    priv slots: Vec<std.sync.Channel<T>>,
+    priv claims: std.sync.Mutex<FanoutClaims>,
+}
+
+@derive(Copy)
+priv struct FanoutClaims { started: bool = false, listeners: u64 = 0 }
+
+/// Each of the 1..64 slots has a bounded FIFO, up to 65536 buffered events
+/// in total. The distributor holds one event while waiting on slow slots.
+/// Zero capacity is invalid.
+pub fn ChannelFanout.new<T: std.Portable>(subscribers: u64, capacity: u64) -> ChannelFanout<T> from {} fails { Error } {
+    if subscribers == 0 || subscribers > 64 || capacity == 0 || capacity > 65536 / subscribers {
+        fail Error { message: "expected 1 to 64 channel subscribers and 1 to 65536 total buffered events" }
+    }
+    let slots = Vec.new_linear<std.sync.Channel<T>>()
+    for _i in 0..subscribers { slots.push_linear(std.sync.Channel.new<T>(capacity)) }
+    ChannelFanout { slots, claims: std.sync.Mutex.new(FanoutClaims {}) }
+}
+
+priv fn finish_fanout<T: std.Portable>(hub: ChannelFanout<T>) {
+    for slot in hub.slots { std.sync.Channel.close(slot) }
+}
+
+/// Borrow the caller-owned input. Run once in a scoped task alongside the
+/// manager and cancel this task when the manager exits. Input EOF closes
+/// every slot for ordered drain. Never close or release the caller's channel.
+pub fn ChannelFanout.run<T: std.Clone + std.Portable>(hub: ChannelFanout<T>, input: std.sync.Channel<T>) fails { Error } {
+    let started = hub.claims.with { mut claims =>
+        let prior = claims.started
+        claims.started = true
+        prior
+    }
+    if started { fail Error { message: "channel distributor already started" } }
+    defer finish_fanout(hub)
+    while !std.tasks.scope_cancelled() {
+        let event = input.recv() ?? break
+        let sent = false
+        for slot in hub.slots {
+            if std.tasks.scope_cancelled() { return }
+            if !slot.is_closed() && slot.send(event.clone()).is_ok() { sent = true }
+        }
+        if !sent { break }
+    }
+}
+
+priv fn detach_fanout<T: std.Portable>(slot: std.sync.Channel<T>) {
+    std.sync.Channel.close(slot)
+    // An early return retires just this slot. Drop its bounded backlog now.
+    while slot.try_recv().is_ok() {}
+}
+
+/// Claim one zero-based subscription for the lifetime of a Managed.source
+/// callback. The handler may emit zero or more concrete keys through the
+/// supplied emitter. Returning an error detaches this subscriber and
+/// propagates to the controller. No callback runs under the registry lock.
+/// Example: hub.listen(0, emitter, |e| e.enabled) { e, out =>
+///     try out.emit(e.ns, e.key, 0)
+/// }?
+pub fn ChannelFanout.listen<T: std.Portable>(hub: ChannelFanout<T>, index: u64, emitter: RequestEmitter,
+    accept: T -> bool, handle: (T, RequestEmitter) -> Result<(), Error> from {}) fails { Error } {
+    consume_fanout(hub, index, accept) { event => handle(event, emitter) }?
+}
+
+/// Feed the same typed queue as an object projection. Only this slot's
+/// predicate applies to raw events. Run in a separate scoped task, never
+/// inside a source that must mark itself synced before the worker can drain
+/// input. Raw EOF leaves the borrowed queue open for other producers.
+pub fn ChannelFanout.listen_typed<T: std.Portable, K: std.Portable>(hub: ChannelFanout<T>, index: u64,
+    input: std.sync.Channel<TypedRequest<K>>, accept: T -> bool,
+    project: T -> Result<Vec<TypedRequest<K>>, Error> from {}) fails { Error } {
+    consume_fanout(hub, index, accept) { event =>
+        try {
+            let requests = project(event)?
+            for req in move requests { send_projection(input, 0, move req)? }
+            ()
+        }
+    }?
+}
+
+priv fn consume_fanout<T: std.Portable>(hub: ChannelFanout<T>, index: u64,
+    accept: T -> bool, handle: T -> Result<(), Error> from {}) fails { Error } {
+    if index >= hub.slots.len() { fail Error { message: "unknown channel subscriber" } }
+    let bit = 1u64 << index
+    let claimed = hub.claims.with { mut claims =>
+        let prior = claims.listeners & bit
+        claims.listeners = claims.listeners | bit
+        prior != 0
+    }
+    if claimed { fail Error { message: "channel subscriber already attached" } }
+    let slot = hub.slots[index]
+    defer detach_fanout(slot)
+    while !std.tasks.scope_cancelled() {
+        let event = slot.recv() ?? break
+        if accept(event) { handle(event)? }
+    }
+}
+
+/// Release only after the distributor and every subscriber have joined.
+pub fn ChannelFanout.release<T: std.Portable>(move hub: ChannelFanout<T>) {
+    let ChannelFanout { slots, claims } = move hub
+    std.Vec.drain_with(move slots) { move slot => std.sync.Channel.release(move slot) }
+    let _ = std.sync.Mutex.into_inner(move claims)
+}

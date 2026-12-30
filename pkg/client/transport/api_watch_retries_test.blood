@@ -1,0 +1,70 @@
+namespace mirror.runtime
+
+test "API watch retries are independent of ordinary GET retries and propagate into pooled sessions" {
+    let manager = Manager.operators()
+    let extra = Vec.new<str>()
+    let _ = manager.options(["--api-watch-retries=1", "--api-max-retries=10"], mut extra)?
+    assert manager.api_watch_retries == 1 && manager.api_max_retries == 10
+    assert (try manager.options(["--api-watch-retries=10"], mut extra)).is_err()
+    for arg in ["0", "+1", "-1", "11", "1.5"] {
+        let rejected = Manager.operators()
+        assert (try rejected.options(["--api-watch-retries=$arg"], mut extra)).is_err()
+    }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let offline = script.client()
+        defer ApiClient.close(move offline)
+        assert (try offline.set_api_watch_retries(1)).is_err()
+        let pool = {
+            let client = pool_template()
+            defer ApiClient.close(move client)
+            assert (try client.set_api_watch_retries(0)).is_err()
+            assert (try client.set_api_watch_retries(11)).is_err()
+            client.set_api_watch_retries(3)?
+            assert (try client.set_api_watch_retries(1)).is_err()
+            assert client.connection.max_retries == 0
+            client.pool(2)?
+        }
+        defer ApiClientPool.close(move pool)
+        let handle = pool.borrow()
+        for _ in 0..2 {
+            let limit = handle.with_client<u64> { mut session => session.connection.watch_retries }?
+            assert limit == 3
+        }
+    }
+}
+
+test "API watch retries preserve the streaming marker deadline across the delay and limiter" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let client = pool_template()
+        defer ApiClient.close(move client)
+        client.set_api_rate(1, 0)?
+        let initial = std.sync.wait_clock_ns()
+        let during_delay = try {
+            wait_watch_retry(mut client.connection, 60, initial + 10000000)?
+            false
+        } catch { Error { reason, .. } => reason == "TransportError", err => fail err }
+        assert during_delay && std.sync.wait_clock_ns() >= initial + 10000000
+        assert rate_snapshot(client) == 0
+        wait_watch_retry(mut client.connection, 0, std.u64.MAX)?
+        let issued = rate_snapshot(client)
+        let deadline = std.sync.wait_clock_ns() + 10000000
+        let during_throttle = try {
+            wait_watch_retry(mut client.connection, 0, deadline)?
+            false
+        } catch { Error { reason, .. } => reason == "TransportError", err => fail err }
+        assert during_throttle && std.sync.wait_clock_ns() >= deadline && rate_snapshot(client) == issued
+    }
+}
+
+test "API watch retries never restart the TCP budget while trying new addresses" {
+    let full = dial_timeout(20000000000, 0)?
+    assert full.sec == 10 && full.nsec == 0
+    let later = dial_timeout(20000000000, 11000000001)?
+    assert later.sec == 8 && later.nsec == 999999999
+    let last = dial_timeout(20000000000, 19999999999)?
+    assert last.sec == 0 && last.nsec == 1
+    assert (try dial_timeout(20000000000, 20000000000)).is_err()
+    assert (try dial_timeout(20000000000, 20000000001)).is_err()
+}

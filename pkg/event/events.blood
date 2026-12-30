@@ -1,0 +1,91 @@
+namespace mirror.runtime
+
+@derive(std.Json)
+priv struct EventMetadata {
+    @std.Json(rename: "namespace") ns: str,
+    @std.Json(rename: "generateName") generate: str,
+}
+
+@derive(std.Json)
+priv struct EventReference {
+    @std.Json(rename: "apiVersion") api: str,
+    kind: str,
+    @std.Json(rename: "namespace", omit_empty) ns: str,
+    name: str,
+    @std.Json(omit_empty) uid: str,
+    @std.Json(rename: "resourceVersion") version: str,
+}
+
+@derive(std.Json)
+priv struct KubernetesEvent {
+    @std.Json(rename: "apiVersion") api: str = "events.k8s.io/v1",
+    kind: str = "Event",
+    metadata: EventMetadata,
+    @std.Json(rename: "eventTime") stamp: str,
+    @std.Json(rename: "reportingController") controller: str,
+    @std.Json(rename: "reportingInstance") instance: str,
+    @std.Json(rename: "type") category: str = "Normal",
+    reason: str = "Reconciled",
+    action: str = "Patch",
+    note: str = "Patched managed annotations",
+    regarding: EventReference,
+}
+
+priv fn event_body(controller: str, instance: str, event: RepairEvent) -> KubernetesEvent from {} {
+    let resource = event.resource
+    let ns = if resource.ns.is_empty() { "default" } else { resource.ns.clone() }
+    KubernetesEvent {
+        metadata: EventMetadata { ns, generate: "$controller-" },
+        stamp: micro_time(event.stamp),
+        category: event.category.clone(), reason: event.reason.clone(), action: event.action.clone(), note: event.note.clone(),
+        controller: "mirror.blood.dev/$controller",
+        instance: instance.clone(),
+        regarding: EventReference {
+            api: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(),
+            name: event.name.clone(), uid: event.uid.clone(), version: event.version.clone(),
+        },
+    }
+}
+
+// The sender owns a separate connection. Reuse it across successful
+// deliveries, but never replay a write after an ambiguous failure.
+priv fn send_event(mut client: Client, write: EventWrite, mut series: EventSeriesCache) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let body = write.event
+    let path = "/apis/events.k8s.io/v1/namespaces/${body.metadata.ns}/events"
+    let aggregate = series.window_ns > 0 && !body.regarding.uid.is_empty()
+    let prev = write.prev
+    try {
+        let reply = if prev.count == 0 {
+            exchange(mut client, "create", path, std.json.encode(body))?
+        } else {
+            exchange(mut client, "patch", "$path/${prev.name}", series_patch(prev, body.stamp, write.count))?
+        }
+        let data = checked_body(move reply)?
+        // A successful write can lack a trustworthy identity. Count that
+        // delivery but do not use the reply to authorize a future PATCH.
+        if aggregate {
+            let _: Option<()> = try accept_series(mut series, body, prev, write.observed, write.count, data)
+        }
+        true
+    } catch {
+        Error { .. } => false,
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "cluster Event uses default namespace without changing the object reference" {
+    let resource = Resource { version: "v1", kind: "Namespace" }
+    let event = RepairEvent {
+        resource, name: "dev", uid: "", version: "7",
+        stamp: std.time.parse_rfc3339("2026-01-02T03:04:05.123456789Z")?,
+    }
+    let encoded = std.json.encode(event_body("owners", "replica-b", event))
+    let obj = document(encoded)?
+    assert obj.field("metadata")?.field("namespace")?.as_str()? == "default"
+    assert obj.field("regarding")?.get_field("namespace")?.is_none()
+    assert obj.field("regarding")?.get_field("uid")?.is_none()
+    assert obj.field("eventTime")?.as_str()? == "2026-01-02T03:04:05.123456Z"
+    assert obj.field("reportingInstance")?.as_str()? == "replica-b"
+}

@@ -1,0 +1,23 @@
+namespace mirror.runtime
+
+/// Borrow the registered object tracker for scoped tasks. Every session
+/// sees the same discovery documents, indexes, objects and watch commits.
+/// Keep the original ApiFake alive until all tasks have joined.
+pub struct ApiFakeTracker { priv state: view std.sync.Mutex<ScriptState> }
+
+pub fn ApiFake.tracker(fake: ApiFake) -> ApiFakeTracker from { fake } {
+    ApiFakeTracker { state: script_state(fake.script) }
+}
+
+/// Each task owns its session and its clients. The session only borrows
+/// the tracker. ApiFake.close releases local state without stopping other
+/// sessions or touching their clients and watches.
+///
+///     let session = tracker.session()
+///     defer ApiFake.close(move session)
+///     let api = session.client()
+///     defer ApiClient.close(move api)
+pub fn ApiFakeTracker.session(handle: ApiFakeTracker) -> ApiFake from { handle } {
+    let local = std.sync.Mutex.new(ScriptState { steps: [] })
+    ApiFake { script: ApiScript { state: local, tracker: .Some(handle.state) } }
+}

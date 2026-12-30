@@ -1,0 +1,165 @@
+namespace mirror.runtime
+
+// Unlike a detached mapper the live mapper always targets a single exact
+// group. A partial lookup may expand to that group's served versions only.
+priv struct MappingQuery { group: str, key: str, reverse: bool }
+
+priv fn mapping_versions(mut api: ApiClient, query: MappingQuery, requested: Vec<str>) -> Vec<str> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let group = query.group
+    validate_mapping(group, query.key, "")?
+    if requested.is_empty() {
+        begin_discovery(mut api)
+        if group.is_empty() { return ["v1"] }
+        return served_versions(mut api, group)?
+    }
+    // Validate the entire selection before following the first URL.
+    let versions = Vec.new<str>()
+    for v in requested {
+        if !valid_name(v, false) || (group.is_empty() && v != "v1") {
+            fail Error { message: "expected a bare API version" }
+        }
+        let gv = if group.is_empty() { "v1" } else { "$group/$v" }
+        if !versions.contains(gv) { versions.push(move gv) }
+    }
+    begin_discovery(mut api)
+    move versions
+}
+
+// A successful refresh replaces the discovery document and both indexes
+// together. A 404 removes the stale version, while a permission failure or
+// malformed reply is an error and cannot replace a known good snapshot.
+priv fn load_mapping_version(mut api: ApiClient, gv: str, refresh: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !refresh && api.discovered.get_view(gv) is .Some(snapshot) {
+        if !api.mapper_indexes.contains(gv) {
+            let index = index_mapper_version(snapshot, false)?
+            api.mapper_indexes.insert(gv.clone(), move index)
+        }
+        return true
+    }
+    let path = if gv == "v1" { "/api/v1" } else { "/apis/$gv" }
+    let reply = api_request(mut api, WireRequest { method: "GET", path })?
+    if object_not_found(reply) {
+        api.invalidate_discovery(gv)
+        let group = scheme_group(gv)
+        if api.groups.get_view(group) is .Some(served) && served.contains(gv) {
+            let _ = api.groups.remove(group)
+        }
+        return false
+    }
+    let list = decode_discovery(checked_body(move reply)?, gv)?
+    let index = index_mapper_version(list, false)?
+    api.discovered.insert(gv.clone(), move list)
+    api.mapper_indexes.insert(gv.clone(), move index)
+    true
+}
+
+priv fn match_mapping_version(api: ApiClient, gv: str, query: MappingQuery) -> Option<MapperEntry> from {} {
+    let .Some(index) = api.mapper_indexes.get_view(gv) else { return .None }
+    let pos = if query.reverse { index.resources.get_cloned(query.key) } else { index.kinds.get_cloned(query.key) }
+    let .Some(i) = pos else { return .None }
+    let result = index.entries[i].clone()
+    if !query.reverse { result.mapping.kind = query.key.clone() }
+    .Some(move result)
+}
+
+priv fn live_mappings(mut api: ApiClient, query: MappingQuery, requested: Vec<str>) -> Vec<MapperEntry> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let versions = mapping_versions(mut api, query, requested)?
+    let results = Vec.new<MapperEntry>()
+    let stale = Vec.new<str>()
+    for gv in versions {
+        let cached = api.refresh_on_miss && api.discovered.contains(gv)
+        if !load_mapping_version(mut api, gv, false)? { continue }
+        if match_mapping_version(api, gv, query) is .Some(found) { results.push(move found) }
+        else if cached { stale.push(gv.clone()) }
+    }
+    // Only a complete miss refreshes. Never re-fetch a version that was
+    // requested for the first time during this lookup.
+    if results.is_empty() {
+        for gv in stale {
+            if !load_mapping_version(mut api, gv, true)? { continue }
+            if match_mapping_version(api, gv, query) is .Some(found) { results.push(move found) }
+        }
+    }
+    if results.is_empty() {
+        let reason = if query.reverse { "NoResourceMatch" } else { "NoKindMatch" }
+        fail Error { reason, message: "no discovery mapping for ${query.key}" }
+    }
+    move results
+}
+
+priv fn mapping_values(move entries: Vec<MapperEntry>) -> Vec<RESTMapping> from {} {
+    let results = Vec.new<RESTMapping>()
+    for entry in move entries { results.push(move entry.mapping) }
+    move results
+}
+
+/// Resolve every matching version in priority order. Supply bare versions
+/// (e.g. ["v1", "v1beta1"]) to avoid group discovery. An empty list selects
+/// the preferred version first, then other served versions. Empty group is core.
+pub fn ApiClient.rest_mappings(mut api: ApiClient, group: str, kind: str, versions: Vec<str>)
+    -> Vec<RESTMapping> from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let query = MappingQuery { group: group.clone(), key: kind.clone(), reverse: false }
+    mapping_values(live_mappings(mut api, query, versions)?)
+}
+
+/// Resolve the highest-priority matching kind. Invalidate the group or
+/// set a discovery TTL to recheck served versions and changed preferences.
+pub fn ApiClient.rest_mapping(mut api: ApiClient, group: str, kind: str, versions: Vec<str>)
+    -> RESTMapping from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let results = api.rest_mappings(group, kind, versions)?
+    results[0].clone()
+}
+
+priv fn live_reverse(mut api: ApiClient, query: RESTResource) -> Vec<MapperEntry> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let key = MappingQuery { group: query.group.clone(), key: std.text.lower(query.resource), reverse: true }
+    let versions = Vec.new<str>()
+    if !query.version.is_empty() { versions.push(query.version.clone()) }
+    live_mappings(mut api, key, versions)?
+}
+
+/// Resolve a plural or singular name in one exact group (empty = core v1).
+/// An empty version searches only that group's served versions. Enable
+/// set_refresh_on_miss to reload previously cached resource lists once on miss.
+pub fn ApiClient.resources_for(mut api: ApiClient, query: RESTResource) -> Vec<RESTMapping> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    mapping_values(live_reverse(mut api, query)?)
+}
+
+/// Return the preferred match with canonical kind, resource and scope.
+pub fn ApiClient.resource_for(mut api: ApiClient, query: RESTResource) -> RESTMapping from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let results = live_reverse(mut api, query)?
+    results[0].mapping.clone()
+}
+
+pub fn ApiClient.kinds_for(mut api: ApiClient, query: RESTResource) -> Vec<RESTMapping> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    api.resources_for(query)?
+}
+
+pub fn ApiClient.kind_for(mut api: ApiClient, query: RESTResource) -> RESTMapping from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    api.resource_for(query)?
+}
+
+/// Return the preferred version's declared singular name, or its lowercase kind.
+pub fn ApiClient.resource_singularizer(mut api: ApiClient, query: RESTResource) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let results = live_reverse(mut api, query)?
+    results[0].singular.clone()
+}

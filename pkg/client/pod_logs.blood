@@ -1,0 +1,200 @@
+namespace mirror.runtime
+
+/// Kubernetes pods/log options. An absent tail_lines uses the server
+/// default. An explicit zero requests no historical lines.
+pub struct PodLogOptions {
+    pub container: str = "",
+    pub follow: bool = false,
+    pub previous: bool = false,
+    pub timestamps: bool = false,
+    pub since_seconds: Option<u64> = .None,
+    pub tail_lines: Option<u64> = .None,
+    pub limit_bytes: Option<u64> = .None,
+}
+
+priv fn parse_log_option(mut options: PodLogOptions, arg: str, flag: str, value: str) fails { Error } {
+    match arg {
+        "--follow" => { options.follow = true; return },
+        "--previous" => { options.previous = true; return },
+        "--timestamps" => { options.timestamps = true; return },
+        _ => {},
+    }
+    if flag == "--container" { options.container = value.clone(); return }
+    for i in 0..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '9' { fail Error { message: "invalid pod log option" } }
+    }
+    let number = std.num.parse_u64(value) ?? fail Error { message: "invalid pod log limit" }
+    match flag {
+        "--since-seconds" => { options.since_seconds = .Some(number) },
+        "--tail-lines" => { options.tail_lines = .Some(number) },
+        "--limit-bytes" => { options.limit_bytes = .Some(number) },
+        _ => fail Error { message: "invalid pod log option" },
+    }
+}
+
+priv fn validate_pod_logs(ns: str, pod: str, options: PodLogOptions) fails { Error } {
+    if !valid_name(ns, false) || !valid_name(pod, true) ||
+       (!options.container.is_empty() && !valid_name(options.container, false)) {
+        fail Error { message: "expected a namespace, Pod name and optional container name" }
+    }
+    let max = 9223372036854775807u64
+    if options.since_seconds is .Some(seconds) && (seconds == 0 || seconds > max) ||
+       options.limit_bytes is .Some(bytes) && (bytes == 0 || bytes > max) ||
+       options.tail_lines is .Some(lines) && lines > max {
+        fail Error { message: "invalid pod log limits" }
+    }
+}
+
+priv fn pod_log_path(ns: str, pod: str, options: PodLogOptions) -> str from {} {
+    let q = ""
+    query_param(mut q, "container", options.container)
+    if options.follow { query_param(mut q, "follow", "true") }
+    if options.limit_bytes is .Some(bytes) { query_param(mut q, "limitBytes", "$bytes") }
+    if options.previous { query_param(mut q, "previous", "true") }
+    if options.since_seconds is .Some(seconds) { query_param(mut q, "sinceSeconds", "$seconds") }
+    if options.tail_lines is .Some(lines) { query_param(mut q, "tailLines", "$lines") }
+    if options.timestamps { query_param(mut q, "timestamps", "true") }
+    "/api/v1/namespaces/$ns/pods/$pod/log$q"
+}
+
+// Only a missing resource can trigger an optional discovery refresh. A
+// malformed entry or an unauthorized verb is terminal.
+priv fn has_pod_logs(list: Discovery) -> bool fails { Error } {
+    let root = false
+    let logs = false
+    for item in list.resources {
+        if item.name == "pods" {
+            if root { fail Error { message: "ambiguous Pod discovery" } }
+            root = true
+        } else if item.name == "pods/log" {
+            if logs { fail Error { message: "duplicate pods/log" } }
+            if item.verbs is .Some(verbs) {
+                for verb in verbs { if verb == "get" { logs = true } }
+            }
+            if !logs { fail Error { message: "pods/log does not advertise get" } }
+        } else {
+            if item.kind == "Pod" && !item.name.contains("/") { fail Error { message: "ambiguous Pod discovery" } }
+            continue
+        }
+        if !item.namespaced || item.kind != "Pod" || !item.group.is_empty() ||
+           (!item.version.is_empty() && item.version != "v1") {
+            fail Error { message: "unexpected pods/log discovery" }
+        }
+    }
+    root && logs
+}
+
+priv fn discover_pod_logs(mut api: ApiClient)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    begin_discovery(mut api)
+    if api.discovered.get_view("v1") is .Some(cached) {
+        if has_pod_logs(cached)? { return }
+        if !api.refresh_on_miss { fail Error { message: "missing pods/log resource" } }
+    }
+    fetch_resources(mut api, "/api/v1", "v1", false)?
+    let .Some(list) = api.discovered.get_view("v1") else { fail Error { message: "missing discovery" } }
+    if !has_pod_logs(list)? { fail Error { message: "missing pods/log resource" } }
+}
+
+priv fn pod_log_error(code: u64, body: [u8], retry_after_ms: u64) -> Error from {} {
+    if body.len <= 1024 * 1024 {
+        let failure = response_error(code, body, retry_after_ms)
+        if failure.status_message.is_some() { return move failure }
+    }
+    Error { code, http_code: code, message: "API error $code: invalid pod logs response", retry_after_ms }
+}
+
+/// A dedicated binary stream. Close even after EOF or a failed read.
+pub linear struct PodLogStream {
+    priv connection: Client,
+    priv fd: Option<std.os.Fd>,
+    priv transfer: Transfer,
+    priv deadline: u64,
+}
+
+/// Open a raw log stream without consuming the caller's discovery cache.
+/// The apiserver negotiates the JSON error format before serving text/plain.
+pub fn ApiClient.stream_pod_logs(mut api: ApiClient, namespace_arg: str, pod: str, options: PodLogOptions)
+    -> PodLogStream from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let ns = if namespace_arg.is_empty() { api.defaults.ns.clone() } else { namespace_arg.clone() }
+    if !api.defaults.ns.is_empty() && api.defaults.ns != ns { fail Error { message: "pod outside client namespace" } }
+    validate_pod_logs(ns, pod, options)?
+    discover_pod_logs(mut api)?
+    let path = pod_log_path(ns, pod, options)
+    let request = WireRequest { method: "GET", path }
+    wait_for_rest(mut api.connection, "GET")?
+    let deadline = timeout()
+    let fresh = fresh_connection(api.connection)
+    let connection = std.mem.replace(mut api.connection, move fresh)
+    errdefer close_client(move connection)
+    if api.script is .Some(script) {
+        let reply = scripted_reply(script, request)?
+        if reply.http_code < 200 || reply.http_code >= 300 {
+            fail pod_log_error(reply.http_code, reply.body, reply.retry_after_ms)
+        }
+        let buf = std.bytes.Bytes.new()
+        if reply.http_code != 204 { buf.push_str(reply.body) }
+        let h = Headers { code: reply.http_code, length: .Some(buf.len()) }
+        let transfer = new_transfer(move h, move buf)?
+        return PodLogStream { connection, fd: .None, transfer, deadline }
+    }
+    let fd = connect_request(mut connection, "GET")?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let transfer = begin_response(mut connection, fd, request, deadline, options.follow)?
+    let code = transfer.headers.code
+    // A Pod not yet assigned to a node has no log stream.
+    if code != 204 && (code < 200 || code >= 300 || std.text.lower(transfer.headers.media.split(";")[0].trim()) != "text/plain") {
+        let error_deadline = if options.follow { timeout() } else { deadline }
+        let body = std.bytes.Bytes.new()
+        let eof = false
+        loop {
+            decode_body(mut transfer, mut body, eof)?
+            if transfer.phase is .Done || body.len() > 1024 * 1024 { break }
+            eof = receive_transfer(mut connection, fd, mut transfer, error_deadline)? == 0
+        }
+        fail pod_log_error(code, body, transfer.headers.retry_after_ms)
+    }
+    PodLogStream { connection, fd: .Some(move fd), transfer,
+        deadline: if options.follow { std.u64.MAX } else { deadline } }
+}
+
+pub fn PodLogStream.close(move stream: PodLogStream) needs { std.sys.Net, std.sys.Poll } {
+    let PodLogStream { connection, fd, .. } = move stream
+    if move fd is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+    close_client(move connection)
+}
+
+/// Return the next nonempty chunk, with no line buffering or UTF-8 conversion.
+pub fn PodLogStream.next(mut stream: PodLogStream) -> Option<std.bytes.Bytes> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if stream.transfer.phase is .Done { return .None }
+    let out = std.bytes.Bytes.new()
+    let eof = false
+    loop {
+        decode_body(mut stream.transfer, mut out, eof)?
+        if !out.is_empty() { return .Some(move out) }
+        if stream.transfer.phase is .Done { return .None }
+        let .Some(fd) = stream.fd else { fail Error { message: "incomplete scripted logs" } }
+        eof = receive_transfer(mut stream.connection, fd, mut stream.transfer, stream.deadline)? == 0
+    }
+}
+
+/// Read one finite response. The local limit is independent of limit_bytes.
+pub fn ApiClient.pod_logs(mut api: ApiClient, ns: str, pod: str, options: PodLogOptions, max_bytes: u64)
+    -> std.bytes.Bytes from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if options.follow || max_bytes == 0 || max_bytes > 128 * 1024 * 1024 {
+        fail Error { message: "pod logs require a finite read with a 1..134217728 byte limit" }
+    }
+    let stream = api.stream_pod_logs(ns, pod, options)?
+    defer PodLogStream.close(move stream)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(chunk) = stream.next()? else { break }
+        if chunk.len() > max_bytes - out.len() { fail Error { message: "pod logs exceed requested memory bound" } }
+        out.push_bytes(chunk)
+    }
+    move out
+}

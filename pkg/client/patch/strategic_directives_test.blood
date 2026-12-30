@@ -1,0 +1,66 @@
+namespace mirror.runtime
+
+// Wire fragments match the Go TestStrategicDirectives oracle. Keep observed
+// identity and resourceVersion constant since we only compare the patches.
+priv fn compare_directives(schema: StrategicSchema, before: str, after: str, want: str)
+    fails { Error, std.json.Bad } {
+    let identity = r#""metadata":{"name":"n","namespace":"dev","uid":"one","resourceVersion":"1"}"#
+    let head = "\"apiVersion\":\"${schema.version}\",\"kind\":\"${schema.kind}\",$identity"
+    let old = Object.from_json("{$head,\"spec\":$before}")?
+    let delta = schema.patch(old, "{$head,\"spec\":$after}", false)?
+    assert child_matches(document("{\"spec\":$want}")?, document(delta)?, true)?
+    assert schema.patch(old, old.raw, false)? == "{}"
+}
+
+test "strategic retainKeys prunes maps and keyed rows with sorted complete field names" {
+    let app = StrategicSchema.new("apps/v1","Deployment")?
+    app.retain_keys("spec.strategy")?
+    compare_directives(app,
+        r#"{"strategy":{"type":"RollingUpdate"}}"#, r#"{"strategy":{"type":"Recreate"}}"#,
+        r#"{"strategy":{"$retainKeys":["type"],"type":"Recreate"}}"#)?
+    compare_directives(app,
+        r#"{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1}}}"#,
+        r#"{"strategy":{"type":"Recreate"}}"#,
+        r#"{"strategy":{"$retainKeys":["type"],"type":"Recreate","rollingUpdate":null}}"#)?
+    let pod = StrategicSchema.new("v1","Pod")?
+    pod.merge_list("spec.volumes","name")?
+    pod.retain_keys("spec.volumes")?
+    compare_directives(pod,
+        r#"{"volumes":[{"name":"data","secret":{"secretName":"old"}}]}"#,
+        r#"{"volumes":[{"name":"data","configMap":{"name":"settings"}}]}"#,
+        r#"{"$setElementOrder/volumes":[{"name":"data"}],"volumes":[{"$retainKeys":["configMap","name"],"name":"data","configMap":{"name":"settings"},"secret":null}]}"#)?
+    assert (try pod.retain_keys("spec.volumes.name")).is_err()
+    assert (try app.retain_keys("spec.strategy")).is_err()
+}
+
+test "strategic string list patches separate additions, removals and ordering" {
+    let node = StrategicSchema.new("v1","Node")?
+    node.merge_strings("spec.podCIDRs")?
+    compare_directives(node, r#"{"podCIDRs":["old","keep","gone"]}"#,
+        r#"{"podCIDRs":["first","keep","added"]}"#,
+        r#"{"$setElementOrder/podCIDRs":["first","keep","added"],"$deleteFromPrimitiveList/podCIDRs":["gone","old"],"podCIDRs":["first","added"]}"#)?
+    compare_directives(node, r#"{"podCIDRs":["a","b"]}"#, r#"{"podCIDRs":["b","a"]}"#,
+        r#"{"$setElementOrder/podCIDRs":["b","a"]}"#)?
+    compare_directives(node, r#"{"podCIDRs":["old","gone"]}"#, r#"{"podCIDRs":[]}"#,
+        r#"{"$deleteFromPrimitiveList/podCIDRs":["gone","old"]}"#)?
+    let obj = Object.from_json(r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"n","uid":"one","resourceVersion":"1"},"spec":{"podCIDRs":["a"]}}"#)?
+    for invalid in [r#"["a","a"]"#,r#"[1]"#,r#"[{"name":"a"}]"#] {
+        let patch: Option<str> = try node.patch(obj, obj.raw.replace(r#"["a"]"#, invalid), false)
+        assert patch.is_none()
+    }
+    assert (try node.retain_keys("spec.podCIDRs")).is_err()
+    assert (try node.merge_list("spec.podCIDRs.invalid","id")).is_err()
+    assert (try node.merge_strings("metadata.finalizers")).is_err()
+}
+
+test "strategic OpenAPI extensions distinguish a string merge, keyed retainKeys and an ordinary map" {
+    let body = OPENAPI_POD.replace("unsupported","merge").replace("unknown","retainKeys")
+        .replace(r#""x-kubernetes-patch-strategy":"merge","x-kubernetes-patch-merge-key":"containerPort""#,
+            r#""x-kubernetes-patch-strategy":"merge,retainKeys","x-kubernetes-patch-merge-key":"containerPort""#)
+    let schema = StrategicSchema.from_openapi_v3("v1","Pod",body)?
+    assert schema.retain.contains("spec.mode") && schema.retain.contains("spec.containers.ports")
+    assert !schema.retain.contains("spec.containers")
+    compare_directives(schema, r#"{"flags":["one"],"mode":{"field":1}}"#,
+        r#"{"flags":["two"],"mode":{"field":2}}"#,
+        r#"{"flags":["two"],"$deleteFromPrimitiveList/flags":["one"],"$setElementOrder/flags":["two"],"mode":{"field":2,"$retainKeys":["field"]}}"#)?
+}

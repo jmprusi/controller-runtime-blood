@@ -1,0 +1,46 @@
+namespace mirror.runtime
+
+priv const MERGE_INPUT: str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"app","namespace":"dev","uid":"original","resourceVersion":"rv/\"\\3","finalizers":["keep"],"generation":2},"spec":{"large":900719925474099312345,"unchanged":1.2300000000000045,"remove":true,"items":[{"x":1,"y":null}],"nested":{"keep":null,"edit":3},"unknown":false},"status":{"ready":true}}"#
+
+test "merge from compares complete arrays and preserves exact decimal and integer values" {
+    let obj = Object.from_json(MERGE_INPUT)?
+    let equivalent = MERGE_INPUT.replace(r#"{"x":1,"y":null}"#, r#"{"y":null,"x":1.0}"#)
+        .replace("1.2300000000000045", "12300000000000045e-16")
+    assert merge_from_patch(obj, equivalent)?.is_none()
+    let desired = MERGE_INPUT.replace("\"remove\":true,", "").replace("\"edit\":3", "\"edit\":{}")
+        .replace("900719925474099312345", "900719925474099312346").replace("\"x\":1", "\"x\":1.0000000000000000001")
+    let .Some(delta) = merge_from_patch(obj, desired)? else { assert false; return }
+    let expected = r#"{"spec":{"large":900719925474099312346,"items":[{"x":1.0000000000000000001,"y":null}],"nested":{"edit":{}},"remove":null}}"#
+    assert delta == expected
+}
+
+test "merge from protects status, concrete identity and reserved metadata before I/O" {
+    let obj = Object.from_json(MERGE_INPUT)?
+    for raw in ["null", "[{}]", "{}", "$MERGE_INPUT {}",
+        MERGE_INPUT.replace("app\"", "other\""), MERGE_INPUT.replace("\"uid\":\"original\",", ""),
+        MERGE_INPUT.replace("\"namespace\":\"dev\",", ""), MERGE_INPUT.replace("original", "other"),
+        MERGE_INPUT.replace("rv/", "new/"), MERGE_INPUT.replace("Deployment", "Job"),
+        MERGE_INPUT.replace("\"kind\":\"Deployment\",", ""), MERGE_INPUT.replace("apps/v1", "v1"),
+        MERGE_INPUT.replace("\"generation\":2", "\"generation\":3"), MERGE_INPUT.replace("\"keep\"", "\"changed\""),
+        MERGE_INPUT.replace("\"generation\":2", r#""generation":2,"labels":{"a":1}"#),
+        MERGE_INPUT.replace("\"ready\":true", "\"ready\":false"), MERGE_INPUT.replace(r#","status":{"ready":true}"#, ""),
+        MERGE_INPUT.replace("\"edit\":3", "\"edit\":null"), MERGE_INPUT.replace("\"edit\":3", r#""add":{"n":null}"#),
+        MERGE_INPUT.replace("\"x\":1", r#""x":1,"\u0078":1"#),
+        MERGE_INPUT.replace("\"metadata\"", r#""meta\u0064ata":{},"metadata""#)] {
+        let invalid: Option<Option<str>> = try merge_from_patch(obj, raw)
+        assert invalid.is_none()
+    }
+}
+
+test "merge from validates the original wire row even for no-op and typed cluster LIST rows" {
+    let obj = patch_observation()
+    for raw in ["", "[]", MERGE_INPUT.replace("original", "other"),
+        MERGE_INPUT.replace("\"edit\":3", "\"edit\":3,\"edit\":3")] {
+        obj.raw = raw.clone()
+        let invalid: Option<Option<str>> = try merge_from_patch(obj, raw)
+        assert invalid.is_none()
+    }
+    obj.metadata.ns = ""
+    obj.raw = r#"{"metadata":{"name":"app","uid":"original","resourceVersion":"rv/\"\\3"}}"#
+    assert merge_from_patch(obj, obj.raw)?.is_none()
+}

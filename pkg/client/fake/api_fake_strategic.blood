@@ -1,0 +1,203 @@
+namespace mirror.runtime
+
+// Index the live list once. Rows not mentioned by a patch or its order
+// directive must keep their relative order, including concurrent additions.
+priv struct FakeStrategicList {
+    original: Vec<str> = [],
+    positions: Map<str, u64> = Map.new<str, u64>(),
+    rows: Map<str, str> = Map.new<str, str>(),
+    // One kind of merge key (string vs i64) or primitive (float vs i64)
+    // throughout the live values, additions and sibling directives.
+    key_type: Option<bool> = .None,
+}
+
+priv fn fake_row_id(mut list: FakeStrategicList, row: std.json.Cursor, key: str) -> str from {}
+    fails { Error, std.json.Bad } {
+    if strategic_primitive(key) {
+        let id = strategic_primitive_id(row, key)?
+        if key == STRATEGIC_NUMBERS {
+            let floating = fractional_token(id)
+            if list.key_type is .Some(previous) && previous != floating {
+                fail Error { message: "inconsistent strategic number types" }
+            }
+            list.key_type = .Some(floating)
+        }
+        return move id
+    }
+    let member = row.field(key)?
+    let text = member.kind()? is .Str
+    if list.key_type is .Some(previous) && previous != text {
+        fail Error { message: "inconsistent strategic merge key types" }
+    }
+    list.key_type = .Some(text)
+    strategic_id(member)?
+}
+
+priv fn fake_live_list(raw: str, key: str) -> FakeStrategicList from {} fails { Error, std.json.Bad } {
+    let list = FakeStrategicList {}
+    if raw.is_empty() || raw == "null" { return move list }
+    let old = document(raw)?
+    loop {
+        let .Some(row) = old.next_elem()? else { break }
+        let id = fake_row_id(mut list, row, key)?
+        list.positions.insert(id.clone(), list.original.len())
+        list.rows.insert(id.clone(), review_raw(row)?)
+        list.original.push(move id)
+    }
+    list
+}
+
+priv fn fake_patch_rows(schema: StrategicSchema, path: str, key: str, changes: str, mut list: FakeStrategicList)
+    -> Vec<str> from {} fails { Error, std.json.Bad } {
+    let patch = document(changes)?
+    let seen = Map.new<str, bool>()
+    let written = Vec.new<str>()
+    loop {
+        let .Some(row) = patch.next_elem()? else { break }
+        let id = fake_row_id(mut list, row, key)?
+        if seen.contains(id) { fail Error { message: "duplicate strategic patch key" } }
+        seen.insert(id.clone(), true)
+        if strategic_primitive(key) {
+            list.rows.insert(id.clone(), review_raw(row)?)
+            written.push(move id)
+            continue
+        }
+        let old = list.rows.remove(id) ?? ""
+        if row.get_field(r#"$patch"#)? is .Some(directive) {
+            if directive.as_str()? != "delete" || fake_fields(review_raw(row)?)?.len() != 2 {
+                fail Error { message: "unsupported strategic row directive" }
+            }
+            continue
+        }
+        let updated = fake_strategic_map(schema, path, old, row)?
+        list.rows.insert(id.clone(), move updated)
+        written.push(move id)
+    }
+    written
+}
+
+// A non-deletion patch row must occur in the explicit order directive.
+// Order-only rows are allowed, even if concurrently removed from storage.
+priv fn fake_order_ids(mut list: FakeStrategicList, key: str, directive: str, written: Vec<str>)
+    -> Vec<str> from {} fails { Error, std.json.Bad } {
+    let cursor = document(directive)?
+    let order = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    let i = 0u64
+    loop {
+        let .Some(row) = cursor.next_elem()? else { break }
+        let id = fake_row_id(mut list, row, key)?
+        if seen.contains(id) || (!strategic_primitive(key) && fake_fields(review_raw(row)?)?.len() != 1) {
+            fail Error { message: "invalid or repeated strategic order key" }
+        }
+        seen.insert(id.clone(), true)
+        if i < written.len() && id == written[i] { i += 1 }
+        order.push(move id)
+    }
+    if i != written.len() { fail Error { message: "strategic patch and list order disagree" } }
+    order
+}
+
+// Interleave patch-order rows with server-only rows, as strategicpatch's
+// mergeSortedSlice does. Compare original positions only if both had one.
+priv fn fake_interleave(list: FakeStrategicList, order: Vec<str>) -> str from {} {
+    let selected = Map.new<str, bool>()
+    for id in order { selected.insert(id.clone(), true) }
+    let result = Vec.new<str>()
+    let i = 0u64
+    for id in order {
+        let .Some(row) = list.rows.get_cloned(id) else { continue }
+        if list.positions.lookup(id) is .Some(pos) {
+            while i < pos {
+                let name = list.original[i]
+                if !selected.contains(name) && list.rows.get_cloned(name) is .Some(raw) { result.push(move raw) }
+                i += 1
+            }
+        }
+        result.push(move row)
+    }
+    while i < list.original.len() {
+        let name = list.original[i]
+        if !selected.contains(name) && list.rows.get_cloned(name) is .Some(raw) { result.push(move raw) }
+        i += 1
+    }
+    strategic_array(result)
+}
+
+priv fn fake_strategic_map(schema: StrategicSchema, path: str, before: str, patch: std.json.Cursor)
+    -> str from {} fails { Error, std.json.Bad } {
+    let fields = if before.starts_with("{") { fake_fields(before)? } else { Map.new<str, str>() }
+    let changes = fake_fields(review_raw(patch)?)?
+    if changes.remove(r#"$retainKeys"#) is .Some(keep) {
+        if !schema.retain.contains(path) { fail Error { message: "retain keys require a registered map or row" } }
+        fake_retain_keys(mut fields, changes, keep)?
+    }
+    let prefix = r#"$setElementOrder/"#
+    let delete_prefix = r#"$deleteFromPrimitiveList/"#
+    // Collect sibling directives before processing content. JSON map
+    // iteration order has no effect, and a directive may be the only edit.
+    let orders = Map.new<str, str>()
+    let deletions = Map.new<str, str>()
+    for name in move changes.keys() {
+        if !name.starts_with(r#"$"#) { continue }
+        let deleting = name.starts_with(delete_prefix)
+        if !deleting && !name.starts_with(prefix) { fail Error { message: "unsupported strategic directive" } }
+        let offset = if deleting { delete_prefix.len() } else { prefix.len() }
+        let field = name[offset..].clone()
+        let key = schema.lists.lookup(strategic_path(path, field)) ?? ""
+        if key.is_empty() || (deleting && !strategic_primitive(key)) {
+            fail Error { message: "strategic directive requires a compatible merge list" }
+        }
+        let raw = changes.remove(name) ?? fail Error { message: "missing strategic list directive" }
+        if deleting { deletions.insert(field.clone(), move raw) }
+        else { orders.insert(field.clone(), move raw) }
+        if !changes.contains(field) { changes.insert(move field, "") }
+    }
+    for field in changes.keys_view() {
+        let value = changes.get_cloned(field) ?? fail Error { message: "missing strategic change" }
+        let child = strategic_path(path, field)
+        if schema.restricted.contains(child) { fail Error { message: "unsupported strategic patch policy at $child" } }
+        let policy = schema.lists.lookup(child)
+        let order = orders.remove(field)
+        let deleted = deletions.remove(field)
+        let old = fields.remove(field) ?? ""
+        if policy.is_none() && old.starts_with("[") {
+            fail Error { message: "missing strategic list policy" }
+        }
+        if value == "null" && order.is_none() && deleted.is_none() { continue }
+        if value.is_empty() || value.starts_with("[") {
+            if policy is .Some(key) && !key.is_empty() {
+                let list = fake_live_list(old, key)?
+                let written = if value.is_empty() { Vec.new<str>() }
+                    else { fake_patch_rows(schema, child, key, value, mut list)? }
+                let ids = if order is .Some(raw) { fake_order_ids(mut list, key, raw, written)? }
+                    else { move written }
+                if deleted is .Some(raw) { fake_delete_primitives(mut list, key, raw, ids)? }
+                if value.is_empty() && old.is_empty() { continue }
+                fields.insert(field.clone(), fake_interleave(list, ids))
+            } else {
+                if policy.is_none() && !old.is_empty() && old != "null" {
+                    fail Error { message: "missing strategic list policy" }
+                }
+                fields.insert(field.clone(), value.clone())
+            }
+        } else {
+            if policy.is_some() { fail Error { message: "expected strategic list value" } }
+            let updated = if value.starts_with("{") { fake_strategic_map(schema, child, old, document(value)?)? }
+                else { value.clone() }
+            fields.insert(field.clone(), move updated)
+        }
+    }
+    fake_object(fields)
+}
+
+priv fn fake_strategic_patch(schema: StrategicSchema, old: str, body: str) -> str from {}
+    fails { Error, std.json.Bad } {
+    let key_types = Map.new<str, bool>()
+    check_strategic_tree(schema, "", document(old)?, mut key_types)?
+    let result = fake_strategic_map(schema, "", old, document(body)?)?
+    // Reject malformed replacement values, hidden directives, duplicate keys
+    // and key-type changes before handing a complete document to fake_update.
+    check_strategic_tree(schema, "", document(result)?, mut key_types)?
+    result
+}

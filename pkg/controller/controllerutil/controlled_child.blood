@@ -1,0 +1,153 @@
+namespace mirror.runtime
+
+/// Conflict is an existing object without the expected controlling owner.
+/// A write conflict remains an API error for the caller's retry policy.
+@derive(Copy, std.Eq)
+pub enum ChildOutcome { Created, Updated, Unchanged, Conflict, Terminating, Gone }
+
+// A null member is a deletion in merge patch. Arrays are complete values,
+// so explicit nulls inside them do not delete any object fields.
+priv fn reject_child_deletions(doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let _ = inspect_desired_values(doc)?
+}
+
+// Empty maps alone contain no fields to maintain. Even an empty array
+// is a complete replacement value. Visit every branch to reject nulls.
+priv fn inspect_desired_values(doc: std.json.Cursor) -> bool fails { Error, std.json.Bad } {
+    let fields = doc
+    let meaningful = false
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        match field.value.kind()? {
+            .Null => fail Error { message: "null would delete a dependent field" },
+            .Object => { if inspect_desired_values(field.value)? { meaningful = true } },
+            _ => { meaningful = true },
+        }
+    }
+    meaningful
+}
+
+priv fn child_metadata(meta: std.json.Cursor) fails { Error, std.json.Bad } {
+    let fields = meta
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        if key != "labels" && key != "annotations" { fail Error { message: "metadata accepts only labels and annotations" } }
+        let entries = field.value
+        loop {
+            let .Some(entry) = entries.next_field()? else { break }
+            if !(entry.value.kind()? is .Str) { fail Error { message: "expected string values in metadata.$key" } }
+        }
+    }
+}
+
+priv fn validate_child(root: Object, resource: Resource, name: str, desired: std.json.Cursor)
+    fails { Error, std.json.Bad } {
+    require_revision(root)?
+    validate_op(root.operation("get"))?
+    resource.validate_key(name)?
+    if root.metadata.deleting.is_some() || (!root.metadata.ns.is_empty() && root.metadata.ns != resource.ns) {
+        fail Error { message: "invalid owner state or dependent scope" }
+    }
+    let _ = validate_desired_fields(desired)?
+}
+
+priv fn validate_desired_fields(desired: std.json.Cursor) -> bool fails { Error, std.json.Bad } {
+    if !(desired.kind()? is .Object) { fail Error { message: "expected a desired object" } }
+    unique_patch_keys(desired)?
+    let fields = desired
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        match std.text.lower(key) {
+            "kind" | "apiversion" | "status" => fail Error { message: "reserved dependent field $key" },
+            "metadata" => {
+                if key != "metadata" { fail Error { message: "expected a metadata object" } }
+                child_metadata(field.value)?
+            },
+            _ => {},
+        }
+    }
+    inspect_desired_values(desired)?
+}
+
+priv fn create_child_body(root: Object, resource: Resource, name: str, desired: std.json.Cursor) -> str from {}
+    fails { Error, std.json.Bad } {
+    create_object_body(resource, name, desired, .Some(root.controller_reference()?))?
+}
+
+priv fn create_object_body(resource: Resource, name: str, desired: std.json.Cursor, owner: Option<OwnerReference>)
+    -> str from {} fails { Error, std.json.Bad } {
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":")
+    out.push_str(std.json.encode(resource.version))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(resource.kind))
+    out.push_str(",\"metadata\":{\"name\":")
+    out.push_str(std.json.encode(name))
+    if !resource.ns.is_empty() {
+        out.push_str(",\"namespace\":")
+        out.push_str(std.json.encode(resource.ns))
+    }
+    if owner is .Some(reference) {
+        out.push_str(",\"ownerReferences\":[")
+        out.push_str(std.json.encode(reference))
+        out.push_str("]")
+    }
+    if desired.get_field("metadata")? is .Some(meta) { append_patch_fields(mut out, meta, true)? }
+    out.push_str("}")
+    append_patch_fields(mut out, desired, false)?
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+/// Ensure one dependent exists, with exactly this controlling owner. Merge
+/// desired map fields, replace arrays as units and skip converged writes.
+/// The caller handles write conflicts and decides when to retry Gone.
+pub fn ApiClient.ensure_controlled(mut api: ApiClient, root: Object, resource: Resource, name: str, desired_json: str)
+    -> ChildOutcome from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let (outcome, _) = reconcile_controlled(mut api, root, resource, name, desired_json, false)?
+    outcome
+}
+
+/// Also return the checked live GET or write acknowledgement on convergence,
+/// creation or update. Admission may have changed the returned fields. This
+/// method never issues a second GET to retrieve a write result.
+pub fn ApiClient.ensure_controlled_object(mut api: ApiClient, root: Object, resource: Resource, name: str, desired_json: str)
+    -> (ChildOutcome, Option<Object>) from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    reconcile_controlled(mut api, root, resource, name, desired_json, true)?
+}
+
+priv fn checked_child_reply(api: ApiClient, root: Object, op: Operation, reply: str, uid: str, outcome: ChildOutcome)
+    -> (ChildOutcome, Option<Object>) from {} fails { Error, std.json.Bad } {
+    let saved = applied_object(op, reply, uid)?
+    if !api.controlled_by(saved, root) { return (.Conflict, .None) }
+    if saved.metadata.deleting.is_some() { return (.Terminating, .None) }
+    (outcome, .Some(move saved))
+}
+
+priv fn reconcile_controlled(mut api: ApiClient, root: Object, resource: Resource, name: str, desired_json: str, checked: bool)
+    -> (ChildOutcome, Option<Object>) from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let desired = document(desired_json)?
+    validate_child(root, resource, name, desired)?
+    let .Some(child) = move api.get_object(resource, name)? else {
+        let body = create_child_body(root, resource, name, desired)?
+        let op = Operation { verb: "create", version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone() }
+        let reply = api.execute(op, body)?
+        if !checked { return (.Created, .None) }
+        apply_response_defaults(api, mut op)?
+        op.name = name.clone()
+        return checked_child_reply(api, root, op, reply, "", .Created)?
+    }
+    if !api.controlled_by(child, root) { return (.Conflict, .None) }
+    if child.metadata.deleting.is_some() { return (.Terminating, .None) }
+    let have = document(child.raw)?
+    unique_patch_keys(have)?
+    if child_matches(desired, have, false)? { return (.Unchanged, .Some(move child)) }
+    let .Some(saved) = apply_observed(mut api, child, desired_json, true)? else { return (.Gone, .None) }
+    if !checked { return (.Updated, .None) }
+    checked_child_reply(api, root, child.operation("patch"), saved, child.metadata.uid, .Updated)?
+}

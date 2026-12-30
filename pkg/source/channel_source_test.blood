@@ -1,0 +1,203 @@
+namespace mirror.runtime
+
+priv struct ExternalWake {
+    enabled: bool = true,
+    keys: Vec<str>,
+}
+
+@derive(Copy)
+priv struct ExternalSubscription {
+    hub: view ChannelFanout<ExternalWake>,
+    slot: u64,
+}
+
+impl Reconciler for ExternalSubscription {}
+impl Managed for ExternalSubscription {
+    fn predicate(r: ExternalSubscription) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: ExternalSubscription, emitter: RequestEmitter) fails { Error } {
+        r.hub.listen(r.slot, emitter, |e| e.enabled && e.keys.len() < 3) { event, out =>
+            try emit_wake(event, out)
+        }?
+    }
+}
+
+priv fn emit_wake(event: ExternalWake, out: RequestEmitter) fails { Error } {
+    for name in event.keys { out.emit("dev", name, 12)? }
+}
+
+priv fn expect_wake(updates: std.sync.Channel<InformerUpdate>, expected: str, rank: i32) {
+    let .Ok(msg) = updates.recv_timeout(2_000_000_000) else { assert false; return }
+    assert msg.change is .Request { key, priority } && key == expected && priority == rank
+}
+
+test "channel fanout delivers ordered prefixes to late Managed sources and drains EOF" {
+    let input = std.sync.Channel.new<ExternalWake>(8)
+    defer std.sync.Channel.release(move input)
+    let hub = ChannelFanout.new<ExternalWake>(2, 1)?
+    defer ChannelFanout.release(move hub)
+    let first = std.sync.Channel.new<InformerUpdate>(8)
+    defer std.sync.Channel.release(move first)
+    let second = std.sync.Channel.new<InformerUpdate>(8)
+    defer std.sync.Channel.release(move second)
+    let target = Resource { ns: "dev+qa", version: "v1", kind: "ConfigMap" }
+    let a = RequestEmitter { name: "nightly", target, updates: first }
+    let b = RequestEmitter { name: "manual", target, updates: second }
+    assert input.send(ExternalWake { enabled: false, keys: ["disabled"] }).is_ok()
+    assert input.send(ExternalWake { keys: ["too", "many", "keys"] }).is_ok()
+    assert input.send(ExternalWake { keys: ["one", "two"] }).is_ok()
+    assert input.send(ExternalWake { keys: ["one", "three"] }).is_ok()
+    assert input.send(ExternalWake { keys: ["four"] }).is_ok()
+    std.sync.Channel.close(input)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let runner = fork { try hub.run(input) }
+            let worker = fork { run_request_source(ExternalSubscription { hub, slot: 0 }, a) }
+            let other = fork { run_request_source(ExternalSubscription { hub, slot: 1 }, b) }
+            assert std.tasks.Task.join_ok(move runner).is_ok()
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+    // Both dispatchers receive duplicates for their own queues to coalesce.
+    for key in ["one", "two", "one", "three", "four"] {
+        expect_wake(first, "dev/$key", 12)
+        expect_wake(second, "dev/$key", 12)
+    }
+    assert first.try_recv().is_err() && second.try_recv().is_err()
+    assert (try hub.run(input)).is_err()
+    assert (try ExternalSubscription { hub, slot: 1 }.source(a)).is_err()
+    assert (try ExternalSubscription { hub, slot: 2 }.source(a)).is_err()
+}
+
+test "channel fanout validates bounded capacity and slot counts" {
+    for count in [0u64, 65u64, 18446744073709551615u64] {
+        let checked = try ChannelFanout.new<str>(count, 1)
+        if move checked is .Ok(unexpected) { ChannelFanout.release(move unexpected); assert false }
+    }
+    for capacity in [0u64, 32769u64, 18446744073709551615u64] {
+        let checked = try ChannelFanout.new<str>(2, capacity)
+        if move checked is .Ok(unexpected) { ChannelFanout.release(move unexpected); assert false }
+    }
+    let hub = ChannelFanout.new<str>(64, 1)?
+    defer ChannelFanout.release(move hub)
+    let input = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move input)
+    let updates = std.sync.Channel.new<InformerUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let emitter = RequestEmitter { name: "late", target, updates }
+    assert input.send("accepted").is_ok()
+    std.sync.Channel.close(input)
+    hub.run(input)?
+    // No registration race even if a bounded input was drained before sync.
+    hub.listen(63, emitter, |_item| true) { item, out => try out.emit("dev", item, 0) }?
+    expect_wake(updates, "accepted", 0)
+}
+
+test "channel fanout bounded slow slot applies backpressure until that subscriber is cancelled" {
+    let input = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move input)
+    let hub = ChannelFanout.new<str>(2, 1)?
+    defer ChannelFanout.release(move hub)
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let out = RequestEmitter { name: "test", target, updates }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let runner = fork { try hub.run(input) }
+            let fast = fork {
+                try hub.listen(1, out, |e| e != "ignore") { key, emitter => try emitter.emit("dev", key, 5) }
+            }
+            scope {
+                let slow = fork {
+                    try hub.listen(0, out, |_e| true) { _e, _emitter =>
+                        let _ = gate.recv() ?? ()
+                        Result.Ok(())
+                    }
+                }
+                for key in ["a", "b", "c", "d"] { assert input.send(key.clone()).is_ok() }
+                // As in the Go oracle, a is in the handler, b buffered, c
+                // held by the distributor, d still on the caller's channel.
+                expect_wake(updates, "a", 5)
+                expect_wake(updates, "b", 5)
+                assert input.len() == 1 && updates.try_recv().is_err()
+                std.tasks.Task.cancel(move slow)
+            }
+            // The slow slot is retired. The fast slot can make progress
+            // while its sibling's handler gate is still closed.
+            assert input.send("ignore").is_ok()
+            std.sync.Channel.close(input)
+            assert std.tasks.Task.join_ok(move runner).is_ok()
+            assert std.tasks.Task.join_ok(move fast).is_ok()
+        }
+    }
+    expect_wake(updates, "c", 5)
+    expect_wake(updates, "d", 5)
+    assert updates.try_recv().is_err()
+}
+
+test "channel fanout cancellation joins full distributor and emitter and leaves external input open" {
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    for blocked in [false, true] {
+        let input = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move input)
+        let hub = ChannelFanout.new<str>(1, 1)?
+        defer ChannelFanout.release(move hub)
+        let updates = std.sync.Channel.new<InformerUpdate>(1)
+        defer std.sync.Channel.release(move updates)
+        let out = RequestEmitter { name: "test", target, updates }
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let producer = fork { try hub.run(input) }
+                let listener = fork {
+                    try hub.listen(0, out, |_e| true) { key, emitter => try emitter.emit("dev", key, 7) }
+                }
+                if blocked {
+                    // One update queued, one blocked in emit, one buffered
+                    // in the slot, one held by the distributor, one unread.
+                    for key in ["a", "b", "c", "d", "e"] { assert input.send(key.clone()).is_ok() }
+                    assert input.len() == 1 && updates.len() == 1
+                }
+                std.tasks.Task.cancel(move producer)
+                std.tasks.Task.cancel(move listener)
+            }
+        }
+        assert !input.is_closed() && !updates.is_closed()
+        if blocked {
+            assert input.try_recv() is .Ok(key) && key == "e"
+            expect_wake(updates, "a", 7)
+        }
+        assert input.try_send("unused").is_ok()
+    }
+}
+
+test "channel fanout propagates handler errors and detaches only the offending subscription" {
+    let input = std.sync.Channel.new<str>(3)
+    defer std.sync.Channel.release(move input)
+    let hub = ChannelFanout.new<str>(2, 1)?
+    defer ChannelFanout.release(move hub)
+    let updates = std.sync.Channel.new<InformerUpdate>(2)
+    defer std.sync.Channel.release(move updates)
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let out = RequestEmitter { name: "test", target, updates }
+    assert input.send("bad").is_ok()
+    assert input.send("good").is_ok()
+    std.sync.Channel.close(input)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { try hub.run(input) }
+            let listener = fork {
+                try hub.listen(1, out, |key| key == "good") { key, emitter => try emitter.emit("dev", key, 0) }
+            }
+            let failure = try hub.listen(0, out, |_key| true) { key, emitter => try emitter.emit("prod", key, 0) }
+            assert failure is .Err(err) && err.message == "invalid source key"
+            assert std.tasks.Task.join_ok(move producer).is_ok()
+            assert std.tasks.Task.join_ok(move listener).is_ok()
+        }
+    }
+    expect_wake(updates, "good", 0)
+    assert updates.try_recv().is_err()
+}

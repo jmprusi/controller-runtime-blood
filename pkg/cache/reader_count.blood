@@ -1,0 +1,66 @@
+namespace mirror.runtime
+
+/// Count each object once across names and indexed values, applying every
+/// filter to the same snapshot. No matching objects are copied out.
+pub fn CacheReader.count_matches(reader: CacheReader, resource: Resource, set: WatchSet, filters: CacheQuery)
+    -> u64 fails { Error } {
+    if multi_scope(resource.ns) { fail Error { message: "count_matches requires a concrete namespace" } }
+    if reader_slot(reader, resource) is .Some(slot) {
+        let id = reader.id
+        wait_cache(reader, slot, "")?
+        return reader.feeds.stores[slot].with { mut store => count_scoped(store, id, resource.ns, set, filters)? }
+    }
+    let generation = wait_dynamic(reader, resource, "")?
+    dynamic_count(reader.feeds, reader.id, reader.root, resource, generation, set, filters)?
+}
+
+priv fn dynamic_count(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, set: WatchSet, filters: CacheQuery) -> u64 fails { Error } {
+    let scope = root_resource(feeds, id).ns
+    feeds.dynamic.state.with { mut state =>
+        let store = dynamic_store(state, scope, id, root, resource, generation)?
+        count_reader(store, set, filters)?
+    }
+}
+
+priv fn count_reader(store: ReaderStore, set: WatchSet, filters: CacheQuery) -> u64 fails { Error } {
+    count_scoped(store, 0, store.resource.ns, set, filters)?
+}
+
+priv fn count_scoped(store: ReaderStore, id: u64, ns: str, set: WatchSet, filters: CacheQuery) -> u64 fails { Error } {
+    let requirements = resolve_fields(store, id, filters)?
+    let names = Map.new<str, bool>()
+    for name in set.names {
+        if !name.is_empty() { names.insert(scope_key(store.resource.ns, ns, name), true) }
+    }
+    for path in set.fields.keys_view() {
+        let keys = unique_keys(set.fields.get_cloned(path) ?? Vec.new<str>())
+        if keys.is_empty() { continue }
+        let found = false
+        for index in store.indexes {
+            if index.path != path { continue }
+            if index.callback is .Some(cb) && cb.id != id { continue }
+            found = true
+            for value in keys {
+                let .Some(bucket) = index.by_key.get_view(value) else { continue }
+                match bucket {
+                    .Small { entries } => collect_index_names(mut names, entries.view_of()),
+                    .Large { index: large } => collect_index_names(mut names, large.view().keys_view()),
+                }
+            }
+            break
+        }
+        if !found { fail Error { message: "unregistered cache field index" } }
+    }
+    let labels = filters.labels.keys()
+    let count = 0u64
+    for name in names.keys_view() {
+        if !matches_fields(store, requirements, name) { continue }
+        let .Some(obj) = store.objects.get_view(name) else { continue }
+        if obj.metadata.ns == ns && matches_labels(obj, filters, labels) { count += 1 }
+    }
+    count
+}
+
+priv fn collect_index_names(mut names: Map<str, bool>, matches: [str]) {
+    for name in matches { names.insert(name.clone(), true) }
+}

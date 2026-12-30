@@ -1,0 +1,224 @@
+namespace mirror.runtime
+
+priv const LIST_ITEM_VIEW: str = r#"{"metadata":{"name":"a","namespace":"dev","resourceVersion":"3","uid":"uid-a","labels":{"env":"test"}},"spec":{"answer":9,"secret":"omit","large":9007199254740993},"status":{"ready":false}}"#
+
+priv fn transform_page(items: str) -> str from {} {
+    "{\"apiVersion\":\"lab.example/v1\",\"kind\":\"GreetingList\",\"metadata\":{\"resourceVersion\":\"55\"},\"items\":[$items]}"
+}
+
+priv fn transform_row(name: str) -> str from {} {
+    LIST_ITEM_VIEW.replace(r#""a""#, std.json.encode(name)).replace("uid-a", "uid-$name")
+}
+
+test "client interceptor list transforms compose by page before typed decoding" {
+    let a = transform_row("a")
+    let b = transform_row("b")
+    let c = transform_row("c")
+    let first = transform_page("$b,$a").replace("GreetingList", "Roster")
+        .replace(r#""55""#, r#""55","continue":"more","remainingItemCount":1"#)
+    let last = transform_page(c).replace("GreetingList", "Roster")
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?labelSelector=env%3Dtest&limit=2", reply: first },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?labelSelector=env%3Dtest&continue=more&limit=2", reply: last },
+    ])?
+    defer ApiScript.close(move script)
+    let seen = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move seen) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let done = api.with_list_transform<bool>({ op, raw =>
+            let n = seen.fetch_add(1, .SeqCst)
+            if op.verb != "list" || op.ns != "dev" || !op.name.is_empty() || op.label_selector != "env=test" ||
+               op.limit != 2 || !raw.contains("omit") || (n != 0 && n != 1 && n != 4) ||
+               (op.continuation == "more") != (n == 4) {
+                return .Err(Error { message: "unexpected page or callback" })
+            }
+            .Ok(raw.replace("omit", "hidden"))
+        }) { mut outer =>
+            let nested = try outer.with_list_transform<bool>({ _op, raw =>
+                let n = seen.fetch_add(1, .SeqCst)
+                if (n != 2 && n != 3 && n != 5) || !raw.contains("hidden") || raw.contains("omit") {
+                    return .Err(Error { message: "wrong callback order" })
+                }
+                .Ok(raw.replace(r#""answer":9"#, r#""answer":42"#))
+            }) { mut scoped =>
+                let typed = edit_resource().typed<ScopedView>() ?? return false
+                let binding = typed.with_list_kind("Roster") ?? return false
+                let rows = scoped.list_typed(binding, ListOptions { label_selector: "env=test", limit: 2 }) ?? return false
+                if rows.kind != "Roster" || rows.resource_version != "55" || rows.items.len() != 3 { return false }
+                let names = ["b", "a", "c"]
+                for i in 0..rows.items.len() {
+                    let item = rows.items[i]
+                    if item.observed.metadata.name != names[i] || item.value.spec.answer != 42 ||
+                        item.observed.raw.contains("apiVersion") || !item.observed.raw.contains("9007199254740993") { return false }
+                }
+                true
+            }
+            nested is .Ok(ok) && ok
+        }?
+        assert done && seen.load(.Acquire) == 6 && api.interceptors.is_empty()
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "client interceptor list raw envelope preserves all pagination and unknown fields" {
+    let page = transform_page(LIST_ITEM_VIEW)
+        .replace(r#""55""#, r#""55","continue":"next","remainingItemCount":12,"opaque":9007199254740993123"#)
+        .replace(r#""items":"#, r#""extra":{"unknown":true},"items":"#)
+    let script = ApiScript.new([defaults_discovery(), ApiStep { method: "GET", path: DEFAULTS_PATH, reply: page.clone() }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let raw = api.with_list_transform<str>({ _op, item => .Ok(item.replace("omit", "hidden")) }) { mut scoped =>
+            let op = defaults_op("list")
+            op.ns = "dev"
+            scoped.execute(op, "") ?? ""
+        }?
+        assert child_matches(document(page.replace("omit", "hidden"))?, document(raw)?, true)?
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "client interceptor list fake results never modify stored objects GET metadata reads or empty pages" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let op = Operation { version: "v1", kind: "Pod", verb: "create", ns: "dev" }
+        let _ = api.execute(op, r#"{"metadata":{"name":"demo"},"spec":{"private":"omit"}}"#)?
+        let ok = api.with_list_transform<bool>({ _op, row =>
+            let _ = visits.fetch_add(1, .SeqCst)
+            .Ok(row.replace("omit", "hidden"))
+        }) { mut scoped =>
+            let target = Resource { ns: "dev", version: "v1", kind: "Pod" }
+            let rows = scoped.list_page(target, ListOptions {}) ?? return false
+            let meta = scoped.list_objects(target, ListOptions { metadata_only: true }) ?? return false
+            let empty = scoped.list_objects(target, ListOptions { label_selector: "env=other" }) ?? return false
+            let got = scoped.get_object(target, "demo") ?? return false
+            rows.items.len() == 1 && rows.items[0].raw.contains("hidden") && empty.items.is_empty() &&
+                meta.items.len() == 1 && !meta.items[0].raw.contains("spec") &&
+                got is .Some(stored) && stored.raw.contains("omit")
+        }?
+        assert ok && visits.load(.SeqCst) == 1 && api.interceptors.is_empty()
+        let rows = api.list_objects(Resource { ns: "dev", version: "v1", kind: "Pod" }, ListOptions {})?
+        assert rows.items[0].raw.contains("omit")
+    }
+}
+
+test "client interceptor list validates entire original page before transforming any item" {
+    let a = transform_row("a")
+    let b = transform_row("b")
+    let good = transform_page("$a,$b")
+    let bad = [
+        good.replace("GreetingList", "OtherList"),
+        good.replace("lab.example/v1", "lab.example/v2"),
+        good.replace(r#""55""#, r#""""#),
+        good.replace(r#""items":"#, r#""Items":[],"items":"#),
+        good.replace(b, a),
+        good.replace(b, b.replace("dev", "qa")),
+        good.replace(b, b.replace("uid-b", "")),
+        good.replace(b, b.replace(r#""metadata":"#, r#""kind":"Unknown","metadata":"#)),
+        good.replace(b, b.replace(r#""status":"#, r#""Status":null,"status":"#)),
+        good.replace(b, b.replace(r#""answer":"#, r#""answ\u0065r":2,"answer":"#)),
+    ]
+    let steps: Vec<ApiStep> = [defaults_discovery()]
+    for row in bad { steps.push(ApiStep { method: "GET", path: DEFAULTS_PATH, reply: row.clone() }) }
+    steps.push(ApiStep { method: "GET", path: DEFAULTS_PATH, reply: good.clone(), status: 403 })
+    steps.push(ApiStep { method: "GET", path: DEFAULTS_PATH, reply: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":410}"# })
+    let script = ApiScript.new(move steps)?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let count = bad.len()+2
+        let rejected = api.with_list_transform<bool>({ _op, row =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            .Ok(row.clone())
+        }) { mut scoped =>
+            let op = defaults_op("list")
+            op.ns = "dev"
+            for _i in 0..count {
+                let result: Option<str> = try scoped.execute(op, "")
+                if result.is_some() { return false }
+            }
+            true
+        }?
+        assert rejected && calls.load(.SeqCst) == 0
+    }
+    assert script.verify()?.len() == bad.len()+3
+}
+
+test "client interceptor list refuses missing or added type metadata changes duplicates and status edits" {
+    let stub = LIST_ITEM_VIEW
+    let full = stub.replace(r#""metadata":"#, r#""kind":"Greeting","apiVersion":"lab.example/v1","metadata":"#)
+    let attempts = [
+        "", "{}", "[]", "$stub,$stub",
+        stub.replace("dev", "qa"), stub.replace("uid-a", "other"),
+        stub.replace(r#""a""#, r#""b""#), stub.replace(r#""3""#, r#""4""#),
+        stub.replace("test", "changed"), stub.replace("false", "true"),
+        stub.replace(r#""status":"#, r#""oldStatus":"#),
+        stub.replace(r#""answer":"#, r#""answ\u0065r":3,"answer":"#),
+        stub.replace(r#""metadata":"#, r#""metaData":{},"metadata":"#),
+        full.clone(),
+    ]
+    let steps: Vec<ApiStep> = [defaults_discovery()]
+    for _attempt in attempts { steps.push(ApiStep { method: "GET", path: DEFAULTS_PATH, reply: transform_page(stub) }) }
+    steps.push(ApiStep { method: "GET", path: DEFAULTS_PATH, reply: transform_page(full) })
+    let script = ApiScript.new(move steps)?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for i in 0..attempts.len()+1 {
+            let item = if i == attempts.len() { LIST_ITEM_VIEW } else { attempts[i].clone() }
+            let denied = api.with_list_transform<bool>({ _op, _raw => .Ok(item.clone()) }) { mut scoped =>
+                let op = defaults_op("list")
+                op.ns = "dev"
+                let result: Option<str> = try scoped.execute(op, "")
+                result.is_none()
+            }?
+            assert denied && api.interceptors.is_empty()
+        }
+    }
+    assert script.verify()?.len() == attempts.len()+2
+}
+
+test "client interceptor list rejection stops later items and pages and restores unwrapped client" {
+    let a = transform_row("a")
+    let b = transform_row("b")
+    let c = transform_row("c")
+    let page = transform_page("$a,$b,$c").replace(r#""55""#, r#""55","continue":"unreachable""#)
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: DEFAULTS_PATH, reply: page },
+        ApiStep { method: "GET", path: DEFAULTS_PATH, reply: transform_page(a) },
+    ])?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let failed = api.with_list_transform<bool>({ _op, item =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            if item.contains("uid-b") { return .Err(Error { code: 429, message: "pause", retry_after_ms: 75, is_terminal: true }) }
+            .Ok(item.replace("omit", "hidden"))
+        }) { mut scoped =>
+            let op = defaults_op("list")
+            op.ns = "dev"
+            op.all_pages = true
+            check_rejection(mut scoped, op, "")
+        }?
+        assert failed && calls.load(.SeqCst) == 2 && api.interceptors.is_empty()
+        let rows = api.list_objects(edit_resource(), ListOptions {})?
+        assert rows.items.len() == 1 && rows.items[0].raw == a
+    }
+    assert script.verify()?.len() == 3
+}

@@ -1,0 +1,61 @@
+namespace mirror.runtime
+
+test "resync skips missed intervals without losing the initial cadence" {
+    assert next_resync(100, 100, 850) == 900
+    assert next_resync(900, 100, 900) == 1000
+}
+
+priv fn synthetic_root(event: ObjectEvent) -> bool {
+    if !(event.kind is .Updated) { return false }
+    let .Some(old) = event.old else { return false }
+    let .Some(item) = event.current else { return false }
+    old.metadata.name == item.metadata.name && old.metadata.version == item.metadata.version
+}
+
+test "resync filters root snapshots, retains priorities and preserves scheduled reads" {
+    provide { std.tasks.PoolTasks } {
+        let policy = Predicate.operator(|obj| obj.metadata.name != "disabled")
+        policy.priority = .Some(|_obj| 7)
+        policy.filter = .Some(synthetic_root)
+        let src = Source {
+            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), policy, cached: true,
+        }
+        let _ = src.store.update(reader_item("key", "1", "null"))?
+        let _ = src.store.update(reader_item("disabled", "2", "null"))?
+        scope {
+            let token = std.tasks.scope_token()
+            src.event_filters.labels = true
+            resync_roots(mut src, token)?
+            assert src.queue.pending() == 0
+            src.event_filters.labels = false
+            resync_roots(mut src, token)?
+            resync_roots(mut src, token)?
+            assert src.queue.pending() == 1 && src.queue.priority("key") == .Some(7)
+            assert src.queue.take(0) == .Some("key")
+            resync_roots(mut src, token)?
+            assert src.queue.finish_after("key", 0, 1000)
+            resync_roots(mut src, token)?
+            assert src.queue.next_deadline() == .Some(1_000_000_000) && src.queue.waiting_requeue("key")
+            assert src.queue.take(1_000_000_000) == .Some("key")
+            assert src.queue.finish("key")
+            src.store.evict("key")
+            resync_roots(mut src, token)?
+            assert src.queue.pending() == 0
+        }
+    }
+}
+
+test "resync validates the final watch and cache settings before discovery" {
+    let target = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let config = Registration.new("8001", target, "")
+    config.options(["--watch", "--sync-period-ms=100"])?
+    assert (try validate_options(config)).is_err()
+    config.cached = true
+    validate_options(config)?
+    config.sync_period_ms = 86400001
+    assert (try validate_options(config)).is_err()
+    config.sync_period_ms = 100
+    config.watching = false
+    assert (try validate_options(config)).is_err()
+}

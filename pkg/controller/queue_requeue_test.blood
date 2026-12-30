@@ -1,0 +1,37 @@
+namespace mirror.runtime
+
+test "polls require a watch, pin object identity, and defer to a positive delay" {
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let src = Source {
+            queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), cached: true, policy: Predicate.operator(|_obj| true),
+        }
+        let obj = Object { data: .None }
+        obj.metadata.name = "app"
+        obj.metadata.ns = "dev"
+        obj.metadata.uid = "first"
+        obj.metadata.version = "1"
+        let _ = src.store.update(obj.clone())?
+        assert success_result(obj, 25, true) is .Requeue { .. }
+        src.queue.add("app")
+        assert src.queue.take(0).is_some()
+        let once = Completion { name: "app", uid: "", outcome: success_result(obj, 0, true) }
+        assert (try complete(mut src, move once, observer)).is_err()
+        assert src.queue.pending() == 0
+        src.watching = true
+        src.queue.add("app")
+        assert src.queue.take(0).is_some()
+        let result = Completion { name: "app", uid: "", outcome: success_result(obj, 0, true) }
+        complete(mut src, move result, observer)?
+        assert src.live.get_cloned("app") == .Some("first")
+        obj.metadata.uid = "replacement"
+        obj.metadata.version = "2"
+        observe(mut src, move obj)?
+        assert src.queue.take(99_999_999).is_none()
+        assert src.queue.take(100_000_000).is_some()
+        let .Some(job) = prepare(mut src, "app")? else { assert false; return }
+        assert job.snapshot.is_none() && job.uid == "replacement"
+    }
+}

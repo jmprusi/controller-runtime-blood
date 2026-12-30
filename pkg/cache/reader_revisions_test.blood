@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+test "revisions read only requested names in one concrete namespace" {
+    let dev = reader_item("same", "1", "null")
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    prod.metadata.version = "2"
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(dev) }
+    feeds.stores[0].with { mut store =>
+        change_reader(mut store, prod, false)?
+        change_reader(mut store, reader_item("excluded", "1", "null"), false)?
+    }
+    for item in [dev.clone(), prod.clone()] {
+        let scope = Resource { version: "v1", kind: "Pod", ns: item.metadata.ns.clone() }
+        let rows = reader.revisions(scope, ["same", "absent", "same"])?
+        assert rows.len() == 1
+        let .Some(revision) = rows.get_cloned("same") else { assert false; return }
+        assert revision.uid == item.metadata.uid && revision.version == item.metadata.version
+    }
+    let all = Resource { version: "v1", kind: "Pod", ns: "*" }
+    assert (try reader.revisions(all, ["same"])).is_err()
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert (try reader.revisions(target, ["same"])).is_err()
+    assert !reader.watch_object(target, "same", dev)?
+    assert (try reader.revisions(target, ["same"])).is_err()
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("same", "3")] })?
+    assert reader.watch_object(target, "same", dev)?
+    dynamic_forget(feeds, 0, dev)
+    let rows = reader.revisions(target, ["same"])?
+    let .Some(pinned) = rows.get_cloned("same") else { assert false; return }
+    assert pinned.version == "3"
+    unpin_dynamic(reader)
+    assert (try reader.revisions(target, ["same"])).is_err()
+}

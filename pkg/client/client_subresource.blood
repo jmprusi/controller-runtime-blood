@@ -1,0 +1,79 @@
+namespace mirror.runtime
+
+// Only the parent controls the URL. A subresource can declare its own GVK
+// for the JSON body, including a different group, e.g. autoscaling/v1 Scale.
+priv struct ResourceTarget {
+    path: str,
+    kind: str = "",
+    version: str = "",
+}
+
+priv fn validate_subresource(op: Operation) fails { Error } {
+    let sub = op.subresource
+    if !op.status && sub.is_empty() { return }
+    if op.verb == "list" || op.verb == "watch" || op.verb == "delete" || op.verb == "delete-collection" ||
+        (op.status && !sub.is_empty()) {
+        fail Error { message: "invalid subresource options" }
+    }
+    if op.status || sub == "status" {
+        if op.verb == "create" { fail Error { message: "cannot create status" } }
+        return
+    }
+    if !resource_name(sub) || sub == "exec" || sub == "attach" || sub == "portforward" || sub == "proxy" || sub == "log" {
+        fail Error { message: "expected a JSON object subresource" }
+    }
+}
+
+priv fn subresource_version(parent: str, resource: APIResource) -> str from {} fails { Error } {
+    // Kubernetes defaults each omitted component to the containing resource list.
+    let parts = std.text.split_once(parent, "/") ?? std.text.Pair { before: "", after: parent.clone() }
+    let group = if resource.group.is_empty() { parts.before.clone() } else { resource.group.clone() }
+    let version = if resource.version.is_empty() { parts.after.clone() } else { resource.version.clone() }
+    if !valid_name(version, false) || (group.is_empty() && version != "v1") ||
+        (!group.is_empty() && !valid_name(group, true)) || !resource_name(std.text.lower(resource.kind)) {
+        fail Error { message: "invalid subresource GVK" }
+    }
+    if group.is_empty() { return version }
+    "$group/$version"
+}
+
+priv fn subresource_target(discovery: Discovery, plural: str, scoped: bool, path: str, op: Operation)
+    -> ResourceTarget from {} fails { Error, DiscoveryMiss } {
+    validate_subresource(op)?
+    let sub = if op.status { "status" } else { op.subresource.clone() }
+    let full = "$plural/$sub"
+    let found = false
+    let target = ResourceTarget { path: "$path/$sub${query_for(op)}" }
+    let verb = if op.verb == "apply" { "patch" } else { op.verb.clone() }
+    for entry in discovery.resources {
+        if entry.name != full { continue }
+        if found || entry.namespaced != scoped { fail Error { message: "invalid or ambiguous subresource $full" } }
+        found = true
+        let allowed = sub == "status"
+        if entry.verbs is .Some(verbs) {
+            if !verbs.is_empty() { allowed = false }
+            for v in verbs {
+                if v == verb { allowed = true }
+            }
+        }
+        if !op.create_only_collection.is_empty() && entry.verbs != .Some(["create"]) {
+            fail Error { message: "expected a create-only subresource" }
+        }
+        if !allowed { fail Error { message: "$full does not advertise $verb" } }
+        if op.subresource_contract is .Some(expected) {
+            let version = subresource_version(op.version, entry)?
+            if expected.collection != plural || expected.version != version || expected.kind != entry.kind ||
+                !(entry.verbs is .Some(verbs) && !verbs.is_empty()) {
+                fail Error { message: "unexpected subresource contract" }
+            }
+        }
+        if sub == "status" {
+            if entry.kind != op.kind { fail Error { message: "unexpected status kind" } }
+            continue
+        }
+        target.version = subresource_version(op.version, entry)?
+        target.kind = entry.kind.clone()
+    }
+    if !found { fail DiscoveryMiss { message: "undiscovered subresource $full" } }
+    target
+}

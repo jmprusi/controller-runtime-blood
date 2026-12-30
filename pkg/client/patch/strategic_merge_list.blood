@@ -1,0 +1,246 @@
+namespace mirror.runtime
+
+// Keep the decoded key for indexing and sorting, and forward its original
+// JSON value in the wire directives. Never coerce an integer through f64.
+priv fn strategic_id(value: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    if value.kind()? is .Str {
+        let id = value.as_str()?
+        if !id.is_empty() { return id.clone() }
+    } else if value.kind()? is .Number {
+        let raw = review_raw(value)?
+        let n = std.num.parse_i64(raw) ?? fail Error { message: "invalid integer merge key" }
+        if "$n" == raw { return move raw }
+    }
+    fail Error { message: "expected a nonempty string or integer merge key" }
+}
+
+// Kubernetes compares and sorts primitive identities by their textual
+// representation. Only strings need quoting when emitted in a directive.
+priv fn strategic_primitive_id(value: std.json.Cursor, rule: str) -> str from {} fails { Error, std.json.Bad } {
+    if rule == STRATEGIC_STRINGS { return value.as_str()? }
+    if rule == STRATEGIC_INTEGERS && value.kind()? is .Number { return strategic_id(value)? }
+    if rule == STRATEGIC_NUMBERS && value.kind()? is .Number { return strategic_number_id(value)? }
+    if rule == STRATEGIC_BOOLEANS { return std.json.encode(value.as_bool()?) }
+    fail Error { message: "unexpected strategic primitive value" }
+}
+
+priv fn strategic_primitive_json(rule: str, id: str) -> str from {} {
+    if rule == STRATEGIC_NUMBERS && id.contains("e") { return strategic_fraction(id, true) }
+    if rule == STRATEGIC_STRINGS { std.json.encode(id) } else { id.clone() }
+}
+
+// Validate both documents, including complete additions and unchanged lists.
+// Otherwise an ambiguous original key or an injected directive could bypass
+// the diff by living under a newly inserted or wholesale removed subtree.
+priv fn check_strategic_tree(schema: StrategicSchema, path: str, node: std.json.Cursor, mut key_types: Map<str, bool>)
+    fails { Error, std.json.Bad } {
+    let cursor = node
+    match node.kind()? {
+        .Object => {
+            loop {
+                let .Some(field) = cursor.next_field()? else { break }
+                let key = field.key_str()?
+                if key.starts_with(r#"$"#) { fail Error { message: "reserved strategic merge directive" } }
+                let child = strategic_path(path, key)
+                if schema.retain.contains(child) && !schema.lists.contains(child) && !(field.value.kind()? is .Object | .Null) {
+                    fail Error { message: "expected a retainKeys object at $child" }
+                }
+                if schema.lists.contains(child) && !(field.value.kind()? is .Array | .Null) {
+                    fail Error { message: "expected list at $child" }
+                }
+                check_strategic_tree(schema, child, field.value, mut key_types)?
+            }
+        },
+        .Array => {
+            let rule = schema.lists.lookup(path) ?? ""
+            let seen = Map.new<str, bool>()
+            loop {
+                let .Some(item) = cursor.next_elem()? else { break }
+                if strategic_primitive(rule) {
+                    let value = strategic_primitive_id(item, rule)?
+                    if rule == STRATEGIC_NUMBERS {
+                        let floating = fractional_token(value)
+                        if key_types.lookup(path) is .Some(previous) && previous != floating {
+                            fail Error { message: "inconsistent strategic number types at $path" }
+                        }
+                        key_types.insert(path.clone(), floating)
+                    }
+                    if seen.contains(value) { fail Error { message: "duplicate primitive at $path" } }
+                    seen.insert(value, true)
+                    continue
+                }
+                if !rule.is_empty() {
+                    let key = item.field(rule)?
+                    let id = strategic_id(key)?
+                    let text = key.kind()? is .Str
+                    if key_types.lookup(path) is .Some(previous) && previous != text {
+                        fail Error { message: "inconsistent merge key types at $path" }
+                    }
+                    key_types.insert(path.clone(), text)
+                    if seen.contains(id) { fail Error { message: "duplicate merge key at $path" } }
+                    seen.insert(move id, true)
+                }
+                check_strategic_tree(schema, path, item, mut key_types)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn strategic_array(items: Vec<str>) -> str from {} {
+    let text = std.text.join(items, ",")
+    "[$text]"
+}
+
+// Updates and additions follow desired order. Kubernetes sorts tombstones
+// by textual key after live rows. Reordering alone needs no list payload.
+priv fn strategic_list(schema: StrategicSchema, path: str, key: str, before: std.json.Cursor, after: std.json.Cursor,
+    mut order: Vec<str>) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let index = Map.new<str, u64>()
+    let rows = Vec.new<std.json.Cursor>()
+    let old = before
+    loop {
+        let .Some(row) = old.next_elem()? else { break }
+        index.insert(strategic_id(row.field(key)?)?, rows.len())
+        rows.push(row)
+    }
+    if rows.is_empty() { return .Some(review_raw(after)?) }
+    let changes = Vec.new<str>()
+    let next = after
+    let encoded = std.json.encode(key)
+    loop {
+        let .Some(row) = next.next_elem()? else { break }
+        let member = row.field(key)?
+        let raw = review_raw(member)?
+        order.push("{$encoded:$raw}")
+        if index.remove(strategic_id(member)?) is .Some(i) {
+            if strategic_map(schema, path, rows[i], row)? is .Some(delta) {
+                changes.push(set_review_field(delta, key, raw)?)
+            }
+        } else {
+            changes.push(review_raw(row)?)
+        }
+    }
+    let removed = index.keys()
+    removed.sort()
+    for id in removed {
+        let .Some(i) = index.lookup(id) else { continue }
+        let raw = review_raw(rows[i].field(key)?)?
+        changes.push(set_review_field(r#"{"$patch":"delete"}"#, key, raw)?)
+    }
+    if changes.is_empty() { return .None }
+    .Some(strategic_array(changes))
+}
+
+// The value array holds only additions. Removed values are sent to a
+// sibling directive and the full desired order is independent of either.
+priv fn strategic_primitives(rule: str, before: std.json.Cursor, after: std.json.Cursor, mut order: Vec<str>, mut removed: Vec<str>)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let old = before
+    let previous = Map.new<str, bool>()
+    loop {
+        let .Some(value) = old.next_elem()? else { break }
+        previous.insert(strategic_primitive_id(value, rule)?, true)
+    }
+    if previous.is_empty() && rule != STRATEGIC_NUMBERS { return .Some(review_raw(after)?) }
+    let order_needed = !previous.is_empty()
+    let changes = Vec.new<str>()
+    let next = after
+    loop {
+        let .Some(value) = next.next_elem()? else { break }
+        let text = strategic_primitive_id(value, rule)?
+        let raw = strategic_primitive_json(rule, text)
+        if previous.remove(text).is_none() { changes.push(raw.clone()) }
+        if order_needed { order.push(move raw) }
+    }
+    let keys = previous.keys()
+    keys.sort()
+    for key in keys { removed.push(strategic_primitive_json(rule, key)) }
+    if changes.is_empty() { return .None }
+    .Some(strategic_array(changes))
+}
+
+priv fn strategic_change(schema: StrategicSchema, path: str, old: Option<std.json.Cursor>, next: std.json.Cursor,
+    mut order: Vec<str>, mut removed: Vec<str>) -> Option<str> from {} fails { Error, std.json.Bad } {
+    if schema.restricted.contains(path) {
+        if old is .Some(previous) && child_matches(next, previous, true)? { return .None }
+        fail Error { message: "unsupported strategic patch policy at $path" }
+    }
+    if old is .Some(previous) {
+        if previous.kind()? is .Object && next.kind()? is .Object {
+            return strategic_map(schema, path, previous, next)?
+        }
+        if previous.kind()? is .Array || next.kind()? is .Array {
+            if child_matches(next, previous, true)? { return .None }
+            if !(previous.kind()? is .Array | .Null) || !(next.kind()? is .Array) {
+                fail Error { message: "strategic list type mismatch at $path" }
+            }
+            if previous.kind()? is .Array {
+                let key = schema.lists.lookup(path) ?? fail Error { message: "missing strategic list policy at $path" }
+                if strategic_primitive(key) { return strategic_primitives(key, previous, next, mut order, mut removed)? }
+                if !key.is_empty() { return strategic_list(schema, path, key, previous, next, mut order)? }
+            }
+        }
+    }
+    merge_change(old, next)?
+}
+
+priv fn strategic_map(schema: StrategicSchema, path: str, before: std.json.Cursor, after: std.json.Cursor)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let index = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let old = before
+    loop {
+        let .Some(field) = old.next_field()? else { break }
+        index.insert(field.key_str()?, values.len())
+        values.push(field.value)
+    }
+    let parts = Vec.new<str>()
+    let retain = schema.retain.contains(path)
+    let keep = Vec.new<str>()
+    let next = after
+    loop {
+        let .Some(field) = next.next_field()? else { break }
+        let key = field.key_str()?
+        let previous: Option<std.json.Cursor> = if index.remove(key) is .Some(i) { .Some(values[i]) } else { .None }
+        if retain && !(field.value.kind()? is .Null) { keep.push(key.clone()) }
+        let order = Vec.new<str>()
+        let removed = Vec.new<str>()
+        let value = strategic_change(schema, strategic_path(path, key), previous, field.value, mut order, mut removed)?
+        if !removed.is_empty() {
+            let prefix = r#"$deleteFromPrimitiveList/"#
+            let directive = std.json.encode("$prefix$key")
+            let items = strategic_array(removed)
+            parts.push("$directive:$items")
+        }
+        if value is .Some(raw) {
+            let name = std.json.encode(key)
+            parts.push("$name:$raw")
+        }
+        if !order.is_empty() {
+            let prefix = r#"$setElementOrder/"#
+            let directive = std.json.encode("$prefix$key")
+            let items = strategic_array(order)
+            parts.push("$directive:$items")
+        }
+    }
+    for key in move index.keys() {
+        let .Some(i) = index.lookup(key) else { continue }
+        let child = strategic_path(path, key)
+        if schema.restricted.contains(child) { fail Error { message: "unsupported strategic patch policy at $child" } }
+        if values[i].kind()? is .Array && !schema.lists.contains(child) {
+            fail Error { message: "missing strategic list policy for removed field" }
+        }
+        let name = std.json.encode(key)
+        parts.push("$name:null")
+    }
+    if parts.is_empty() { return .None }
+    if !keep.is_empty() {
+        keep.sort()
+        let directive = r#""$retainKeys""#
+        let keys = std.json.encode(keep)
+        parts.push("$directive:$keys")
+    }
+    let raw = std.text.join(parts, ",")
+    .Some("{$raw}")
+}

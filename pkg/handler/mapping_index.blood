@@ -1,0 +1,230 @@
+namespace mirror.runtime
+
+/// A callback can compute zero, one or many join keys per object. Both
+/// callbacks run on the controller's dispatcher and cannot perform I/O.
+@derive(Copy)
+pub struct EventMapper {
+    pub event_keys: fn(Object) -> Vec<str>,
+    pub root_keys: fn(Object) -> Vec<str>,
+}
+
+priv enum FieldKeys {
+    Callback { extract: fn(Object) -> Vec<str> },
+    Path { fields: Vec<str> },
+}
+
+/// A dispatcher-local index for one kind and namespace. Remember previous
+/// keys by object name so updates and tombstones remove stale memberships.
+pub struct FieldIndex {
+    priv source: FieldKeys,
+    priv scope: str = "",
+    priv explicit_scope: bool = false,
+    priv by_name: Map<str, Vec<str>>,
+    priv by_key: Map<str, IndexMembers<str>>,
+}
+
+priv fn field_index(move source: FieldKeys) -> FieldIndex {
+    FieldIndex { source, by_name: Map.new<str, Vec<str>>(), by_key: Map.new<str, IndexMembers<str>>() }
+}
+
+pub fn FieldIndex.new(extract: fn(Object) -> Vec<str>) -> FieldIndex {
+    field_index(.Callback { extract })
+}
+
+priv fn object_name_key(obj: Object) -> Vec<str> from {} {
+    [obj.metadata.name.clone()]
+}
+
+priv fn path_index(fields: Vec<str>) -> FieldIndex from {} {
+    if fields.len() == 2 && fields[0] == "metadata" && fields[1] == "name" {
+        return FieldIndex.new(object_name_key)
+    }
+    field_index(.Path { fields: fields.clone() })
+}
+
+// Walk a sequence of object fields directly. Expand arrays in document
+// order only when the path explicitly asks for [*]. An absent or mistyped
+// field prunes that branch without losing valid siblings.
+priv fn path_keys(obj: Object, fields: Vec<str>) -> Vec<str> from {} fails { std.json.Bad } {
+    let keys = Vec.new<str>()
+    let next = Vec.new<str>()
+    let i = path_step(obj.raw, fields, 0, mut next, mut keys)?
+    while !next.is_empty() {
+        let start = i
+        let rows = std.mem.replace(mut next, Vec.new<str>())
+        for row in rows {
+            let at = path_step(row, fields, start, mut next, mut keys)?
+            if at > i { i = at }
+        }
+    }
+    keys
+}
+
+priv fn path_step(raw: str, fields: Vec<str>, start: u64, mut next: Vec<str>, mut keys: Vec<str>) -> u64 fails { std.json.Bad } {
+    let value = std.json.Cursor.new(raw)
+    for i in start..fields.len() {
+        if fields[i] == "*" {
+            if !(value.kind()? is .Array) { return start }
+            loop {
+                let .Some(child) = value.next_elem()? else { break }
+                let bytes = std.bytes.to_str(child.raw()?) ?? continue
+                next.push(move bytes)
+            }
+            return i + 1
+        }
+        if !(value.kind()? is .Object) { return start }
+        value = value.opt_field(fields[i])? ?? return start
+    }
+    if value.kind()? is .Str { keys.push(value.as_str()?) }
+    else if value.kind()? is .Array {
+        loop {
+            let .Some(item) = value.next_elem()? else { break }
+            if item.kind()? is .Str { keys.push(item.as_str()?) }
+        }
+    }
+    start
+}
+
+priv fn extract_keys(index: FieldIndex, obj: Object) -> Vec<str> from {} {
+    let keys = Vec.new<str>()
+    match index.source {
+        .Callback { extract } => { keys = extract(obj).clone() },
+        .Path { fields } => { keys = path_keys(obj, fields) ?? Vec.new<str>() },
+    }
+    // An inherited multi-namespace scope carries independent namespace-local joins.
+    // Qualify both sides of the lookup, including tombstone callbacks.
+    if multi_scope(index.scope) && !index.explicit_scope {
+        let scoped = Vec.new<str>()
+        for key in keys {
+            if !key.is_empty() { scoped.push("${obj.metadata.ns}/$key") }
+        }
+        return unique_keys(move scoped)
+    }
+    unique_keys(move keys)
+}
+
+priv fn field_object_key(index: FieldIndex, obj: Object) -> str from {} {
+    scope_key(index.scope, obj.metadata.ns, obj.metadata.name)
+}
+
+priv fn unique_keys(move keys: Vec<str>) -> Vec<str> from {} {
+    keys.retain { key => !key.is_empty() }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+// Keep membership updates independent of the key extractor. Shared caches
+// store memberships while callback functions stay local to their producer.
+priv fn remove_keys(mut by_name: Map<str, Vec<str>>, mut by_key: Map<str, IndexMembers<str>>, name: str) {
+    let .Some(keys) = by_name.remove(name) else { return }
+    for key in move keys {
+        let .Some(names) = by_key.remove(key) else { continue }
+        if move remove_member(move names, name) is .Some(rest) { by_key.insert(move key, move rest) }
+    }
+}
+
+priv fn put_keys(mut by_name: Map<str, Vec<str>>, mut by_key: Map<str, IndexMembers<str>>,
+    name: str, move keys: Vec<str>) -> bool {
+    if by_name.get_view(name) is .Some(previous) {
+        if previous == keys { return false }
+        remove_keys(mut by_name, mut by_key, name)
+    } else if keys.is_empty() { return false }
+    if !keys.is_empty() {
+        for key in keys {
+            let names = add_member(by_key.remove(key), name)
+            by_key.insert(key.clone(), move names)
+        }
+        by_name.insert(name.clone(), move keys)
+    }
+    true
+}
+
+pub fn FieldIndex.delete(mut index: FieldIndex, name: str) {
+    remove_keys(mut index.by_name, mut index.by_key, name)
+}
+
+/// Return whether the indexed keys changed. An update that only moves a
+/// resourceVersion does not disturb any memberships.
+pub fn FieldIndex.put(mut index: FieldIndex, obj: Object) -> bool {
+    let keys = extract_keys(index, obj)
+    let name = field_object_key(index, obj)
+    put_keys(mut index.by_name, mut index.by_key, name, move keys)
+}
+
+/// Return a detached list of matching names in lexical order.
+pub fn FieldIndex.lookup(index: FieldIndex, value: str) -> Vec<str> from {} {
+    let .Some(names) = index.by_key.get_view(value) else { return Vec.new<str>() }
+    let result = member_keys(names)
+    result.sort()
+    result
+}
+
+test "custom field indexes maintain deduplicated reverse lookups" {
+    let index = path_index(field_path("spec.group_ids")?)
+    let obj = Object { data: .None }
+    obj.metadata.name = "z"
+    obj.raw = r#"{"spec":{"group_ids":["blue","red","red","",null,true,7,{},[]]}}"#
+    assert index.put(obj)
+    obj.metadata.name = "a"
+    obj.raw = r#"{"spec":{"group_ids":"red"}}"#
+    assert index.put(obj)
+    assert index.lookup("red") == ["a", "z"]
+    assert index.lookup("").is_empty()
+    obj.metadata.name = "z"
+    obj.raw = r#"{"spec":{"group_ids":["blue"]}}"#
+    assert index.put(obj)
+    obj.metadata.name = "a"
+    obj.raw = r#"{"spec":null}"#
+    assert index.put(obj)
+    assert index.lookup("red").is_empty() && index.lookup("blue") == ["z"]
+    index.delete("z")
+    assert index.by_key.is_empty() && index.by_name.is_empty()
+    for path in ["", ".spec", "spec.", "a..b", "a/b", "spec[0]", "a b"] {
+        assert (try field_path(path)).is_err()
+    }
+}
+
+test "custom callbacks map event names to normalized root labels" {
+    let state = empty_mappings()
+    let roots = FieldIndex.new(|obj| std.text.lower(lookup(obj.metadata.labels, "groups") ?? "").split(","))
+    let events = FieldIndex.new(|obj| [obj.metadata.name.replace("cfg-", "")])
+    state.pairs.push(MappingPair { roots, events })
+    let event = Object { data: .None }
+    event.metadata.name = "cfg-red"
+    assert mapped_names(mut state, 1, .None, .Some(event), false)?.is_empty()
+    let root = Object { data: .None }
+    let labels = Map.new<str, str>()
+    labels.insert("groups", "RED,blue")
+    root.metadata.name = "a"
+    root.metadata.labels = .Some(labels)
+    assert mapped_names(mut state, 0, .None, .Some(root), true)? == ["a"]
+    assert mapped_names(mut state, 0, .Some(root), .Some(root), false)?.is_empty()
+    root.metadata.name = "b"
+    assert mapped_names(mut state, 0, .None, .Some(root), true)? == ["b"]
+    assert mapped_names(mut state, 1, .Some(event), .None, false)? == ["a", "b"]
+    root.metadata.name = "c"
+    assert mapped_names(mut state, 0, .None, .Some(root), true)?.is_empty()
+}
+
+test "wildcard field mappings partition joins and tombstones by namespace" {
+    let events = FieldIndex.new(object_name_key)
+    let roots = FieldIndex.new(object_name_key)
+    events.scope = "*"
+    roots.scope = "*"
+    let state = empty_mappings()
+    state.pairs.push(MappingPair { roots, events })
+    let blue = Object { data: .None }
+    blue.metadata.name = "same"
+    blue.metadata.ns = "blue"
+    let green = blue.clone()
+    green.metadata.ns = "green"
+    assert mapped_names(mut state, 0, .None, .Some(blue), true)?.is_empty()
+    assert mapped_names(mut state, 0, .None, .Some(green), true)?.is_empty()
+    assert mapped_names(mut state, 1, .None, .Some(blue), false)? == ["blue/same"]
+    assert mapped_names(mut state, 1, .None, .Some(green), false)? == ["green/same"]
+    assert mapped_names(mut state, 1, .Some(blue), .None, false)? == ["blue/same"]
+    assert mapped_names(mut state, 0, .Some(green), .None, false)?.is_empty()
+    assert mapped_names(mut state, 1, .Some(green), .None, false)?.is_empty()
+    assert mapped_names(mut state, 1, .Some(blue), .None, false)? == ["blue/same"]
+}

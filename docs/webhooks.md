@@ -1,0 +1,265 @@
+# Admission and conversion webhooks
+
+[All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
+
+- [Read admission context and customize the HTTP server](#read-admission-context-and-customize-the-http-server)
+- [Set a manager shutdown deadline](#set-a-manager-shutdown-deadline)
+- [Run a shutdown hook](#run-a-shutdown-hook)
+- [Finish pending admissions during shutdown](#finish-pending-admissions-during-shutdown)
+- [Serve admission through a Kubernetes Service](#serve-admission-through-a-kubernetes-service)
+- [Authenticate webhook callers](#authenticate-webhook-callers)
+
+The [server](../pkg/webhook/webhook_server.blood) accepts a `Webhooks` layer.
+The [sample layer](../examples/greeting/src/webhook.blood) handles
+`admission.k8s.io/v1` and `apiextensions.k8s.io/v1`. Use a disposable
+server certificate for the loopback address and its matching key.
+
+```sh
+.build/greeting webhook 127.0.0.1:9443 --tls-cert-file=server.crt --tls-key-file=server.key
+```
+
+The same `webhook` subcommand exists in `.build/mirror` and
+`.build/reference`. The TLS 1.3 listener defaults to loopback. It exposes
+`GET /healthz` and accepts JSON review POSTs up to 3 MiB.
+
+| POST path | Example behavior |
+| --- | --- |
+| `/mutate-greetings` | Defaults a missing `spec.message` to `Hello` using a JSON patch and returns a warning |
+| `/validate-greetings` | Rejects blank messages and messages longer than 80 Unicode characters |
+| `/audit-greetings` | Applies the same message policy, returns a 403 denial on failure, warns on dry runs and records audit annotations |
+| `/convert-greetings` | Converts v1alpha1 `spec.greeting` and v1beta1 `spec.text` through v1 `spec.message`, preserving object identity |
+
+To serve reviews in the controller process, pass the HTTPS settings to a
+watched operator or a watched `manager`. All three flags are required together.
+
+```sh
+.build/greeting 8001 dev --watch --webhook-bind-address=127.0.0.1:9443 \
+  --tls-cert-file=server.crt --tls-key-file=server.key
+```
+
+The [manager](../pkg/manager/manager_webhook.blood) loads the certificate and
+binds the socket before discovery. Reviews remain available on a standby
+and while caches are syncing. A signal, listener failure or fatal controller
+error shuts down the whole group, including half-open TLS connections.
+
+To use a projected Secret, add `--tls-reload-ms=30000` or set
+`WebhookServer.reload_ms`. After the interval, the next TLS handshake
+reopens both paths and tries the new certificate and key. A missing,
+malformed or mismatched pair leaves the last working pair in service.
+The server tries again after another interval. Existing sessions keep
+their identity. Both paths must point to regular files of at most 4 MiB.
+The default loads once at startup. Omit the option for that behavior or
+use 1–86,400,000 milliseconds. The [rotation test](../test/integration/envtest_rotation_test.go)
+switches Secret-style symlinks under live admission traffic.
+
+For an object operator, provide `Operator` and `Webhooks` around
+`Manager.serve_operators_with_webhooks(move manager, probe_address, server)?`.
+The server is a `WebhookServer { address, cert_file, key_file }`. Use
+`Manager.serve_application` with `Operator`, `Requests`, `HealthChecks` and
+`Webhooks` for a mixed application with custom checks. The corresponding
+`manager.run_application(probe_address, server)?` accepts cancellation
+from the calling task without installing signal handlers.
+
+The [API-server test](../test/integration/envtest_webhook_test.go) installs the
+three CRD versions and both admission configurations on an isolated
+control plane. It checks dry-run defaulting, validation, persistence and
+a beta LIST after a write through alpha.
+
+## Read admission context and customize the HTTP server
+
+Use `WebhookHTTP.review(request, body)` when the policy needs HTTP context.
+A [WebhookRequest](../pkg/webhook/webhook_http.blood) exposes the method, host,
+path, raw query and optional route name. `header` and `header_values`
+use case-insensitive lookup for Accept, Audit-ID, Content-Type, User-Agent,
+Traceparent, X-Request-ID and X-Correlation-ID. Treat these values as
+untrusted. Use the admission review's `user_info` for the requesting
+Kubernetes identity. Authentication and cookie headers stay private.
+
+[AdmissionRequest](../pkg/webhook/admission/webhook_review.blood) includes the operation,
+UID, namespace, name, kind, resource, subresource, original request types
+when converted, dry-run value and presence, and the user's UID, username,
+groups and extra fields. The object, old object and operation options
+remain available as JSON. Use `AdmissionDecision.allow`, `deny`, `errored`
+or `patched`, then call `warn` or `annotate` before `req.respond(decision)?`.
+
+The [audit example](../examples/greeting/src/webhook.blood) records categories
+such as operation, caller class, conversion and subresource, without
+copying usernames or object data into annotations. The [live test](../test/integration/envtest_admission_context_test.go)
+checks the API server's warning headers and metadata-level audit log on
+a dry run, a denied write, a status change and a delete. The test server
+assigns an audit ID to its own event and omits that header on admission.
+
+Use `WebhookServer.serve_requests` or the manager's
+`serve_operators_with_webhook_requests` for a custom layer. Existing
+`Webhooks` implementations still receive the path and body. To register
+additional endpoints, configure the [mux](../pkg/webhook/webhook_mux.blood)
+before serving. Register each review route you want to keep as well.
+
+```blood
+let state = mirror.runtime.WebhookStarted.new()
+cfg.started = .Some(state)
+cfg.mux.register("GET", "/app/check", "check")?
+cfg.mux.register("POST", "/validate", "validate")?
+cfg.mux.register("GET", "/webhook/items/{name}", "item")?
+cfg.mux.register("GET", "/webhook/items/current", "current")?
+```
+
+Dispatch on `request.route`. A mux accepts up to 32 method and pattern
+pairs. Register GET (also handles HEAD) and DELETE without request bodies,
+or POST, PUT and PATCH with JSON. A HEAD handler sees the actual method.
+Return the GET representation so the server can send its length and
+suppress the body.
+
+The most specific match for each method wins. Registration rejects
+ambiguous overlaps. The path excludes the query and allows up to eight
+distinct `{identifier}` captures. Each matches one unescaped segment
+of unreserved ASCII. Read `request.path_value("name")` for the captured
+value and `request.pattern` for the registration. Use a DNS label for the
+handler name. Metrics use the pattern and never a captured value. The borrowed
+`state.is_started()` and `state.started_checker()?` track the lifetime
+of this TLS listener, independently of controller readiness or leadership.
+Go exposes `WebhookServer.Mux.Register` and `WebhookStarted.StartedChecker`.
+
+Add `--webhook-tools` to the example's TLS flags to try
+`GET /webhook/started` and `POST /webhook/check-message`. The latter accepts
+`{"message":"Hello"}` and returns `{"valid":true}`. See the
+[handler and middleware](../examples/greeting/src/webhook_tools.blood) and
+[shared tests](../test/conformance/webhook_tools_test.go). The example also serves
+[method-specific item routes](../test/conformance/webhook_routes_test.go) under
+`/webhook/items/{name}`. The [live mux test](../test/integration/envtest_webhook_tools_test.go)
+checks literal precedence, GET and HEAD lengths and each method with valid
+and missing client certificates against the upstream server and all three
+local executables.
+
+## Set a manager shutdown deadline
+
+Use `--graceful-shutdown-timeout-ms=4000` with `--watch` to give
+controllers, runnables and pending webhook requests one shared four-second
+budget after SIGTERM, SIGINT or `ManagerHandle.stop()`. It also works
+without webhooks. Set `manager.graceful_shutdown_timeout_ms` in Blood
+or `Manager.GracefulShutdownTimeout` in Go. The flag accepts 1–300,000 ms.
+Omitting both timeout flags preserves immediate cancellation.
+
+At stop, readiness falls and the manager stops admitting new reviews.
+With a shared deadline, all-replica work stops first. It joins before
+leader-only tasks and their controllers stop. Shared cache watches stay
+open through both groups. A private cache stops with its controller.
+Admitted webhook requests can finish after shared caches close.
+Health checks, metrics and renewal of an acquired Lease continue while
+work finishes. A clean stop can release the Lease after tasks join.
+If the deadline expires, the manager cancels pending I/O, reports
+`graceful shutdown timeout` and leaves the Lease to expire. A callback
+must still return when cancelled. The runtime cannot safely interrupt
+arbitrary application code. The optional final Lease release has its own
+short network timeout.
+
+The [shared tests](../test/conformance/graceful_shutdown_timeout_test.go)
+cover all five controller commands, application and signal stops, pending
+discovery, lost leadership and competing deadlines. The
+[live comparison](../test/integration/envtest_webhook_drain_test.go) checks the
+normal and expired paths with two simultaneous mTLS admissions and a
+real Kubernetes Lease.
+
+## Run a shutdown hook
+
+With the manager deadline enabled, register a callback in the appropriate
+group with `manager.add_shutdown_hook("flush", false)?`. Implement
+`Runnables` as for a normal manager task. The hook receives a fresh client
+and the time left in the common shutdown budget. Pass `true` for work that
+runs only on an elected replica, or on every replica when election is off.
+Register hooks before starting the manager. Hooks share the 32 runnable
+slots and their names must be unique.
+
+The manager CLI can exercise each phase with one live object read. Add
+`--monitor-on-stop=flush,all,v1,ConfigMap,dev,flushed` or
+`--monitor-on-stop=commit,leader,v1,ConfigMap,dev,committed` to a watched
+manager with an overall deadline. An unsuccessful read fails shutdown.
+Lost leadership and forced cancellation can interrupt a hook. Use hooks
+for bounded cleanup that can tolerate interruption.
+
+The [ordering test](../test/integration/envtest_shutdown_order_test.go) pauses
+each group's read and checks both watch connections, the active Lease
+and two pending webhook requests at each step. Run `make test-shutdown`
+for the local API comparison.
+
+## Finish pending admissions during shutdown
+
+On a manager that cohosts webhooks with `--watch`, set
+`--webhook-drain-ms=4000` to give in-flight reviews up to four seconds
+to finish after SIGTERM, SIGINT or an application stop. The range is
+1–60,000 milliseconds. The programmatic fields are `WebhookServer.drain_ms`
+in Blood and `WebhookServer.DrainTimeout` in Go. A standalone webhook
+has no manager to coordinate this option.
+
+A shorter webhook deadline closes only pending HTTPS connections.
+The rest of the manager keeps its remaining time and can exit cleanly.
+If the deadlines are equal or the manager deadline is earlier, the
+manager reports a timeout when work is still pending. Both timers start
+at the same instant.
+
+When shutdown starts, the manager stops controller work, clears readiness
+and stops admitting new reviews. A review whose headers have already been
+read can still finish uploading the body and receive its decision.
+Idle connections do not hold the manager open. Active reviews share one
+deadline, also subject to the existing per-request timeout. The timer
+bounds network waits. Application callbacks still need to cooperate
+with cancellation.
+
+While waiting, the manager keeps health checks, metrics and any active
+leader election running. Losing leadership aborts the drain. On a clean
+stop, optional lock release follows the last worker and request. The
+[live comparison](../test/integration/envtest_webhook_drain_test.go) holds two
+authenticated requests open across shutdown, checks an allow and a deny,
+and observes a fresh Lease renewal between the two decisions. The
+[shared cases](../test/conformance/webhook_drain_test.go) also cover timeouts
+and a changed lock holder.
+
+## Serve admission through a Kubernetes Service
+
+The [optional deployment](../examples/greeting/README.md#install-the-admission-service)
+uses two separate webhook Pods without service account tokens. Set
+`--webhook-service-name=NAME.NAMESPACE.svc` and `--webhook-ca-file=PATH`
+together with the certificate, key and listener address. These options work
+for a standalone webhook and a cohosted manager. The programmatic fields
+on `WebhookServer` are `service_name` and `ca_file` in Blood, `ServiceName`
+and `CAFile` in Go. Only this mode accepts a specific IPv4 Pod address
+such as `10.0.0.7:9443`. It leaves diagnostics on loopback.
+
+On startup and reload the [server](../pkg/webhook/webhook_service.blood) checks
+the key pair, certificate validity, DNS name and chain against the supplied
+PEM bundle of one to eight CA certificates. A bad reload keeps the last
+verified identity. The listener rejects a different nonempty TLS server
+name (SNI) but permits clients that omit SNI. Caller authentication is
+optional. Isolate the Service and use only disposable credentials.
+
+## Authenticate webhook callers
+
+For a standalone or cohosted webhook, add `--webhook-client-ca-file=PATH`
+or set `WebhookServer.client_ca_file` in Blood or `ClientCAFile` in Go.
+This requires a valid TLS 1.3 client certificate even for `/healthz`.
+Supply a dedicated PEM bundle containing one to eight distinct CA
+certificates, at most 1 MiB. The leaf needs explicit `clientAuth` usage.
+The trust roots are pinned at startup. Restart the webhook to change them.
+The serving identity can still reload separately with `--tls-reload-ms`.
+
+The [admission example](../examples/greeting/README.md#authenticate-the-api-server)
+mounts only the public client CA in the webhook Pods. Configure the
+[API server's admission credentials](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-apiservers)
+for that specific Service. The [live comparison](../test/integration/envtest_webhook_mtls_test.go)
+uses upstream `webhook.Options.ClientCAName`, both hosts and the standalone
+Blood operator. It checks valid admission requests and verifies that a
+missing or unrelated client certificate cannot reach an HTTP handler.
+
+`make test-webhookcert` runs the [offline Blood issuer](../cmd/webhookcert/src/)
+and checks each fresh, 24-hour identity with Go's TLS and X.509 libraries.
+The [Service test](../test/integration/envtest_service_test.go) renders the actual
+Kustomize templates, including the [Service reference and CA bundle](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/).
+A private Unix socket forwards the API server's encrypted connections to
+a local process in place of cluster networking. Kubernetes itself verifies
+TLS and handles CREATE, UPDATE, dry runs and namespace matching. The test
+also runs the standalone operator's full reconciliation and cleanup cycle
+with the admission policies active. The [multi-version overlay](../examples/greeting/kustomization.yaml)
+adds two older served versions, retaining v1 as the storage version.
+The test writes through beta, reads through alpha, checks the v1 controller's
+ConfigMap and status, rejects a blank alpha update, then restores the
+original CRD and verifies the stored object kept its UID and value.

@@ -1,0 +1,610 @@
+namespace mirror.runtime
+
+/// A discovered Kubernetes operation. Empty namespace means all namespaces
+/// for a namespaced list or watch. Named operations require an exact scope.
+pub struct Operation {
+    pub verb: str,
+    pub version: str,
+    pub kind: str,
+    pub ns: str = "",
+    pub name: str = "",
+    pub status: bool = false,
+    /// An exact discovered JSON object subresource. Set status or subresource, never both.
+    pub subresource: str = "",
+    /// Require the declared parent collection and subresource GVK at discovery.
+    pub subresource_contract: Option<SubresourceContract> = .None,
+    /// Require this collection and a create-only endpoint in discovery. Used by TypedAction.
+    pub create_only_collection: str = "",
+    pub label_selector: str = "",
+    pub field_selector: str = "",
+    pub version_cursor: str = "",
+    /// Kubernetes Exact or NotOlderThan. Empty requests the default policy.
+    pub resource_version_match: str = "",
+    /// Server timeout for one LIST page or WATCH. Zero omits the option.
+    pub timeout_seconds: u64 = 0,
+    pub allow_watch_bookmarks: bool = false,
+    /// Start a watch with initial events, bookmarks and NotOlderThan.
+    pub send_initial_events: bool = false,
+    pub limit: u64 = 0,
+    pub continuation: str = "",
+    /// For list only. Assemble one consistent list before returning JSON.
+    pub all_pages: bool = false,
+    /// Request and project PartialObjectMetadata on get, list and watch only.
+    pub metadata_only: bool = false,
+    pub list_kind: str = "",
+    pub manager: str = "",
+    pub force: bool = false,
+    pub dry_run: bool = false,
+    /// Exclude this mutation from the manager's read-your-writes barrier.
+    pub disable_read_your_writes: bool = false,
+    pub field_validation: str = "",
+    /// An empty patch type selects the default JSON merge patch.
+    pub patch_type: str = "",
+    /// On tracked named deletes, an omitted UID is taken from the cache
+    /// after preceding writes and sent as a precondition. Bulk delete
+    /// requires the explicit consistency bypass on these feeds.
+    pub precondition_uid: str = "",
+    pub precondition_resource_version: str = "",
+    pub propagation_policy: str = "",
+    pub grace_period_seconds: Option<u64> = .None,
+}
+
+priv fn has_body(op: Operation) -> bool {
+    op.verb == "create" || op.verb == "update" || op.verb == "patch" || op.verb == "apply"
+}
+
+priv fn resource_name(name: str) -> bool {
+    valid_name(name, false) && name.byte(0) >= 'a' && name.byte(0) <= 'z'
+}
+
+// Generic object names can include RBAC prefixes. Keep the name a single
+// literal path segment even for resources with broader naming rules.
+priv fn object_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '_' && b != '.' && b != ':' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn validate_api_version(version: str) fails { Error } {
+    if version != "v1" {
+        let parts = version.split("/")
+        if parts.len() != 2 || !valid_name(parts[0], true) || !valid_name(parts[1], false) {
+            fail Error { message: "invalid API version" }
+        }
+    }
+}
+
+priv fn validate_target(op: Operation) fails { Error } {
+    validate_api_version(op.version)?
+    if !resource_name(std.text.lower(op.kind)) { fail Error { message: "invalid kind" } }
+    if !op.ns.is_empty() && !valid_name(op.ns, false) { fail Error { message: "invalid namespace" } }
+}
+
+// Match Kubernetes ValidateListOptions after applying the implied watch
+// defaults. A continuation already identifies its snapshot.
+priv fn validate_collection_options(op: Operation) fails { Error } {
+    let watch = op.verb == "watch"
+    if !watch && (op.allow_watch_bookmarks || op.send_initial_events) {
+        fail Error { message: "watch options require watch" }
+    }
+    if op.timeout_seconds > 2147483647 || (op.timeout_seconds > 0 && !watch && op.verb != "list") {
+        fail Error { message: "invalid timeout seconds" }
+    }
+    let policy = op.resource_version_match
+    if policy.is_empty() { return }
+    if !op.continuation.is_empty() { fail Error { message: "version match conflicts with continuation" } }
+    if watch {
+        if !op.send_initial_events || policy != "NotOlderThan" {
+            fail Error { message: "only initial events support a watch version match of NotOlderThan" }
+        }
+    } else if op.verb != "list" || op.version_cursor.is_empty() ||
+              (policy != "NotOlderThan" && policy != "Exact") || (policy == "Exact" && op.version_cursor == "0") {
+        fail Error { message: "invalid list resource version match" }
+    }
+}
+
+priv fn validate_op(op: Operation) fails { Error } {
+    let v = op.verb
+    let list = v == "list" || v == "watch"
+    if !list && !has_body(op) && v != "get" && v != "delete" && v != "delete-collection" {
+        fail Error { message: "unknown verb: $v" }
+    }
+    validate_target(op)?
+    validate_collection_options(op)?
+    validate_mutation_options(op)?
+    if !op.create_only_collection.is_empty() && (v != "create" || !resource_name(op.create_only_collection)) {
+        fail Error { message: "invalid create-only collection" }
+    }
+    let collection = list || v == "delete-collection" || (v == "create" && op.subresource.is_empty())
+    if op.name.is_empty() != collection || (!op.name.is_empty() && !object_name(op.name)) {
+        fail Error { message: "invalid name for $v" }
+    }
+    validate_subresource(op)?
+    if op.subresource_contract.is_some() && op.subresource.is_empty() {
+        fail Error { message: "subresource contract requires a named endpoint" }
+    }
+    if op.metadata_only && ((!list && v != "get") || op.status || !op.subresource.is_empty()) {
+        fail Error { message: "metadata-only requires get, list or watch on a root resource" }
+    }
+    if op.all_pages {
+        if v != "list" || !op.continuation.is_empty() { fail Error { message: "all pages requires list without a starting continuation" } }
+        validate_list_kind(op.kind, op.list_kind)?
+    } else if !op.list_kind.is_empty() { fail Error { message: "list_kind requires all_pages" } }
+    if (!list && v != "delete-collection" && (!op.label_selector.is_empty() || !op.field_selector.is_empty())) ||
+        (!list && !op.version_cursor.is_empty()) ||
+        (v != "list" && (op.limit > 0 || !op.continuation.is_empty())) ||
+        op.limit > 9223372036854775807 || (op.force && v != "apply") ||
+        (!has_body(op) && !op.manager.is_empty()) || (v == "apply" && op.manager.is_empty()) {
+        fail Error { message: "invalid options for $v" }
+    }
+}
+
+priv fn match_identity(doc: std.json.Cursor, key: str, expected: str) fails { Error, std.json.Bad } {
+    if doc.get_field(key)? is .Some(field) && field.as_str()? != expected {
+        fail Error { message: "unexpected $key in object" }
+    }
+}
+
+// Check identity without round-tripping arbitrary CRD values through a
+// numeric representation. Preserve the original JSON for the actual write.
+priv fn validate_body(op: Operation, body: str) fails { Error, std.json.Bad } {
+    validate_typed_body(op, body, op.kind, op.version)?
+}
+
+priv fn validate_typed_body(op: Operation, body: str, kind: str, version: str) fails { Error, std.json.Bad } {
+    if op.patch_type == "json" { return validate_json_patch(body)? }
+    let obj = document(body)?
+    match_identity(obj, "kind", kind)?
+    match_identity(obj, "apiVersion", version)?
+    if obj.get_field("metadata")? is .Some(meta) {
+        match_identity(meta, "namespace", op.ns)?
+        if op.verb == "create" && op.name.is_empty() {
+            if meta.get_field("name")? is .Some(name) && !object_name(name.as_str()?) {
+                fail Error { message: "invalid metadata.name" }
+            }
+        } else {
+            match_identity(meta, "name", op.name)?
+        }
+    }
+}
+
+priv fn query_param(mut query: str, key: str, value: str) {
+    if value.is_empty() { return }
+    let sep = if query.is_empty() { "?" } else { "&" }
+    query = "$query$sep$key="
+    std.enc.push_percent(mut query, value, .Component)
+}
+
+priv fn query_for(op: Operation) -> str {
+    let q = ""
+    if op.dry_run && has_body(op) { query_param(mut q, "dryRun", "All") }
+    query_param(mut q, "fieldManager", op.manager)
+    query_param(mut q, "fieldSelector", op.field_selector)
+    query_param(mut q, "fieldValidation", op.field_validation)
+    query_param(mut q, "labelSelector", op.label_selector)
+    query_param(mut q, "resourceVersion", op.version_cursor)
+    if op.send_initial_events { query_param(mut q, "resourceVersionMatch", "NotOlderThan") }
+    else { query_param(mut q, "resourceVersionMatch", op.resource_version_match) }
+    query_param(mut q, "continue", op.continuation)
+    if op.limit > 0 { query_param(mut q, "limit", "${op.limit}") }
+    if op.timeout_seconds > 0 { query_param(mut q, "timeoutSeconds", "${op.timeout_seconds}") }
+    if op.verb == "watch" {
+        query_param(mut q, "watch", "true")
+        if op.allow_watch_bookmarks || op.send_initial_events { query_param(mut q, "allowWatchBookmarks", "true") }
+        if op.send_initial_events { query_param(mut q, "sendInitialEvents", "true") }
+    }
+    if op.force { query_param(mut q, "force", "true") }
+    q
+}
+
+@derive(std.Json)
+priv struct APIResource {
+    name: str,
+    @std.Json(rename: "singularName", omit_empty) singular: str = "",
+    kind: str,
+    namespaced: bool,
+    group: str = "",
+    version: str = "",
+    verbs: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct Discovery {
+    kind: str = "",
+    @std.Json(rename: "apiVersion") api_version: str = "",
+    @std.Json(rename: "groupVersion") version: str,
+    resources: Vec<APIResource>,
+}
+
+/// A reusable API client with one connection and one discovery entry per
+/// group/version. Never share a mutable connection between concurrent workers.
+pub linear struct ApiClient {
+    priv runnable_context: Option<view Map<str, str>> = .None,
+    priv manager: Option<ManagerHandle> = .None,
+    priv defaults: ClientDefaults = ClientDefaults {},
+    priv interceptors: Vec<ClientInterceptor> = Vec.new_linear<ClientInterceptor>(),
+    priv owner_versions: Vec<OwnerVersion> = [],
+    priv connection: Client,
+    priv discovered: Map<str, Discovery>,
+    priv mapper_indexes: Map<str, MapperVersion> = Map.new<str, MapperVersion>(),
+    priv groups: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    priv refresh_on_miss: bool = false,
+    priv discovery_age: DiscoveryAge = DiscoveryAge {},
+    priv bypass_writes: bool = false,
+    priv observer: Option<view Observer> = .None,
+    priv typed_observer: Option<view Observer> = .None,
+    priv log_context: Option<ReconcileContext> = .None,
+    priv script: Option<view ApiScript> = .None,
+}
+
+pub fn ApiClient.open(endpoint: str, ca_file: str, token_file: str) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
+    let config = connection_for(endpoint, ca_file, token_file, Kubeconfig {})?
+    open_anonymous_or_bearer(config)?
+}
+
+// Require verified HTTPS with HTTP/2, without a protocol fallback.
+pub fn ApiClient.open_http2(endpoint: str, ca_file: str, token_file: str) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
+    let config = connection_for(endpoint, ca_file, token_file, Kubeconfig {})?
+    config.http2 = true
+    open_anonymous_or_bearer(config)?
+}
+
+priv fn open_anonymous_or_bearer(config: ConnectionConfig) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
+    ApiClient { connection: connectable(configured_endpoint(config)?), discovered: Map.new<str, Discovery>() }
+}
+
+pub fn ApiClient.close(move api: ApiClient) needs { std.sys.Net, std.sys.Poll } {
+    let ApiClient { connection, interceptors, .. } = move api
+    close_interceptors(move interceptors)
+    close_client(move connection)
+}
+
+/// A missing kind or subresource in an existing discovery snapshot may trigger
+/// one new discovery GET. Object requests are never replayed, and informer
+/// bindings keep their original URLs. Disabled by default.
+pub fn ApiClient.set_refresh_on_miss(mut api: ApiClient, enabled: bool) {
+    api.refresh_on_miss = enabled
+}
+
+/// Forget this client's discovery entry. The next operation on the given
+/// group/version fetches a fresh list. Existing informer bindings are unchanged.
+pub fn ApiClient.invalidate_discovery(mut api: ApiClient, version: str) {
+    invalidate_version(mut api.discovered, version)
+    let _ = api.mapper_indexes.remove(version)
+}
+
+priv fn invalidate_version(mut discovered: Map<str, Discovery>, version: str) {
+    let _ = discovered.remove(version)
+}
+
+priv fn api_error(code: u64, body: [u8]) -> Error {
+    response_error(code, body, 0)
+}
+
+priv fn checked_body(move reply: Response) -> str fails { Error, std.json.Bad } {
+    if reply.code < 200 || reply.code >= 300 {
+        let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
+        fail response_error(wire, reply.body, reply.retry_after_ms)
+    }
+    if reply.code == 204 { return "" }
+    let doc = document(reply.body)?
+    if doc.str_or("kind", "")? == "Status" && doc.str_or("status", "")? == "Failure" {
+        let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
+        fail response_error(wire, reply.body, reply.retry_after_ms)
+    }
+    move reply.body
+}
+
+priv fn resource_path(discovery: Discovery, prefix: str, op: Operation) -> str fails { Error } {
+    let target = resolve_resource(discovery, prefix, op)?
+    target.path
+}
+
+priv struct DiscoveryMiss {
+    message: str,
+}
+
+priv fn resolve_resource(discovery: Discovery, prefix: str, op: Operation) -> ResourceTarget from {} fails { Error } {
+    try { lookup_resource(discovery, prefix, op)? } catch {
+        DiscoveryMiss { message } => fail Error { message },
+        err => fail err,
+    }
+}
+
+// None means one discovery GET is needed. Scope, ambiguity and permission
+// errors fail immediately, even when automatic refresh is enabled.
+priv fn cached_resource(cache: Map<str, Discovery>, prefix: str, op: Operation, refresh: bool)
+    -> Option<ResourceTarget> from {} fails { Error } {
+    let .Some(list) = cache.get_view(op.version) else { return .None }
+    try { .Some(lookup_resource(list, prefix, op)?) } catch {
+        DiscoveryMiss { message } => {
+            if !refresh { fail Error { message } }
+            .None
+        },
+        err => fail err,
+    }
+}
+
+priv fn lookup_resource(discovery: Discovery, prefix: str, op: Operation)
+    -> ResourceTarget from {} fails { Error, DiscoveryMiss } {
+    let plural = ""
+    let scoped = false
+    for resource in discovery.resources {
+        if resource.kind != op.kind || resource.name.contains("/") { continue }
+        if !plural.is_empty() || !resource_name(resource.name) { fail Error { message: "invalid or ambiguous resource" } }
+        if !op.create_only_collection.is_empty() {
+            if resource.name != op.create_only_collection || (op.subresource.is_empty() && resource.verbs != .Some(["create"])) {
+                fail Error { message: "expected the declared create-only collection" }
+            }
+        }
+        plural = resource.name.clone()
+        scoped = resource.namespaced
+    }
+    if plural.is_empty() { fail DiscoveryMiss { message: "unknown kind ${op.kind}" } }
+    if (!scoped && !op.ns.is_empty()) || (scoped && op.ns.is_empty() && op.verb != "list" && op.verb != "watch") {
+        fail Error { message: "invalid namespace for ${op.kind}" }
+    }
+    let path = if op.ns.is_empty() { "$prefix/$plural" } else { "$prefix/namespaces/${op.ns}/$plural" }
+    if !op.name.is_empty() { path = "$path/${op.name}" }
+    if op.status || !op.subresource.is_empty() {
+        return subresource_target(discovery, plural, scoped, path, op)?
+    }
+    ResourceTarget { path: "$path${query_for(op)}" }
+}
+
+priv fn resolve(mut api: ApiClient, op: Operation) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !api.defaults.ns.is_empty() {
+        let (_, target) = resolve_bound(mut api, op)?
+        return target.path
+    }
+    let target = resolve_target(mut api, op)?
+    target.path
+}
+
+priv fn resolve_target(mut api: ApiClient, op: Operation) -> ResourceTarget from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let prefix = if op.version == "v1" { "/api/v1" } else { "/apis/${op.version}" }
+    begin_discovery(mut api)
+    if cached_resource(api.discovered, prefix, op, api.refresh_on_miss)? is .Some(target) { return move target }
+    fetch_resources(mut api, prefix, op.version, op.metadata_only)?
+    let .Some(fresh) = api.discovered.get_view(op.version) else { fail Error { message: "missing discovery entry" } }
+    resolve_resource(fresh, prefix, op)?
+}
+
+priv fn fetch_resources(mut api: ApiClient, prefix: str, version: str, metadata_only: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let reply = api_request(mut api, WireRequest { method: "GET", path: prefix })?
+    let data = if metadata_only { checked_metadata_body(move reply)? } else { checked_body(move reply)? }
+    let list = decode_discovery(data, version)?
+    let _ = api.mapper_indexes.remove(version)
+    api.discovered.insert(version.clone(), move list)
+}
+
+priv fn decode_discovery(data: str, version: str) -> Discovery from {} fails { Error, std.json.Bad } {
+    let list = std.json.decode<Discovery>(data)?
+    if list.version != version || (!list.kind.is_empty() && list.kind != "APIResourceList") ||
+       (!list.api_version.is_empty() && list.api_version != "v1") {
+        fail Error { message: "invalid discovery response" }
+    }
+    unique_patch_keys(std.json.Cursor.new(data))?
+    for item in list.resources {
+        if item.name.is_empty() || item.kind.is_empty() { fail Error { message: "missing discovery resource identity" } }
+    }
+    move list
+}
+
+pub fn ApiClient.execute(mut api: ApiClient, op: Operation, body: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if op.all_pages || (op.metadata_only && op.verb == "list") {
+        validate_op(op)?
+        if !body.is_empty() { fail Error { message: "unexpected list body" } }
+        let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+        let opts = ListOptions {
+            label_selector: op.label_selector.clone(), field_selector: op.field_selector.clone(),
+            resource_version: op.version_cursor.clone(), limit: op.limit, list_kind: op.list_kind.clone(),
+            resource_version_match: op.resource_version_match.clone(), timeout_seconds: op.timeout_seconds,
+            continuation: op.continuation.clone(), metadata_only: op.metadata_only,
+        }
+        let list = read_pages(mut api, resource, opts, op.all_pages, .None)?
+        return list_json(list)
+    }
+    let reply = execute_request(mut api, op, body)?
+    checked_execution(api, op, move reply)?
+}
+
+priv fn checked_execution(api: ApiClient, op: Operation, move reply: Response) -> str from {}
+    fails { Error, std.json.Bad } {
+    if op.metadata_only {
+        let effective = op.clone()
+        apply_response_defaults(api, mut effective)?
+        let obj = checked_metadata_get(move reply, effective)?
+        return move obj.raw
+    }
+    let result = checked_body(move reply)?
+    if api.interceptors.is_empty() { count_acknowledged_patch(api, op) }
+    result
+}
+
+priv fn count_acknowledged_patch(api: ApiClient, op: Operation) {
+    if !op.dry_run && !api.defaults.dry_run && (op.verb == "patch" || op.verb == "apply") && api.observer is .Some(observer) {
+        patch_succeeded(observer.lifecycle, observer.id)
+    }
+}
+
+// Workers can inspect the status and Retry-After before decoding a response.
+priv fn execute_request(mut api: ApiClient, op: Operation, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !has_body(op) && !body.is_empty() { fail Error { message: "unexpected body" } }
+    if scoped_defaults(api.defaults) { return scoped_exchange(mut api, op, body)? }
+    validate_op(op)?
+    let typed = !op.subresource.is_empty() && op.subresource != "status"
+    if has_body(op) && !typed { validate_body(op, body)? }
+    let target = resolve_target(mut api, op)?
+    if has_body(op) && typed { validate_typed_body(op, body, target.kind, target.version)? }
+    commit_operation(mut api, op, target, body)?
+}
+
+priv fn commit_operation(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !api.bypass_writes && !op.disable_read_your_writes && !op.dry_run &&
+        op.verb == "delete" && op.precondition_uid.is_empty() {
+        return commit_named_delete(mut api, op, target)?
+    }
+    if !api.interceptors.is_empty() && has_body(op) {
+        if move transform_write(api, op, body)? is .Some(prepared) {
+            return commit_prepared(mut api, op, target, prepared)?
+        }
+    }
+    commit_prepared(mut api, op, target, body)?
+}
+
+priv fn commit_prepared(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    client_preflight(api, op, body)?
+    if !api.bypass_writes && api.observer.is_some() && tracks_parent_resource(op, target) {
+        return commit_subresource(mut api, op, target, body)?
+    }
+    let ticket: Option<CacheTicket> = if api.bypass_writes { Option.None } else { begin_cache_write(api.observer, op, body)? }
+    commit_reserved(mut api, op, target, body, ticket, op)?
+}
+
+priv fn commit_reserved(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str,
+    ticket: Option<CacheTicket>, acknowledgement: Operation) -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let reply = try { send_operation(mut api, op, target, body)? } catch {
+        err => {
+            if ticket is .Some(write) { cancel_cache_write(api.observer, write) }
+            fail err
+        },
+    }
+    if ticket is .Some(write) { finish_cache_write(api.observer, write, acknowledgement, reply)? }
+    if !api.interceptors.is_empty() {
+        // A post-delegation rejection cannot undo a write. Count only the
+        // actual successful acknowledgment, even if a hook rejects it.
+        if api.observer.is_some() && (op.verb == "patch" || op.verb == "apply") {
+            let accepted: Option<str> = try checked_body(reply.clone())
+            if accepted.is_some() { count_acknowledged_patch(api, op) }
+        }
+        client_response(api, op, mut reply)?
+    }
+    move reply
+}
+
+priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !api.interceptors.is_empty() && move intercept_fake(api, op, target, body)? is .Some(reply) { return move reply }
+    let path = target.path
+    if op.metadata_only && op.verb == "get" {
+        return api_request(mut api, WireRequest { method: "GET", path, accept: METADATA_ACCEPT })?
+    }
+    if op.patch_type == "json" {
+        return api_request(mut api, WireRequest { method: "PATCH", path, media: "application/json-patch+json", body })?
+    }
+    if op.patch_type == "strategic" {
+        return api_request(mut api, WireRequest { method: "PATCH", path, media: "application/strategic-merge-patch+json", body })?
+    }
+    if has_delete_options(op) {
+        let options = delete_options_body(op)
+        return api_request(mut api, WireRequest { method: "DELETE", path, media: "application/json", body: options })?
+    }
+    let (method, media) = request_route(op.verb)?
+    api_request(mut api, WireRequest { method, path, media, body })?
+}
+
+// Controllers also need the raw status and Retry-After to schedule work.
+priv fn exchange(mut client: Client, verb: str, path: str, body: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let (method, media) = request_route(verb)?
+    request(mut client, WireRequest { method, path, media, body })?
+}
+
+priv fn request_route(verb: str) -> (str, str) from {} fails { Error } {
+    match verb {
+        "create" => ("POST", "application/json"),
+        "update" => ("PUT", "application/json"),
+        "patch" => ("PATCH", "application/merge-patch+json"),
+        "apply" => ("PATCH", "application/apply-patch+yaml"),
+        "delete" => ("DELETE", ""),
+        "get" | "list" => ("GET", ""),
+        _ => fail Error { message: "use watch for streaming" },
+    }
+}
+
+priv fn api_request(mut api: ApiClient, req: WireRequest) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    bounded_api_request(mut api, req, .API)?
+}
+
+priv fn bounded_api_request(mut api: ApiClient, req: WireRequest, policy: ResponsePolicy) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    if api.script is .Some(script) {
+        let reply = scripted_reply(script, req)?
+        if !(policy is .API) && reply.body.len() > response_limit(policy) {
+            fail Error { message: "oversized API response" }
+        }
+        return move reply
+    }
+    bounded_request(mut api.connection, req, policy)?
+}
+
+test "resource discovery selects the parent and rejects unsafe resource paths" {
+    let op = Operation { verb: "get", version: "team.example/v1", kind: "Person", ns: "dev", name: "kai", status: true }
+    let discovery = Discovery { version: op.version.clone(), resources: [
+        APIResource { kind: "Person", name: "people/status", namespaced: true },
+        APIResource { kind: "Person", name: "people", namespaced: true },
+    ] }
+    let prefix = "/apis/team.example/v1"
+    assert resource_path(discovery, prefix, op)? == "/apis/team.example/v1/namespaces/dev/people/kai/status"
+    op.ns = ""
+    assert (try resource_path(discovery, prefix, op)).is_err()
+    op.ns = "dev"
+    discovery.resources[1].name = ".."
+    assert (try resource_path(discovery, prefix, op)).is_err()
+}
+
+test "unstructured writes check explicit identity and keep optional fields optional" {
+    let op = Operation { verb: "patch", version: "v1", kind: "Pod", ns: "dev", name: "test" }
+    validate_body(op, r#"{"spec":{"custom":9007199254740993,"clear":null}}"#)?
+    for raw in [r#"{"metadata":{"name":null}}"#, r#"{"metadata":{"namespace":"other"}}"#, r#"{"apiVersion":"v2"}"#] {
+        let valid: Option<()> = try validate_body(op, raw)
+        assert valid.is_none()
+    }
+}
+
+test "Status failure carries its code and reason even with HTTP success" {
+    let reply = Response { code: 200, body: r#"{"kind":"Status","status":"Failure","reason":"Conflict","code":409}"# }
+    try {
+        let _ = checked_body(move reply)?
+        assert false
+    } catch {
+        Error { code, reason, .. } => { assert code == 409 && reason == "Conflict" },
+        err => fail err,
+    }
+}
+
+test "non-JSON HTTP error falls back to the response code" {
+    let reply = Response { code: 404, body: "resource not found" }
+    try {
+        let _ = checked_body(move reply)?
+        assert false
+    } catch {
+        Error { code, reason, .. } => { assert code == 404 && reason.is_empty() },
+        err => fail err,
+    }
+}

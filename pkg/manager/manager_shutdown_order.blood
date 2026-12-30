@@ -1,0 +1,83 @@
+namespace mirror.runtime
+
+/// Register a clean-stop Runnables callback. Each hook gets a fresh API
+/// client and the remaining manager deadline. All-replica hooks and tasks
+/// finish before leader-only ones. An unelected replica skips leader hooks.
+/// Use serve or a ManagerHandle with a positive graceful_shutdown_timeout_ms.
+pub fn Manager.add_shutdown_hook<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str, needs_leader: bool)
+    fails { Error } {
+    check_runnable(m.runnables, name)?
+    m.runnables.push(Runnable { name: name.clone(), needs_leader, shutdown: true })
+}
+
+// Registration and stop share a lock. A phase cannot report completion
+// while another callback is still able to enter, including late arrivals.
+priv fn enter_phase(d: WebhookDrain, leader: bool) -> bool {
+    d.gate.with { mut gate =>
+        if gate.stopping { false } else {
+            if leader { gate.leader_running += 1 } else { gate.all_running += 1 }
+            true
+        }
+    }
+}
+
+priv fn exit_phase(d: WebhookDrain, leader: bool) {
+    let last = d.gate.with { mut gate =>
+        if leader {
+            gate.leader_running -= 1
+            gate.stopping && gate.leader_running == 0
+        } else {
+            gate.all_running -= 1
+            gate.stopping && gate.all_running == 0
+        }
+    }
+    if last {
+        if leader { d.leader_joined.notify_all() }
+        else { d.all_joined.notify_all() }
+    }
+}
+
+priv fn await_phase_stop(d: WebhookDrain, leader: bool) {
+    if leader { let _ = d.stop_leader.wait_cancel(.None) }
+    else { let _ = d.stopping.wait_cancel(.None) }
+}
+
+priv fn run_managed_task(task: Runnable, binding: Binding, lifecycle: Lifecycle, typed_id: Option<u64>, handle: Option<ManagerHandle>)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, Runnables } fails { Error } {
+    if lifecycle.drain is .Some(d) && d.ordered {
+        if !enter_phase(d, task.needs_leader) { return }
+        defer exit_phase(d, task.needs_leader)
+        race {
+            invoke_runnable(task.name, binding, lifecycle, typed_id, handle)?,
+            await_phase_stop(d, task.needs_leader),
+        }
+    } else { invoke_runnable(task.name, binding, lifecycle, typed_id, handle)? }
+}
+
+priv fn shutdown_hooks<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, binding: Binding, lifecycle: Lifecycle,
+    leader: bool) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, Runnables } fails { Error } {
+    let hooks = Vec.new<u64>()
+    for i in 0..m.runnables.len() {
+        let task = m.runnables[i]
+        if task.shutdown && task.needs_leader == leader { hooks.push(i) }
+    }
+    if hooks.is_empty() { return }
+    let result = std.tasks.all_n<(), Error>(hooks.len(), hooks.len()) { slot =>
+        try invoke_runnable(m.runnables[hooks[slot]].name, binding, lifecycle, .None, m.handle)
+    }
+    if move result is .Err(err) { fail err }
+}
+
+// This arm is a sibling of the workloads. Its return cancels the surviving
+// cache producers. The parent still joins them before authorizing release.
+priv fn stop_ordered_work<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, binding: Binding,
+    lifecycle: Lifecycle, d: WebhookDrain)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, Runnables } fails { Error } {
+    if !d.stopping.wait_cancel(.None) || !d.ordered || std.tasks.scope_cancelled() { return }
+    shutdown_hooks(m, binding, lifecycle, false)?
+    if !d.all_joined.wait_cancel(.None) || std.tasks.scope_cancelled() { return }
+    d.stop_leader.notify_all()
+    let leader = d.gate.with { mut gate => gate.leader_hooks }
+    if m.election.is_none() || leader { shutdown_hooks(m, binding, lifecycle, true)? }
+    let _ = d.leader_joined.wait_cancel(.None)
+}

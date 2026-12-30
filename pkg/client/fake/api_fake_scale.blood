@@ -1,0 +1,85 @@
+namespace mirror.runtime
+
+// Return a usable Kubernetes selector on the scale endpoint. Apps/v1
+// controllers use LabelSelector, core/v1 replication controllers a map.
+priv fn fake_scale_selector(spec: std.json.Cursor, simple: bool) -> str from {} fails { Error, std.json.Bad } {
+    let .Some(selector) = spec.opt_field("selector")? else { return "" }
+    let parts = Vec.new<str>()
+    let labels = if simple { Option.Some(selector) } else { selector.opt_field("matchLabels")? }
+    if labels is .Some(fields) {
+        let cursor = fields
+        loop {
+            let .Some(field) = cursor.next_field()? else { break }
+            let key = field.key_str()?
+            let value = field.value.as_str()?
+            if !valid_label(key, value) { fail Error { message: "invalid workload selector" } }
+            parts.push("$key=$value")
+        }
+    }
+    if !simple && selector.opt_field("matchExpressions")? is .Some(expressions) {
+        let cursor = expressions
+        loop {
+            let .Some(expr) = cursor.next_elem()? else { break }
+            let key = expr.field("key")?.as_str()?
+            let op = expr.field("operator")?.as_str()?
+            if !valid_label(key, "") { fail Error { message: "invalid workload key" } }
+            let values = if expr.opt_field("values")? is .Some(items) { std.json.decode<Vec<str>>(review_raw(items)?)? } else { Vec.new<str>() }
+            if op == "Exists" || op == "DoesNotExist" {
+                if !values.is_empty() { fail Error { message: "unexpected selector values" } }
+                parts.push(if op == "Exists" { key.clone() } else { "!$key" })
+            } else {
+                if values.is_empty() || (op != "In" && op != "NotIn") { fail Error { message: "invalid selector requirement" } }
+                for value in values {
+                    if !valid_label(key, value) { fail Error { message: "invalid selector values" } }
+                }
+                values.sort()
+                let test_op = if op == "In" { "in" } else { "notin" }
+                let joined = std.text.join(values, ",")
+                parts.push("$key $test_op ($joined)")
+            }
+        }
+    }
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+priv fn fake_scale_document(old: Object) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(old.raw)?
+    let meta = fake_fields(review_raw(doc.field("metadata")?)?)?
+    let kept = Map.new<str, str>()
+    for key in ["name", "namespace", "uid", "resourceVersion", "creationTimestamp"] {
+        fake_copy(mut kept, meta, key)
+    }
+    let metadata = fake_object(kept)
+    let spec = doc.opt_field("spec")? ?? document("{}")?
+    let count = if spec.opt_field("replicas")?.is_none() { 1u64 } else { scale_count(spec, 1)? }
+    let current = if doc.opt_field("status")? is .Some(status) { scale_count(status, 0)? } else { 0u64 }
+    let selector = std.json.encode(fake_scale_selector(spec, doc.field("kind")?.as_str()? == "ReplicationController")?)
+    "{\"apiVersion\":\"autoscaling/v1\",\"kind\":\"Scale\",\"metadata\":$metadata,\"spec\":{\"replicas\":$count},\"status\":{\"replicas\":$current,\"selector\":$selector}}"
+}
+
+priv fn fake_scale(mut store: FakeStore, target: FakeTarget, old: Object, method: str, media: str, body: str, dry: bool)
+    -> Response from {} fails { Error, std.json.Bad } {
+    let snapshot = fake_scale_document(old)?
+    if method == "GET" { return api_response(200, move snapshot, 0) }
+    let candidate = if media == "application/json-patch+json" { fake_json_patch(snapshot, body)? }
+        else if media == "application/merge-patch+json" { fake_merge(snapshot, document(body)?)? }
+        else { body.clone() }
+    let doc = document(candidate)?
+    match_identity(doc, "apiVersion", "autoscaling/v1")?
+    match_identity(doc, "kind", "Scale")?
+    if doc.get_field("metadata")? is .Some(meta) {
+        match_identity(meta, "namespace", target.key.ns)?
+        match_identity(meta, "name", target.key.name)?
+        if fake_conflict(meta, old.metadata)? { return fake_failure(409, "Conflict") }
+    }
+    let replicas = scale_count(doc.field("spec")?, 0)?
+    let patch = "{\"spec\":{\"replicas\":$replicas}}"
+    if dry { return api_response(200, fake_merge(snapshot, document(patch)?)?, 0) }
+    // Like the upstream fake, scale apply is a scoped parent update.
+    // Do not claim or prune unrelated apply fields through this projection.
+    let response = fake_update(mut store, target, old, patch, true)?
+    if response.code != 200 { return move response }
+    let saved = Object.from_json(response.body)?
+    api_response(200, fake_scale_document(saved)?, 0)
+}

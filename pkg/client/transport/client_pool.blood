@@ -1,0 +1,103 @@
+namespace mirror.runtime
+
+// Only transport and discovery state move between tasks. The manager
+// supplies its own scoped observer when it resumes a timed callback.
+priv linear struct OwnedClient {
+    connection: Client,
+    discovered: Map<str, Discovery>,
+    mapper_indexes: Map<str, MapperVersion> = Map.new<str, MapperVersion>(),
+    groups: Map<str, Vec<str>>,
+    owner_versions: Vec<OwnerVersion>,
+    refresh_on_miss: bool,
+    discovery_age: DiscoveryAge = DiscoveryAge {},
+}
+
+priv fn park_client(move api: ApiClient) -> OwnedClient from {} {
+    let ApiClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age, interceptors, .. } = move api
+    close_interceptors(move interceptors)
+    OwnedClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
+}
+
+priv fn unpark_client(move session: OwnedClient) -> ApiClient from {} {
+    let OwnedClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age } = move session
+    ApiClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
+}
+
+priv fn close_session(move session: OwnedClient) needs { std.sys.Net, std.sys.Poll } {
+    let OwnedClient { connection, .. } = move session
+    close_client(move connection)
+}
+
+/// A fixed number of independent connections for concurrent callbacks.
+/// Each member has its own discovery cache. No mutex is held during I/O.
+pub linear struct ApiClientPool {
+    priv slots: Vec<std.sync.Mutex<Option<OwnedClient>>>,
+    priv available: std.sync.Channel<u64>,
+}
+
+/// Copyable access for scoped tasks. The pool must outlive the handle.
+@derive(Copy)
+pub struct PooledClients {
+    priv slots: view Vec<std.sync.Mutex<Option<OwnedClient>>>,
+    priv available: view std.sync.Channel<u64>,
+}
+
+pub fn ApiClientPool.borrow(pool: ApiClientPool) -> PooledClients from { pool } {
+    PooledClients { slots: pool.slots, available: pool.available }
+}
+
+/// Borrow a configured client as a template. A session is opened lazily on
+/// first use. File credential settings and the verified endpoint are retained.
+/// Scripted clients and manager-owned callbacks cannot escape their scopes.
+pub fn ApiClient.pool(api: ApiClient, capacity: u64) -> ApiClientPool from {} fails { Error } {
+    if api.observer.is_some() || api.script.is_some() || scoped_defaults(api.defaults) || !api.interceptors.is_empty() {
+        fail Error { message: "expected a standalone live client" }
+    }
+    if capacity == 0 || capacity > 32 { fail Error { message: "expected 1 to 32 client sessions" } }
+    let slots = Vec.new_linear<std.sync.Mutex<Option<OwnedClient>>>()
+    let available = std.sync.Channel.new<u64>(capacity)
+    for index in 0..capacity {
+        let session = OwnedClient {
+            connection: fresh_connection(api.connection),
+            discovered: Map.new<str, Discovery>(), groups: Map.new<str, Vec<str>>(),
+            owner_versions: api.owner_versions.clone(), refresh_on_miss: api.refresh_on_miss,
+            discovery_age: DiscoveryAge { ttl_ms: api.discovery_age.ttl_ms },
+        }
+        slots.push_linear(std.sync.Mutex.new(Option.Some(move session)))
+        let _ = available.try_send(index)
+    }
+    ApiClientPool { slots, available }
+}
+
+/// The callback owns one session exclusively until it returns. Return a
+/// Result to carry application errors. Waiting for capacity is cancellable.
+pub fn ApiClientPool.with_client<T>(pool: ApiClientPool, callback: (mut ApiClient) -> T from {}) -> T from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let clients = pool.borrow()
+    clients.with_client<T> { mut session => callback(mut session) }?
+}
+
+pub fn PooledClients.with_client<T>(pool: PooledClients, callback: (mut ApiClient) -> T from {}) -> T from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let index = pool.available.recv() ?? fail Error { message: "client acquisition cancelled" }
+    let .Some(session) = move pool.slots[index].with { mut item => item.take() }
+        else { fail Error { message: "client session unavailable" } }
+    let api = unpark_client(move session)
+    defer return_session(pool, index, move api)
+    callback(mut api)
+}
+
+priv fn return_session(pool: PooledClients, index: u64, move api: ApiClient) needs { std.sys.Net, std.sys.Poll } {
+    let returned = park_client(move api)
+    let old = pool.slots[index].with { mut item => std.mem.replace(mut item, .Some(move returned)) }
+    if move old is .Some(stale) { close_session(move stale); assert false }
+    let _ = pool.available.try_send(index)
+}
+
+pub fn ApiClientPool.close(move pool: ApiClientPool) needs { std.sys.Net, std.sys.Poll } {
+    let ApiClientPool { slots, available } = move pool
+    std.sync.Channel.release(move available)
+    for slot in move slots {
+        if move std.sync.Mutex.into_inner(move slot) is .Some(session) { close_session(move session) }
+    }
+}

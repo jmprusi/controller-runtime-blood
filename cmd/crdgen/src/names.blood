@@ -1,0 +1,89 @@
+namespace crdgen
+
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn word(b: u8) -> bool { upper(b) || lower(b) || digit(b) }
+
+priv fn dns(name: str, group: bool) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    if !group && name.contains(".") { return false }
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !lower(b) && !digit(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn reserved(name: str) -> bool {
+    match name {
+        "move" | "mut" | "view" | "type" | "impl" | "pub" | "priv" | "let" | "struct" | "fn" |
+        "match" | "enum" | "use" | "return" | "in" | "for" | "if" | "else" | "true" | "false" |
+        "const" | "std" | "self" | "namespace" | "try" | "catch" | "fail" | "fails" |
+        "loop" | "while" | "break" | "continue" | "as" | "is" | "service" | "layer" | "trait" |
+        "from" | "needs" | "defer" | "test" | "provide" | "linear" | "unsafe" | "assert" => true,
+        _ => false,
+    }
+}
+
+priv fn check_package(pkg: str) fails { Problem } {
+    if pkg.len() > 160 { fail bad("invalid package name") }
+    for part in pkg.split(".") {
+        if part.is_empty() || !lower(part.byte(0)) || reserved(part) { fail bad("expected a Blood package name") }
+        for i in 0..part.len() {
+            if !word(part.byte(i)) && part.byte(i) != '_' { fail bad("invalid package name") }
+        }
+    }
+    if pkg.is_empty() { fail bad(USAGE) }
+}
+
+priv fn check_kind(name: str) fails { Problem } {
+    if name.is_empty() || name.len() > 63 || !upper(name.byte(0)) { fail bad("expected an uppercase kind or prefix") }
+    for i in 0..name.len() {
+        if !word(name.byte(i)) { fail bad("unsupported kind or prefix") }
+    }
+}
+
+// Permit common names such as endpointURL, url-value, v1.service/name.
+// Do not insert quoting or interpolation characters from a schema in code.
+priv fn snake(key: str) -> str from {} fails { Problem } {
+    if key.is_empty() || key.len() > 256 { fail bad("invalid property name length") }
+    let out = std.text.Builder.new()
+    let started = false
+    let sep = false
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !word(b) {
+            if b != '_' && b != '.' && b != '-' && b != '/' && b != ':' {
+                fail bad("unsupported character in property name")
+            }
+            sep = true
+            continue
+        }
+        let boundary = i > 0 && upper(b) && (lower(key.byte(i - 1)) || digit(key.byte(i - 1)) ||
+            (upper(key.byte(i - 1)) && i + 1 < key.len() && lower(key.byte(i + 1))))
+        if !started && digit(b) { out.push_str("field_") }
+        if started && (sep || boundary) { out.push_str("_") }
+        out.push_str(std.text.lower(key[i..i+1]))
+        sep = false
+        started = true
+    }
+    if !started { fail bad("property has no alphabetic or numeric characters") }
+    let result = std.text.Builder.finish(move out)
+    if reserved(result) { return "${result}_field" }
+    result
+}
+
+priv fn pascal(name: str) -> str from {} {
+    let out = std.text.Builder.new()
+    for part in name.split("_") {
+        if !part.is_empty() {
+            out.push_str(std.text.upper(part[0..1]))
+            out.push_str(part[1..])
+        }
+    }
+    std.text.Builder.finish(move out)
+}

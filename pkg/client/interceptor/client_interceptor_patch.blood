@@ -1,0 +1,74 @@
+namespace mirror.runtime
+
+/// Transform JSON object merge patches, strategic patches and server-side
+/// apply requests on a parent resource or its status subresource. A parent
+/// edit must preserve type, metadata and status, including absent members.
+/// A status edit can change an existing status object only. JSON Patch
+/// arrays and other subresources bypass this hook. Root strategic directives
+/// are unsupported because they can discard protected members indirectly.
+///
+/// Requires PoolTasks. Defaults and discovery run first, then transforms
+/// from the innermost scope out, then request policies on the final body.
+/// A failure stops delegation. The callback sees potentially sensitive
+/// application data but no transport configuration.
+pub fn ApiClient.with_patch_transform<T>(mut api: ApiClient,
+    transform: (Operation, str) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .PatchTransform, ignore_request, ignore_reply, transform, delegate_fake, work)?
+}
+
+priv fn check_patch_source(op: Operation, body: str) fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    if !(doc.kind()? is .Object) { fail Error { message: "expected a patch object" } }
+    unique_patch_keys(doc)?
+    check_transform_names(doc, false)?
+    if doc.get_field("metadata")? is .Some(meta) {
+        check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+    }
+    if op.patch_type == "strategic" {
+        let fields = doc
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            if field.key_str()?.starts_with(r#"$"#) {
+                fail Error { message: "unsupported top-level strategic directive in transformed patch" }
+            }
+        }
+    }
+}
+
+priv fn same_patch_member(before: std.json.Cursor, after: std.json.Cursor, key: str)
+    -> bool fails { Error, std.json.Bad } {
+    let .Some(previous) = before.get_field(key)? else { return after.get_field(key)?.is_none() }
+    let .Some(current) = after.get_field(key)? else { return false }
+    child_matches(previous, current, true)?
+}
+
+priv fn check_patch_replacement(op: Operation, original: str, replacement: str) fails { Error, std.json.Bad } {
+    if replacement == original { return }
+    check_patch_source(op, replacement)?
+    let before = document(original)?
+    let after = document(replacement)?
+    if !op.status && op.subresource.is_empty() {
+        for key in ["apiVersion", "kind", "metadata", "status"] {
+            if !same_patch_member(before, after, key)? {
+                fail Error { message: "patch transformation cannot change $key" }
+            }
+        }
+        return
+    }
+
+    let left = edit_without_status(before)?
+    let right = edit_without_status(after)?
+    if !child_matches(document(left)?, document(right)?, true)? {
+        fail Error { message: "status patch transformation cannot change non-status fields" }
+    }
+    // A caller's explicit deletion may pass through. The hook cannot
+    // manufacture, suppress or repurpose a whole-status deletion.
+    if same_edit_status(before, after)? { return }
+    if before.get_field("status")? is .Some(old) && old.kind()? is .Object &&
+        after.get_field("status")? is .Some(next) && next.kind()? is .Object {
+        if op.patch_type != "strategic" ||
+            (old.get_field(r#"$patch"#)?.is_none() && next.get_field(r#"$patch"#)?.is_none()) { return }
+    }
+    fail Error { message: "expected an existing status object for patch transformation" }
+}

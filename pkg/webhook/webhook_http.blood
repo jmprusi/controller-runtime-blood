@@ -1,0 +1,69 @@
+namespace mirror.runtime
+
+priv struct WebhookField { key: str, value: str }
+
+/// HTTP context for one request. The transport only retains selected headers.
+/// Treat these fields and the raw query as untrusted. For admission decisions
+/// use the identity in the authenticated Kubernetes review.
+pub struct WebhookRequest {
+    pub method: str,
+    pub path: str,
+    pub host: str,
+    pub raw_query: str = "",
+    pub route: str = "",
+    pub pattern: str = "",
+    pub started: bool = false,
+    priv headers: Vec<WebhookField> = [],
+    priv admissions: Option<AdmissionLogger> = .None,
+}
+
+/// Return the raw segment captured by this parameter, or "" if absent.
+pub fn WebhookRequest.path_value(req: WebhookRequest, name: str) -> str from {} {
+    let path = req.path.split("/")
+    let pattern = req.pattern.split("/")
+    let key = "{$name}"
+    for i in 0..pattern.len() {
+        if i < path.len() && pattern[i] == key { return path[i].clone() }
+    }
+    ""
+}
+
+/// First value of the named header, or "" if absent or unavailable.
+pub fn WebhookRequest.header(req: WebhookRequest, name: str) -> str from {} {
+    let key = std.text.lower(name)
+    for field in req.headers { if field.key == key { return field.value.clone() } }
+    ""
+}
+
+/// All values in received order. The server exposes Accept, Audit-ID,
+/// Content-Type, User-Agent, Traceparent, X-Request-ID and X-Correlation-ID.
+pub fn WebhookRequest.header_values(req: WebhookRequest, name: str) -> Vec<str> from {} {
+    let values = Vec.new<str>()
+    let key = std.text.lower(name)
+    for field in req.headers { if field.key == key { values.push(field.value.clone()) } }
+    values
+}
+
+pub shareable service WebhookHTTP {
+    fn review(request: WebhookRequest, body: str) -> WebhookResponse fails { Error, std.json.Bad };
+}
+
+priv layer ForwardWebhooks: WebhookHTTP needs { Webhooks } {
+    fn review(request: WebhookRequest, body: str) -> WebhookResponse fails { Error, std.json.Bad } {
+        Webhooks.review(request.path, body)?
+    }
+}
+
+pub fn serve_webhook_requests(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks, WebhookHTTP }
+    fails { Error, std.sys.IoError } {
+    webhook_config(args)?.serve_requests()?
+}
+
+/// Check a single complete JSON object and reject duplicate top-level keys,
+/// including escaped aliases, before projecting application fields.
+pub fn webhook_json_object(body: str) -> std.json.Cursor from body fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    review_fields(doc)?
+    doc
+}

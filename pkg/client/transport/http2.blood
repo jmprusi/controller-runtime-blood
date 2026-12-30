@@ -1,0 +1,142 @@
+namespace mirror.runtime
+
+// One active exchange per socket, just like the HTTP/1 transport. The codec
+// retains HPACK, stream IDs and connection credit across sequential requests.
+// Client holds this in a zero-or-one Vec so HTTP/1 users pay no codec storage.
+priv struct H2State {
+    conn: http.H2Conn,
+    rx: std.bytes.Bytes,
+    stream: u32 = 0,
+    ended: bool = false,
+}
+
+priv fn h2_open(mut tx: std.bytes.Bytes) -> H2State from {} {
+    let config = http.H2Config {
+        mode: .Streaming, max_streams: 1,
+        initial_stream_window: 1024 * 1024, connection_window: 2 * 1024 * 1024,
+        max_header_list: HEADER_LIMIT,
+        // A 64 KiB bearer token needs room for the rest of the request.
+        max_send_header_list: 2 * HEADER_LIMIT,
+    }
+    H2State { conn: http.H2Conn.open(.Client, config, mut tx), rx: std.bytes.Bytes.new() }
+}
+
+priv fn h2_fields(req: WireRequest, endpoint: Endpoint, token: str) -> Vec<http.H2Field> from {} {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", req.method),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", endpoint.authority),
+        http.H2Field.new(":path", "${endpoint.base_path}${req.path}"),
+        http.H2Field.new("accept", req.accept),
+        http.H2Field.new("accept-encoding", "gzip"),
+    ]
+    if !token.is_empty() {
+        let auth = http.H2Field.new("authorization", "Bearer $token")
+        auth.never_index = true
+        fields.push(move auth)
+    }
+    if !req.body.is_empty() {
+        fields.push(http.H2Field.new("content-type", req.media))
+        fields.push(http.H2Field.new("content-length", "${req.body.len()}"))
+    }
+    move fields
+}
+
+// Feed no more than one bounded piece of granted credit at a time. This
+// avoids staging a second complete copy of large manifests in the codec.
+priv fn h2_upload(mut state: H2State, body: [u8], mut offset: u64, mut tx: std.bytes.Bytes) fails { Error } {
+    let credit = state.conn.send_credit(state.stream)
+    if credit <= 0 || offset == body.len { return }
+    let count = std.num.min<u64>(credit.to_u64(), 32 * 1024)
+    let stop = std.num.min<u64>(offset + count, body.len)
+    state.conn.send_data(state.stream, body[offset..stop], stop == body.len, mut tx) ??
+        fail Error { message: "invalid HTTP/2 request body" }
+    offset = stop
+}
+
+priv fn h2_flush(mut client: Client, fd: std.os.Fd, mut tx: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if tx.is_empty() { return }
+    defer tx.truncate_zeroize(0)
+    let .Some(session) = move client.session.take() else { fail Error { message: "HTTP/2 requires TLS" } }
+    // A watch or followed log stream can wait indefinitely for new data.
+    // Its protocol writes (PING, SETTINGS, WINDOW_UPDATE) stay bounded.
+    send_secure(mut client, fd, move session, tx, std.num.min<u64>(deadline, timeout()))?
+}
+
+priv fn h2_fill(mut client: Client, fd: std.os.Fd, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let buf = std.mem.replace(mut client.h2[0].rx, std.bytes.Bytes.new())
+    let n = receive(mut client, fd, mut buf, deadline)?
+    if n == 0 { fail interrupted_exchange("incomplete HTTP/2 stream") }
+    client.h2[0].rx = move buf
+}
+
+// Flush control frames before waiting for more bytes, even when no event was
+// delivered. Errors are terminal for this socket. No request is replayed.
+priv fn h2_advance(mut client: Client, fd: std.os.Fd, mut t: Transfer, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    let result = try h2_step(mut client.h2[0], mut t, mut tx)
+    h2_flush(mut client, fd, mut tx, deadline)?
+    if move result is .Err(err) { fail err }
+}
+
+priv fn h2_start(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, follow: bool) -> Transfer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if req.body.len() > 128 * 1024 * 1024 { fail Error { message: "oversized HTTP/2 request" } }
+    let token = if client.endpoint.token_file.is_empty() { client.endpoint.token.clone() }
+        else { bearer_token(client.endpoint.token_file)? }
+    let fields = h2_fields(req, client.endpoint, token)
+    let tx = std.bytes.Bytes.new()
+    if client.h2.is_empty() { client.h2.push(h2_open(mut tx)) }
+    let id = client.h2[0].conn.open_stream(move fields, req.body.is_empty(), mut tx) ??
+        fail Error { message: "cannot start HTTP/2 stream" }
+    client.h2[0].stream = id
+    client.h2[0].ended = false
+    // The shared content decoder treats only a confirmed END_STREAM as EOF.
+    // H2Conn validates Content-Length and trailers independently.
+    let t = Transfer { headers: Headers {}, phase: .UntilClose, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
+    let offset = 0u64
+    loop {
+        if offset < req.body.len() { h2_upload(mut client.h2[0], req.body, mut offset, mut tx)? }
+        h2_flush(mut client, fd, mut tx, deadline)?
+        if offset < req.body.len() && client.h2[0].conn.send_credit(id) > 0 { continue }
+        let until = if follow && offset == req.body.len() { std.u64.MAX } else { deadline }
+        if client.h2[0].rx.is_empty() { h2_fill_refreshable(mut client, fd, until)? }
+        h2_advance(mut client, fd, mut t, until)?
+        if t.headers.code != 0 {
+            // A server can reject an upload without consuming the request.
+            // Retire that socket once the error response has been delivered.
+            if offset < req.body.len() { t.headers.close = true }
+            return move t
+        }
+    }
+}
+
+priv fn h2_receive(mut client: Client, fd: std.os.Fd, mut t: Transfer, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    loop {
+        if h2_buffered(mut client, fd, mut t, deadline)? is .Some(n) { return n }
+        h2_fill(mut client, fd, deadline)?
+    }
+}
+
+priv fn h2_buffered(mut client: Client, fd: std.os.Fd, mut t: Transfer, deadline: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let prior = t.buf.len()
+    while !client.h2[0].rx.is_empty() {
+        h2_advance(mut client, fd, mut t, deadline)?
+        if t.buf.len() > prior { return .Some(t.buf.len() - prior) }
+    }
+    if client.h2[0].ended { return .Some(0) }
+    .None
+}
+
+priv fn h2_fill_refreshable(mut client: Client, fd: std.os.Fd, deadline: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let buf = std.mem.replace(mut client.h2[0].rx, std.bytes.Bytes.new())
+    let n = receive_refreshable(mut client, fd, mut buf, deadline)?
+    if n == 0 { fail interrupted_exchange("incomplete HTTP/2 stream") }
+    client.h2[0].rx = move buf
+}

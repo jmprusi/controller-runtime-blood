@@ -1,0 +1,111 @@
+namespace mirror.runtime
+
+priv const TRACKED_SCALE: str = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"10"},"spec":{"replicas":3},"status":{"replicas":1}}"#
+
+priv fn tracked_subresources() -> Discovery {
+    Discovery { version: "v1", resources: [
+        APIResource { kind: "Pod", name: "pods", namespaced: true },
+        APIResource { kind: "Scale", name: "pods/scale", namespaced: true, group: "autoscaling", version: "v1", verbs: .Some(["update", "patch"]) },
+        APIResource { kind: "Pod", name: "pods/resize", namespaced: true, verbs: .Some(["patch"]) },
+        APIResource { kind: "Scale", name: "pods/other", namespaced: true, group: "autoscaling", version: "v1", verbs: .Some(["patch"]) },
+        APIResource { kind: "Eviction", name: "pods/eviction", namespaced: true, group: "policy", version: "v1", verbs: .Some(["create"]) },
+    ] }
+}
+
+test "consistent subresource writes fence the parent cache on update, apply, merge, JSON patch and same-kind resize" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let observer = Observer { lifecycle, id: 0, reader: .Some(reader) }
+    let path = "/api/v1/namespaces/dev/pods/a/scale"
+    let script = ApiScript.new([
+        ApiStep { method: "PUT", path: path.clone(), reply: TRACKED_SCALE },
+        ApiStep { method: "PATCH", path: "$path?fieldManager=fixture&force=true", reply: TRACKED_SCALE.replace("10", "11") },
+        ApiStep { method: "PATCH", path: path.clone(), reply: TRACKED_SCALE.replace("10", "12") },
+        ApiStep { method: "PATCH", path, reply: TRACKED_SCALE.replace("10", "13") },
+        ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/a/resize", reply: TRACKED_SCALE.replace("autoscaling/v1", "v1").replace("Scale", "Pod").replace("10", "14") },
+    ])?
+    defer ApiScript.close(move script)
+    let target = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", tracked_subresources())
+        let before = Scale { parent: target.clone(), name: "a", uid: "a-1", version: "1", desired: 1, current: 1, selector: "" }
+        assert api.update_scale(before, 3, false)?.version == "10"
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(10) }
+        assert api.apply_scale(target, "a", 3, ApplyOptions { field_manager: "fixture", force: true })?.version == "11"
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(11) }
+        let op = root.operation("patch")
+        op.subresource = "scale"
+        let _ = api.execute(op, r#"{"spec":{"replicas":3}}"#)?
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(12) }
+        op.patch_type = "json"
+        let _ = api.execute(op, r#"[{"op":"replace","path":"/spec/replicas","value":3}]"#)?
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(13) }
+        op.patch_type = ""
+        op.subresource = "resize"
+        let _ = api.execute(op, r#"{"metadata":{"uid":"a-1"}}"#)?
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(14) }
+    }
+    assert script.verify()?.len() == 5
+    provide { std.tasks.PoolTasks } { verify_cancelled_waits(reader, target, target) }
+    publish_cache_event(feeds, 0, [], reader_item("b", "15", "null"), false)?
+    assert reader.get(target, "a")?.is_some()
+}
+
+test "consistent subresource guards validate ACK identity and release failed writes without tracking virtual requests" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let path = "/api/v1/namespaces/dev/pods/a/scale"
+    let invalid = [
+        "{}", TRACKED_SCALE.replace("\"uid\":\"a-1\",", ""), TRACKED_SCALE.replace("a-1", "different"),
+        TRACKED_SCALE.replace("Scale", "Pod"), TRACKED_SCALE.replace("autoscaling/v1", "v1"),
+        TRACKED_SCALE.replace("\"a\"", "\"b\""), TRACKED_SCALE.replace("dev", "prod"),
+        TRACKED_SCALE.replace("10", "opaque"), TRACKED_SCALE.replace("\"uid\":", "\"uid\":\"a-1\",\"uid\":"),
+    ]
+    let steps = Vec.new<ApiStep>()
+    for reply in invalid { steps.push(ApiStep { method: "PATCH", path: path.clone(), reply: reply.clone() }) }
+    steps.push(ApiStep { method: "PATCH", path: path.clone(), status: 409 })
+    steps.push(ApiStep { method: "PATCH", path: path.clone(), reply: "{}" })
+    steps.push(ApiStep { method: "PATCH", path: "$path?dryRun=All", reply: "{}" })
+    steps.push(ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/a/other", reply: "{}" })
+    steps.push(ApiStep { method: "POST", path: "/api/v1/namespaces/dev/pods/a/eviction", reply: "{}" })
+    let script = ApiScript.new(move steps)?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", tracked_subresources())
+        let op = root.operation("patch")
+        op.subresource = "scale"
+        for _ in invalid {
+            let refused: Option<str> = try api.execute(op, TRACKED_SCALE)
+            assert refused.is_none()
+        }
+        for uid in ["null", "\"\"", "7", "\"a-1\",\"uid\":\"a-1\""] {
+            let refused: Option<str> = try api.execute(op, "{\"metadata\":{\"uid\":$uid}}")
+            assert refused.is_none()
+        }
+        let conflict: Option<str> = try api.execute(op, TRACKED_SCALE)
+        assert conflict.is_none()
+        let _ = api.without_read_your_writes<str> { mut scoped => scoped.execute(op, TRACKED_SCALE)? }?
+        op.dry_run = true
+        let _ = api.execute(op, TRACKED_SCALE)?
+        op.dry_run = false
+        op.subresource = "other"
+        let _ = api.execute(op, TRACKED_SCALE)?
+        op.verb = "create"
+        op.subresource = "eviction"
+        let _ = api.execute(op, r#"{"apiVersion":"policy/v1","kind":"Eviction"}"#)?
+    }
+    assert feeds.progress[0].with { mut p => p.pending.is_empty() && p.active.is_empty() }
+    assert script.verify()?.len() == invalid.len() + 5
+}

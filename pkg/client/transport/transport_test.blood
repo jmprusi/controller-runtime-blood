@@ -1,0 +1,118 @@
+namespace mirror.runtime
+
+test "HTTP/2 requires an explicit unambiguous transport option" {
+    let (_, default_auth, _, _) = parse_operation(["client", "https://api", "list", "v1", "Pod"])?
+    assert !default_auth.http2
+    let (_, auth, _, _) = parse_operation(["client", "https://api", "list", "v1", "Pod", "--http2"])?
+    assert auth.http2
+    assert (try parse_operation(["client", "https://api", "list", "v1", "Pod", "--http2", "--http2"])).is_err()
+    assert (try parse_operation(["client", "https://api", "list", "v1", "Pod", "--http2=true"])).is_err()
+    assert (try registration(["8000", "dev", "--http2"], "")).is_err()
+    let config = registration(["reconcile", "https://api", "v1", "Pod", "--namespace=dev", "--http2"], "")?
+    assert config.http2
+    assert (try config.options(["--http2"])).is_err()
+}
+
+test "HTTP/2 is part of feed and through-reader transport identities" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let h2 = feeds.dynamic.keys[0].clone()
+    h2.http2 = true
+    assert h2 != feeds.dynamic.keys[0]
+    assert !same_credentials(h2, feeds.dynamic.keys[0])
+    let endpoint = Endpoint { authority: "fixture", token: "same", addresses: [], config: .None }
+    assert bound_api(reader, .Some(ReadWorker { id: 0, endpoint }))
+    endpoint.http2 = true
+    assert !bound_api(reader, .Some(ReadWorker { id: 0, endpoint }))
+}
+
+test "client certificate identity separates both static and dynamic feeds and bypass reads" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let different = feeds.dynamic.keys[0].clone()
+    different.client_identity = "another-chain"
+    assert different != feeds.dynamic.keys[0]
+    assert !same_credentials(different, feeds.dynamic.keys[0])
+    let endpoint = Endpoint { authority: "fixture", token: "same", addresses: [], config: .None, client_identity: "another-chain" }
+    assert !bound_api(reader, .Some(ReadWorker { id: 0, endpoint }))
+}
+
+test "client certificate files must be explicit, complete and exclusive" {
+    let scope = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let config = Registration.new("https://api", scope, "")
+    config.options(["--ca-file=ca", "--client-cert-file=cert", "--client-key-file=key", "--http2"])?
+    assert config.client_cert_file == "cert" && config.client_key_file == "key" && config.http2
+    assert (try config.options(["--client-cert-file=other"])).is_err()
+    assert (try config.options(["--token-file=token"])).is_err()
+    assert (try check_identity_files("https://api", "ca", "", "cert", "")).is_err()
+    assert (try check_identity_files("https://api", "ca", "", "", "key")).is_err()
+    assert (try check_identity_files("8080", "ca", "", "cert", "key")).is_err()
+    assert (try account_args(["client", "in-cluster", "--client-key-file=key"], 1, "api", "443")).is_err()
+}
+
+test "client certificate paths stay with their owning kubeconfig user" {
+    let sources = KubeSources {}
+    add_kube_source(mut sources, "first/config", r#"apiVersion: v1
+kind: Config
+current-context: one
+contexts: [{name: one, context: {cluster: api, user: worker}}]
+clusters: [{name: api, cluster: {server: "https://api", certificate-authority: ca}}]
+"#)?
+    add_kube_source(mut sources, "identities/kube/config", r#"apiVersion: v1
+kind: Config
+users:
+- name: worker
+  user: {client-certificate: ./tls/cert.pem, client-key: ../key.pem}
+"#)?
+    let config = select_kube_context(sources, Kubeconfig {})?
+    assert config.ca_file == "first/ca" && config.cert_file == "identities/kube/tls/cert.pem"
+    assert config.key_file == "identities/key.pem"
+    assert config.token.is_empty() && config.token_file.is_empty()
+}
+
+test "client certificate reload requires explicit file credentials and an unambiguous flag" {
+    let args: Vec<str> = ["client", "https://api", "list", "v1", "Pod", "--reload-client-certificate"]
+    let (_, auth, _, _) = parse_operation(args)?
+    assert auth.reload_client_certificate
+    args.push("--reload-client-certificate")
+    assert (try parse_operation(args)).is_err()
+    assert (try parse_operation(["client", "https://api", "list", "v1", "Pod", "--reload-client-certificate=true"])).is_err()
+    let scope = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let config = Registration.new("https://api", scope, "")
+    config.options(["--reload-client-certificate", "--client-key-file=key", "--client-cert-file=cert", "--ca-file=ca"])?
+    assert config.reload_client_certificate
+    assert (try config.options(["--reload-client-certificate"])).is_err()
+    let token = Registration.new("https://api", scope, "")
+    assert (try token.options(["--reload-client-certificate", "--ca-file=ca", "--token-file=token"])).is_err()
+    assert (try account_args(["client", "in-cluster", "--reload-client-certificate"], 1, "api", "443")).is_err()
+    assert (try check_credentials("https://api", "ca", "", Kubeconfig { reload_client_certificate: true })).is_err()
+}
+
+test "matching certificate fingerprints do not override file or policy isolation" {
+    let root = reader_item("root", "1", "null")
+    let state = new_lifecycle(0)
+    let feeds = dynamic_fixture(state, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let first = feeds.dynamic.keys[0].clone()
+    first.client_files = ClientFiles { cert: "ca/leaf.crt", key: "ca/leaf.key", reload: true }
+    let other = first.clone()
+    other.client_files.reload = false
+    assert first != other && !same_credentials(first, other)
+    other.client_files.reload = true
+    other.client_files.cert = "other/leaf.crt"
+    assert first != other && !same_credentials(first, other)
+    other.client_files.cert = first.client_files.cert.clone()
+    other.client_files.key = "other/leaf.key"
+    assert first != other && !same_credentials(first, other)
+    let endpoint = Endpoint {
+        authority: "fixture", token: "same", addresses: [], config: .None, client_files: first.client_files.clone(),
+    }
+    assert !bound_api(reader, .Some(ReadWorker { id: 0, endpoint }))
+}

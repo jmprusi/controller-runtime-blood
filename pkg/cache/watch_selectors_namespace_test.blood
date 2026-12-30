@@ -1,0 +1,50 @@
+namespace mirror.runtime
+
+test "namespace overrides inherit other filters and preserve registration labels" {
+    let m = Manager.operators()
+    m.share_informers = true
+    let r = Resource { version: "apps/v1", kind: "Deployment", ns: "dev+qa" }
+    let cfg = Registration.new("8001", r, "enabled=true")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    m.owns("work", "v1", "Pod")?
+    m.select_namespace_watch("work", "apps/v1", "Deployment", "dev", WatchSelectors { label: "tier in (api,db)" })?
+    m.select_namespace_watch("work", "apps/v1", "Deployment", "qa", WatchSelectors { field: "metadata.name!=old" })?
+    let defaults = WatchSelectors { label: "region=uk", field: "metadata.name!=ignored" }
+    m.select_watch("work", "apps/v1", "Deployment", defaults.clone())?
+    m.select_namespace_watch("work", "v1", "Pod", "qa", WatchSelectors { label: "team=ops" })?
+    assert (try m.select_namespace_watch("work", "v1", "Pod", "qa",
+        WatchSelectors { label: "team=other", field: "metadata.name=extra" })).is_err()
+    m.select_namespace_watch("work", "v1", "Pod", "qa", WatchSelectors { field: "metadata.name!=stale" })?
+    let entry = m.entries[0]
+    let dev = namespace_filters(entry, r, "dev", defaults)
+    let qa = namespace_filters(entry, r, "qa", defaults)
+    assert watch_labels(entry.config.selector, dev.label) == "enabled=true,tier in (api,db)"
+    assert dev.field == defaults.field && qa.label == defaults.label && qa.field == "metadata.name!=old"
+    let pod = namespace_filters(entry, entry.children[0], "qa", WatchSelectors {})
+    assert pod.label == "team=ops" && pod.field == "metadata.name!=stale"
+    assert namespace_filters(entry, entry.children[0], "dev", WatchSelectors {}) == WatchSelectors {}
+}
+
+test "namespace selector membership follows the exact mapped source" {
+    let m = Manager.operators()
+    m.share_informers = true
+    let root = Resource { version: "apps/v1", kind: "Deployment", ns: "qa" }
+    let cfg = Registration.new("8001", root, "")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    let source = Resource { version: "v1", kind: "ConfigMap", ns: "dev+prod" }
+    m.map_fields_from("work", source, FieldPaths { event: "metadata.name", root: "spec.config" })?
+    let label = WatchSelectors { label: "team=blue" }
+    for ns in ["", "*", "qa", "dev+prod", "unknown"] {
+        assert (try m.select_namespace_watch("work", "v1", "ConfigMap", ns, label.clone())).is_err()
+    }
+    assert (try m.select_namespace_watch("work", "apps/v1", "Deployment", "qa", label.clone())).is_err()
+    assert (try m.select_namespace_watch("work", "v1", "Secret", "dev", label.clone())).is_err()
+    assert (try m.select_namespace_watch("work", "v1", "ConfigMap", "dev", WatchSelectors {})).is_err()
+    assert m.entries[0].namespace_selectors.is_empty()
+    m.select_namespace_watch("work", "v1", "ConfigMap", "prod", move label)?
+    assert namespace_filters(m.entries[0], source, "prod", WatchSelectors {}).label == "team=blue"
+}

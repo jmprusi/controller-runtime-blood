@@ -1,0 +1,87 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct LiveMapperResult {
+    initial: str,
+    deployment: str,
+    kind: str,
+    resource: str,
+    singular: str,
+    versions: Vec<str>,
+    namespaced: bool,
+}
+
+priv fn refresh_mapper(endpoint: str, singular: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer mirror.runtime.ApiClient.close(move api)
+    api.set_refresh_on_miss(true)
+    let initial = api.kind_for(mirror.runtime.RESTResource { group: "lab.example", version: "v1", resource: "greetings" })?
+    let deployment = api.resource_for(mirror.runtime.RESTResource { group: "apps", version: "v1", resource: "deployment" })?
+    let query = mirror.runtime.RESTResource { group: "lab.example", version: "v1", resource: singular.clone() }
+    let kind = api.kind_for(query)?
+    let plural = api.resource_for(query)?
+    let canonical = api.resource_singularizer(mirror.runtime.RESTResource {
+        group: "lab.example", version: "v1", resource: plural.resource.clone(),
+    })?
+    let beta = api.kind_for(mirror.runtime.RESTResource { group: "lab.example", version: "v1beta1", resource: singular.clone() })?
+    if beta.kind != kind.kind { fail mirror.runtime.Error { message: "inconsistent versioned kinds" } }
+    let versions = Vec.new<str>()
+    for candidate in move api.rest_mappings("lab.example", kind.kind, ["v1", "v1beta1"])? {
+        if candidate.resource != plural.resource || candidate.namespaced != kind.namespaced {
+            fail mirror.runtime.Error { message: "inconsistent versioned mappings" }
+        }
+        versions.push(candidate.version.clone())
+    }
+    std.sys.Stdio.write_out(std.json.encode(LiveMapperResult {
+        initial: initial.kind.clone(), deployment: deployment.resource.clone(), kind: kind.kind.clone(),
+        resource: plural.resource.clone(), singular: canonical, versions, namespaced: kind.namespaced,
+    }))?
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    current: Vec<str>, stale: Vec<str>, core: str, deployment: str, greeting: str, uid: str,
+}
+
+priv fn aggregate(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer mirror.runtime.ApiClient.close(move api)
+    let report = api.refresh_aggregated_discovery()?
+    let core = api.kind_for(mirror.runtime.RESTResource { resource: "configmaps" })?
+    let deployment = api.resource_for(mirror.runtime.RESTResource { group: "apps", resource: "deployment" })?
+    let greeting = api.rest_mapping("lab.example", "Greeting", [])?
+    let resource = mirror.runtime.Resource { version: core.api_version.clone(), kind: core.kind.clone(), ns: ns.clone() }
+    let .Some(obj) = api.get_object(resource, "observed")? else {
+        fail mirror.runtime.Error { message: "expected ConfigMap" }
+    }
+    std.sys.Stdio.write_out(std.json.encode(Catalog {
+        current: report.current.clone(), stale: report.stale.clone(), core: core.kind.clone(),
+        deployment: deployment.resource.clone(), greeting: greeting.resource.clone(), uid: obj.metadata.uid.clone(),
+    }))?
+}
+
+priv fn expiry_mapper(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer mirror.runtime.ApiClient.close(move api)
+    api.set_discovery_ttl(500)
+    let group = "$ns.example"
+    let before = api.rest_mapping(group, "Widget", [])?
+    let checkpoint = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let _ = api.get_object(checkpoint, "checkpoint")?
+    let after = api.resolve_kind(group, "Widget", "")?
+    let versions: Vec<str> = [before.version.clone(), after.version.clone()]
+    for m in move api.rest_mappings(group, "Widget", [])? { versions.push(m.version.clone()) }
+    std.sys.Stdio.write_out(std.json.encode(versions))?
+}

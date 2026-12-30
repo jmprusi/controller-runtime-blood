@@ -1,0 +1,96 @@
+namespace mirror.runtime
+
+// A one-slot driver tests factory wiring and real dispatcher transitions
+// without spawning workers or waiting on wall time.
+priv fn controller_timers() -> mirror.workqueue.DelayQueue {
+    mirror.workqueue.DelayQueue {
+        start: { mut _s, controller, ns, policy =>
+            assert controller == "pods" && ns == "dev" && policy.attempts == 3
+        },
+        put: { mut s, key, floor, _priority =>
+            if s.rows.is_empty() {
+                s.rows.push(key.clone())
+                s.deadlines.insert(key.clone(), floor.saturating_add(5_000_000))
+            }
+            s.deadlines.lookup(key) ?? 0
+        },
+        cancel: { mut s, key =>
+            let _ = s.deadlines.remove(key)
+            s.rows.clear()
+        },
+        pop_due: { mut s, _now =>
+            let key = s.rows.pop() ?? return .None
+            if key == "missing" { return .None }
+            let _ = s.deadlines.remove(key)
+            .Some(move key)
+        },
+        next_deadline: { s => if s.rows.is_empty() { .None } else { s.deadlines.lookup(s.rows[0]) } },
+        len: { s => s.rows.len() },
+    }
+}
+
+priv fn timer_policy() -> Predicate {
+    let policy = Predicate.operator(|_obj| true)
+    policy.delay_queue = .Some(controller_timers())
+    move policy
+}
+
+priv fn check_controller_timers(pool: Pool, binding: Binding, keyed: bool) needs { std.sys.Clock }
+    fails { Error } {
+    let policy = timer_policy()
+    let queue = controller_queue(pool, binding, policy)?
+    let src = Source {
+        queue: move queue, live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed, watching: true, policy: timer_policy(),
+    }
+    let obj = Object { data: .None }
+    obj.metadata.name = "app"
+    obj.metadata.ns = "dev"
+    obj.metadata.uid = "first"
+    obj.metadata.version = "1"
+    let _ = src.store.update(obj.clone())?
+    let now = std.sys.Clock.now()
+    src.queue.add("app")
+    assert src.queue.take(now) == .Some("app")
+    let retry = Outcome.Retry { code: 429, floor_ms: 123, expected: "first" }
+    complete(mut src, Completion { name: "app", uid: "first", outcome: retry }, pool.observer)?
+    assert dispatch_deadline(src) == .Some(now + 128_000_000)
+    obj.metadata.uid = "second"
+    obj.metadata.version = "2"
+    let _ = src.store.update(move obj)?
+    enqueue_at(mut src, "app", 7)
+    assert src.queue.take(now + 127_999_999).is_none()
+    assert src.queue.take(now + 128_000_000) == .Some("app")
+    let job = prepare(mut src, "app")? ?? fail Error { message: "missing application job" }
+    assert job.snapshot.is_none()
+    if keyed { assert job.priority == 7 && job.uid.is_empty() }
+    else { assert job.uid == "second" }
+    assert src.queue.finish("app") && src.queue.valid()
+    src.queue.add("missing")
+    assert src.queue.take(now) == .Some("missing") && src.queue.finish_after("missing", now, 1)
+    src.queue.promote(now + 6_000_000)
+    assert !src.queue.valid() && (try pump(mut src, pool)).is_err()
+    discard_dispatcher(move src)
+}
+
+test "object delays preserve dispatcher identity and enforce terminal failure on inconsistent storage" {
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0, name: "pods" }
+        let resource = Resource { ns: "dev", version: "v1", kind: "Pod" }
+        let config = Registration.new("8001", resource, "")
+        let binding = Binding {
+            resource, collection: "", legacy: false,
+            endpoint: Endpoint { authority: "", addresses: [], token: "", config: .None },
+        }
+        let pool = Pool {
+            observer, config, limit: 1,
+            jobs: std.sync.Channel.new<Job>(1), results: std.sync.Channel.new<Completion>(1),
+        }
+        let object = try check_controller_timers(pool, binding, false)
+        let request = try check_controller_timers(pool, binding, true)
+        std.sync.Channel.release(move pool.jobs)
+        std.sync.Channel.release(move pool.results)
+        assert object.is_ok() && request.is_ok()
+    }
+}

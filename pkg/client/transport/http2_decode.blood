@@ -1,0 +1,60 @@
+namespace mirror.runtime
+
+priv fn h2_response_fields(fields: Vec<http.H2Field>) -> Headers from {} fails { Error } {
+    let h = Headers {}
+    for field in fields {
+        let name = std.bytes.to_str(field.name) ?? fail Error { message: "invalid HTTP/2 field name" }
+        let value = std.bytes.to_str(field.value) ?? fail Error { message: "invalid HTTP/2 field value" }
+        if name == ":status" {
+            h.code = std.num.parse_u64(value) ?? 0
+            if h.code < 200 { fail Error { message: "invalid HTTP/2 status" } }
+        } else {
+            parse_response_field(mut h, "$name: $value")?
+        }
+    }
+    if h.code == 0 || h.chunked { fail Error { message: "invalid HTTP/2 response headers" } }
+    move h
+}
+
+// Consume through one event or the end of the current TLS plaintext. The
+// codec owns partial frames; the unconsumed suffix may hold further events.
+priv fn h2_step(mut state: H2State, mut t: Transfer, mut tx: std.bytes.Bytes) fails { Error } {
+    let cursor = 0u64
+    let event = state.conn.receive_stream(state.rx.view_of(), mut cursor, mut tx) ??
+        fail Error { message: "invalid HTTP/2 response" }
+    state.rx.consume(cursor)
+    let .Some(value) = move event else {
+        // After END_STREAM the codec can have an incomplete control frame
+        // (potentially GOAWAY). With empty input this probe indicates
+        // buffered framing state. Retire the socket before another write.
+        if state.ended && state.conn.has_complete_frame(b"", 0) { t.headers.close = true }
+        return
+    }
+    match move value {
+        .Informational { .. } => {},
+        .Headers { stream, headers, end_stream } => {
+            if stream != state.stream || t.headers.code != 0 { fail Error { message: "unexpected HTTP/2 headers" } }
+            t.headers = h2_response_fields(headers)?
+            t.headers.close = state.conn.draining()
+            state.ended = end_stream
+        },
+        .Data { stream, bytes, end_stream } => {
+            if stream != state.stream || t.headers.code == 0 { fail Error { message: "unexpected HTTP/2 data" } }
+            t.buf.push_bytes(bytes)
+            state.conn.release_stream_capacity_lazy(stream, bytes.len(), mut tx) ??
+                fail Error { message: "invalid HTTP/2 flow control" }
+            state.ended = end_stream
+        },
+        .Trailers { stream, .. } => {
+            if stream != state.stream || t.headers.code == 0 { fail Error { message: "unexpected HTTP/2 trailers" } }
+            state.ended = true
+        },
+        .Reset { .. } => fail interrupted_exchange("HTTP/2 stream reset"),
+        .GoAway { last, code } => {
+            if !state.ended && (last < state.stream || code != 0) {
+                fail interrupted_exchange("HTTP/2 connection closing")
+            }
+            t.headers.close = true
+        },
+    }
+}

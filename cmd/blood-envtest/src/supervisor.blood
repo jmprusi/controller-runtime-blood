@@ -1,0 +1,161 @@
+namespace bloodenvtest
+
+priv const START_LIMIT: u64 = 20_000_000_000
+priv const POLL_INTERVAL: u64 = 25_000_000
+
+priv fn interrupted(signal: std.sys.Signal) -> Problem {
+    Problem { message: "supervisor interrupted by $signal", code: 128 + signal.number().to_u8() }
+}
+
+priv fn check_signal(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Problem, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watcher)? is .Some(signal) { fail interrupted(signal) }
+}
+
+priv fn pause(watcher: std.sys.SignalWatcher, deadline: u64, role: str)
+    needs { std.sys.Clock, std.sys.Signals } fails { Problem, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Problem { message: "$role timed out", code: 124 } }
+    let nanos = std.num.min<u64>(deadline - now, POLL_INTERVAL)
+    if std.sys.Signals.wait(watcher, .Some(nanos))? is .Some(signal) { fail interrupted(signal) }
+}
+
+priv fn launch_child(role: str, program: str, args: Vec<str>, root: str, port: u16)
+    -> std.sys.IoChild from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    // Startup can take seconds since the initial preflight.
+    executable(program, role)?
+    let env: Vec<str> = ["HOME=$root/tmp", "TMPDIR=$root/tmp", "PATH="]
+    if role == "test" {
+        env.push("BLOOD_ENVTEST_ENDPOINT=https://127.0.0.1:$port")
+        env.push("BLOOD_ENVTEST_DIR=$root/client")
+    }
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "$root/tmp",
+        env: .Some(env), stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true }) ?? fail Problem { message: "$role spawn failed" }
+    std.sys.Stdio.eprintln("blood-envtest: started $role ${child.pid()}")
+    move child
+}
+
+// Child handles own their process groups. Once reaped, pid() returns zero.
+// Always finish with abort, which also handles remaining group members.
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid != 0 {
+        std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Term.number()) ?? ()
+        let _ = child.wait_within(500_000_000) ?? .None
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn exited(role: str, state: std.sys.Exit) -> Problem from {} {
+    match state {
+        .Code { code } => Problem { message: "$role exited with code $code" },
+        .Signal { number } => Problem { message: "$role exited on signal $number" },
+        .Unknown => Problem { message: "$role exited unexpectedly" },
+    }
+}
+
+priv fn running(mut child: std.sys.IoChild, role: str) fails { Problem, std.sys.IoError } {
+    if child.try_wait()? is .Some(state) { fail exited(role, state) }
+}
+
+priv fn reserve() -> std.os.Fd from {} needs { std.sys.Net } fails { Problem } {
+    try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot reserve a loopback port: $kind" },
+    }
+}
+
+priv fn launch(plan: Plan, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { Problem, std.sys.IoError } {
+    let db_handle = start_etcd(plan, watcher)?
+    let Database { child: db, port: db_port } = move db_handle
+    defer stop(move db)
+    let ca = std.sys.Fs.read_regular_bounded_nofollow("${plan.root}/client/ca.crt", 4096)?
+    let roots = tls.TrustStore.from_pem(ca) ?? fail Problem { message: "invalid generated CA" }
+    let token = std.sys.Fs.read_regular_bounded_nofollow("${plan.root}/client/token", 128)?
+    defer token.zeroize()
+    check_signal(watcher)?
+    let port = api_port()?
+    let server = launch_child("kube-apiserver", "${plan.assets}/kube-apiserver", api_args(plan.root, port, db_port),
+        plan.root, port)?
+    defer stop(move server)
+    let deadline = std.sys.Clock.now() + START_LIMIT
+    loop {
+        check_signal(watcher)?
+        running(mut db, "etcd")?
+        running(mut server, "kube-apiserver")?
+        if api_ready(port, roots, token, deadline) { break }
+        pause(watcher, deadline, "kube-apiserver")?
+    }
+    check_signal(watcher)?
+    let child = launch_child("test", plan.binary, [], plan.root, port)?
+    defer stop(move child)
+    let until = std.sys.Clock.now() + plan.timeout_ms * 1_000_000
+    loop {
+        check_signal(watcher)?
+        running(mut db, "etcd")?
+        running(mut server, "kube-apiserver")?
+        if child.try_wait()? is .Some(state) {
+            if state == (std.sys.Exit.Code { code: 0 }) { return }
+            fail exited("test", state)
+        }
+        pause(watcher, until, "test")?
+    }
+}
+
+priv fn api_args(root: str, port: u16, etcd: u16) -> Vec<str> from {} {
+    let server = "$root/server"
+    // A standalone loopback API has no routable default Kubernetes
+    // service endpoint. Do not reconcile it to a host interface.
+    ["--endpoint-reconciler-type=none", "--bind-address=127.0.0.1", "--advertise-address=127.0.0.1", "--secure-port=$port",
+     "--etcd-servers=http://127.0.0.1:$etcd", "--service-cluster-ip-range=10.0.0.0/24",
+     "--authorization-mode=RBAC", "--cert-dir=$server", "--tls-cert-file=$server/tls.crt",
+     "--tls-private-key-file=$server/tls.key", "--token-auth-file=$server/tokens.csv",
+     "--service-account-issuer=https://127.0.0.1:$port", "--service-account-key-file=$server/sa.crt",
+     "--service-account-signing-key-file=$server/sa.key"]
+}
+
+priv linear struct Database {
+    child: std.sys.IoChild,
+    port: u16,
+}
+
+priv fn start_etcd(plan: Plan, watcher: std.sys.SignalWatcher) -> Database from {}
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { Problem, std.sys.IoError } {
+    check_signal(watcher)?
+    let (port, peer) = database_ports()?
+    let address = "http://127.0.0.1:$port"
+    let peers = "http://127.0.0.1:$peer"
+    let args: Vec<str> = ["--data-dir=${plan.root}/etcd", "--listen-client-urls=$address",
+        "--advertise-client-urls=$address", "--listen-peer-urls=$peers",
+        "--initial-advertise-peer-urls=$peers", "--initial-cluster=default=$peers"]
+    let child = launch_child("etcd", "${plan.assets}/etcd", args, plan.root, port)?
+    errdefer stop(move child)
+    let deadline = std.sys.Clock.now() + START_LIMIT
+    loop {
+        check_signal(watcher)?
+        running(mut child, "etcd")?
+        if etcd_ready(port, deadline) { break }
+        pause(watcher, deadline, "etcd")?
+    }
+    Database { child, port }
+}
+
+priv fn database_ports() -> (u16, u16) needs { std.sys.Net } fails { Problem, std.sys.IoError } {
+    let db = reserve()?
+    defer std.sys.Net.close_quiet(move db)
+    let peer = reserve()?
+    defer std.sys.Net.close_quiet(move peer)
+    (std.sys.Net.local_port(db)?, std.sys.Net.local_port(peer)?)
+}
+
+priv fn api_port() -> u16 needs { std.sys.Net } fails { Problem, std.sys.IoError } {
+    let fd = reserve()?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}

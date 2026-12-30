@@ -1,0 +1,46 @@
+namespace crdgen
+
+// This tool only reads one explicit input. No discovery, cluster credentials
+// or remote schema references are needed to compile a binding.
+priv struct Problem { message: str }
+priv fn bad(message: str) -> Problem from {} { Problem { message: message.clone() } }
+
+priv const USAGE: str = "usage: crdgen FILE --package=NAME [--crd=PLURAL.GROUP] [--version=VERSION] [--openapi=API_VERSION,KIND[,SUBRESOURCE]] [--prefix=NAME] [--apply-configurations] [--fake-resource]"
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if args.len() < 2 { fail bad(USAGE) }
+    let pkg = ""
+    let crd = ""
+    let version = ""
+    let prefix = ""
+    let mode = GenerateMode {}
+    for i in 1..args.len() {
+        if args[i] == "--apply-configurations" && !mode.apply { mode.apply = true; continue }
+        if args[i] == "--fake-resource" && !mode.fake { mode.fake = true; continue }
+        let arg = std.text.split_once(args[i], "=") ?? fail bad(USAGE)
+        if arg.after.is_empty() { fail bad(USAGE) }
+        match arg.before {
+            "--openapi" if mode.openapi.is_empty() => mode.openapi = arg.after.clone(),
+            "--package" if pkg.is_empty() => pkg = arg.after.clone(),
+            "--crd" if crd.is_empty() => crd = arg.after.clone(),
+            "--version" if version.is_empty() => version = arg.after.clone(),
+            "--prefix" if prefix.is_empty() => prefix = arg.after.clone(),
+            _ => fail bad(USAGE),
+        }
+    }
+    let raw = std.sys.Fs.read_regular_bounded(args[0], 8388608) ?? fail bad("cannot read schema (8 MiB limit)")
+    let code = generate_mode(raw, pkg, version, prefix, crd, mode)?
+    std.sys.Stdio.write_out(code)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Problem { message } => { std.sys.Stdio.eprintln("crdgen: $message"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("crdgen: $path: $kind"); 1 },
+        }
+    }
+}

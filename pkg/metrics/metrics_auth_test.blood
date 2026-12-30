@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+test "metrics auth accepts one bearer credential and rejects invalid padding or extra headers" {
+    let headers = ScrapeHeaders {}
+    scrape_header(mut headers, "AUTHORIZATION: bEaReR  ab_Z.0+-~/==")
+    assert headers.token == "ab_Z.0+-~/==" && !headers.invalid
+    scrape_header(mut headers, "Authorization: Bearer abc")
+    assert headers.invalid
+    for bad in ["Basic abc", "Bearer", "Bearer  ", "Bearer a b", "Bearer a,b", "Bearer a=b", "Bearer ===", "Bearer ä"] {
+        assert scrape_token(bad).is_empty()
+    }
+}
+
+test "metrics auth constructs only fixed nonresource attributes with validated identity fields" {
+    let prefix = "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"TokenReview\",\"status\":"
+    let user = "{\"username\":\"a\",\"groups\":[\"g\"],\"extra\":{\"x\":[\"1\",\"2\"]},\"resourceAttributes\":{\"verb\":\"delete\"}}"
+    let .Some(sar) = metrics_subject("${prefix}{\"authenticated\":true,\"user\":$user}}", "/metrics")? else { assert false; return }
+    let spec = document(sar)?.field("spec")?
+    assert spec.field("user")?.as_str()? == "a"
+    assert spec.get_field("resourceAttributes")?.is_none()
+    assert spec.field("nonResourceAttributes")?.field("path")?.as_str()? == "/metrics"
+    assert spec.field("nonResourceAttributes")?.field("verb")?.as_str()? == "get"
+    assert review_raw(spec.field("extra")?.field("x")?)? == "[\"1\",\"2\"]"
+    assert metrics_subject("${prefix}{}}", "/metrics")?.is_none()
+    let bad: Option<Option<str>> = try metrics_subject("${prefix}{\"authenticated\":true,\"user\":{\"username\":\"a\",\"groups\":[null]}}}", "/metrics")
+    assert bad.is_none()
+}
+
+test "metrics auth rejects contradictory or malformed authorization decisions" {
+    let prefix = "{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SubjectAccessReview\",\"status\":"
+    assert metrics_decision("${prefix}{\"allowed\":true}}")? == 200
+    assert metrics_decision("${prefix}{\"allowed\":false}}")? == 403
+    for bad in ["{}", "{\"allowed\":true,\"denied\":true}", "{\"allowed\":true,\"denied\":null}",
+        "{\"allowed\":true,\"evaluationError\":\"secret\"}", "{\"allowed\":true,\"\\u0061llowed\":true}"] {
+        let code: Option<u64> = try metrics_decision("$prefix$bad}")
+        assert code.is_none()
+    }
+}

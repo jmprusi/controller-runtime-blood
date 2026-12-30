@@ -1,0 +1,15 @@
+namespace mirror.runtime
+
+test "create or update overlays maps and complete arrays without rewriting equal number tokens" {
+    let have = document(r#"{"meta":{"a":1},"spec":{"n":1.2000e+4,"large":123456789012345678901234567890,"keep":null,"children":[{"a":1,"b":2}],"empty":[1],"old":true},"same":[1.00],"status":{"unchanged":true}}"#)?
+    let desired = named_fields(r#"{"spec":{"n":12000,"children":[{"a":1}],"empty":[],"old":{"x":2},"new":[null]},"same":[1],"extra":true}"#)?
+    let body = update_body(have, desired)?
+    assert body == r#"{"meta":{"a":1},"spec":{"n":1.2000e+4,"large":123456789012345678901234567890,"keep":null,"children":[{"a":1}],"empty":[],"old":{"x":2},"new":[null]},"same":[1.00],"status":{"unchanged":true},"extra":true}"#
+}
+
+test "create or update matches escaped object keys when overlaying values" {
+    let have = document(r#"{"x":{"\u0061":null,"unrelated":99}}"#)?
+    let desired = named_fields(r#"{"\u0078":{"a":42}}"#)?
+    let body = update_body(have, desired)?
+    assert body == r#"{"x":{"a":42,"unrelated":99}}"#
+}

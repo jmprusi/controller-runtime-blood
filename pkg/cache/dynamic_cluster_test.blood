@@ -1,0 +1,54 @@
+namespace mirror.runtime
+
+test "cluster watches require an explicit registration grant and an active subscription to read" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let target = Resource { version: "v1", kind: "Namespace" }
+    let grant = WatchSource { resource: target.clone(), dynamic: true, options: WatchOptions { cluster: true } }
+    feeds.dynamic.options.push([grant.clone()])
+    feeds.dynamic.options.push([grant])
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let second = CacheReader { feeds, id: 1, root: .Some(root) }
+    let other = CacheReader { feeds, id: 2, root: .Some(root) }
+    for ns in ["dev", "prod", "*", "dev+qa"] {
+        let wrong = Resource { version: "v1", kind: "Namespace", ns: ns.clone() }
+        assert (try reader.watch_object(wrong, "dev", root)).is_err()
+    }
+    let other_kind = Resource { version: "v1", kind: "Node" }
+    assert (try reader.watch_object(other_kind, "dev", root)).is_err()
+    assert (try other.watch_object(target, "dev", root)).is_err()
+    assert is_ready(lifecycle)
+    assert !reader.watch_object(target, "dev", root)?
+    let item = dynamic_item("dev", "3")
+    item.kind = "Namespace"
+    item.metadata.ns = ""
+    let changed = dynamic_publish(feeds, 0, 1, .Replace { items: [item] })?
+    assert changed.len() == 1 && changed[0].id == 0
+    assert (try second.get(target, "dev")).is_err()
+    assert (try second.index_field(target, "metadata.name")).is_err()
+    assert second.watch_object(target, "dev", root)?
+    assert second.get(target, "dev")? is .Some(obj) && obj.metadata.ns.is_empty()
+    assert is_ready(lifecycle)
+}
+
+test "cluster roots can grant a distinct dependency and configure its projection" {
+    let m = Manager.operators()
+    let root = Resource { version: "v1", kind: "Namespace" }
+    let config = Registration.new("8001", root, "")
+    config.watching = true
+    config.cached = true
+    m.register_operator("root", move config)?
+    let target = Resource { version: "v1", kind: "Node" }
+    assert (try m.validate_watch_target("root", target)).is_err()
+    assert (try m.watch_dynamic_metadata("root", "v1", "Node")).is_err()
+    assert (try m.allow_dynamic_cluster("root", "v1", "Namespace")).is_err()
+    m.allow_dynamic_cluster("root", "v1", "Node")?
+    m.validate_watch_target("root", target)?
+    assert (try m.allow_dynamic_cluster("root", "v1", "Node")).is_err()
+    assert (try validate_sources(m.entries[0], false)).is_err()
+    m.watch_dynamic_metadata("root", "v1", "Node")?
+    validate_sources(m.entries[0], true)?
+    assert watch_options(m.entries[0].sources, target) is .Some(opts) && opts.metadata_only && opts.cluster
+}

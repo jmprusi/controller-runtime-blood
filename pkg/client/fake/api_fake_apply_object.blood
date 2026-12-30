@@ -1,0 +1,92 @@
+namespace mirror.runtime
+
+// Keep the same metadata edit surface as apply_object. ResourceVersion
+// and UID can guard a write, but neither can be acquired by a manager.
+priv fn fake_apply_metadata(input: std.json.Cursor, key: FakeKey) -> Map<str, str> from {}
+    fails { Error, std.json.Bad } {
+    let identity = input.field("metadata")?
+    if identity.field("name")?.as_str()? != key.name || identity.str_or("namespace", "")? != key.ns {
+        fail Error { message: "unexpected apply identity" }
+    }
+    let metadata = fake_fields(fake_fragment(identity)?)?
+    for field in ["name", "namespace", "resourceVersion", "uid"] { let _ = metadata.remove(field) }
+    child_metadata(document(fake_object(metadata))?)?
+    metadata
+}
+
+priv fn apply_metadata_fields(mut plan: FakeApply, mut metadata: Map<str, str>, supplied: Map<str, str>)
+    fails { Error, std.json.Bad } {
+    for name in ["labels", "annotations"] {
+        let old = metadata.remove(name) ?? ""
+        let next = supplied.get_cloned(name) ?? ""
+        if old.is_empty() && next.is_empty() { continue }
+        let raw = merge_apply_field(mut plan, "/metadata/$name", old, next)?
+        if !raw.is_empty() { metadata.insert(name.clone(), move raw) }
+    }
+}
+
+// Separate root and status field sets. In particular a status writer must
+// never claim the unchanged spec copied from the live row.
+priv fn apply_fake_fields(mut plan: FakeApply, mut fields: Map<str, str>, mut metadata: Map<str, str>,
+    move desired: Map<str, str>, labels: Map<str, str>, status: bool, separate: bool) fails { Error, std.json.Bad } {
+    if status {
+        let raw = desired.get_cloned("status") ?? fail Error { message: "expected status" }
+        if !raw.starts_with("{") { fail Error { message: "expected status object" } }
+        let old = fields.remove("status") ?? ""
+        let next = merge_apply_field(mut plan, "/status", old, raw)?
+        fields.insert("status", move next)
+        return
+    }
+    apply_metadata_fields(mut plan, mut metadata, labels)?
+    let saved = if separate { fields.remove("status") } else { Option.None<str> }
+    if separate { let _ = desired.remove("status") }
+    let next = merge_apply_map(mut plan, "", fields, desired, true)?
+    if move saved is .Some(raw) { next.insert("status", move raw) }
+    fields = move next
+}
+
+priv fn fake_apply(mut store: FakeStore, target: FakeTarget, body: str, move plan: FakeApply) -> Response from {}
+    fails { Error, std.json.Bad } {
+    let key = target.key
+    let resource = store.resources[key.id]
+    plan.lists = resource.apply_lists.clone()
+    if !target.status && !resource.defaults.nodes.is_empty() { plan.defaults = resource.defaults.clone() }
+    let input = document(body)?
+    unique_patch_keys(input)?
+    if input.field("kind")?.as_str()? != resource.descriptor.kind ||
+        input.field("apiVersion")?.as_str()? != resource.descriptor.version { return fake_failure(422, "Invalid") }
+    let supplied = fake_apply_metadata(input, key)?
+    let identity = input.field("metadata")?
+    let desired = fake_fields(body)?
+    let previous = store.rows.get_cloned(key) ?? ""
+    let creating = previous.is_empty()
+    let fields = if creating { Map.new<str, str>() } else { fake_fields(previous)? }
+    let metadata = fake_fields(fields.remove("metadata") ?? "{}")?
+    if creating {
+        if target.status { return fake_failure(404, "NotFound") }
+        if identity.get_field("uid")?.is_some() || identity.get_field("resourceVersion")?.is_some() {
+            return fake_failure(409, "Conflict")
+        }
+    } else {
+        let current = Object.from_json(previous)?
+        if fake_conflict(identity, current.metadata)? { return fake_failure(409, "Conflict") }
+        plan.owners = store.owners.get_cloned(key) ?? Map.new<str, Vec<FakeFieldOwner>>()
+    }
+    for field in ["apiVersion", "kind", "metadata"] {
+        let _ = desired.remove(field)
+        let _ = fields.remove(field)
+    }
+    let old_spec = fields.get_cloned("spec") ?? ""
+    apply_fake_fields(mut plan, mut fields, mut metadata, move desired, supplied, target.status, resource.status)?
+    if !creating && !plan.changed { return api_response(200, move previous, 0) }
+    let original = if target.status { Option.None<str> } else { default_fake_spec(resource, mut fields, plan.default_budget)? }
+    if !creating && !target.status {
+        let new_spec = fields.get_view("spec") ?? ""
+        if old_spec.is_empty() != new_spec.is_empty() ||
+           (!old_spec.is_empty() && !child_matches(document(old_spec)?, document(new_spec)?, true)?) {
+            let generation = document(metadata.get_view("generation") ?? "0")?.as_u64()?
+            metadata.insert("generation", std.json.encode(generation + 1))
+        }
+    }
+    fake_store(mut store, key, move fields, move metadata, creating, .Some(move plan), "", original)?
+}

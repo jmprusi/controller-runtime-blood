@@ -1,0 +1,266 @@
+# Test a reconciler offline
+
+[All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
+
+- [Reconcile against an in-memory object store](#reconcile-against-an-in-memory-object-store)
+- [Default fields in an offline CRD](#default-fields-in-an-offline-crd)
+- [Track apply ownership in the fake](#track-apply-ownership-in-the-fake)
+
+A [scripted client](../pkg/client/fake/api_script.blood) lets a Blood test call the
+actual operator with a controlled sequence of discovery and object replies.
+It has no network endpoint and cannot fall back to a live API. Start with
+the [standalone tests](../examples/greeting/src/operator_test.blood).
+
+```sh
+make test-offline
+```
+
+Pass the observed root to `Object.from_json`. Use `ApiScript.new(steps)?`
+and `script.client()` to run the callback, then call `script.verify()?`.
+Each `ApiStep` specifies an exact method and path, including the query,
+plus an HTTP status and reply body. Set `interrupted: true` for a transport
+error or `retry_after_ms` for server backoff. A watch reply can contain
+several events and ends at EOF. The script checks request order and count
+even if the callback handles a mismatch. The resulting records include
+the request body, content type and Accept value.
+
+This checks the client and policy in one process. It leaves storage,
+admission, defaulting, RBAC and watch recovery to the API-server tests.
+
+## Reconcile against an in-memory object store
+
+The [Blood fake client](../pkg/client/fake/api_fake.blood) supports tests where
+the next result depends on a previous write. Register the discovered
+resources explicitly. Each client opened from one fake has its own
+discovery cache and the same underlying objects.
+
+```blood
+let fake = mirror.runtime.ApiFake.new([
+    mirror.runtime.FakeResource {
+        descriptor: greeting_v1_type(), plural: "greetings", status: true,
+        index_fields: ["spec.message", "metadata.namespace"],
+    },
+    mirror.runtime.FakeResource {
+        descriptor: mirror.runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true },
+        plural: "configmaps",
+    },
+])?
+defer mirror.runtime.ApiFake.close(move fake)
+let api = fake.client()
+defer mirror.runtime.ApiClient.close(move api)
+```
+
+Populate it with regular create operations. It supports GET, LIST by
+namespace or across namespaces, CREATE, UPDATE, JSON merge patch, JSON Patch,
+DELETE and collection deletion. The store assigns deterministic UIDs and monotonically increasing
+revisions. It checks stale writes and deletion preconditions, respects
+finalizers and isolates `/status` when enabled. Versions have independent
+storage.
+
+To share the store across tasks, borrow `let tracker = fake.tracker()`
+before forking. Each task can create a `tracker.session()` and open an
+independent client with `session.client()`. Close the client, session and
+any watches in their owning tasks. Keep the original fake open until all
+tasks have joined. Revisions and committed watch events are shared. Client
+defaults, interceptors and discovery caches stay local to the client.
+
+The [upstream comparison](../test/integration/fake_tracker_test.go) checks visibility,
+stale updates and independent concurrent writers. The
+[Blood checks](../pkg/client/fake/api_fake_tracker_test.blood) also race two updates
+of the same revision. The tracker performs the revision check and mutation
+under one lock so only one update can succeed.
+
+To replace storage, use `ApiFake.with_object_tracker<T>` with
+`std.tasks.PoolTasks`. Pass the resource registrations, initial `FakeRows`,
+a synchronous storage callback and the test body. The callback takes
+`(mut FakeRows, TrackerRequest)` and returns `Result<Vec<str>, Error>`.
+Use `state.delegate(request)` to keep the default behavior for selected
+operations. Inspect the store with `fake.tracker().storage_snapshot()?`.
+
+The [provider](../pkg/client/fake/api_fake_custom.blood) controls reads, writes,
+deletions and watch admission. The fake still assigns revisions, applies
+defaults, handles selectors and sends watch events after a valid commit.
+A failed operation discards the candidate row. Collection deletion
+commits one row at a time. Avoid calling the client recursively from the
+callback. The fake copies the store for each operation, so use small
+fixtures. Cancellation during an exchange closes that backend. Custom
+stores exclude apply ownership and the built-in subresources below.
+See the [shared-session tests](../pkg/client/fake/api_fake_custom_test.blood)
+and [upstream comparison](../test/integration/fake_custom_tracker_test.go).
+
+Register [built-in subresources](../pkg/client/fake/api_fake_subresource.blood)
+explicitly with `FakeResource.subresources`. The [upstream comparison](../test/integration/fake_subresources_test.go)
+covers all three endpoints.
+
+- `["scale"]` on a Deployment, ReplicaSet, StatefulSet or
+  ReplicationController supports Get, Update, JSON or merge patch and
+  Apply. Only `spec.replicas` changes on the parent. A dry run previews
+  the result without a watch event. As with the Go fake, scale apply is
+  a parent update and does not model ownership conflicts on that endpoint.
+  The Blood fake returns a usable Kubernetes label selector. The pinned
+  Go fake prints a Go representation of structured app selectors.
+- `["eviction"]` on a Pod respects deletion preconditions, dry runs and
+  finalizers. It does not evaluate disruption budgets.
+- `["token"]` on a ServiceAccount returns the same fixed test token and
+  expiry as the Go fake. The value cannot authenticate to Kubernetes.
+
+On LIST, combine label selectors with equality filters on registered
+`index_fields`. For example, `labelSelector=team=blue` and
+`fieldSelector=spec.message=hello,metadata.namespace=dev` require all three
+conditions. Both `=` and `==` are supported for fields. Each query evaluates
+the current object, so a patch can change its membership. Unregistered
+fields, other query options and wire-level WATCH fail explicitly.
+
+## Default fields in an offline CRD
+
+For a handwritten [FakeResource](../pkg/client/fake/api_fake.blood), supply
+`defaults` alongside its descriptor and plural. For example, the following
+rules create a missing spec, default its replicas, keep a nullable mode
+and enable each worker that omits its flag.
+
+```blood
+let defaults = mirror.runtime.FakeDefaults.new()
+defaults.set(["spec"], "{}")?
+defaults.set(["spec", "replicas"], "3")?
+defaults.set_nullable(["spec", "mode"], "\"auto\"")?
+defaults.set(["spec", "workers", "[]", "enabled"], "true")?
+```
+
+Each path component names one property. `[]` means each array element.
+A missing parent stays absent unless it has an explicit default of its own.
+`set` replaces an absent field or null. `set_nullable` preserves explicit
+nulls. Zero, false and empty strings survive. The fake applies these
+rules on parent writes. Omitted defaults remain available for other
+apply managers to claim, and can return when an owner drops them.
+
+Use non-null JSON values of at most 64 KiB each, with up to 1,024 rules
+and 1 MiB of defaults total per kind. Paths start at `spec` and contain
+at most 32 components of up to 256 bytes each. Dynamic map keys, status
+defaults and full admission validation still require a test API server.
+See [offline tests](../pkg/client/fake/api_fake_defaults_test.blood) and the
+[example client](../test/bloodclient/src/generated_defaults.blood).
+
+## Track apply ownership in the fake
+
+Enable `apply: true` per `FakeResource` for [server-side apply tests](../pkg/client/fake/api_fake_apply_test.blood).
+Use the same `api.apply_object` and `api.apply_status` calls as on the
+server. A manager can create an object, share ownership by applying
+an equal value, relinquish a field by omission or force a conflicting
+transfer. The fake tracks map fields independently. Arrays are
+atomic by default. Dry runs preview the result without changing ownership,
+revision or watch history. Identical reapplication is a no-op.
+
+The fake supports JSON intent, labels and annotations, with a separate
+status field set on registrations that enable `status`. It rejects null
+field values, map-to-scalar shape changes and field validation options.
+The [pinned Go fake](../test/integration/fake_apply_test.go) can assign
+unchanged spec fields to a status writer. Blood follows the
+[API server](../test/integration/envtest_apply_test.go) here so a status writer
+cannot take ownership of spec fields.
+
+For a list of objects with stable identities, declare its merge key. A
+nested rule descends through the matching row in the parent list.
+
+```blood
+let rules = mirror.runtime.FakeApplyLists.new()
+rules.merge_list("spec.template.spec.containers", "name")?
+rules.merge_list("spec.template.spec.containers.env", "name")?
+let fake = mirror.runtime.ApiFake.new([mirror.runtime.FakeResource {
+    descriptor, plural: "deployments", apply: true, apply_lists: rules,
+    return_managed_fields: true, status: true,
+}])?
+```
+
+Two managers can now own different containers or different variables
+inside one container. Forcing a conflicting image change transfers that
+field. Omitting the last owned field of a row can remove the row.
+The [live Deployment test](../test/integration/envtest_apply_lists_test.go) checks
+the stored fields and their owners after a conflict, dry run and transfer.
+The [native tests](../pkg/client/fake/api_fake_apply_lists_test.blood) also cover
+condition lists in `status`, ordinary writes and escaped keys.
+
+Use `rules.merge_list_keys("spec.ports", ["port", "protocol"])?` for
+composite keys and `rules.set_list("spec.regions")?` for scalar sets.
+Each key column or set holds one type across existing and incoming values
+in that list. Valid values are strings, signed 64-bit integers and booleans.
+Only sets allow empty strings. Rows require every key and a unique key
+combination. Existing rows keep their order and new rows append in request
+order. A missing key fails even when the [pinned Go fake](../test/integration/fake_apply_collection_test.go)
+can supply a default. Other lists are atomic. These rules are independent
+of strategic merge patch rules and of live OpenAPI discovery.
+
+With `apply: true`, add `return_managed_fields: true` on the same
+`FakeResource` to expose `metadata.managedFields` in `Object.raw`.
+Read responses, write results, watches and apply previews show `FieldsV1`
+trees grouped by field manager, operation and status subresource. Named
+ordinary writes record `Update` on changed fields. Supplying your own
+managed fields cannot grant ownership. The [native tests](../pkg/client/fake/api_fake_managed_fields_test.blood)
+and [Go comparison](../test/integration/fake_managed_fields_test.go) cover shared
+owners, omission and force. The model omits timestamps, system fields and
+unnamed writer entries. It does not distinguish scale managers.
+
+To simulate a response on one fake session, use
+`api.with_fake_interceptor<T>(check) { mut scoped => ... }?`. The callback
+sees a validated `Operation` and the prepared body. Return `.Delegate`,
+`.Reject { error }` or `.Reply(FakeReply { status: 200, body: raw })`.
+Delegation continues to the next outer hook and then the tracker.
+Synthetic replies must match the request's type and identity and supply
+their own revision where required. No synthetic write changes the tracker
+or notifies watchers. The [examples](../pkg/client/fake/api_fake_interceptor_test.blood)
+cover nested scopes, page tokens, metadata and subresources. This API
+requires an in-memory fake. Watch events use their own interceptor.
+
+For strategic patches, set `strategic: .Some(schema.clone())` on
+`FakeResource` using the matching [list policies](typed-client.md#merge-a-keyed-list).
+The [fake implementation](../pkg/client/fake/api_fake_strategic.blood) applies
+nested list edits, deletions, ordering, atomic replacements, `$retainKeys`
+and primitive merges for strings, integers and booleans. A missing schema
+returns 405. Unknown directives, ambiguous merge keys
+and invalid orders return 422 without changing the store. The
+[upstream tests](../test/integration/fake_strategic_test.go) cover concurrent
+writes, conflicts, dry runs and status isolation.
+
+Use [`ApiFake.watch`](../pkg/client/fake/api_fake_watch.blood) to observe future
+writes by any client of this store. Supply the collection's API version,
+kind and namespace. Empty namespace means all namespaces or a cluster
+resource. The subscription starts empty and has no selectors or history.
+
+```blood
+let events = fake.watch(resource)?
+defer mirror.runtime.FakeWatch.close(move events)
+let _ = api.execute(op, body)?
+let notice = events.try_next()?
+```
+
+`next()?` waits for a detached `FakeWatchEvent` with `event_type` and
+`object`. `try_next()?` returns `None` when empty. To consume from a
+scoped task, pass `events.reader()` and call `events.stop()` from the
+owner to wake it. Buffered events remain readable after stop. Cancelling
+a pending read leaves the subscription open. A subscriber that falls
+more than 100 events behind detaches and reports `WatchOverflow` after
+draining its buffer. Other subscribers and writes continue.
+
+[JSON Patch](../pkg/client/fake/api_fake_patch.blood) supports `add`, `remove`,
+`replace`, `test`, `move` and `copy` on a named object or its status.
+A failed operation rolls back the full patch. Invalid operations return
+422 and stale revisions return 409. Array indices must be canonical
+nonnegative integers. Removing the whole document is unsupported. Each
+intermediate result is limited to 8 MiB.
+
+Collection deletion accepts the same label and registered field filters
+within a concrete scope. Finalizers keep a selected object pending deletion.
+The upstream fake used in the test ignores field selectors on `DeleteAllOf`,
+so the field-filtered comparison uses an indexed LIST followed by individual
+deletes. Namespace and label cases use `DeleteAllOf` directly. For
+ordinary root and status writes other than apply, a dry run checks request shape and leaves
+the store unchanged. Like the upstream fake, it skips storage checks and
+produces no admission preview.
+Use a real test API for admission, dry-run validation and defaults outside the configured rules.
+
+The [offline Greeting test](../examples/greeting/src/fake_test.blood) uses
+two clients and the real reconciliation callback to check drift, conflict,
+status, ownership and cleanup. `make test-fake` runs the same
+[109 operations](../test/integration/offline_fake_test.go) against Blood and
+upstream's Go fake client. Use `ApiScript` to inject a precise wire failure.
+Use `make test-envtest` for admission, RBAC, defaulting, conversion and
+real watch streams. Neither offline client simulates a garbage collector.

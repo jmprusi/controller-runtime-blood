@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+/// Explicit offline CRD defaults rooted at spec. Use one literal segment
+/// per property, with "[]" reserved for every element of an array. A child
+/// rule does not create its parent. Set a parent to "{}" if that is wanted.
+/// This models defaulting, not schema validation, pruning or conversion.
+pub struct FakeDefaults {
+    priv nodes: Vec<FakeDefaultNode> = [],
+    priv count: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+priv struct FakeDefaultNode {
+    children: Map<str, u64> = Map.new<str, u64>(),
+    value: str = "",
+    nullable: bool = false,
+    cost: u64 = 0,
+}
+
+// Bound repeated insertion in array elements, including escaped key bytes.
+priv const FAKE_DEFAULT_BUDGET: u64 = 4194304
+
+pub fn FakeDefaults.new() -> FakeDefaults { FakeDefaults {} }
+
+/// Default a missing property or a nonnullable null.
+pub fn FakeDefaults.set(mut defaults: FakeDefaults, path: Vec<str>, value: str) fails { Error } {
+    register_fake_default(mut defaults, path, value, false)?
+}
+
+/// Default an absent property, preserving explicitly supplied null.
+pub fn FakeDefaults.set_nullable(mut defaults: FakeDefaults, path: Vec<str>, value: str) fails { Error } {
+    register_fake_default(mut defaults, path, value, true)?
+}
+
+priv fn checked_fake_default(value: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(value)?
+    unique_patch_keys(doc)?
+    if doc.kind()? is .Null { fail Error { message: "expected a non-null default" } }
+    fake_fragment(doc)?
+}
+
+priv fn register_fake_default(mut defaults: FakeDefaults, path: Vec<str>, value: str, nullable: bool) fails { Error } {
+    if path.is_empty() || path.len() > 32 || path[0] != "spec" || (path.len() > 1 && path[1] == "[]") || defaults.count >= 1024 ||
+        value.len() > 65536 || defaults.bytes + value.len() > 1048576 {
+        fail Error { message: "expected a bounded default under spec" }
+    }
+    let raw = checked_fake_default(value) ?? fail Error { message: "invalid default JSON" }
+    if path.len() == 1 && !raw.starts_with("{") { fail Error { message: "expected an object default for spec" } }
+    // Validate the entire declaration before adding a single trie edge.
+    let index = 0u64
+    for part in path {
+        if part.is_empty() || part.len() > 256 { fail Error { message: "invalid default path component" } }
+        if index >= defaults.nodes.len() { continue }
+        let node = defaults.nodes[index]
+        let array = part == "[]"
+        if (!node.children.is_empty() && node.children.contains("[]") != array) ||
+            (!node.value.is_empty() && !node.value.starts_with(if array { "[" } else { "{" })) {
+            fail Error { message: "incompatible default parent" }
+        }
+        index = node.children.lookup(part) ?? defaults.nodes.len()
+    }
+    if index < defaults.nodes.len() {
+        let node = defaults.nodes[index]
+        if !node.value.is_empty() || (!node.children.is_empty() &&
+            !raw.starts_with(if node.children.contains("[]") { "[" } else { "{" })) {
+            fail Error { message: "duplicate or incompatible default" }
+        }
+    }
+    if defaults.nodes.is_empty() { defaults.nodes.push(FakeDefaultNode {}) }
+    index = 0
+    for part in path {
+        if defaults.nodes[index].children.lookup(part) is .Some(next) { index = next }
+        else {
+            let next = defaults.nodes.len()
+            defaults.nodes[index].children.insert(part.clone(), next)
+            defaults.nodes.push(FakeDefaultNode {})
+            index = next
+        }
+    }
+    defaults.nodes[index].value = move raw
+    defaults.nodes[index].nullable = nullable
+    defaults.nodes[index].cost = value.len() + std.json.encode(path[path.len()-1]).len() + 2
+    defaults.bytes += value.len()
+    defaults.count += 1
+}
+
+// Never allocate a missing parent implicitly. Insert defaults before
+// walking its children, so fields inside a default object are also filled.
+priv fn fill_fake_defaults(defaults: FakeDefaults, index: u64, supplied: str, mut budget: u64)
+    -> str from {} fails { Error, std.json.Bad } {
+    let node = defaults.nodes[index]
+    let value = supplied.clone()
+    if !node.value.is_empty() && (value.is_empty() || (value == "null" && !node.nullable)) {
+        if node.cost > budget { fail Error { message: "fake defaults expanded too far" } }
+        budget -= node.cost
+        value = node.value.clone()
+    }
+    if node.children.is_empty() || value.is_empty() || value == "null" { return move value }
+    if node.children.lookup("[]") is .Some(item) {
+        let list = document(value)?
+        let entries = Vec.new<str>()
+        loop {
+            let .Some(child) = list.next_elem()? else { break }
+            entries.push(fill_fake_defaults(defaults, item, fake_fragment(child)?, mut budget)?)
+        }
+        return strategic_array(entries)
+    }
+    let fields = fake_fields(value)?
+    for name in node.children.keys_view() {
+        let .Some(child) = node.children.lookup(name) else { continue }
+        let old = fields.remove(name) ?? ""
+        let next = fill_fake_defaults(defaults, child, old, mut budget)?
+        if !next.is_empty() { fields.insert(name.clone(), move next) }
+    }
+    fake_object(fields)
+}
+
+// Save the explicit pre-default spec only if a field was actually filled.
+// Ownership compares these two images after processing the user's fields.
+priv fn default_fake_spec(resource: FakeResource, mut fields: Map<str, str>, available: u64) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    if resource.defaults.nodes.is_empty() { return .None }
+    let .Some(index) = resource.defaults.nodes[0].children.lookup("spec") else { return .None }
+    let old = fields.get_cloned("spec") ?? ""
+    let budget = available
+    let next = fill_fake_defaults(resource.defaults, index, old, mut budget)?
+    if budget == available { return .None }
+    fields.insert("spec", move next)
+    .Some(move old)
+}

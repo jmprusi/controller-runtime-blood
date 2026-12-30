@@ -1,0 +1,7 @@
+Package {
+    name: "bloodenvtest",
+    entry: "bloodenvtest.main",
+    caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Process],
+    test_caps: [.Fs, .Random],
+    deps: [Dep { name: "tls", caps: [.Fs] }],
+}

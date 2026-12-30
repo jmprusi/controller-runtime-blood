@@ -1,0 +1,24 @@
+namespace mirror.runtime
+
+test "managed fields transform preserves arbitrary values and nested templates" {
+    let raw = r#"{"apiVersion":"example.dev/v1","kind":"Job","metadata":{"name":"run","namespace":"dev","uid":"uid-1","resourceVersion":"3","managed\u0046ields":[{"manager":"large","operation":"Update","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{}}}],"labels":{"managedFields":"visible"},"sequence":987654321098765432101234},"spec":{"template":{"metadata":{"managedFields":[{"manager":"keep"}]}},"fraction":1.23000000000012345678}}"#
+    let target = Resource { version: "example.dev/v1", kind: "Job", ns: "dev" }
+    for partial in [true, false] {
+        for list in [true, false] {
+            let item = observed_object(document(raw)?, target, list, false, partial, true)?
+            let doc = document(item.raw)?
+            let meta = doc.field("metadata")?
+            assert meta.field("labels")?.field("managedFields")?.as_str()? == "visible"
+            assert meta.get_field("managedFields")?.is_none()
+            assert std.bytes.to_str(meta.field("sequence")?.raw()?)? == "987654321098765432101234"
+            if partial { assert doc.get_field("spec")?.is_none() }
+            else {
+                let spec = doc.field("spec")?
+                assert std.bytes.to_str(spec.field("fraction")?.raw()?)? == "1.23000000000012345678"
+                assert spec.field("template")?.field("metadata")?.get_field("managedFields")?.is_some()
+            }
+            let full = observed_object(document(raw)?, target, list, false, partial, false)?
+            assert document(full.raw)?.field("metadata")?.get_field("managedFields")?.is_some()
+        }
+    }
+}

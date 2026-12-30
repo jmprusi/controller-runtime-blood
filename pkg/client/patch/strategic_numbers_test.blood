@@ -1,0 +1,149 @@
+namespace mirror.runtime
+
+// As in TestStrategicNumbers, weights is a synthetic field used to
+// exercise patch semantics, not an actual member of the Kubernetes Pod.
+priv const FRACTION_SOURCE: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"n","namespace":"dev","uid":"one","resourceVersion":"1"},"spec":{"weights":[0.1]}}"#
+
+priv fn number_schema() -> StrategicSchema from {} fails { Error } {
+    let schema = StrategicSchema.new("v1", "Pod")?
+    schema.merge_numbers("spec.weights")?
+    move schema
+}
+
+test "strategic numbers create scalar order and deletion directives on fractional and integer lists" {
+    let schema = number_schema()?
+    compare_directives(schema, r#"{"weights":[2.5,10.5,-7.5,4.5]}"#, r#"{"weights":[9.5,4.5,1.5]}"#,
+        r#"{"$deleteFromPrimitiveList/weights":[-7.5,10.5,2.5],"$setElementOrder/weights":[9.5,4.5,1.5],"weights":[9.5,1.5]}"#)?
+    compare_directives(schema, r#"{"weights":[0.1,0.2,0.3]}"#, r#"{"weights":[0.3,0.1,0.2]}"#,
+        r#"{"$setElementOrder/weights":[0.3,0.1,0.2]}"#)?
+    compare_directives(schema, r#"{"weights":[2.5]}"#, r#"{"weights":[0.1,1e-7]}"#,
+        r#"{"weights":[0.1,1e-7],"$deleteFromPrimitiveList/weights":[2.5],"$setElementOrder/weights":[0.1,1e-7]}"#)?
+    compare_directives(schema, r#"{"weights":[9007199254740992,9007199254740993]}"#,
+        r#"{"weights":[9007199254740993,9223372036854775807]}"#,
+        r#"{"weights":[9223372036854775807],"$deleteFromPrimitiveList/weights":[9007199254740992],"$setElementOrder/weights":[9007199254740993,9223372036854775807]}"#)?
+    let base = Object.from_json(FRACTION_SOURCE.replace("[0.1]", "[1.25,2.5]"))?
+    assert schema.patch(base, base.raw.replace("[1.25,2.5]", "[125e-2,2.5000]"), false)? == "{}"
+}
+
+test "strategic numbers distinguish JSON spelling from Go scalar ordering without rounding" {
+    let schema = number_schema()?
+    let items = "[0.00001,0.0001,2.5,1000000.5,1e-7,1e-10,0.000001,999999.5]"
+    let original = Object.from_json(FRACTION_SOURCE.replace("[0.1]", items))?
+    let empty = FRACTION_SOURCE.replace("[0.1]", "[]")
+    let delta = schema.patch(original, empty, false)?
+    assert delta == r#"{"spec":{"$deleteFromPrimitiveList/weights":[0.0001,1000000.5,0.00001,0.000001,1e-7,1e-10,2.5,999999.5]}}"#
+    let added = schema.patch(Object.from_json(empty)?, empty.replace("[]","[5e-324,1.5e-6]"), false)?
+    assert added == r#"{"spec":{"weights":[5e-324,0.0000015]}}"#
+    let old = Object.from_json(FRACTION_SOURCE)?
+    let desired = old.raw.replace("[0.1]", "[0.10000000000000002,0.1,-15E-6,-1.25E+7]")
+    let whole_float: Option<str> = try schema.patch(old, desired, false)
+    assert whole_float.is_none()
+    let change = schema.patch(old, desired.replace("-1.25E+7", "-1000000.25"), false)?
+    assert change.contains("[0.10000000000000002,-0.000015,-1000000.25]")
+}
+
+test "strategic numbers decline lossy ambiguous or heterogeneous edits on either side" {
+    let schema = number_schema()?
+    let old = Object.from_json(FRACTION_SOURCE)?
+    for invalid in [
+        "[0.1,1]", "[0.1,10e-2]", "[1.0]", "[-0]", "[1e0]", "[1e300]", "[1e500]",
+        "[0.10000000000000001]", "[1e-9999]", "[9223372036854775808]", "[-9223372036854775809]",
+        "[null]", "[true]", r#"["0.5"]"#, "[{}]", "[[1.2]]",
+    ] {
+        let desired = old.raw.replace("[0.1]", invalid)
+        let patch: Option<str> = try schema.patch(old, desired, false)
+        assert patch.is_none()
+        let invalid_old = Object.from_json(desired)?
+        let unchanged: Option<str> = try schema.patch(invalid_old, desired, false)
+        assert unchanged.is_none()
+    }
+    let type_change: Option<str> = try schema.patch(old, old.raw.replace("[0.1]", "[1]"), false)
+    assert type_change.is_none()
+    assert (try schema.merge_integers("spec.weights")).is_err()
+    assert (try schema.merge_numbers("spec.weights.child")).is_err()
+}
+
+test "strategic numbers derive OpenAPI merge policies and keep unconfigured arrays atomic" {
+    let model = r#"{"openapi":"3.0.0","components":{"schemas":{
+        "io.k8s.api.core.v1.Pod":{"x-kubernetes-group-version-kind":[{"group":"","version":"v1","kind":"Pod"}],"properties":{
+            "spec":{"type":"object","properties":{
+                "weights":{"type":"array","x-kubernetes-patch-strategy":"merge","items":{"$ref":"\u0023/components/schemas/Weight"}},
+                "atomic":{"type":"array","items":{"type":"number"}}
+            }}
+        }},
+        "Weight":{"type":"number","format":"double"}
+    }}}"#
+    for format in ["double", "float", ""] {
+        let schema = StrategicSchema.from_openapi_v3("v1", "Pod", model.replace("double", format))?
+        compare_directives(schema, r#"{"weights":[0.1],"atomic":[0.3]}"#, r#"{"weights":[0.2,0.1],"atomic":[0.4]}"#,
+            r#"{"weights":[0.2],"$setElementOrder/weights":[0.2,0.1],"atomic":[0.4]}"#)?
+    }
+    let unsupported = StrategicSchema.from_openapi_v3("v1", "Pod", model.replace("double", "bigdecimal"))?
+    let old = Object.from_json(FRACTION_SOURCE)?
+    let patch: Option<str> = try unsupported.patch(old, old.raw.replace("[0.1]", "[0.2]"), false)
+    assert patch.is_none()
+}
+
+test "strategic numbers validate before discovery and emit exact canonical JSON with an optimistic lock" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["patch"]}]}"# },
+        ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/n", reply: "{}" },
+    ])?
+    defer ApiScript.close(move script)
+    let old = Object.from_json(FRACTION_SOURCE)?
+    let schema = number_schema()?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for invalid in ["[1.0,0.1]", "[0.10000000000000001]", "[1,0.5]", "[0.25,25e-2]"] {
+            let attempted: Option<bool> = try api.strategic_merge_from(old, old.raw.replace("[0.1]", invalid), schema, true)
+            assert attempted.is_none()
+        }
+        assert !api.strategic_merge_from(old, old.raw.replace("[0.1]", "[1E-1]"), schema, true)?
+        assert api.strategic_merge_from(old, old.raw.replace("[0.1]", "[100e-9,1.250]"), schema, true)?
+    }
+    let calls = script.verify()?
+    assert calls.len() == 2 && calls[1].media == "application/strategic-merge-patch+json"
+    let patch = document(calls[1].body)?
+    assert patch.field("metadata")?.field("resourceVersion")?.as_str()? == "1"
+    let spec = patch.field("spec")?
+    assert review_raw(spec.field("weights")?)? == "[1e-7,1.25]"
+    assert review_raw(spec.field(r#"$setElementOrder/weights"#)?)? == "[1e-7,1.25]"
+    assert review_raw(spec.field(r#"$deleteFromPrimitiveList/weights"#)?)? == "[0.1]"
+}
+
+test "strategic numbers reject unsafe fake directives and preserve unrelated live edits" {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "pods", strategic: .Some(number_schema()?) }])?
+    defer ApiFake.close(move fake)
+    let seed = r#"{"metadata":{"name":"demo"},"spec":{"weights":[2.5,10.5,-7.5,4.5]}}"#
+    let old = Object.from_json(fake_exchange(fake, "POST", POD_PATH, seed)?.body)?
+    let concurrent = r#"{"spec":{"weights":[2.5,10.5,-7.5,4.5,5.5]}}"#
+    let live = fake_exchange(fake, "PATCH", FAKE_POD_DEMO, concurrent)?
+    assert live.code == 200
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    for invalid in [
+        r#"{"spec":{"weights":[1]}}"#,
+        r#"{"spec":{"weights":[0.10000000000000001]}}"#,
+        r#"{"spec":{"weights":[1.25,125e-2]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/weights":[4]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/weights":[2.5,25e-1]}}"#,
+        r#"{"spec":{"$setElementOrder/weights":[4]}}"#,
+        r#"{"spec":{"$setElementOrder/weights":[2.5,2.50]}}"#,
+        r#"{"spec":{"$setElementOrder/weights":[2.5],"$deleteFromPrimitiveList/weights":[25e-1]}}"#,
+    ] {
+        assert strategic_request(fake, FAKE_POD_DEMO, invalid)?.code == 422
+    }
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == live.body && watch.try_next()?.is_none()
+    let desired = old.raw.replace("[2.5,10.5,-7.5,4.5]", "[9.5,4.5,1.5]")
+    let schema = number_schema()?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        assert api.strategic_merge_from(old, desired, schema, false)?
+        let event = expect_fake_event(watch, "MODIFIED", "dev", "demo")?
+        applied_fields(event, r#"{"spec":{"weights":[9.5,4.5,1.5,5.5]}}"#)?
+        assert api.execute(old.operation("get"), "")? == event.raw && watch.try_next()?.is_none()
+    }
+}

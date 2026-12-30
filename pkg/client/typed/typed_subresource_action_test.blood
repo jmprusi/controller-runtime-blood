@@ -1,0 +1,69 @@
+namespace mirror.runtime
+
+priv const SUB_ACTION_DISCOVERY: str = r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get","list"]},{"name":"pods/eviction","kind":"Eviction","group":"policy","version":"v1","namespaced":true,"verbs":["create"]}]}"#
+
+priv fn eviction_action() -> TypedAction<CheckPermission, BindingReceipt> from {} fails { Error } {
+    let pod = Resource { version: "v1", kind: "Pod", ns: "demo" }
+    pod.typed_subresource_action<CheckPermission, BindingReceipt>("pods", "eviction", "policy/v1", "Eviction", true)?
+}
+
+test "typed actions address the parent and send the discovered subresource type" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: SUB_ACTION_DISCOVERY },
+        ApiStep { method: "POST", path: "/api/v1/namespaces/demo/pods/job/eviction?dryRun=All&fieldValidation=Strict",
+            reply: r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"# },
+        ApiStep { method: "POST", path: "/api/v1/namespaces/demo/pods/job/eviction",
+            reply: r#"{"kind":"Status","apiVersion":"v1","status":"Failure"}"# },
+        ApiStep { method: "POST", path: "/api/v1/namespaces/demo/pods/job/eviction", status: 429,
+            reply: r#"{"kind":"Status","code":429,"reason":"TooManyRequests"}"# },
+    ])?
+    defer ApiScript.close(move script)
+    let binding = eviction_action()?
+    let req = CheckPermission { spec: PermissionQuery { verb: "test" } }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ack = api.submit_typed(binding, req, ActionOptions { name: "job", dry_run: true, field_validation: "Strict" })?
+        assert ack.status == "Success"
+        for _ in 0..2 {
+            let failed: Option<BindingReceipt> = try api.submit_typed(binding, req, ActionOptions { name: "job" })
+            assert failed.is_none()
+        }
+    }
+    let calls = script.verify()?
+    let value = document(calls[1].body)?
+    let meta = value.field("metadata")?
+    assert meta.field("name")?.as_str()? == "job" && meta.field("namespace")?.as_str()? == "demo"
+    assert value.field("kind")?.as_str()? == "Eviction" && value.field("apiVersion")?.as_str()? == "policy/v1"
+    assert calls.len() == 4 && calls[1].body == calls[2].body && calls[2].body == calls[3].body
+}
+
+test "typed actions reject changed subresource discovery before delegation" {
+    let binding = eviction_action()?
+    let req = CheckPermission { spec: PermissionQuery { verb: "test" } }
+    for raw in [
+        SUB_ACTION_DISCOVERY.replace("policy", "bad"),
+        SUB_ACTION_DISCOVERY.replace("Eviction", "Other"),
+        SUB_ACTION_DISCOVERY.replace("pods", "otherpods"),
+        SUB_ACTION_DISCOVERY.replace("create", "get"),
+        SUB_ACTION_DISCOVERY.replace(r#""create""#, r#""create","update""#),
+        SUB_ACTION_DISCOVERY.replace(r#""namespaced":true"#, r#""namespaced":false"#),
+    ] {
+        let script = ApiScript.new([ApiStep { method: "GET", path: "/api/v1", reply: raw.clone() }])?
+        defer ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer ApiClient.close(move api)
+            let failed: Option<BindingReceipt> = try api.submit_typed(binding, req, ActionOptions { name: "job" })
+            assert failed.is_none()
+        }
+        assert script.verify()?.len() == 1
+    }
+    let pod = Resource { version: "v1", kind: "Pod", ns: "demo" }
+    for sub in ["", "status", "../x", "exec", "log", "proxy"] {
+        assert (try pod.typed_subresource_action<CheckPermission, BindingReceipt>("pods", sub, "policy/v1", "Eviction", true)).is_err()
+    }
+    for name in ["", "x/y", ".."] {
+        assert (try action_operation(binding, ActionOptions { name: name.clone() })).is_err()
+    }
+}

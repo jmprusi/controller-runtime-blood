@@ -1,0 +1,49 @@
+namespace mirror.runtime
+
+test "decoded pages use discovery scope, preserve omitted item types and keep raw numbers" {
+    let discovery = Discovery { version: "v1", resources: [
+        APIResource { kind: "Pod", name: "pods/status", namespaced: false },
+        APIResource { kind: "Pod", name: "pods", namespaced: true },
+        APIResource { kind: "Namespace", name: "namespaces", namespaced: false },
+    ] }
+    let pods = Resource { version: "v1", kind: "Pod" }
+    let cluster = Resource { version: "v1", kind: "Namespace" }
+    let scope = list_scope(discovery, pods)
+    assert scope.ns == "*" && list_scope(discovery, cluster).ns.is_empty()
+    pods.ns = "dev"
+    assert list_scope(discovery, pods).ns == "dev"
+    let page = ObjectList { api_version: "v1", kind: "Roster" }
+    let keys = Map.new<str, bool>()
+    let first = r#"{"apiVersion":"v1","kind":"Roster","metadata":{"resourceVersion":"10","continue":"https://not-a-url.test/path?&","remainingItemCount":1},"items":[{"metadata":{"namespace":"dev","name":"app","uid":"a","resourceVersion":"2"},"spec":{"large":123456789012345678901234567890}}]}"#
+    let second = r#"{"apiVersion":"v1","kind":"Roster","metadata":{"resourceVersion":"10"},"items":[{"metadata":{"namespace":"prod","name":"app","uid":"b","resourceVersion":"3"}}]}"#
+    append_page(mut page, scope, first, mut keys, ListOptions {})?
+    assert page.continuation == "https://not-a-url.test/path?&" && page.resource_version == "10"
+    assert page.items.len() == 1 && page.items[0].kind == "Pod" && page.items[0].version == "v1"
+    assert page.items[0].metadata.ns == "dev" && page.items[0].metadata.uid == "a"
+    append_page(mut page, scope, second, mut keys, ListOptions {})?
+    assert page.continuation.is_empty() && page.items.len() == 2 && page.items[1].metadata.ns == "prod"
+    let encoded = list_json(page)
+    assert encoded.contains("123456789012345678901234567890")
+    assert !encoded.contains("remainingItemCount") && !encoded.contains("continue")
+    assert !encoded.contains("Pod")
+    let duplicate: Option<()> = try append_page(mut page, scope, first, mut keys, ListOptions {})
+    assert duplicate.is_none()
+}
+
+test "decoded pages require exact item identities and one snapshot" {
+    let scope = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let base = r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"10"},"items":[{"metadata":{"namespace":"prod","name":"app","uid":"b","resourceVersion":"3"}}]}"#
+    for body in [
+        base.replace("\"namespace\":\"prod\",", ""),
+        base.replace("\"items\":[{", "\"items\":[{\"kind\":null,"),
+        base.replace("\"resourceVersion\":\"10\"", "\"resourceVersion\":\"10\",\"remainingItemCount\":-1"),
+        base.replace("\"resourceVersion\":\"10\"", "\"resourceVersion\":\"10\",\"continue\":null"),
+        base.replace("\"10\"", "\"11\""),
+        base.replace("PodList", "UnexpectedList"),
+    ] {
+        let page = ObjectList { api_version: "v1", kind: "PodList", resource_version: "10" }
+        let keys = Map.new<str, bool>()
+        let malformed: Option<()> = try append_page(mut page, scope, body, mut keys, ListOptions {})
+        assert malformed.is_none()
+    }
+}

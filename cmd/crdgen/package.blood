@@ -1,0 +1,6 @@
+Package {
+    name: "crdgen",
+    entry: "crdgen.main",
+    caps: [.Env, .Stdio, .Fs],
+    deps: [Dep { name: "yaml", caps: [] }],
+}

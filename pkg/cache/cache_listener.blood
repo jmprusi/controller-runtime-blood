@@ -1,0 +1,221 @@
+namespace mirror.runtime
+
+/// Detached informer notification. ADDED has current, MODIFIED has both
+/// images, and DELETED has previous (the delete event's last image, or
+/// the last cached image if a relist discovered the deletion).
+pub struct CacheNotice {
+    pub event_type: str,
+    pub initial: bool = false,
+    pub tombstone: bool = false,
+    pub previous: Option<Object> = .None,
+    pub current: Option<Object> = .None,
+}
+
+priv linear struct ListenerSink {
+    id: u64,
+    slot: u64,
+    ns: str,
+    controller: u64,
+    stopped: std.sync.Shared<std.sync.Atomic<bool>>,
+    events: std.sync.Sink<CacheNotice>,
+    timer: Option<std.sync.Sink<()>> = .None,
+}
+
+priv linear struct ListenerHub {
+    subscriptions: Vec<ListenerSink> = Vec.new_linear<ListenerSink>(),
+}
+
+priv fn release_listener(move entry: ListenerSink) {
+    let ListenerSink { events, timer, stopped, .. } = move entry
+    std.sync.Shared.release_atomic(move stopped)
+    std.sync.Sink.release(move events)
+    if move timer is .Some(wake) { std.sync.Sink.release(move wake) }
+}
+
+priv fn close_listener_hub(move hub: std.sync.Mutex<ListenerHub>) {
+    let ListenerHub { subscriptions } = std.sync.Mutex.into_inner(move hub)
+    for sub in move subscriptions { release_listener(move sub) }
+}
+
+/// Subscription to one existing cache feed. Close it even after stop or overflow.
+/// The owner cannot outlive the CacheReader's shared manager scope.
+pub linear struct CacheListener {
+    priv feeds: view SharedFeeds,
+    priv slot: u64,
+    priv id: u64,
+    priv generation: u64,
+    priv stream: std.sync.Channel<CacheNotice>,
+    priv remaining: std.sync.Atomic<u64>,
+    priv stopped: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// A borrowed consumer for a scoped task. Copies share one notification
+/// queue. Register separate listeners for independent notifications.
+@derive(Copy)
+pub struct CacheListenerReader {
+    priv stream: view std.sync.Channel<CacheNotice>,
+    priv remaining: view std.sync.Atomic<u64>,
+    priv stopped: view std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn listener_overflow() -> Error from {} {
+    Error { reason: "ListenerOverflow", message: "informer listener exceeded its buffer; subscribe again" }
+}
+
+// All operations that need both locks take the physical store first, then
+// the hub. An entire initial batch is enqueued under the store lock, so the
+// next writer can neither overtake the snapshot nor fall into a handoff gap.
+priv fn install_listener(mut store: ReaderStore, listener: CacheListener, controller: u64,
+    ns: str, capacity: u64) fails { Error } {
+    let keys = Vec.new<str>()
+    for key in store.objects.keys_view() {
+        let .Some(obj) = store.objects.get_view(key) else { continue }
+        if !scope_accepts(ns, obj.metadata.ns) { continue }
+        if keys.len() == capacity { fail listener_overflow() }
+        keys.push(key.clone())
+    }
+    keys.sort()
+    for key in keys {
+        let .Some(obj) = store.objects.get_cloned(key) else { continue }
+        let event = CacheNotice { event_type: "ADDED", initial: true, current: .Some(move obj) }
+        if listener.stream.try_send(move event).is_err() { fail listener_overflow() }
+    }
+    let installed = listener.feeds.listeners.with { mut hub =>
+        if hub.subscriptions.len() >= 64 { return false }
+        hub.subscriptions.push_linear(ListenerSink {
+            slot: listener.slot, id: listener.id, controller, ns: ns.clone(),
+            stopped: listener.stopped.share(), events: listener.stream.sink(),
+        })
+        true
+    }
+    if !installed { fail Error { message: "maximum of 64 active informer listeners" } }
+    store.listener_count += 1
+    listener.remaining.store(keys.len(), .Release)
+}
+
+priv fn pending_listener(feeds: SharedFeeds, slot: u64, generation: u64, capacity: u64)
+    -> CacheListener from { feeds } {
+    CacheListener {
+        feeds, slot, generation, id: std.sync.next_unique_id(),
+        stream: std.sync.Channel.new<CacheNotice>(capacity), remaining: std.sync.Atomic.new(0u64),
+        stopped: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+/// Register against an existing static feed only. A listener for a selected
+/// namespace set uses one concrete namespace per registration. A wildcard
+/// feed accepts "*" only when it has no separate namespace feeds. The bounded
+/// queue includes the initial snapshot and never blocks the producer.
+pub fn CacheReader.listen(reader: CacheReader, resource: Resource, capacity: u64)
+    -> CacheListener from { reader } fails { Error } {
+    validate_scope(resource)?
+    if selected_scope(resource.ns) || capacity == 0 || capacity > 16384 {
+        fail Error { message: "listen requires one feed and capacity 1..16384" }
+    }
+    let slot = reader_slot(reader, resource) ?? fail Error { message: "unregistered static listener resource" }
+    if resource.ns == "*" && !reader.feeds.sources[slot].excluded.is_empty() {
+        fail Error { message: "partitioned wildcard listeners require a concrete namespace" }
+    }
+    if !reader.feeds.sources[slot].readable { fail Error { message: "static feed is not readable" } }
+    wait_cache(reader, slot, "")?
+    let listener = pending_listener(reader.feeds, slot, 0, capacity)
+    errdefer CacheListener.close(move listener)
+    let result = reader.feeds.stores[slot].with { mut store =>
+        try install_listener(mut store, listener, reader.id, resource.ns, capacity)
+    }
+    if move result is .Err(err) { fail err }
+    move listener
+}
+
+pub fn CacheListener.reader(listener: CacheListener) -> CacheListenerReader from { listener } {
+    CacheListenerReader { stream: listener.stream, remaining: listener.remaining, stopped: listener.stopped }
+}
+
+priv fn initial_remaining(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+priv fn consumed_initial(n: std.sync.Atomic<u64>) { let _ = n.fetch_sub(1, .SeqCst) }
+priv fn listener_stopped(stopped: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stopped.with { flag => flag.load(.Acquire) }
+}
+
+priv fn stop_listener(move sink: ListenerSink) {
+    sink.stopped.with { flag => flag.store(true, .Release) }
+    release_listener(move sink)
+}
+
+/// True when the last initial ADDED has been handed to a consumer, or
+/// immediately for an empty initial snapshot.
+pub fn CacheListenerReader.has_synced(reader: CacheListenerReader) -> bool {
+    initial_remaining(reader.remaining) == 0
+}
+
+pub fn CacheListener.has_synced(listener: CacheListener) -> bool {
+    listener.reader().has_synced()
+}
+
+priv fn remove_subscription(mut hub: ListenerHub, listener: CacheListener) -> bool {
+    for i in 0..hub.subscriptions.len() {
+        if hub.subscriptions[i].id != listener.id { continue }
+        let sub = hub.subscriptions.swap_remove(i) ?? break
+        stop_listener(move sub)
+        return true
+    }
+    false
+}
+
+priv fn detach_listener(mut store: ReaderStore, listener: CacheListener) {
+    let removed = listener.feeds.listeners.with { mut hub => remove_subscription(mut hub, listener) }
+    if removed { store.listener_count -= 1 }
+}
+
+/// Idempotent. Wake a blocked consumer and leave queued events readable.
+pub fn CacheListener.stop(listener: CacheListener) {
+    if listener.generation != 0 {
+        stop_dynamic_listener(listener)
+    } else {
+        listener.feeds.stores[listener.slot].with { mut store => detach_listener(mut store, listener) }
+    }
+}
+
+/// Unsubscribe and release unread events. No draining is required.
+pub fn CacheListener.close(move listener: CacheListener) {
+    listener.stop()
+    let CacheListener { stream, stopped, .. } = move listener
+    std.sync.Shared.release_atomic(move stopped)
+    std.sync.Channel.release(move stream)
+}
+
+priv fn deliver_notice(reader: CacheListenerReader, move notice: CacheNotice) -> Option<CacheNotice> from {} {
+    if notice.initial { consumed_initial(reader.remaining) }
+    .Some(move notice)
+}
+
+priv fn listener_end(reader: CacheListenerReader) -> Option<CacheNotice> from {} fails { Error } {
+    if !reader.stream.is_closed() { fail Error { reason: "Cancelled", message: "listener wait cancelled" } }
+    if listener_stopped(reader.stopped) { return .None }
+    fail listener_overflow()
+}
+
+/// Wait for a notice. None indicates a stopped, drained listener. Overflow
+/// disconnects the listener and is reported after all earlier notices.
+pub fn CacheListenerReader.next(reader: CacheListenerReader) -> Option<CacheNotice> from {} fails { Error } {
+    let event = reader.stream.recv() ?? return listener_end(reader)?
+    deliver_notice(reader, move event)
+}
+
+pub fn CacheListener.next(listener: CacheListener) -> Option<CacheNotice> from {} fails { Error } {
+    listener.reader().next()?
+}
+
+/// Never wait. None indicates empty or stopped, with the same overflow error.
+pub fn CacheListenerReader.try_next(reader: CacheListenerReader) -> Option<CacheNotice> from {} fails { Error } {
+    let received = reader.stream.try_recv()
+    match move received {
+        .Ok(event) => deliver_notice(reader, event.clone()),
+        .Err(.Empty) => .None,
+        .Err(.Closed) => listener_end(reader)?,
+    }
+}
+
+pub fn CacheListener.try_next(listener: CacheListener) -> Option<CacheNotice> from {} fails { Error } {
+    listener.reader().try_next()?
+}

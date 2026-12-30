@@ -1,0 +1,129 @@
+namespace mirror.runtime
+
+// The signal or handle owner survives the structured cancellation scope.
+// Remember the authenticated endpoint of the acquired Lease, not an open
+// connection or a kubeconfig file that could select another cluster later.
+priv linear struct LeaseHandoff {
+    identity: Option<tls.ClientIdentity> = .None,
+    endpoint: Option<Endpoint> = .None,
+    until: u64 = 0,
+}
+
+priv fn close_handoff(move lock: std.sync.Mutex<LeaseHandoff>) {
+    let LeaseHandoff { identity, .. } = move std.sync.Mutex.into_inner(move lock)
+    if move identity is .Some(id) { tls.ClientIdentity.wipe(move id) }
+}
+
+priv fn remember_lease(release: Option<view std.sync.Mutex<LeaseHandoff>>, binding: Binding, e: LeaderElection, start: u64) {
+    if !e.release_on_cancel { return }
+    let .Some(handoff) = release else { return }
+    handoff.with { mut state =>
+        if !(e.lock is .Custom) && state.endpoint.is_none() {
+            if binding.identity is .Some(slot) {
+                let id = slot.with { mut item => retained_identity(item) }
+                let prior = std.mem.replace(mut state.identity, move id)
+                if move prior is .Some(old) { tls.ClientIdentity.wipe(move old) }
+            }
+            state.endpoint = .Some(binding.endpoint.clone())
+        }
+        state.until = start + e.deadline * 1_000_000_000
+    }
+}
+
+priv fn release_budget(until: u64, now: u64) -> u64 {
+    let remaining = until.saturating_sub(now)
+    if remaining < 2_000_000_000 { remaining } else { 2_000_000_000 }
+}
+
+// False leaves recovery to the lease expiration path. A clean local
+// shutdown is still complete even when the API server is unreachable.
+priv fn release_after_join(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElection) -> bool
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let until = handoff.with { mut state => state.until }
+    let budget = release_budget(until, std.sys.Clock.now())
+    if budget == 0 { return false }
+    // A failed handoff falls back to normal expiry, preserving a clean stop.
+    try {
+        with_timeout(std.time.nanos(budget)) { release_current(handoff, e)? }
+        true
+    } catch {
+        std.tasks.Timeout { .. } => false,
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+        Error { .. } => false,
+    }
+}
+
+priv fn release_current(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElection)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if e.lock is .Custom { return release_custom_lock(e)? }
+    let .Some(endpoint) = handoff.with { mut state => state.endpoint.take() } else { return }
+    let identity = handoff.with { mut state => state.identity.take() }
+    let client = connect_identity(move endpoint, move identity)
+    defer close_client(move client)
+    let path = "${lease_path(e)}/${e.id}"
+    for _ in 0..2 {
+        let reply = exchange(mut client, "get", path, "")?
+        let body = checked_body(move reply)?
+        let .Some(patch) = release_patch(body, e, micro_time(std.sys.Clock.wall()))? else { return }
+        let updated = exchange(mut client, "patch", path, patch)?
+        if updated.http_code != 409 { return }
+        let status = response_error(updated.http_code, updated.body, 0)
+        if status.code != 409 || (!status.reason.is_empty() && status.reason != "Conflict") { return }
+        // Only a conflict permits one retry. Re-check the current holder.
+    }
+}
+
+priv fn release_patch(body: str, e: LeaderElection, stamp: str)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    if e.lock is .Lease { unique_patch_keys(document(body)?)? }
+    let old = parse_lock(body, e)?
+    if e.identity.is_empty() || old.holder != e.identity { return .None }
+    .Some(encode_lock(e, release_write(old, e, stamp)))
+}
+
+priv fn release_write(old: ElectionRecord, e: LeaderElection, stamp: str) -> LeaseWrite from {} {
+    let spec = LeaseSpec { holder: "", duration: 1, transitions: old.transitions,
+        acquired: stamp.clone(), renewed: stamp.clone() }
+    LeaseWrite { metadata: LeaseMetadata { version: old.version.clone(), labels: e.labels.clone() }, spec }
+}
+
+test "release is a bounded optimistic update from a fresh unambiguous owner" {
+    let e = LeaderElection { id: "lease", ns: "dev", identity: "self" }
+    assert !e.release_on_cancel
+    let stamp = "2026-01-02T03:04:05.000000Z"
+    let record = r#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"lease","namespace":"dev","resourceVersion":"23"},"spec":{"holderIdentity":"self","leaseDurationSeconds":10,"leaseTransitions":5}}"#
+    let .Some(body) = release_patch(record, e, stamp)? else { assert false; return }
+    let doc = document(body)?
+    assert doc.field("metadata")?.str_or("resourceVersion", "")? == "23"
+    let spec = doc.field("spec")?
+    assert spec.str_or("holderIdentity", "missing")?.is_empty()
+    assert spec.u64_or("leaseDurationSeconds", 0)? == 1
+    assert spec.u64_or("leaseTransitions", 0)? == 5
+    assert spec.str_or("acquireTime", "")? == stamp && spec.str_or("renewTime", "")? == stamp
+    assert release_patch(record.replace("self", "other"), e, stamp)?.is_none()
+    let missing: Option<Option<str>> = try release_patch(record.replace("23", ""), e, stamp)
+    assert missing.is_none()
+    let changed: Option<Option<str>> = try release_patch(record.replace("dev", "qa"), e, stamp)
+    assert changed.is_none()
+    let duplicate = record.replace(r#""holderIdentity":"self""#, r#""holderIdentity":"other","holderIdentity":"self""#)
+    let ambiguous: Option<Option<str>> = try release_patch(duplicate, e, stamp)
+    assert ambiguous.is_none()
+    assert release_budget(0, 100) == 0
+    assert release_budget(110, 100) == 10
+    assert release_budget(3_000_000_000, 100) == 2_000_000_000
+}
+
+test "manager release option requires election and an unassigned unique flag" {
+    let manager = Manager.operators()
+    let flags = Vec.new<str>()
+    let arg = "--leader-election-release-on-cancel"
+    assert (try manager.options([arg.clone()], mut flags)).is_err()
+    assert (try manager.options(["--leader-election-release-on-cancel=true"], mut flags)).is_err()
+    assert (try manager.options([arg.clone(), arg.clone()], mut flags)).is_err()
+    let _ = manager.options(["--leader-elect", "--leader-election-id=lease", "--leader-election-identity=me",
+                            "--leader-election-namespace=dev", arg], mut flags)?
+    let .Some(e) = manager.election else { assert false; return }
+    assert e.release_on_cancel && flags.is_empty()
+}

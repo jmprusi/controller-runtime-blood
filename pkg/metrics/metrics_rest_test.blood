@@ -1,0 +1,49 @@
+namespace mirror.runtime
+
+test "REST request counters are manager-local, lazy and inherited by replacement clients" {
+    let first = rest_counters(true)
+    defer close_rest_slot(move first)
+    let other = rest_counters(true)
+    defer close_rest_slot(move other)
+    let state = new_lifecycle(0)
+    state.rest = .Some(first[0])
+    assert !metrics_text(state).contains("rest_client_")
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let endpoint = Endpoint { authority: "[::1]:7443", config: .None, addresses: [],
+            token: "secret", base_path: "/private", server_name: "sni.local" }
+        let client = connect_observed(move endpoint, .None, state.rest)
+        let replacement = fresh_connection(client)
+        defer close_client(move replacement)
+        rest_result(client, "GET", 200)
+        close_client(move client)
+        rest_result(replacement, "GET", 200)
+        rest_result(replacement, "PATCH", 409)
+        rest_result(replacement, "DELETE", 0)
+        rest_result(replacement, "unknown", 201)
+    }
+    let text = metrics_text(state)
+    assert text.contains("# TYPE rest_client_requests_total counter\n")
+    assert text.contains("rest_client_requests_total{code=\"200\",host=\"[::1]:7443\",method=\"GET\"} 2\n")
+    assert text.contains("rest_client_requests_total{code=\"409\",host=\"[::1]:7443\",method=\"PATCH\"} 1\n")
+    assert text.contains("rest_client_requests_total{code=\"<error>\",host=\"[::1]:7443\",method=\"DELETE\"} 1\n")
+    for secret in ["secret", "/private", "sni.local", "unknown"] { assert !text.contains(secret) }
+    state.rest = .Some(other[0])
+    assert !metrics_text(state).contains("rest_client_")
+}
+
+test "REST request counters reject unsafe label inputs and stay disabled by default" {
+    let disabled = rest_counters(false)
+    defer close_rest_slot(move disabled)
+    assert disabled.is_empty()
+    let metrics = rest_counters(true)
+    defer close_rest_slot(move metrics)
+    let state = new_lifecycle(0)
+    state.rest = .Some(metrics[0])
+    metrics[0].with { mut m =>
+        for bad in ["", "http://host", "user:token@host", "api/path", "line\nbreak", "a\"b", "query?x"] {
+            count_rest(m, bad, "GET", 200)
+        }
+        count_rest(m, "127.0.0.1:8080", "evil\nmethod", 201)
+    }
+    assert !metrics_text(state).contains("rest_client_")
+}

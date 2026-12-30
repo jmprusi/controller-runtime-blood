@@ -1,0 +1,54 @@
+namespace mirror.runtime
+
+priv struct CombinedBinding<I, H, D, C> {
+    initial: InformerBinding<I, H>,
+    late: SourceBinding<D, C>,
+    wait_prefix: bool,
+}
+
+/// A registration with one startup informer and an independent registry
+/// for bounded late subscriptions. Both emit to the same request queue.
+pub struct CombinedController<T, I, H, D, C> {
+    priv binding: Option<CombinedBinding<I, H, D, C>> = .None,
+}
+
+pub fn CombinedController.plain<T, I: ?Discard, H, D, C>() -> CombinedController<T, I, H, D, C> from {} {
+    CombinedController {}
+}
+
+impl<T, I: ?Discard, H, D, C> Reconciler for CombinedController<T, I, H, D, C> {}
+impl<T, I: ?Discard + Informer<T>, H: InformerHandler<T>, D: std.Portable,
+    C: SourceHandler<D> + std.Shareable> Managed for CombinedController<T, I, H, D, C> {
+    fn predicate(r: CombinedController<T, I, H, D, C>) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: CombinedController<T, I, H, D, C>, emitter: RequestEmitter) fails { Error } {
+        let .Some(b) = r.binding else {
+            if emitter.watch_registry != 0 { fail Error { message: "source registry has no handler" } }
+            return
+        }
+        let registry = b.late.registry
+        let out = emitter
+        out.paired = .Some(registry.slots)
+        if emitter.watch_slot == registry.answers.len() + 1 {
+            join_source_pool(registry, emitter)?
+            out.sync_source = b.wait_prefix
+            out.listen_informer<T, I>(b.initial.source, |event| b.initial.handler.accept(event)) { event, channel =>
+                try b.initial.handler.handle(event, channel)
+            }?
+        } else {
+            registry.serve(out, b.late.handler)?
+        }
+    }
+}
+
+/// Keep all late slots available. A dedicated startup task shares the
+/// readiness gate with the registry. It becomes ready after attachment,
+/// or after the initial prefix if the original plan set sync_source.
+pub fn ControllerBuilder.complete_informer_sources<T, I: ?Discard + Informer<T> + std.Shareable,
+    H: InformerHandler<T> + std.Shareable, D: std.Portable, C: SourceHandler<D> + std.Shareable>(
+    b: ControllerBuilder, mut m: Manager<CombinedController<T, I, H, D, C>>,
+    move initial: InformerBinding<I, H>, move late: SourceBinding<D, C>) fails { Error } {
+    let plan = late_source_plan(b, m.share_informers, late.registry)?
+    plan.config.watch_slots += 1
+    let pair = CombinedBinding { initial, late, wait_prefix: b.config.sync_source }
+    plan.complete(mut m, CombinedController { binding: .Some(move pair) })?
+}

@@ -1,0 +1,58 @@
+namespace mirror.runtime
+
+test "field paths expand selected arrays and literal qualified keys in encounter order" {
+    let obj = reader_item("app", "1", "null")
+    obj.raw = r#"{
+        "metadata":{"labels":{"app.kubernetes.io/name":"nested","app":{"kubernetes":{"io/name":"other"}}}},
+        "spec":{
+            "containers":[null,{"envFrom":[true,{"configMapRef":{"name":"z"}},{},{"configMapRef":{"name":["","a",7,"z"]}}]},
+                {"envFrom":{}},{"envFrom":[{"configMapRef":{"name":"b"}}]}],
+            "groups":[[{},{"roles.example/Key_1":["first",null,"first"]}],false,[{"roles.example/Key_1":"last"}]],
+            "matrix":[["a",7],["b",["c"]]], "a_2-b":{"9":"nine"}
+        }
+    }"#
+    assert FieldPath.parse(r#"metadata.labels["app.kubernetes.io/name"]"#)?.values(obj) == ["nested"]
+    assert FieldPath.parse(r#"metadata["labels"]["app.kubernetes.io/name"]"#)?.values(obj) == ["nested"]
+    assert FieldPath.parse(r#"metadata["name"]"#)?.values(obj) == ["app"]
+    assert FieldPath.parse("spec.containers[*].envFrom[*].configMapRef.name")?.values(obj) == ["z", "a", "z", "b"]
+    assert FieldPath.parse(r#"spec.groups[*][*]["roles.example/Key_1"]"#)?.values(obj) == ["first", "first", "last"]
+    assert FieldPath.parse("spec.matrix")?.values(obj).is_empty()
+    assert FieldPath.parse("spec.matrix[*]")?.values(obj) == ["a", "b"]
+    assert FieldPath.parse("spec.matrix[*][*]")?.values(obj) == ["a", "b", "c"]
+    assert FieldPath.parse("spec.containers.envFrom")?.values(obj).is_empty()
+    assert FieldPath.parse("spec.a_2-b.9")?.values(obj) == ["nine"]
+    assert FieldPath.parse("spec.a_2-b[*]")?.values(obj).is_empty()
+    let path = "spec"
+    for i in 0..4096 { path.push(".missing") }
+    assert FieldPath.parse(path)?.values(obj).is_empty()
+}
+
+test "field paths reject indices, wildcard expressions and unsupported literal keys" {
+    for path in [
+        "", ".", "a.", "a..b", "a[*].", "[*]", ".a", "a.[*]", "a[*]b", "a.[]", "a[0]", "a[-1]",
+        "a[*", "a[**]", "a[ * ]", "a[*]]", "a[?(@.kind)]", "a.*", "a['key']", "a[key]", "a.b/c",
+        r#"["key"]"#, r#"a["key""#, r#"a["key"]b"#, r#"a.["key"]"#, r#"a["key" ]"#, r#"a[""]"#, r#"a["*"]"#,
+        r#"a["bad key"]"#, r#"a["bad\u002ekey"]"#, r#"a["bad\"key"]"#, r#"a["bad\/key"]"#, r#"a["UPPER/key"]"#,
+        r#"a["bad../key"]"#, r#"a["/key"]"#, r#"a["key/"]"#, r#"a["x/y/z"]"#, r#"a["-key"]"#, r#"a["key."]"#,
+        r#"a["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]"#,
+    ] {
+        assert (try FieldPath.parse(path)).is_err()
+    }
+}
+
+test "nested field indexes retain old keys for updates and metadata-only deletes" {
+    let path = "spec.containers[*].envFrom[*].configMapRef.name"
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let store = new_reader_store(resource, [path.clone()])?
+    let obj = reader_item("app", "1", "null")
+    obj.raw = r#"{"spec":{"containers":[{"envFrom":[{"configMapRef":{"name":"z"}},{"configMapRef":{"name":"a"}}]},{"envFrom":[{"configMapRef":{"name":"z"}}]}]}}"#
+    let .Some(first) = dynamic_store_change(mut store, obj, false)? else { assert false; return }
+    assert first.get_cloned(path) == .Some(["a", "z"])
+    obj.metadata.version = "2"
+    obj.raw = r#"{"spec":{"containers":[{"envFrom":[{"configMapRef":{"name":"b"}}]}]}}"#
+    let .Some(updated) = dynamic_store_change(mut store, obj, false)? else { assert false; return }
+    assert updated.get_cloned(path) == .Some(["a", "b", "z"])
+    obj.raw = ""
+    let .Some(deleted) = dynamic_store_change(mut store, obj, true)? else { assert false; return }
+    assert deleted.get_cloned(path) == .Some(["b"])
+}

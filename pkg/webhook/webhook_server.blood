@@ -1,0 +1,199 @@
+namespace mirror.runtime
+
+/// A review response sent as JSON. Policy errors are converted into 400.
+pub struct WebhookResponse { pub code: u64, pub body: str }
+
+/// Supply an admission or conversion handler without coupling policy to TLS.
+pub shareable service Webhooks {
+    fn review(path: str, body: str) -> WebhookResponse fails { Error, std.json.Bad };
+}
+
+/// Serve HTTPS on loopback by default. A Service name and its CA together
+/// allow an explicit pod IPv4 bind. One HTTP/1.1 request per connection.
+pub struct WebhookServer {
+    pub address: str,
+    pub cert_file: str,
+    pub key_file: str,
+    pub service_name: str = "",
+    pub ca_file: str = "",
+    /// A dedicated startup-pinned PEM bundle requires authenticated clients.
+    pub client_ca_file: str = "",
+    /// Exact routes eligible for manager webhook metrics. An empty list
+    /// leaves metrics off, independent of the installed review handler.
+    pub metric_paths: Vec<str> = [],
+    /// Explicit method and path registration opts into JSON app dispatch.
+    pub mux: WebhookMux = WebhookMux {},
+    pub started: Option<view WebhookStarted> = .None,
+    /// Optional caller-owned channel for AdmissionRequest.respond_with_context.
+    /// Full or closed channels drop records without delaying requests.
+    pub admission_logs: Option<view std.sync.Channel<AdmissionLog>> = .None,
+    /// Host-provided combined output for CLI logging.
+    pub cli_logs: Option<view ManagerLogs> = .None,
+    /// Reopen both paths on the first new handshake after each interval.
+    /// Zero keeps the identity loaded during startup.
+    pub reload_ms: u64 = 0,
+    /// Co-hosted manager only. On signal or handle stop allow admitted
+    /// requests to finish for up to 60000ms. Zero cancels immediately.
+    pub drain_ms: u64 = 0,
+}
+
+priv fn webhook_config(args: Vec<str>) -> WebhookServer from {} fails { Error } {
+    if args.len() < 3 || args.len() > 7 { fail Error { message: "expected IP:PORT and webhook TLS options" } }
+    let cfg = WebhookServer { address: args[0].clone(), cert_file: "", key_file: "" }
+    for i in 1..args.len() {
+        let field = std.text.split_once(args[i], "=") ?? fail Error { message: "invalid webhook option" }
+        if field.after.is_empty() { fail Error { message: "missing TLS file path" } }
+        if field.before == "--tls-cert-file" && cfg.cert_file.is_empty() {
+            cfg.cert_file = field.after.clone()
+        } else if field.before == "--tls-key-file" && cfg.key_file.is_empty() {
+            cfg.key_file = field.after.clone()
+        } else if field.before == "--webhook-service-name" && cfg.service_name.is_empty() {
+            cfg.service_name = field.after.clone()
+        } else if field.before == "--webhook-client-ca-file" && cfg.client_ca_file.is_empty() {
+            cfg.client_ca_file = field.after.clone()
+        } else if field.before == "--webhook-ca-file" && cfg.ca_file.is_empty() {
+            cfg.ca_file = field.after.clone()
+        } else if field.before == "--tls-reload-ms" && cfg.reload_ms == 0 {
+            let ms = std.num.parse_u64(field.after) ?? 0
+            if ms == 0 || ms > 86_400_000 || field.after.starts_with("+") {
+                fail Error { message: "expected --tls-reload-ms between 1 and 86400000" }
+            }
+            cfg.reload_ms = ms
+        } else { fail Error { message: "invalid or duplicate webhook TLS option" } }
+    }
+    if cfg.cert_file.is_empty() || cfg.key_file.is_empty() {
+        fail Error { message: "webhook requires a certificate and key" }
+    }
+    validate_webhook_service(cfg)?
+    cfg
+}
+
+/// Pass the bind address first, followed by --tls-cert-file and --tls-key-file.
+pub fn serve_webhooks(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks, Webhooks }
+    fails { Error, std.sys.IoError } {
+    webhook_config(args)?.serve()?
+}
+
+/// Stop on SIGINT or SIGTERM, joining every connection before returning.
+pub fn WebhookServer.serve(cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks, Webhooks }
+    fails { Error, std.sys.IoError } {
+    provide { ForwardWebhooks } { cfg.serve_requests()? }
+}
+
+pub fn WebhookServer.serve_requests(cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks, WebhookHTTP }
+    fails { Error, std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let signal = std.sys.Signals.poll_fd(watcher) ?? fail Error { message: "signal watcher unavailable" }
+    race {
+        cfg.run_requests()?,
+        wait_shutdown(signal)?,
+    }
+    while std.sys.Signals.try_recv(watcher)?.is_some() {}
+}
+
+priv fn webhook_identity(cfg: WebhookServer) -> tls.TlsServer from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let cert = std.sys.Fs.read_regular_bounded(cfg.cert_file, 4 * 1024 * 1024)?
+    let names = Vec.new<str>()
+    let fallback: Option<u64> = .Some(0)
+    if !cfg.service_name.is_empty() {
+        let bundle = std.sys.Fs.read_regular_bounded(cfg.ca_file, 4 * 1024 * 1024)?
+        verify_webhook_service(cert, bundle, cfg.service_name, std.sys.Clock.wall())?
+        names.push(cfg.service_name.clone())
+        // The TLS implementation selects the sole identity when SNI is
+        // absent. A different explicit name must never fall back to it.
+        fallback = .None
+    }
+    let key = std.sys.Fs.read_regular_bounded(cfg.key_file, 4 * 1024 * 1024)?
+    defer key.zeroize()
+    let identity = tls.ServerIdentity.from_pem(cert, key, move names)
+        ?? fail Error { message: "unable to load webhook TLS certificate and key" }
+    let identities = Vec.new_linear<tls.ServerIdentity>()
+    identities.push_linear(move identity)
+    tls.TlsServer.from_config(tls.ServerConfig { identities, fallback, alpn: ["http/1.1"] })
+        ?? fail Error { message: "invalid webhook TLS configuration" }
+}
+
+/// Run under caller-controlled cancellation, without installing signal handlers.
+pub fn WebhookServer.run(cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Webhooks }
+    fails { Error } {
+    provide { ForwardWebhooks } { cfg.run_requests()? }
+}
+
+pub fn WebhookServer.run_requests(cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, WebhookHTTP }
+    fails { Error } {
+    if cfg.drain_ms != 0 { fail Error { message: "webhook drain requires a co-hosted manager" } }
+    let BoundWebhook { listener, server } = move bind_webhook(cfg)?
+    defer close_serving_identity(move server)
+    defer std.sys.Net.close_quiet(move listener)
+    run_webhook(listener, server, .None)?
+}
+
+priv linear struct BoundWebhook {
+    server: ServingIdentity,
+    listener: std.os.Fd,
+}
+
+priv fn bind_webhook(cfg: WebhookServer) -> BoundWebhook from { cfg }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Error } {
+    if cfg.reload_ms > 86_400_000 { fail Error { message: "TLS reload interval must not exceed 24 hours" } }
+    let address = webhook_address(cfg)?
+    let clients: Option<tls.ClientRoots> = .None
+    if !cfg.client_ca_file.is_empty() {
+        let pem = std.sys.Fs.read_regular_bounded(cfg.client_ca_file, 1_048_576)
+            ?? fail Error { message: "invalid webhook client CA bundle" }
+        let roots = tls.ClientRoots.from_pem(pem, std.sys.Clock.wall())
+            ?? fail Error { message: "invalid webhook client CA bundle" }
+        clients = .Some(roots)
+    }
+    let server = try { webhook_identity(cfg)? } catch {
+        std.sys.IoError { .. } => fail Error { message: "unable to read webhook TLS certificate and key" },
+        err => fail err,
+    }
+    errdefer tls.TlsServer.close(move server)
+    let listener = listen_webhook(address)?
+    BoundWebhook { server: serving_identity(cfg, move server, move clients), listener }
+}
+
+priv fn run_webhook(listener: std.os.Fd, server: ServingIdentity, metrics: Option<view WebhookMetrics>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, WebhookHTTP }
+    fails { Error } {
+    mark_webhook_started(server.settings.started)?
+    defer mark_webhook_stopped(server.settings.started)
+    let result = std.tasks.all_n<(), Error>(8, 8) { _ =>
+        try {
+            webhook_worker(listener, server, metrics)?
+            Result.Ok(())
+        } catch {
+            Error { message, .. } => Result.Err(Error { message: "webhook: $message" }),
+            std.sys.IoError { kind, .. } => Result.Err(Error { message: "webhook: $kind" }),
+        }
+    }
+    if move result is .Err(err) { fail err }
+}
+
+priv fn webhook_worker(listener: std.os.Fd, server: ServingIdentity, metrics: Option<view WebhookMetrics>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, WebhookHTTP } fails { Error, std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    defer { std.sync.IoSlot.close(move slot) ?? () }
+    loop {
+        wait_socket(mut slot, listener, .Readable, std.u64.MAX)?
+        let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            err => fail err,
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if peer_drain(metrics) is .Some(d) && d.stopping.is_set() { return }
+        // Peer failures do not take down unrelated connections or the listener.
+        try { webhook_peer(fd, server, metrics)? } catch {
+            std.sys.IoError { .. } => continue,
+            Error { .. } => continue,
+        }
+    }
+}

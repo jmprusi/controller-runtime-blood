@@ -1,0 +1,162 @@
+namespace mirror.runtime
+
+priv const FAKE_POD_DEMO: str = "/api/v1/namespaces/dev/pods/demo"
+
+priv fn strategic_store() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    let strategic = strategic_pod_schema()?
+    ApiFake.new([FakeResource { descriptor, status: true, plural: "pods", strategic: .Some(move strategic) }])?
+}
+
+priv fn seed_strategic_pod(fake: ApiFake) -> Object from {} fails { Error, std.json.Bad } {
+    let raw = STRATEGIC_POD.replace(r#""uid":"pod-uid","resourceVersion":"7","#, "")
+    let created = fake_exchange(fake, "POST", POD_PATH, raw)?
+    assert created.code == 201
+    Object.from_json(created.body)?
+}
+
+priv fn strategic_request(fake: ApiFake, path: str, body: str) -> Response from {} fails { Error } {
+    scripted_reply(fake.script, WireRequest { method: "PATCH", path, media: "application/strategic-merge-patch+json", body })?
+}
+
+test "fake strategic merge preserves concurrent edits on two clients and rolls back a stale lock" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let original = set_review_field(STRATEGIC_POD, "metadata", review_raw(document(old.raw)?.field("metadata")?)?)?
+    let desired = original.replace("first", "changed")
+    let concurrent = original.replace(r#""image":"v1""#, r#""image":"concurrent""#)
+        .replace("keep", "external").replace(STRATEGIC_SIDES, r#"{"name":"side","image":"helper"},{"name":"gone","image":"gone"},{"name":"injected","image":"prod"}"#)
+        .replace(r#""app":"demo""#, r#""app":"demo","other":"writer""#)
+    let schema = strategic_pod_schema()?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let other = fake.client()
+        defer ApiClient.close(move other)
+        let _ = other.execute(old.operation("update"), concurrent)?
+        let edited = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+        let conflict: Option<bool> = try api.strategic_merge_from(old, desired, schema, true)
+        assert conflict.is_none() && stream.try_next()?.is_none()
+        assert other.execute(old.operation("get"), "")? == edited.raw
+        assert api.strategic_merge_from(old, desired, schema, false)?
+        let incoming = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+        let latest = other.execute(old.operation("get"), "")?
+        assert latest == incoming.raw && incoming.metadata.version != edited.metadata.version
+        let expected = concurrent.replace("first", "changed")
+        assert child_matches(document(expected)?.field("spec")?, document(latest)?.field("spec")?, true)?
+        assert document(latest)?.field("metadata")?.field("labels")?.field("other")?.as_str()? == "writer"
+    }
+    assert stream.try_next()?.is_none()
+}
+
+test "fake strategic merge applies nested deletions integer keys and atomic list rules" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let original = set_review_field(STRATEGIC_POD, "metadata", review_raw(document(old.raw)?.field("metadata")?)?)?
+    let spec = r#"{"containers":[{"name":"side","image":"helper"},{"name":"app","image":"v1","args":["changed"],"env":[{"name":"C","value":"keep"},{"name":"NEW","value":"added"},{"name":"A","value":"updated"}],"ports":[{"name":"metrics","containerPort":9090},{"name":"public","containerPort":8080}]},{"name":"init","image":"new"}]}"#
+    let desired = set_review_field(original, "spec", spec)?.replace(r#""old":"drop","#, "").replace(r#","old":"drop""#, "")
+    let schema = strategic_pod_schema()?
+    let patch = schema.patch(old, desired, true)?
+    let updated = strategic_request(fake, FAKE_POD_DEMO, patch)?
+    assert updated.code == 200
+    let current = document(updated.body)?
+    assert child_matches(document(spec)?, current.field("spec")?, true)?
+    assert current.field("metadata")?.field("labels")?.get_field("old")?.is_none()
+    assert !updated.body.contains(r#"$patch"#) && !updated.body.contains(r#"$setElementOrder"#)
+    assert strategic_request(fake, FAKE_POD_DEMO, patch)?.code == 409
+    assert strategic_request(fake, "$FAKE_POD_DEMO?dryRun=All", patch)?.code == 204
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == updated.body
+}
+
+test "fake strategic merge partial order and keyed updates without explicit order" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let _ = seed_strategic_pod(fake)?
+    let reorder = r#"{"spec":{"$setElementOrder/containers":[{"name":"gone"},{"name":"app"}]}}"#
+    let first = strategic_request(fake, FAKE_POD_DEMO, reorder)?
+    assert first.code == 200
+    let names = FieldPath.parse("spec.containers[*].name")?
+    assert std.text.join(names.values(Object.from_json(first.body)?), ",") == "side,gone,app"
+    let edit = r#"{"spec":{"containers":[{"name":"app","image":"v2"},{"name":"gone","$patch":"delete"}]}}"#
+    let second = strategic_request(fake, FAKE_POD_DEMO, edit)?
+    assert second.code == 200
+    assert std.text.join(names.values(Object.from_json(second.body)?), ",") == "side,app"
+    let images = FieldPath.parse("spec.containers[*].image")?
+    assert std.text.join(images.values(Object.from_json(second.body)?), ",") == "helper,v2"
+}
+
+test "fake strategic merge rejects inconsistent order and unsupported directives before commit" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    for patch in [
+        r#"{"metadata":{"labels":{"x":"new"}},"spec":{"containers":[{"image":"missing"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"side","image":"v2"},{"name":"app","image":"v2"}],"$setElementOrder/containers":[{"name":"app"},{"name":"side"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","env":[{"$patch":"delete"}]}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","env":[{"name":"A","$patch":"delete","value":"oops"}]}]}}"#,
+        r#"{"spec":{"$setElementOrder/containers":[{"name":"app"},{"name":"app"}]}}"#,
+        r#"{"spec":{"$setElementOrder/containers":[{"name":"app","extra":"invalid"}]}}"#,
+        r#"{"spec":{"$setElementOrder/containers":[{"name":"app"}],"containers":[{"name":"side"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"side"},{"name":"side"}]}}"#,
+        r#"{"spec":{"containers":[{"name":true}]}}"#,
+        r#"{"spec":{"containers":[{"name":3,"$patch":"delete"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","$patch":"replace"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","\u0024patch":"merge"}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","args":[{"$patch":"delete"}]}]}}"#,
+        r#"{"spec":{"containers":[{"name":"app","$setElementOrder/args":["one"]}]}}"#,
+        r#"{"spec":{"$setElementOrder/unknown":[]}}"#,
+        r#"{"spec":{"$retainKeys":["containers"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/values":["a"]}}"#,
+        r#"{"$patch":"replace"}"#, r#"{"metadata":{"name":"other"}}"#,
+        r#"{"spec":{"containers":{} }}"#, r#"{"spec":{"containers":[],"containers":[]}}"#] {
+        assert strategic_request(fake, FAKE_POD_DEMO, patch)?.code == 422
+        assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == old.raw
+        assert stream.try_next()?.is_none()
+    }
+}
+
+test "fake strategic merge registration is explicit and other media stay unchanged" {
+    let wrong = fake_node()
+    wrong.strategic = .Some(strategic_pod_schema()?)
+    assert invalid_fake([move wrong])
+    let resource = FakeResource { descriptor: SchemeType { version: "v1", kind: "Pod", namespaced: true }, plural: "pods" }
+    let plain = ApiFake.new([resource.clone()])?
+    defer ApiFake.close(move plain)
+    let _ = seed_strategic_pod(plain)?
+    let edit = r#"{"spec":{"containers":[{"name":"app","image":"changed"}]}}"#
+    assert strategic_request(plain, FAKE_POD_DEMO, edit)?.code == 405
+    resource.strategic = .Some(StrategicSchema.new("v1", "Pod")?)
+    let fake = ApiFake.new([move resource])?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    assert strategic_request(fake, FAKE_POD_DEMO, edit)?.code == 422
+    assert strategic_request(fake, FAKE_POD_DEMO, r#"{"spec":{"containers":null}}"#)?.code == 422
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == old.raw
+    // RFC 7386 retains its array replacement behavior even on this GVK.
+    let replaced = fake_exchange(fake, "PATCH", FAKE_POD_DEMO, edit)?
+    assert replaced.code == 200
+    assert child_matches(document(edit)?.field("spec")?, document(replaced.body)?.field("spec")?, true)?
+}
+
+test "fake strategic merge isolates status and regular patch fields" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let patch = r#"{"spec":{"containers":[{"name":"app","image":"new"}]},"status":{"phase":"Running"}}"#
+    let status = strategic_request(fake, "$FAKE_POD_DEMO/status", patch)?
+    assert status.code == 200
+    assert child_matches(document(old.raw)?.field("spec")?, document(status.body)?.field("spec")?, true)?
+    assert document(status.body)?.field("status")?.field("phase")?.as_str()? == "Running"
+    let edit = r#"{"spec":{"containers":[{"name":"side","image":"updated"}]},"status":{"phase":"Failed"}}"#
+    let modified = strategic_request(fake, FAKE_POD_DEMO, edit)?
+    assert modified.code == 200
+    assert document(modified.body)?.field("status")?.field("phase")?.as_str()? == "Running"
+    let images = FieldPath.parse("spec.containers[*].image")?
+    assert std.text.join(images.values(Object.from_json(modified.body)?), ",") == "v1,updated,gone"
+}

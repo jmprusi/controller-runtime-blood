@@ -1,0 +1,282 @@
+namespace mirror.runtime
+
+/// A standalone, single-dispatcher controller for application-defined keys.
+/// Max pending includes running keys and timers. When full, input pauses.
+/// RetryPolicy.attempts counts the first attempt. Zero permits unlimited retries.
+@derive(Copy)
+pub struct TypedController {
+    pub workers: u64 = 1,
+    pub max_pending: u64 = 1024,
+    /// Cooperative deadline per callback, independent of projection and queue wait.
+    /// Zero leaves the callback unbounded.
+    pub reconcile_timeout_ms: u64 = 0,
+    pub retry: mirror.workqueue.RetryPolicy = mirror.workqueue.RetryPolicy {},
+}
+
+pub struct TypedRequest<K> {
+    pub key: K,
+    pub priority: i32 = 0,
+    /// Managed projections inherit dispatch priority. Nonzero priorities
+    /// override it. Use this flag to override it explicitly with zero.
+    pub override_priority: bool = false,
+}
+
+/// Counts completed calls. Successful polls and delayed results count as
+/// successes. Only actually scheduled retries increment retries.
+@derive(Copy, Eq, std.Json)
+pub struct TypedReport {
+    pub attempts: u64 = 0,
+    pub successes: u64 = 0,
+    pub errors: u64 = 0,
+    pub retries: u64 = 0,
+    pub terminal: u64 = 0,
+    pub exhausted: u64 = 0,
+}
+
+@derive(Copy)
+priv enum TypedOutcome {
+    Success { delay_ms: u64, poll: bool },
+    Failure { floor_ms: u64, terminal: bool },
+    Invalid,
+}
+
+priv struct TypedCompletion<K> {
+    item: mirror.workqueue.TypedItem<K>,
+    outcome: TypedOutcome,
+}
+
+priv fn typed_outcome(result: Result<ReconcileResult, Error>) -> TypedOutcome {
+    match result {
+        .Err(error) => .Failure { floor_ms: error.retry_after_ms, terminal: error.is_terminal },
+        .Ok(value) => {
+            if !value.changes.is_empty() { return .Invalid }
+            .Success { delay_ms: value.requeue_after_ms, poll: value.requeue }
+        },
+    }
+}
+
+priv fn complete_typed<K: Eq + std.Hash>(mut q: mirror.workqueue.TypedQueue<K>, mut report: TypedReport,
+    done: TypedCompletion<K>, now: u64) fails { Error } {
+    report.attempts += 1
+    match done.outcome {
+        .Invalid => fail Error.terminal("typed callbacks cannot return annotation changes"),
+        .Success { delay_ms, poll } => {
+            report.successes += 1
+            if poll && delay_ms == 0 { let _ = q.poll(done.item, now) }
+            else { let _ = q.finish_after(done.item, now, delay_ms) }
+        },
+        .Failure { floor_ms, terminal } => {
+            report.errors += 1
+            if terminal {
+                report.terminal += 1
+                let _ = q.finish(done.item)
+            } else if q.retry(done.item, now, floor_ms) {
+                report.retries += 1
+            } else { report.exhausted += 1 }
+        },
+    }
+}
+
+priv fn typed_workers(config: TypedController) -> u64 fails { Error } {
+    if config.workers == 0 || config.workers > 32 || config.max_pending == 0 {
+        fail Error { message: "expected 1 to 32 typed workers and positive max pending" }
+    }
+    if config.reconcile_timeout_ms > 3_600_000 {
+        fail Error { message: "invalid typed reconciliation timeout" }
+    }
+    let policy = config.retry
+    if policy.base_ms == 0 || policy.max_ms < policy.base_ms || policy.max_ms > 3_600_000 ||
+        policy.fast_attempts > 100_000 || policy.attempts > 32 || policy.qps > 100_000 ||
+        policy.burst > 100_000 || (policy.qps == 0) != (policy.burst == 0) {
+        fail Error { message: "invalid typed retry policy" }
+    }
+    std.num.min(config.workers, config.max_pending)
+}
+
+// Registering a Receiver with IoSlot closes its channel on final release.
+// Only register private channels. A dispatcher credit allows exactly one
+// receive on the borrowed source, so no event is read ahead at capacity.
+priv fn forward_typed<K: std.Portable>(input: std.sync.Channel<TypedRequest<K>>,
+    credits: std.sync.Channel<()>, incoming: std.sync.Channel<Option<TypedRequest<K>>>) {
+    loop {
+        let _ = credits.recv() ?? break
+        let event: Option<TypedRequest<K>> = try input.recv()
+        let closed = event.is_none()
+        if incoming.send(move event).is_err() || closed { break }
+    }
+}
+
+priv fn dispatch_typed<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController, workers: u64,
+    credits: std.sync.Channel<()>, incoming: std.sync.Channel<Option<TypedRequest<K>>>,
+    jobs: std.sync.Channel<mirror.workqueue.TypedItem<K>>,
+    completions: std.sync.Channel<TypedCompletion<K>>, observer: Option<view Observer>) -> TypedReport
+    needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let q = mirror.workqueue.TypedQueue.with_policy<K>(config.retry)
+    if observer is .Some(o) && o.lifecycle.queues is .Some(meters) {
+        q.set_metrics(meters[o.id])
+    }
+    let report = TypedReport {}
+    let slot = std.sync.IoSlot.new()
+    defer { std.sync.IoSlot.close(move slot) ?? () }
+    let rx = incoming.with_receiver { r => r.share() }
+    let source = slot.chan(rx)
+    std.sync.Receiver.release(move rx)
+    defer { let _ = slot.remove_chan(move source) }
+    let completed = completions.with_receiver { r => r.share() }
+    let results = slot.chan(completed)
+    std.sync.Receiver.release(move completed)
+    defer { let _ = slot.remove_chan(move results) }
+    let closed = false
+    let requested = false
+    loop {
+        if closed && q.pending() == 0 { return report }
+        let now = std.sys.Clock.now()
+        while q.running() < workers {
+            let .Some(item) = q.take(now) else { break }
+            if jobs.send(move item).is_err() { fail Error { message: "typed worker pool stopped" } }
+        }
+        if !closed && !requested && q.pending() < config.max_pending {
+            if credits.send(()).is_err() { fail Error { message: "typed source stopped" } }
+            requested = true
+        }
+        let deadline = if q.running() < workers { q.next_deadline() } else { Option<u64>.None }
+        let ready = try {
+            if !requested {
+                std.sync.wait_any(mut slot, [results.source()], deadline)?
+            } else {
+                std.sync.wait_any(mut slot, [results.source(), source.source()], deadline)?
+            }
+        } catch {
+            std.tasks.Cancelled {} => fail Error { message: "typed dispatch cancelled" },
+            std.sys.IoError { .. } => fail Error { message: "typed dispatcher wait failed" },
+        }
+        if ready == .Some(0) {
+            if slot.chan_recv(results) is .Ok(done) {
+                let at = std.sys.Clock.now()
+                q.promote(at)
+                complete_typed(mut q, mut report, done, at)?
+            }
+        } else if ready == .Some(1) {
+            let .Ok(request) = slot.chan_recv(source) else { continue }
+            requested = false
+            if request is .Some(event) {
+                q.promote(std.sys.Clock.now())
+                q.add_priority(event.key, event.priority)
+            } else { closed = true }
+        }
+    }
+}
+
+/// Borrow an application-owned channel. Closing the source drains pending
+/// keys including delayed retries and successful polls. An endless poll
+/// requires explicit task cancellation to stop. Callbacks run concurrently
+/// on distinct keys and must cooperate with cancellation. All workers join
+/// before return. The controller never closes the application channel.
+pub fn TypedController.run<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController,
+    input: std.sync.Channel<TypedRequest<K>>, callback: K -> Result<ReconcileResult, Error>)
+    -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_typed(config, input, .None, callback)?
+}
+
+priv fn report_typed(observer: Observer, outcome: TypedOutcome, started: u64, expired: bool,
+    context: Option<ReconcileContext>)
+    needs { std.sys.Clock } {
+    let result = match outcome {
+        .Success { delay_ms, poll } => {
+            if delay_ms > 0 { AttemptResult.After }
+            else if poll { AttemptResult.Poll }
+            else { AttemptResult.Success }
+        },
+        .Failure { terminal, .. } => AttemptResult.Failure { terminal },
+        .Invalid => AttemptResult.Failure { terminal: true },
+    }
+    let elapsed = std.sys.Clock.now().saturating_sub(started)
+    if observer.lifecycle.measures is .Some(meters) {
+        record_attempt(meters[observer.id], result, elapsed, expired)
+    }
+    worker_finished(observer.lifecycle, observer.id, outcome is .Success { .. })
+    if context is .Some(info) { finish_attempt_log(observer.lifecycle, info, result, elapsed, expired) }
+}
+
+priv fn wait_typed_deadline(deadline: std.tasks.CancelToken, limit: u64, elapsed: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks } {
+    if !deadline.wait_timeout(limit) {
+        elapsed.store(1, .Release)
+        deadline.cancel()
+    }
+}
+
+priv fn timed_typed(timeout_ms: u64, callback: () -> TypedOutcome) -> (TypedOutcome, bool) from {}
+    needs { std.tasks.Tasks } {
+    if timeout_ms == 0 { return (callback(), false) }
+    let elapsed = std.sync.Atomic.new<u64>(0)
+    let limit = timeout_ms * 1_000_000
+    let outcome = TypedOutcome.Invalid
+    scope {
+        let deadline = std.tasks.scope_token()
+        scope {
+            let timer = fork { wait_typed_deadline(deadline, limit, elapsed) }
+            outcome = callback()
+            deadline.cancel()
+            std.tasks.Task.cancel(move timer)
+        }
+    }
+    (outcome, elapsed.load(.Acquire) != 0)
+}
+
+priv fn run_typed<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController,
+    input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>, callback: K -> Result<ReconcileResult, Error>)
+    -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_typed_workers(config, input, observer, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+}
+
+// Forward callbacks directly into the worker scope. A closure adapting
+// another callback would have to share that captured function across tasks.
+priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController,
+    input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>,
+    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let workers = typed_workers(config)?
+    let jobs = std.sync.Channel.new<mirror.workqueue.TypedItem<K>>(workers)
+    defer std.sync.Channel.release(move jobs)
+    let completions = std.sync.Channel.new<TypedCompletion<K>>(workers)
+    defer std.sync.Channel.release(move completions)
+    let credits = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move credits)
+    let incoming = std.sync.Channel.new<Option<TypedRequest<K>>>(1)
+    defer std.sync.Channel.release(move incoming)
+    scope {
+        let forwarder = fork { forward_typed(input, credits, incoming) }
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..workers {
+            let worker = fork {
+                scope {
+                    let token = std.tasks.scope_token()
+                    loop {
+                        let item = jobs.recv() ?? break
+                        if token.is_cancelled() { break }
+                        let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
+                        let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
+                        let logger = ReconcileLogger { observer, info: context }
+                        let (outcome, expired) = timed_typed(config.reconcile_timeout_ms) {
+                            if contextual { typed_outcome(with_context(item.key, logger)) }
+                            else { typed_outcome(callback(item.key)) }
+                        }
+                        if observer is .Some(o) { report_typed(o, outcome, started, expired, context) }
+                        if completions.send(TypedCompletion { item, outcome }).is_err() { break }
+                    }
+                }
+            }
+            tasks.push_linear(move worker)
+        }
+        let result = try dispatch_typed(config, workers, credits, incoming, jobs, completions, observer)
+        std.tasks.Task.cancel(move forwarder)
+        std.sync.Channel.close(jobs)
+        for task in move tasks {
+            if result.is_err() { std.tasks.Task.cancel(move task) }
+            else { std.tasks.Task.join_ok(move task) }
+        }
+        result?
+    }
+}

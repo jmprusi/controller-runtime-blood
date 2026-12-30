@@ -1,0 +1,47 @@
+namespace mirror.runtime
+
+@derive(std.Json)
+priv struct CachedFields { spec: CachedSpec }
+@derive(std.Json)
+priv struct CachedSpec { groups: str }
+
+test "offline typed cache reads use concrete keys and selected namespace queries" {
+    let a = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod","namespace":"dev","uid":"u1","resourceVersion":"30"},"spec":{"groups":"red"}}"#
+    let b = a.replace("dev", "prod").replace("u1", "u2")
+    let dev = Object.from_json(a)?
+    let prod = Object.from_json(b)?
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let kind = Resource { version: "v1", kind: "Pod", ns: "dev" }.typed<CachedFields>()?
+    let .Some(one) = reader.get_typed(kind, "pod")? else { assert false; return }
+    assert one.value.spec.groups == "red" && one.observed.metadata.uid == "u1"
+    one.value.spec.groups = "local change"
+    let selection = Resource { version: "v1", kind: "Pod", ns: "prod+dev" }.typed<CachedFields>()?
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "red")
+    let both = reader.list_typed(selection, query)?
+    assert both.len() == 2 && both[0].value.spec.groups == "red" && both[1].observed.metadata.uid == "u2"
+    assert reader.get_typed(kind, "missing")?.is_none()
+    let invalid: Option<Option<TypedObject<CachedFields>>> = try reader.get_typed(selection, "pod")
+    assert invalid.is_none()
+}
+
+test "offline typed resource rejects projected metadata and conflicting wire identity" {
+    let original = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod","namespace":"dev","uid":"u1","resourceVersion":"30"},"spec":{"groups":"blue"}}"#
+    let obj = Object.from_json(original)?
+    let kind = Resource { version: "v1", kind: "Pod", ns: "*" }.typed<CachedFields>()?
+    for raw in [
+        original.replace("\"Pod\"", "\"PartialObjectMetadata\""),
+        original.replace("\"u1\"", "\"other\""),
+        original.replace("\"dev\"", "\"prod\""),
+        original.replace("\"pod\"", "\"other\""),
+        original.replace("\"30\"", "\"31\""),
+        original.replace("\"spec\":", "\"sp\\u0065c\":{},\"spec\":"),
+    ] {
+        obj.raw = raw.clone()
+        let invalid: Option<CachedFields> = try kind.decode(obj)
+        assert invalid.is_none()
+    }
+}

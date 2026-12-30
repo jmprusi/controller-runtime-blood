@@ -1,0 +1,62 @@
+# Opt-in lab deployment. The webhook runs independently and needs no API token.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeting-webhook
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: greeting-webhook
+  template:
+    metadata:
+      labels:
+        app: greeting-webhook
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: identity
+          secret:
+            secretName: greeting-webhook-tls
+            defaultMode: 0440
+      containers:
+        - name: webhook
+          image: localhost/greeting-operator:lab
+          imagePullPolicy: Never
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          args:
+            - webhook
+            - $(POD_IP):9443
+            - --webhook-service-name=greeting-webhook.greeting-lab.svc
+            - --webhook-ca-file=/identity/ca.crt
+            - --tls-cert-file=/identity/tls.crt
+            - --tls-key-file=/identity/tls.key
+            - --tls-reload-ms=30000
+          ports:
+            - name: https
+              containerPort: 9443
+          volumeMounts:
+            - name: identity
+              mountPath: /identity
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 2
+            timeoutSeconds: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

@@ -1,0 +1,27 @@
+namespace mirror.runtime
+
+/// Serve metrics over TLS 1.3 on a dedicated loopback listener. Leaving all
+/// fields empty preserves plaintext serving, including a shared probe socket.
+pub struct MetricsTLS {
+    pub cert_file: str = "",
+    pub key_file: str = "",
+    /// Pin these PEM roots at startup and require a verified client certificate.
+    pub client_ca_file: str = "",
+    /// Check for a replacement serving pair on new connections after this
+    /// interval. Zero pins the startup identity.
+    pub reload_ms: u64 = 0,
+}
+
+priv fn metrics_tls_config(settings: MetricsTLS, probes: u16, metrics: u16) -> Option<WebhookServer> from {}
+    fails { Error } {
+    if settings.cert_file.is_empty() && settings.key_file.is_empty() && settings.client_ca_file.is_empty()
+        && settings.reload_ms == 0 { return .None }
+    if probes == metrics || metrics == 0 || settings.cert_file.is_empty() || settings.key_file.is_empty() {
+        fail Error { message: "metrics TLS requires a certificate, key and dedicated metrics address" }
+    }
+    if settings.reload_ms > 86_400_000 { fail Error { message: "metrics TLS reload interval must not exceed 24 hours" } }
+    .Some(WebhookServer {
+        address: "127.0.0.1:$metrics", cert_file: settings.cert_file.clone(), key_file: settings.key_file.clone(),
+        client_ca_file: settings.client_ca_file.clone(), reload_ms: settings.reload_ms,
+    })
+}

@@ -1,0 +1,298 @@
+namespace mirror.runtime
+
+priv fn patch_operation() -> Operation from {} {
+    let patch = defaults_op("patch")
+    patch.ns = "dev"
+    move patch
+}
+
+test "client interceptor patch transforms typed merge and status after defaults before preflight" {
+    let discovery = typed_put_discovery()
+    discovery.reply = discovery.reply.replace("update", "patch")
+    let dry = "?dryRun=All&fieldManager=controller"
+    let script = ApiScript.new([
+        move discovery,
+        ApiStep { method: "PATCH", path: "$PUT_ITEM$dry", reply: TYPED_MERGE_RAW },
+        ApiStep { method: "PATCH", path: "$PUT_ITEM/status$dry", reply: TYPED_MERGE_RAW },
+    ])?
+    defer ApiScript.close(move script)
+    let checks = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move checks) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut bounded =>
+            let ok = bounded.with_patch_transform<bool>({ op, body =>
+                if op.manager != "controller" || !op.dry_run || op.ns != "dev" || !body.contains("inner") {
+                    return .Err(Error { message: "expected scoped inner edit" })
+                }
+                .Ok(body.replace("inner", "outer"))
+            }) { mut outer =>
+                let nested = try outer.with_interceptor<bool>({ op, body =>
+                    let _ = checks.fetch_add(1, .SeqCst)
+                    if !body.contains("outer") || !body.contains(r#""resourceVersion":"18""#) { return reject_call(op, body) }
+                    ClientDecision.Proceed
+                }) { mut policy =>
+                    let work = try policy.with_patch_transform<bool>({ op, body =>
+                        if op.status { return .Ok(body.replace(r#""ready":false"#,r#""ready":false,"approval":"inner""#)) }
+                        .Ok(body.replace("requested", "inner"))
+                    }) { mut client =>
+                        let observed = Object.from_json(TYPED_MERGE_RAW) ?? return false
+                        let binding = merge_view_binding() ?? return false
+                        let view = binding.decode(observed) ?? return false
+                        let _ = client.merge_typed(binding, observed, view) ?? return false
+                        view.spec.child = .Some(MergeViewChild { visible: "requested" })
+                        if !(client.merge_typed(binding, observed, view) ?? false) { return false }
+                        view = binding.decode(observed) ?? return false
+                        view.status.ready = false
+                        (client.merge_status_typed(binding, observed, view) ?? false) && observed.raw == TYPED_MERGE_RAW
+                    }
+                    work is .Ok(done) && done
+                }
+                nested is .Ok(done) && done
+            }?
+            assert ok && checks.load(.SeqCst) == 2
+        }?
+        assert api.interceptors.is_empty()
+    }
+    let calls = script.verify()?
+    assert calls.len() == 3 && calls[1].media == "application/merge-patch+json"
+    assert child_matches(document(calls[1].body)?, document(r#"{"metadata":{"resourceVersion":"18"},"spec":{"child":{"visible":"outer"}}}"#)?, true)?
+    assert child_matches(document(calls[2].body)?, document(r#"{"metadata":{"resourceVersion":"18"},"status":{"ready":false,"approval":"outer"}}"#)?, true)?
+}
+
+test "client interceptor patch preserves media and nested strategic directives and skips other operations" {
+    let discovery = defaults_discovery()
+    discovery.reply = discovery.reply.replace(r#""get""#, r#""get","patch""#)
+    let script = ApiScript.new([
+        move discovery,
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/scale", reply: "{}" },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let strategic = r#"{"spec":{"$setElementOrder/items":[{"name":"a"}],"items":[{"name":"a","value":"draft"}]}}"#
+    let status = r#"{"metadata":{"resourceVersion":"9"},"status":{"value":"draft"}}"#
+    let array = r#"[{"op":"replace","path":"/spec/value","value":"draft"}]"#
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_patch_transform<bool>({ op, body =>
+            if op.verb != "patch" || (op.patch_type != "strategic" && op.subresource != "status") {
+                return .Err(Error { message: "unexpected hook" })
+            }
+            .Ok(body.replace("draft", "approved"))
+        }) { mut client =>
+            let op = patch_operation()
+            op.patch_type = "strategic"
+            let _ = client.execute(op, strategic) ?? return false
+            op.patch_type = "merge"
+            op.subresource = "status"
+            let _ = client.execute(op, status) ?? return false
+            op.subresource = ""
+            op.patch_type = "json"
+            let _ = client.execute(op, array) ?? return false
+            op.patch_type = ""
+            op.subresource = "scale"
+            let _ = client.execute(op, "{}") ?? return false
+            op.subresource = ""
+            op.verb = "get"
+            let _ = client.execute(op, "") ?? return false
+            op.verb = "update"
+            let _ = client.execute(op, WRITE_VIEW) ?? return false
+            true
+        }?
+        assert ok
+    }
+    let calls = script.verify()?
+    assert calls.len() == 7
+    assert calls[1].media == "application/strategic-merge-patch+json" && calls[1].body == strategic.replace("draft", "approved")
+    assert calls[2].body == status.replace("draft", "approved")
+    assert calls[3].media == "application/json-patch+json" && calls[3].body == array
+    assert calls[4].body == "{}" && calls[6].body == WRITE_VIEW
+}
+
+test "client interceptor patch preserves protected members including omissions and rejects bad strategic directives" {
+    let v = WRITE_VIEW
+    let bad = [
+        "", "{}", "[]", "$v$v", v.replace("Greeting", "Other"), v.replace("lab.example/v1", "lab.example/v2"),
+        v.replace(r#""kind":"Greeting","#, ""), v.replace("dev", "qa"), v.replace("original", "duplicate"),
+        v.replace(r#""41""#, r#""42""#), v.replace("blue", "green"), v.replace(r#""x""#, r#""z""#),
+        v.replace("9007199254740993", "9007199254740992"), v.replace(r#""status":"#, r#""previous":"#),
+        v.replace(r#""metadata":"#, r#""Metadata":{},"metadata":"#),
+        v.replace(r#""metadata":"#, r#""m\u0065tadata":{},"metadata":"#),
+        v.replace(r#""value":"#, r#""v\u0061lue":2,"value":"#),
+        v.replace(r#""kind":"#, r#""\u212Aind":"Other","kind":"#),
+        v.replace(r#""status":"#, r#""\u017Ftatus":{},"status":"#),
+    ]
+    let script = ApiScript.new([defaults_discovery(), ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: v.clone() }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = patch_operation()
+        for row in bad {
+            let item = row.clone()
+            let denied = api.with_patch_transform<bool>({ _op, _body => .Ok(item.clone()) }) { mut scoped =>
+                let value: Option<str> = try scoped.execute(op, WRITE_VIEW)
+                value.is_none()
+            }?
+            assert denied && api.interceptors.is_empty()
+        }
+        let _ = api.execute(op, WRITE_VIEW)?
+    }
+    assert script.verify()?.len() == 2
+    let op = patch_operation()
+    for raw in [r#"{"metadata":{}}"#, r#"{"status":null}"#, r#"{"apiVersion":"lab.example/v1"}"#, r#"{"kind":"Greeting"}"#] {
+        let inserted: Option<()> = try check_patch_replacement(op, "{}", raw)
+        let removed: Option<()> = try check_patch_replacement(op, raw, "{}")
+        assert inserted.is_none() && removed.is_none()
+    }
+    op.patch_type = "strategic"
+    for raw in [r#"{"$patch":"replace"}"#, r#"{"$retainKeys":["spec"]}"#, r#"{"\u0024setElementOrder/metadata":[]}"#] {
+        let initial: Option<()> = try check_patch_source(op, raw)
+        let delta: Option<()> = try check_patch_replacement(op, "{}", raw)
+        assert initial.is_none() && delta.is_none()
+    }
+    op.status = true
+    for raw in [
+        v.replace("draft", "other"), v.replace("41", "40"), v.replace("original", "next"),
+        v.replace("Greeting", "Other"), v.replace(r#""spec":"#, r#""custom":false,"spec":"#),
+        v.replace(r#"{"seen":9007199254740993}"#, "null"),
+        v.replace(r#"{"seen":9007199254740993}"#, r#"{"$patch":"delete"}"#),
+    ] {
+        let delta: Option<()> = try check_patch_replacement(op, v, raw)
+        assert delta.is_none()
+    }
+    for raw in ["{}", r#"{"status":null}"#] {
+        let delta: Option<()> = try check_patch_replacement(op, raw, r#"{"status":{}}"#)
+        assert delta.is_none()
+    }
+}
+
+test "client interceptor patch rejects ambiguous inputs before callbacks and permits explicit status deletion unchanged" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x/status", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = patch_operation()
+        let ok = api.with_patch_transform<bool>({ _op, body =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            .Ok(body.clone())
+        }) { mut client =>
+            for payload in [
+                r#"{"metadata":{"namespace":"qa"}}"#, r#"{"metadata":{"UID":"other"}}"#,
+                r#"{"status":{},"\u017ftatus":null}"#, r#"{"spec":{"x":1,"\u0078":2}}"#,
+                r#"{"metadata":{"resourceVersion":"41","resource\u0056ersion":"42"}}"#,
+            ] {
+                let sent: Option<str> = try client.execute(op, payload)
+                if sent.is_some() { return false }
+            }
+            let status = op.clone()
+            status.status = true
+            let _ = client.execute(status, r#"{"metadata":{"resourceVersion":"41"},"status":null}"#) ?? return false
+            let _ = client.execute(status, "{}") ?? return false
+            true
+        }?
+        assert ok && calls.load(.SeqCst) == 2 && api.interceptors.is_empty()
+    }
+    let trace = script.verify()?
+    assert trace[1].body == r#"{"metadata":{"resourceVersion":"41"},"status":null}"# && trace[2].body == "{}"
+}
+
+test "client interceptor patch applies parent and status edits on the fake without bypassing conflicts or dry run" {
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    let stream = fake.watch(apply_widget())?
+    defer FakeWatch.close(move stream)
+    let fields = r#"{"spec":{"owner":"requested"}}"#
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_patch_transform<bool>({ op, raw =>
+            if op.verb != "apply" { return .Err(Error { message: "expected apply" }) }
+            .Ok(raw.replace("requested", "approved"))
+        }) { mut client =>
+            let owner = ApplyOptions { field_manager: "author" }
+            let made = client.apply_object(apply_widget(), "sample", fields, owner) ?? return false
+            let status = r#"{"state":"requested"}"#
+            let changed = client.apply_status(made, status, ApplyOptions { field_manager: "observer" }) ?? return false
+            if !changed.raw.contains("approved") || changed.raw.contains("requested") { return false }
+            let preview = ApplyOptions { field_manager: "preview", force: true, dry_run: true }
+            let _ = client.apply_object(apply_widget(), "sample", fields.replace("requested", "other"), preview) ?? return false
+            widget_conflict(mut client, fields.replace("requested", "other"), ApplyOptions { field_manager: "second" })
+        }?
+        assert ok && api.interceptors.is_empty() && fields.contains("requested")
+        let added = expect_fake_event(stream, "ADDED", "dev", "sample")?
+        let modified = expect_fake_event(stream, "MODIFIED", "dev", "sample")?
+        applied_fields(added, r#"{"spec":{"owner":"approved"}}"#)?
+        applied_fields(modified, r#"{"spec":{"owner":"approved"},"status":{"state":"approved"}}"#)?
+        assert stream.try_next()?.is_none()
+        let .Some(saved) = api.get_object(apply_widget(), "sample")? else { assert false; return }
+        assert saved.raw == modified.raw
+    }
+}
+
+priv fn denied_pod_patch(mut api: ApiClient) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "patch", name: "a" }
+    check_rejection(mut api, op, r#"{"spec":{"nodeName":"requested"}}"#)
+}
+
+test "client interceptor patch veto unwinds nested scopes before delegation and preserves typed rejection" {
+    let store = watch_store()?
+    defer ApiFake.close(move store)
+    let stream = pod_stream(store, "dev")?
+    defer FakeWatch.close(move stream)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = store.client()
+        defer ApiClient.close(move api)
+        let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+        let saved = api.execute(create, WATCH_POD)?
+        let _ = expect_fake_event(stream, "ADDED", "dev", "a")?
+        let observed = Object.from_json(saved)?
+        let op = observed.operation("patch")
+        let patch = observed_patch(observed, r#"{"spec":{"nodeName":"requested"}}"#)?
+        let denied = api.with_patch_transform<bool>({ _op, body =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            .Ok(body.replace("requested", "outer"))
+        }) { mut outer =>
+            let inner = try outer.with_patch_transform<bool>({ _op, _body =>
+                .Err(Error { message: "pause", code: 429, retry_after_ms: 75, is_terminal: true })
+            }) { mut client => denied_pod_patch(mut client) }
+            inner is .Ok(done) && done
+        }?
+        assert denied && calls.load(.SeqCst) == 0 && api.interceptors.is_empty()
+        let veto = api.with_interceptor<bool>({ operation, body =>
+            if body.contains("denied") { return reject_call(operation, body) }
+            ClientDecision.Proceed
+        }) { mut policy =>
+            let nested = try policy.with_patch_transform<bool>({ _op, body => .Ok(body.replace("requested", "denied")) }) {
+                mut client => denied_pod_patch(mut client)
+            }
+            nested is .Ok(done) && done
+        }?
+        assert veto && api.interceptors.is_empty() && stream.try_next()?.is_none()
+        let changed = api.execute(op, patch)?
+        assert changed.contains("requested")
+        let _ = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        let conflict = api.with_patch_transform<bool>({ _op, body => .Ok(body.replace("requested", "stale")) }) { mut scoped =>
+            let reply = execute_request(mut scoped, op, patch) ?? return false
+            reply.code == 409
+        }?
+        assert conflict && stream.try_next()?.is_none()
+        assert api.execute(observed.operation("get"), "")? == changed
+    }
+}

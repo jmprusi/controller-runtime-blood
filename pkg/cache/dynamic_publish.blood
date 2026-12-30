@@ -1,0 +1,170 @@
+namespace mirror.runtime
+
+// A completed list (even an empty one) wakes every subscriber. Expiry keeps
+// the last complete view readable until all replacement pages have arrived.
+priv fn dynamic_publish(feeds: SharedFeeds, index: u64, generation: u64, change: Change) -> Vec<DynamicTrigger> from {} fails { Error } {
+    dynamic_publish_at(feeds, index, generation, change, "")?
+}
+
+priv fn dynamic_publish_at(feeds: SharedFeeds, index: u64, generation: u64, change: Change, version: str)
+    -> Vec<DynamicTrigger> from {} fails { Error } {
+    let events = match change {
+        .Expired => {
+            feeds.dynamic.state.with { mut state =>
+                if is_current(state, index, generation) && !state.sources[index].syncing {
+                    state.sources[index].syncing = true
+                    add_pending(feeds.lifecycle)
+                }
+            }
+            Vec.new<DynamicTrigger>()
+        },
+        .Replace { items } => dynamic_replace(feeds, index, generation, items, version)?,
+        .Upsert { obj } => dynamic_event(feeds, index, generation, obj, false)?,
+        .Delete { obj } => dynamic_event(feeds, index, generation, obj, true)?,
+        .Failed { error } => {
+            if dynamic_current(feeds, index, generation) { fail error.clone() }
+            Vec.new<DynamicTrigger>()
+        },
+        .DynamicWake | .Request { .. } | .SourceSync { .. } => fail Error { message: "unexpected wake on dynamic watch" },
+    }
+    events.sort_by { a, b => if a.id == b.id { a.name.cmp(b.name) } else { a.id.cmp(b.id) } }
+    events
+}
+
+priv fn dynamic_replace(feeds: SharedFeeds, index: u64, generation: u64, items: Vec<Object>, version: str) -> Vec<DynamicTrigger> from {} fails { Error } {
+    let .Some(request) = dynamic_request(feeds, index) else { return Vec.new<DynamicTrigger>() }
+    if request.generation != generation { return Vec.new<DynamicTrigger>() }
+    let paths = feeds.dynamic.state.with { mut state =>
+        let paths = Vec.new<str>()
+        if is_current(state, index, generation) {
+            for field in state.sources[index].store.indexes { paths.push(field.path.clone()) }
+        }
+        paths
+    }
+    let next = new_reader_store(request.resource, paths)?
+    for item in items { change_reader(mut next, item, false)? }
+    publish_snapshot(feeds.dynamic, feeds.progress, feeds.listeners, feeds.sources.len() + index, feeds.lifecycle.pending, index, generation, version, move next)?
+}
+
+priv fn publish_snapshot(registry: DynamicRegistry, gates: Vec<std.sync.Mutex<CacheProgress>>,
+    listeners: std.sync.Mutex<ListenerHub>, slot: u64, pending: std.sync.Atomic<u64>, index: u64,
+    generation: u64, version: str, move next: ReaderStore) -> Vec<DynamicTrigger> from {} fails { Error } {
+    registry.state.with { mut state =>
+        if !is_current(state, index, generation) { return Vec.new<DynamicTrigger>() }
+        restore_indexes(state.sources[index].store, mut next)?
+        let previous = std.mem.replace(mut state.sources[index].store, move next)
+        if slot < gates.len() { commit_cache_snapshot(gates[slot], version, previous, state.sources[index].store) }
+        publish_relist_notices(mut state.sources[index].store, listeners, slot, previous)
+        if state.sources[index].syncing {
+            if !state.sources[index].ready { wake_informer(mut state, generation) }
+            state.sources[index].ready = true
+            state.sources[index].syncing = false
+            let _ = pending.fetch_sub(1, .Release)
+        }
+        triggers_for(state.sources[index], index, state.sources[index].by_root.keys())
+    }
+}
+
+priv fn root_trigger(source: DynamicSource, index: u64, root: DynamicRoot, dep: Dependency) -> DynamicTrigger from {} {
+    DynamicTrigger {
+        id: root.id, name: root.name.clone(), uid: dep.uid.clone(), index,
+        generation: source.generation, revision: dep.revision,
+    }
+}
+
+// Empty slot revisions encode the hot path: only the original unnamed
+// watch matched. Named watches retain each contributing slot revision.
+priv fn add_slot(mut t: DynamicTrigger, name: str, revision: u64, first: bool) {
+    if t.slots.is_empty() {
+        if name.is_empty() && revision == t.revision { return }
+        if !first { t.slots.insert("", t.revision) }
+    }
+    t.slots.insert(name.clone(), revision)
+}
+
+priv fn triggers_for(source: DynamicSource, index: u64, move roots: Vec<DynamicRoot>) -> Vec<DynamicTrigger> from {} {
+    let result = Vec.new<DynamicTrigger>()
+    for key in move roots {
+        let .Some(dep) = source.by_root.get_view(key) else { continue }
+        let t = root_trigger(source, index, key, dep)
+        let first = dep.primary.revision == 0
+        if !first { add_slot(mut t, "", dep.primary.revision, true) }
+        for name in dep.named.keys_view() {
+            add_slot(mut t, name, slot_revision(dep, name), first)
+            first = false
+        }
+        result.push(move t)
+    }
+    result
+}
+
+priv fn dynamic_event(feeds: SharedFeeds, index: u64, generation: u64, obj: Object, deleted: bool) -> Vec<DynamicTrigger> from {} fails { Error } {
+    let result = feeds.dynamic.state.with { mut state =>
+        try commit_dynamic_event(mut state, feeds, index, generation, obj, deleted)
+    }
+    move result?
+}
+
+priv fn commit_dynamic_event(mut state: DynamicState, feeds: SharedFeeds, index: u64, generation: u64,
+    obj: Object, deleted: bool) -> Vec<DynamicTrigger> from {} fails { Error } {
+    if !is_current(state, index, generation) { return Vec.new<DynamicTrigger>() }
+    let slot = feeds.sources.len() + index
+    let tracked = slot < feeds.progress.len()
+    let listening = state.sources[index].store.listener_count != 0
+    if !tracked && !listening { return dynamic_change(mut state.sources[index], index, obj, deleted)? }
+    let old_uid = if tracked && state.sources[index].store.objects.get_view(obj.metadata.name) is .Some(old) {
+        old.metadata.uid.clone()
+    } else { "" }
+    let previous: Option<Object> = if listening { state.sources[index].store.objects.get_cloned(obj.metadata.name) } else { .None }
+    let targets = dynamic_change(mut state.sources[index], index, obj, deleted)?
+    if tracked {
+        feeds.progress[slot].with { mut progress =>
+            observe_cache_event(mut progress, obj.metadata.name, obj.metadata, deleted, old_uid)
+        }
+    }
+    if listening {
+        publish_live_notice(mut state.sources[index].store, feeds.listeners, slot, obj.metadata.name, move previous, obj, deleted)
+    }
+    targets
+}
+
+priv fn dynamic_change(mut source: DynamicSource, index: u64, obj: Object, deleted: bool) -> Vec<DynamicTrigger> from {} fails { Error } {
+    let .Some(fields) = dynamic_store_change(mut source.store, obj, deleted)? else { return Vec.new<DynamicTrigger>() }
+    let positions = Map.new<DynamicRoot, u64>()
+    let result = Vec.new<DynamicTrigger>()
+    if !source.members.is_empty() {
+        add_subscribers(source, index, source.members.keys_view(), mut positions, mut result)
+    }
+    add_matching_roots(source, index, "", obj.metadata.name, mut positions, mut result)
+    for path in fields.keys_view() {
+        let .Some(values) = fields.get_view(path) else { continue }
+        for value in values { add_matching_roots(source, index, path, value, mut positions, mut result) }
+    }
+    result
+}
+
+priv fn add_matching_roots(source: DynamicSource, index: u64, path: str, value: str, mut positions: Map<DynamicRoot, u64>,
+    mut result: Vec<DynamicTrigger>) {
+    let key = DynamicMatch { path: path.clone(), value: value.clone() }
+    let .Some(bucket) = source.by_match.get_view(key) else { return }
+    match bucket {
+        .Small { entries } => add_subscribers(source, index, entries.view_of(), mut positions, mut result),
+        .Large { index: large } => add_subscribers(source, index, large.view().keys_view(), mut positions, mut result),
+    }
+}
+
+priv fn add_subscribers(source: DynamicSource, index: u64, bucket: [DynamicEdge],
+    mut positions: Map<DynamicRoot, u64>, mut result: Vec<DynamicTrigger>) {
+    for edge in bucket {
+        let .Some(dep) = source.by_root.get_view(edge.root) else { continue }
+        let revision = slot_revision(dep, edge.slot)
+        if positions.lookup(edge.root) is .Some(pos) {
+            add_slot(mut result[pos], edge.slot, revision, false)
+        } else {
+            let t = root_trigger(source, index, edge.root, dep)
+            add_slot(mut t, edge.slot, revision, true)
+            positions.insert(edge.root.clone(), result.len())
+            result.push(move t)
+        }
+    }
+}

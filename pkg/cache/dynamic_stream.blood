@@ -1,0 +1,87 @@
+namespace mirror.runtime
+
+// Reuse the root's endpoint, token and CA. Discovery is scoped to the new
+// resource, and each dynamic source owns its connection and watch cursor.
+priv fn dynamic_binding(root: Binding, resource: Resource) -> Binding from { root }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = Operation {
+        version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(), verb: "reconcile",
+    }
+    validate_target(op)?
+    let api = ApiClient { connection: binding_client(root), discovered: Map.new<str, Discovery>() }
+    defer ApiClient.close(move api)
+    let collection = resolve(mut api, op)?
+    Binding { resource: resource.clone(), legacy: false, list_page_size: root.list_page_size, endpoint: root.endpoint.clone(),
+        identity: root.identity, watch_errors: root.watch_errors, rest: root.rest, rate: root.rate, max_retries: root.max_retries, watch_retries: root.watch_retries, collection }
+}
+
+priv fn dynamic_stream<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds,
+    bindings: Vec<Vec<Binding>>, request: DynamicRequest)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let name = m.entries[request.id].name
+    let kind = request.resource.kind
+    try {
+        let binding = dynamic_binding(bindings[request.id][0], request.resource)?
+        binding.bookmarks = m.default_enable_watch_bookmarks ?? true
+        configure_binding(mut binding, m.entries[request.id].sources, m.default_strip_managed_fields)
+        let target = InformerTarget.Dynamic { feeds, index: request.index, generation: request.generation }
+        let transform = cache_transform(m.entries[request.id].reconciler, binding)?
+        if m.watch_list {
+            produce_stream(binding, "", "", target, transform)?
+        } else {
+            let Snapshot { version, items } = informer_list(binding, "", transform)?
+            inform_at(target, .Replace { items }, version)?
+            produce_stream(binding, "", version, target, transform)?
+        }
+    } catch {
+        Error { message, code, reason, .. } => fail Error {
+            message: "controller $name: dynamic $kind: $message", code, reason,
+        },
+        std.sys.IoError { path, kind: failure } => fail Error {
+            message: "controller $name: dynamic $kind: $path: $failure",
+        },
+        std.json.Bad { .. } => fail Error { message: "controller $name: invalid dynamic $kind discovery" },
+    }
+}
+
+// Wait for actual demand before starting additional producer tasks. The
+// registry reserves a maximum of 32 distinct slots for this manager.
+priv fn run_dynamic<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds, bindings: Vec<Vec<Binding>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let _ = feeds.dynamic.started.recv() ?? fail Error { message: "dynamic watches cancelled" }
+    let outcome = std.tasks.all_n<(), Error>(32, 32) { i =>
+        try dynamic_slot(m, feeds, bindings, i)
+    }
+    if move outcome is .Err(err) { fail err }
+}
+
+// A notification can cover several rapid reuses. Always consult the
+// registry to determine which producer should run.
+priv fn wait_generation(feeds: SharedFeeds, index: u64, generation: u64) fails { Error } {
+    while dynamic_current(feeds, index, generation) {
+        let _ = feeds.dynamic.wakes[index].recv() ?? fail Error { message: "dynamic watches cancelled" }
+    }
+}
+
+priv fn dynamic_slot<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds, bindings: Vec<Vec<Binding>>,
+    index: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    loop {
+        let .Some(request) = dynamic_request(feeds, index) else {
+            let _ = feeds.dynamic.wakes[index].recv() ?? fail Error { message: "dynamic watches cancelled" }
+            continue
+        }
+        // Retirement interrupts even a blocked discovery, list or watch.
+        // Join both branches before letting the slot start another generation.
+        try {
+            race {
+                dynamic_stream(m, feeds, bindings, request)?,
+                wait_generation(feeds, index, request.generation)?,
+            }
+        } catch {
+            err => {
+                if dynamic_current(feeds, index, request.generation) { fail err }
+            },
+        }
+    }
+}

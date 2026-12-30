@@ -1,0 +1,88 @@
+namespace mirror.runtime
+
+// This grant belongs to one controller, including on a shared child feed.
+priv struct OwnerVersion { resource: Resource, reference: str, level: u64 }
+
+/// Accept a controller reference written with a different served version of
+/// a registered parent. Both versions must resolve to the same collection.
+pub fn Manager.allow_owner_version<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, version: str, kind: str, reference: str) fails { Error } {
+    let group = std.text.split_once(version, "/") ?? fail Error { message: "expected a grouped owner" }
+    let other = std.text.split_once(reference, "/") ?? fail Error { message: "expected a grouped reference" }
+    if group.before != other.before || version == reference {
+        fail Error { message: "owner version must be a different version of the same API group" }
+    }
+    validate_scope(Resource { version: reference.clone(), kind: kind.clone() })?
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let target = Resource { version: version.clone(), kind: kind.clone() }
+        let level = owner_level(m.entries[i], target)?
+        let resource = if level == 0 { m.entries[i].config.resource.clone() }
+            else { m.entries[i].children[level - 1].clone() }
+        let used = level == 0 && m.entries[i].reconciler.predicate().with_client
+        for parent in m.entries[i].parents {
+            if parent == level { used = true; break }
+        }
+        if !used { fail Error { message: "controller $name does not use this owner" } }
+        if m.entries[i].owner_versions.len() >= 32 { fail Error { message: "too many owner versions" } }
+        for item in m.entries[i].owner_versions {
+            if item.level == level && item.reference == reference { fail Error { message: "duplicate owner version" } }
+        }
+        m.entries[i].owner_versions.push(OwnerVersion { resource, reference: reference.clone(), level })
+        return
+    }
+    fail Error { message: "unknown controller $name for owner version" }
+}
+
+// Preflight the explicit grants through authenticated discovery. Never let a
+// watch event cause discovery or turn an unchecked version into an alias.
+priv fn bind_owner_versions(mut bindings: Vec<Binding>, aliases: Vec<OwnerVersion>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if aliases.is_empty() { return }
+    validate_owner_versions(bindings, aliases)?
+    bindings[0].owner_versions = aliases.clone()
+}
+
+priv fn validate_owner_versions(bindings: Vec<Binding>, aliases: Vec<OwnerVersion>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let api = worker_client(bindings)
+    defer ApiClient.close(move api)
+    for alias in aliases {
+        let target = alias.resource.clone()
+        target.version = alias.reference.clone()
+        let op = Operation { version: target.version.clone(), kind: target.kind.clone(), ns: target.ns.clone(), verb: "reconcile" }
+        let path = scope_collection(target, resolve(mut api, op)?)?
+        let primary = bindings[alias.level].collection
+        let prefix = "/apis/${alias.resource.version}/"
+        let alternate = "/apis/${alias.reference}/"
+        if !primary.starts_with(prefix) || !path.starts_with(alternate) || primary[prefix.len()..] != path[alternate.len()..] {
+            fail Error { message: "owner version ${alias.reference} refers to a different resource" }
+        }
+    }
+}
+
+priv fn matches_owner_version(aliases: Vec<OwnerVersion>, parent: Object, link: OwnerReference) -> bool {
+    if parent.kind != link.kind || parent.metadata.name != link.name || link.uid.is_empty() || parent.metadata.uid != link.uid {
+        return false
+    }
+    if parent.version == link.version { return true }
+    for alias in aliases {
+        let r = alias.resource
+        if r.kind == parent.kind && r.version == parent.version && alias.reference == link.version && scope_accepts(r.ns, parent.metadata.ns) {
+            return true
+        }
+    }
+    false
+}
+
+/// Like Object.controlled_by with the current registration's verified owner versions.
+pub fn ApiClient.controlled_by(api: ApiClient, child: Object, root: Object) -> bool {
+    controlled_with_versions(api.owner_versions, child, root)
+}
+
+priv fn controlled_with_versions(aliases: Vec<OwnerVersion>, child: Object, root: Object) -> bool {
+    let .Some(link) = owner_of(child.metadata) else { return false }
+    (root.metadata.ns.is_empty() || root.metadata.ns == child.metadata.ns) && matches_owner_version(aliases, root, link)
+}

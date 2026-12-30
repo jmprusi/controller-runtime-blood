@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+// Store declarations on the registration. Resolve callbacks only in the
+// dispatcher so shared producers and other registrations stay independent.
+priv struct WatchRule { resource: Resource, filters: SecondaryFilters }
+
+@derive(Copy)
+priv struct SecondaryFilters {
+    fields: EventFilters = EventFilters {},
+    create: bool = false,
+    update: bool = false,
+    delete: bool = false,
+    unknown_delete: bool = false,
+}
+
+@derive(Copy)
+priv struct SecondaryPredicate {
+    filters: SecondaryFilters = SecondaryFilters {},
+    custom: Option<fn(ObjectEvent) -> bool> = .None,
+}
+
+priv fn SecondaryFilters.add(mut f: SecondaryFilters, filter: str) fails { Error } {
+    if filter == "create" && !f.create { f.create = true }
+    else if filter == "update" && !f.update { f.update = true }
+    else if filter == "delete" && !f.delete { f.delete = true }
+    else if filter == "unknown-delete" && !f.unknown_delete { f.unknown_delete = true }
+    else { f.fields.add(filter)? }
+}
+
+priv fn SecondaryFilters.matches(f: SecondaryFilters, event: ObjectEvent) -> bool {
+    if (f.create && (event.kind is .Initial || event.kind is .Added)) ||
+        (f.update && event.kind is .Updated) ||
+        (f.delete && (event.kind is .Deleted || event.kind is .Lost)) ||
+        (f.unknown_delete && event.delete_state_unknown) { return true }
+    if active_filters(f.fields) { return f.fields.matches(event) }
+    !f.create && !f.update && !f.delete && !f.unknown_delete
+}
+
+/// Filter notifications from one registered static secondary. Select any
+/// EventFilters name, create, update, delete, or unknown-delete. Repeated
+/// different filters are alternatives. Managed.watch_predicate must also
+/// accept the event. Filters never prevent cache or index updates.
+pub fn Manager.watch_filter<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, filter: str) fails { Error } {
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        if same_kind(m.entries[i].config.resource, resource) || !watches_kind(m.entries[i], resource) {
+            fail Error { message: "controller $name requires a registered static secondary for watch filters" }
+        }
+        for rule in mut m.entries[i].watch_filters {
+            if same_kind(rule.resource, resource) { return rule.filters.add(filter)? }
+        }
+        let filters = SecondaryFilters {}
+        filters.add(filter)?
+        m.entries[i].watch_filters.push(WatchRule { resource, filters })
+        return
+    }
+    fail Error { message: "unknown watch filter controller" }
+}
+
+priv fn secondary_predicates<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, bindings: Vec<Binding>)
+    -> Vec<SecondaryPredicate> from {} {
+    let checks = Vec.new<SecondaryPredicate>()
+    for i in 1..bindings.len() {
+        let resource = bindings[i].resource
+        let filters = for rule in entry.watch_filters {
+            if same_kind(rule.resource, resource) { break rule.filters }
+        } else { SecondaryFilters {} }
+        checks.push(SecondaryPredicate { filters, custom: entry.reconciler.watch_predicate(resource) })
+    }
+    checks
+}
+
+priv fn admit_secondary(state: MappingState, level: u64, event: ObjectEvent) -> bool {
+    if state.predicates.is_empty() { return true }
+    let rule = state.predicates[level - 1]
+    if !rule.filters.matches(event) { return false }
+    if rule.custom is .Some(check) { return check(event) }
+    true
+}
+
+// Keep the reverse field join synchronized without collecting a single
+// target. A direct mapper has no join and must not run for a filtered event.
+priv fn index_secondary(mut state: MappingState, level: u64, obj: Object, deleted: bool) {
+    let .Join { pair_level } = state.routes[level - 1] else { return }
+    let i = pair_level - 1
+    if deleted {
+        let name = field_object_key(state.pairs[i].events, obj)
+        state.pairs[i].events.delete(name)
+    } else {
+        let _ = state.pairs[i].events.put(obj)
+    }
+}

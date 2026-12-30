@@ -1,0 +1,107 @@
+namespace mirror.runtime
+
+test "manager handle reserves each name and capacity exactly once" {
+    let owner = ManagerControl.new(2)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    let handle = Option.Some(h)
+    claim_handle(handle)?
+    assert (try claim_handle(handle)).is_err()
+    assert !h.is_running() && !h.is_elected()
+    assert (try h.add_runnable("early", false)).is_err()
+    start_handle(handle, [Runnable { name: "original", needs_leader: false }], true)
+    assert h.wait_started() && !h.is_elected()
+    assert (try h.add_runnable("original", false)).is_err()
+    assert (try h.add_runnable("bad.name", false)).is_err()
+    h.add_runnable("after", true)?
+    let task = h.arrivals.recv() ?? fail Error { message: "missing task" }
+    assert task.name == "after" && task.needs_leader
+    assert (try h.add_runnable("after", false)).is_err()
+    elect_handle(handle)
+    assert h.is_elected() && h.wait_elected()
+    h.add_runnable("last", false)?
+    assert (try h.add_runnable("overflow", false)).is_err()
+    stop_handle(handle)
+    assert !h.is_running() && h.is_elected()
+    assert (try h.add_runnable("late", false)).is_err()
+}
+
+test "manager handle wakes an unelected waiter on shutdown and rejects reuse" {
+    let owner = ManagerControl.new(1)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    claim_handle(.Some(h))?
+    stop_handle(.Some(h))
+    assert !h.wait_started() && !h.wait_elected() && !h.is_running()
+    assert (try claim_handle(.Some(h))).is_err()
+    assert (try h.add_runnable("late", false)).is_err()
+}
+
+test "manager handle can request notification only with no election" {
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    claim_handle(.Some(h))?
+    start_handle(.Some(h), [], false)
+    assert h.is_running() && h.wait_elected()
+    assert (try h.add_runnable("extra", false)).is_err()
+    stop_handle(.Some(h))
+    assert h.wait_elected() && !h.is_running()
+}
+
+test "manager stop is latched before startup, waking waiters without reporting election" {
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let startup = fork { h.wait_started() }
+            let election = fork { h.wait_elected() }
+            assert h.stop() && !h.stop() && h.is_stopping()
+            assert !std.tasks.Task.join_ok(move startup)
+            assert !std.tasks.Task.join_ok(move election)
+        }
+    }
+    claim_handle(.Some(h))?
+    assert handle_requested_stop(.Some(h))
+    start_handle(.Some(h), [], false)
+    elect_handle(.Some(h))
+    assert !h.is_running() && !h.is_elected()
+    stop_handle(.Some(h))
+    assert !h.stop() && (try claim_handle(.Some(h))).is_err()
+}
+
+test "manager stop has a single concurrent winner and preserves observed leadership" {
+    let owner = ManagerControl.new(1)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    claim_handle(.Some(h))?
+    start_handle(.Some(h), [], true)
+    elect_handle(.Some(h))
+    assert h.wait_started() && h.wait_elected() && !h.is_stopping()
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiter = fork { try wait_manager_stop(h) }
+            std.tasks.for_n_bounded(32, 4) { _i =>
+                if h.stop() { let _ = count.fetch_add(1, .SeqCst) }
+            }
+            assert std.tasks.Task.join_ok(move waiter).is_ok()
+        }
+    }
+    assert count.load(.SeqCst) == 1
+    assert h.is_stopping() && !h.is_running() && h.wait_elected()
+    assert !h.wait_started() && (try h.add_runnable("late", false)).is_err()
+    stop_handle(.Some(h))
+    assert !h.stop() && h.is_stopping() && h.is_elected()
+}
+
+test "manager startup failure closes notifications without authorizing a stop handoff" {
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let h = owner.handle()
+    claim_handle(.Some(h))?
+    stop_handle(.Some(h))
+    assert !h.wait_elected() && !h.wait_started() && !h.stop()
+    assert h.is_stopping() && !handle_requested_stop(.Some(h))
+}

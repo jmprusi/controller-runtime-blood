@@ -1,0 +1,189 @@
+namespace mirror.runtime
+
+priv fn sync_registration() -> Registration from {} {
+    let config = Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    config.watching = true
+    config.sync_source = true
+    config
+}
+
+test "source sync belongs to one watched request registration even on a shared feed" {
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let invalid = sync_registration()
+    invalid.watching = false
+    assert (try manager.register_request("one-shot", move invalid)).is_err()
+    let object = Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    object.watching = true
+    object.cached = true
+    object.sync_source = true
+    assert (try validate_options(object)).is_err()
+    let plain = sync_registration()
+    plain.sync_source = false
+    manager.register_request("plain", move plain)?
+    manager.register_request("initial", sync_registration())?
+    let state = managed_lifecycle(manager)
+    assert state.sync_sources == 2
+    let pending = initial_counts([[0], [0]])
+    let shared = Feed {
+        resource: object.resource.clone(), controller: "plain", selector: "", version: "1",
+        subscribers: [Subscription { id: 0, level: 0 }, Subscription { id: 1, level: 0 }],
+    }
+    snapshot_synced(mut pending, shared, state)
+    set_ready(state, 0, true)
+    assert state.initialized.load(.Acquire) == 1 && !state.all_initial.is_set() && !is_ready(state)
+    set_ready(state, 1, true)
+    assert state.all_initial.is_set() && is_ready(state)
+}
+
+@derive(Copy)
+priv enum MarkingSource { Done, Early, Failed }
+
+impl Managed for MarkingSource {
+    fn predicate(r: MarkingSource) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: MarkingSource, out: RequestEmitter) fails { Error } {
+        out.emit("dev", "before", 5)?
+        if r is .Failed { fail Error { message: "source start failed" } }
+        if r is .Early { return }
+        out.mark_synced()?
+        out.mark_synced()?
+        out.emit("dev", "after", 2)?
+    }
+}
+
+priv fn source_fixture() -> Source from {} {
+    Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, watching: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+}
+
+test "source sync clean exit requires a marker and failures propagate without dispatch" {
+    let target = sync_registration().resource
+    for mode in [MarkingSource.Early, MarkingSource.Failed, MarkingSource.Done] {
+        let state = new_lifecycle(1)
+        let observer = Observer { lifecycle: state, id: 0 }
+        let updates = std.sync.Channel.new<InformerUpdate>(6)
+        defer std.sync.Channel.release(move updates)
+        let plain = RequestEmitter { name: "test", target, updates }
+        assert (try plain.mark_synced()).is_err() && updates.len() == 0
+        let source = RequestEmitter { sync_source: true, ..plain }
+        run_request_source(mode, source)
+        let src = source_fixture()
+        let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
+        let result = try await_source_sync(mut src, mut routes, observer, updates, .None)
+        assert !is_ready(state) && src.queue.pending() == 1 && src.queue.running() == 0
+        if mode is .Early {
+            assert result is .Err(err) && err.message == "source exited before marking synced"
+        } else if mode is .Failed {
+            assert result is .Err(err) && err.message == "source start failed"
+        } else {
+            assert result.is_ok()
+            let stale = Map.new<u64, bool>()
+            while updates.try_recv() is .Ok(update) {
+                accept_update(mut src, mut routes, observer, updates, .None, mut stale, update.clone(), true)?
+            }
+            assert src.queue.take(0) == .Some("before") && src.queue.take(0) == .Some("after")
+        }
+    }
+}
+
+priv fn sync_dispatch_test(warm: bool, elected: bool)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let state = new_lifecycle(1)
+    state.sync_sources = 1
+    if warm {
+        state.activation = .Some(gate)
+        state.warming = 1
+        if elected { std.sync.Channel.close(gate) }
+    }
+    let seed = reader_item("cached", "1", "null")
+    let feeds = dynamic_fixture(state, seed)?
+    feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(2))
+    feeds.initial.with { mut snapshots => snapshots.push(Initial { remaining: 1, items: [seed.clone()] }) }
+    defer close_feeds(move feeds)
+    let updates = feed_channel(feeds, 0)
+    let config = sync_registration()
+    let emitter = RequestEmitter { sync_source: true, name: "pods", target: config.resource, updates }
+    let observer = Observer { lifecycle: state, id: 0 }
+    let pool = Pool {
+        observer, config, limit: 4, jobs: std.sync.Channel.new<Job>(4), results: std.sync.Channel.new<Completion>(4),
+    }
+    defer std.sync.Channel.release(move pool.jobs)
+    defer std.sync.Channel.release(move pool.results)
+    let bindings: Vec<Binding> = [Binding {
+        resource: config.resource.clone(), collection: "/testing", legacy: false,
+        endpoint: Endpoint { authority: "unused", addresses: [], token: "", config: .None },
+    }]
+    scope {
+        let runner = fork {
+            let controller = RequestController {}
+            let retired: Option<Box<mirror.workqueue.ObjectQueueStorage>> = .None
+            let _: Option<()> = try dispatch_informers(controller, bindings, "", pool,
+                controller.predicate(), empty_mappings(), .Some(feeds), mut retired)
+        }
+        defer std.tasks.Task.cancel(move runner)
+        // The producer puts more than one dispatch buffer of work ahead
+        // of the marker. Dispatch consumes and coalesces but cannot pump.
+        for _i in 0..1024 { emitter.emit("dev", "first", 10)? }
+        emitter.emit("dev", "second", 5)?
+        assert pool.jobs.len() == 0 && !is_ready(state) && !state.all_initial.is_set()
+        deliver_change(updates, 0, .Expired)?
+        emitter.mark_synced()?
+        for _i in 0..8 { emitter.emit("dev", "second", 5)? }
+        assert pool.jobs.len() == 0 && !is_ready(state)
+        deliver_change(updates, 0, .Replace { items: [reader_item("cached", "2", "null")] })?
+        assert state.all_initial.wait_timeout(2_000_000_000)
+        if warm && !elected {
+            assert pool.jobs.len() == 0 && !is_ready(state)
+            std.sync.Channel.close(gate)
+        }
+        for name in ["first", "second", "cached"] {
+            assert pool.jobs.recv_timeout(2_000_000_000) is .Ok(job) && job.name == name
+        }
+        assert is_ready(state)
+        emitter.emit("dev", "after", 1)?
+        assert pool.jobs.recv_timeout(2_000_000_000) is .Ok(follow) && follow.name == "after"
+    }
+}
+
+test "source sync holds dispatch until cache relist, source and leadership are all ready" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        sync_dispatch_test(false, false)?
+        sync_dispatch_test(true, false)?
+        sync_dispatch_test(true, true)?
+    }
+}
+
+test "source sync startup timeout cancels a held prefix without opening the gate" {
+    let state = new_lifecycle(2)
+    state.sync_sources = 2
+    set_ready(state, 0, true)
+    let expired = std.sync.Atomic.new(0u64)
+    let observer = Observer { lifecycle: state, id: 1 }
+    let updates = std.sync.Channel.new<InformerUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    let target = sync_registration().resource
+    let emitter = RequestEmitter { sync_source: true, name: "test", target, updates }
+    let deadlines: Vec<CacheDeadline> = [CacheDeadline { id: 0, at: 0 }, CacheDeadline { id: 1, at: 0 }]
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let token = std.tasks.scope_token()
+            let waiter = fork {
+                let src = source_fixture()
+                let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
+                let result = try await_source_sync(mut src, mut routes, observer, updates, .None)
+                result.is_err() && src.queue.running() == 0
+            }
+            assert (try emitter.emit("dev", "pending", 1)).is_ok()
+            assert (try emitter.emit("dev", "held", 1)).is_ok()
+            monitor_initial_sync(deadlines, state, token, expired)
+            assert std.tasks.Task.join_ok(move waiter)
+        }
+    }
+    assert expired.load(.Acquire) == 2 && state.initialized.load(.Acquire) == 1
+    assert !is_ready(state) && !updates.is_closed()
+}

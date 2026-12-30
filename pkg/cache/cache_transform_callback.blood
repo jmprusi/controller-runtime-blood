@@ -1,0 +1,132 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv enum CacheTransform { None, StripStatus, Callback, NamespaceCallback }
+
+// Function values are task-local. Only the transform mode crosses a task
+// boundary. The owning reconciler supplies its callback inside each producer.
+@derive(Copy)
+priv enum LocalTransform { None, StripStatus, Callback { apply: fn(Object) -> str } }
+
+priv fn cache_transform<M: Managed>(managed: M, binding: Binding) -> LocalTransform from {} fails { Error } {
+    match binding.transform {
+        .None => .None,
+        .StripStatus => .StripStatus,
+        .Callback | .NamespaceCallback => {
+            let resource = Resource { version: binding.resource.version.clone(), kind: binding.resource.kind.clone() }
+            if binding.transform is .NamespaceCallback { resource.ns = binding.resource.ns.clone() }
+            let .Some(apply) = managed.transform(resource) else { fail Error { message: "missing cache transform" } }
+            .Callback { apply }
+        },
+    }
+}
+
+// Built-ins have stable identities. Arbitrary callbacks are isolated by
+// controller, even when two registrations use the same function.
+priv fn transform_identity(transform: CacheTransform, owner: u64) -> u64 {
+    match transform {
+        .None => 0,
+        .StripStatus => 1,
+        .Callback => 2 * owner + 2,
+        .NamespaceCallback => 2 * owner + 3,
+    }
+}
+
+/// Use Managed.transform for one discovered root, owned or mapped feed.
+/// The callback sees an immutable object after managed-fields stripping.
+/// Invalid output or a changed identity, revision or ownership fails the feed.
+pub fn Manager.transform_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { transform: .Callback })?
+}
+
+/// Register the same callback contract for future secondary subscriptions.
+pub fn Manager.transform_dynamic_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { transform: .Callback })?
+}
+
+/// Remove only the top-level status from a static feed. Live reads are unchanged.
+pub fn Manager.strip_status<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { transform: .StripStatus })?
+}
+
+/// Remove top-level status from a future dynamic feed.
+pub fn Manager.strip_dynamic_status<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { transform: .StripStatus })?
+}
+
+priv fn without_status(obj: Object) -> str from {} fails { Error, std.json.Bad } {
+    let cursor = document(obj.raw)?
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let comma = false
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "status" { continue }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid field value" })
+    }
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+// Compare complete protected values, including unknown owner attributes.
+// Object key order and string escaping do not affect identity.
+priv fn unchanged_cache_field(before: std.json.Cursor, after: std.json.Cursor, key: str)
+    -> bool fails { Error, std.json.Bad } {
+    let left = before.get_field(key)?
+    let right = after.get_field(key)?
+    if left is .Some(a) && right is .Some(b) { return child_matches(a, b, true)? }
+    left.is_none() && right.is_none()
+}
+
+priv fn checked_transform(doc: std.json.Cursor, resource: Resource, list_item: bool,
+    strip: bool, transform: LocalTransform, excluded: str) -> Object from {} fails { Error, std.json.Bad } {
+    // Validate before stripping so no projection can hide duplicate keys.
+    unique_patch_keys(doc)?
+    let item = observed_object(doc, resource, list_item, false, false, strip)?
+    check_key(item.metadata, resource.ns, false)?
+    if excluded_namespace(excluded, item.metadata.ns) { fail Error { message: "object outside watch partition" } }
+    if item.metadata.version.is_empty() { fail Error { message: "missing cache object revision" } }
+    let raw = match transform {
+        .None => return move item,
+        .StripStatus => without_status(item)?,
+        .Callback { apply } => apply(item).clone(),
+    }
+    let output = document(raw)?
+    unique_patch_keys(output)?
+    let before = doc.field("metadata")?
+    let after = output.field("metadata")?
+    if strip && after.get_field("managedFields")?.is_some() { fail Error { message: "reintroduced managed fields" } }
+    for field in ["apiVersion", "kind"] {
+        if !unchanged_cache_field(doc, output, field)? { fail Error { message: "changed object type" } }
+    }
+    for field in ["name", "namespace", "uid", "resourceVersion", "generation", "deletionTimestamp",
+        "deletionGracePeriodSeconds", "finalizers", "ownerReferences"] {
+        if !unchanged_cache_field(before, after, field)? { fail Error { message: "changed protected field" } }
+    }
+    cache_object(output, resource, list_item, false, false)?
+}
+
+priv fn transform_object(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool,
+    partial: bool, strip: bool, transform: LocalTransform, excluded: str) -> Object from {} fails { Error, std.json.Bad } {
+    if bookmark || transform is .None {
+        let item = observed_object(doc, resource, list_item, bookmark, partial, strip)?
+        if !bookmark && excluded_namespace(excluded, item.metadata.ns) { fail Error { message: "object outside watch partition" } }
+        return move item
+    }
+    if partial { fail Error { message: "cache transforms require full objects" } }
+    let result: Option<Object> = try checked_transform(doc, resource, list_item, strip, transform, excluded)
+    move result ?? fail Error { message: "invalid cache transform or protected field changed" }
+}

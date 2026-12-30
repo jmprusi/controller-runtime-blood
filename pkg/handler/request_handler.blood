@@ -1,0 +1,96 @@
+namespace mirror.runtime
+
+/// Register the event callback supplied by Managed.request_handler. It runs
+/// once per accepted static notification, even when the target root is
+/// absent. Only valid keys in the event's concrete namespace are queued.
+pub fn Manager.handle_requests<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource) fails { Error } {
+    register_mapping(mut m, name, FieldMapping {
+        resource: resource.clone(), event_path: [], root_path: [], root_scope: "", explicit_scope: true,
+        direct: true, handler: true,
+    })?
+}
+
+priv struct RequestRule { phase: str, field: FieldPath }
+
+/// Optional field-based event routing. Omitted phases produce no keys.
+pub struct RequestEventFields { priv rules: Vec<RequestRule> = [] }
+
+pub fn RequestEventFields.new() -> RequestEventFields { RequestEventFields {} }
+
+/// Select one path per initial, create, update-old, update-new, delete or
+/// unknown-delete phase. An update combines both sides before scheduling.
+pub fn RequestEventFields.add(mut fields: RequestEventFields, phase: str, path: str) fails { Error } {
+    match phase {
+        "initial" | "create" | "update-old" | "update-new" | "delete" | "unknown-delete" => {},
+        _ => fail Error { message: "unknown request event phase" },
+    }
+    for rule in fields.rules {
+        if rule.phase == phase { fail Error { message: "duplicate request event phase" } }
+    }
+    fields.rules.push(RequestRule { phase: phase.clone(), field: FieldPath.parse(path)? })
+}
+
+pub fn Manager.handle_request_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, fields: RequestEventFields) fails { Error } {
+    if fields.rules.is_empty() { fail Error { message: "expected request event phases" } }
+    register_mapping(mut m, name, FieldMapping {
+        resource: resource.clone(), event_path: [], root_path: [], root_scope: "", explicit_scope: true,
+        direct: true, handler: true, rules: fields.rules.clone(),
+    })?
+}
+
+priv enum RequestHandler {
+    Callback { handle: fn(ObjectEvent) -> Vec<RequestKey> },
+    Fields { rules: Vec<RequestRule> },
+}
+
+priv fn request_handler<R: Managed>(mapping: FieldMapping, r: R) -> RequestHandler from {} fails { Error } {
+    if !mapping.rules.is_empty() { return .Fields { rules: mapping.rules.clone() } }
+    let .Some(handle) = r.request_handler(mapping.resource) else {
+        fail Error { message: "missing request event handler" }
+    }
+    .Callback { handle }
+}
+
+priv fn event_field(event: ObjectEvent, phase: str) -> Option<view Object> from event {
+    match event.kind {
+        .Initial => if phase == "initial" { event.current } else { .None },
+        .Added => if phase == "create" { event.current } else { .None },
+        .Updated => if phase == "update-old" { event.old } else if phase == "update-new" { event.current } else { .None },
+        .Deleted => if phase == "delete" { event.old } else { .None },
+        .Lost => if phase == "unknown-delete" { event.old } else { .None },
+    }
+}
+
+priv fn enqueue_handler(mut src: Source, handler: RequestHandler, event: ObjectEvent) {
+    let .Some(obj) = (if event.current.is_some() { event.current } else { event.old }) else { return }
+    let ns = obj.metadata.ns
+    if !scope_accepts(src.store.ns, ns) || (event.old is .Some(old) && old.metadata.ns != ns) { return }
+    let keys = Map.new<str, bool>()
+    match handler {
+        .Callback { handle } => collect_request_keys(src.store.ns, ns, handle(event), mut keys),
+        .Fields { rules } => {
+            for rule in rules {
+                if event_field(event, rule.phase) is .Some(item) {
+                    collect_field_keys(src.store.ns, item, rule.field, mut keys)
+                }
+            }
+        },
+    }
+    enqueue_request_keys(mut src, keys)
+}
+
+// Decide whether to proceed with normal owner / join / per-object routing.
+// Event handlers use precisely the predicate input. In particular a wire
+// delete is distinct from a previous cached association used by a join.
+priv fn standard_secondary(mut src: Source, routes: InformerRoutes, level: u64, event: ObjectEvent) -> bool {
+    if !admit_secondary(routes.maps, level, event) { return false }
+    if level <= routes.parents.len() { return true }
+    let index = level - routes.parents.len() - 1
+    if index < routes.maps.routes.len() && routes.maps.routes[index] is .Handler { handler } {
+        enqueue_handler(mut src, handler, event)
+        return false
+    }
+    true
+}

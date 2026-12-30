@@ -1,0 +1,121 @@
+namespace mirror.runtime
+
+priv fn validate_event_series(recording: bool, window_ms: u64, batch_ms: u64) fails { Error } {
+    if window_ms > 86400000 || (window_ms > 0 && !recording) {
+        fail Error { message: "--event-series-ms must be 1..86400000 and requires --record-events" }
+    }
+    if batch_ms > window_ms {
+        fail Error { message: "--event-batch-ms requires --event-series-ms and must not exceed it" }
+    }
+}
+
+// Exclude resourceVersion and observation time. An update of the same
+// object can extend the series, but an object recreated under the same name cannot.
+@derive(Eq, Hash)
+priv struct EventSeriesKey {
+    api: str, kind: str, ns: str, name: str, uid: str,
+    controller: str, instance: str, category: str, reason: str, action: str, note: str,
+}
+
+priv fn series_key(e: KubernetesEvent) -> EventSeriesKey from {} {
+    let r = e.regarding
+    EventSeriesKey {
+        api: r.api.clone(), kind: r.kind.clone(), ns: r.ns.clone(), name: r.name.clone(), uid: r.uid.clone(),
+        controller: e.controller.clone(), instance: e.instance.clone(), category: e.category.clone(),
+        reason: e.reason.clone(), action: e.action.clone(), note: e.note.clone(),
+    }
+}
+
+priv struct SeriesRecord {
+    name: str = "", version: str = "", uid: str = "",
+    count: u64 = 0, observed: u64 = 0, order: u64 = 0,
+    stamp: str = "",
+}
+
+priv struct EventSeriesCache {
+    window_ns: u64,
+    order: u64 = 0,
+    entries: Map<EventSeriesKey, SeriesRecord> = Map.new<EventSeriesKey, SeriesRecord>(),
+    interval_ns: u64 = 0,
+    pending: Map<EventSeriesKey, EventWrite> = Map.new<EventSeriesKey, EventWrite>(),
+    queue: Vec<EventSeriesKey> = [],
+}
+
+// Only the sender owns this cache. Taking the record before the write
+// leaves nothing to reuse if the write fails or the reply is ambiguous.
+priv fn take_series(mut cache: EventSeriesCache, key: EventSeriesKey, now: u64) -> SeriesRecord from {} {
+    let .Some(prev) = cache.entries.remove(key) else { return SeriesRecord {} }
+    if now < prev.observed || now - prev.observed >= cache.window_ns || prev.count >= 2147483647 {
+        return SeriesRecord {}
+    }
+    move prev
+}
+
+priv fn put_series(mut cache: EventSeriesCache, move key: EventSeriesKey, move record: SeriesRecord) {
+    if cache.entries.len() + cache.pending.len() >= 256 {
+        let records = cache.entries.values_view()
+        let oldest = 0
+        for i in 1..records.len() {
+            if records[i].order < records[oldest].order { oldest = i }
+        }
+        let expired = cache.entries.keys_view()[oldest].clone()
+        let _ = cache.entries.remove(expired)
+    }
+    cache.order += 1
+    record.order = cache.order
+    cache.entries.insert(move key, move record)
+}
+
+@derive(std.Json)
+priv struct SeriesMetadata { @std.Json(rename: "resourceVersion") version: str }
+
+@derive(std.Json)
+priv struct EventSeries { count: u64, @std.Json(rename: "lastObservedTime") stamp: str }
+
+@derive(std.Json)
+priv struct SeriesPatch { metadata: SeriesMetadata, series: EventSeries }
+
+priv fn series_patch(prev: SeriesRecord, stamp: str, count: u64) -> str from {} {
+    std.json.encode(SeriesPatch {
+        metadata: SeriesMetadata { version: prev.version.clone() },
+        series: EventSeries { count, stamp: stamp.clone() },
+    })
+}
+
+priv fn matches_event_field(doc: std.json.Cursor, field: str, expected: str) -> bool fails { std.json.Bad } {
+    let value = doc.str_or(field, "")?
+    value.is_empty() || value == expected
+}
+
+priv fn matches_recorded_event(e: KubernetesEvent, doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if doc.opt_field("regarding")? is .Some(r) {
+        let obj = e.regarding
+        if !matches_event_field(r, "uid", obj.uid)? || !matches_event_field(r, "apiVersion", obj.api)? ||
+            !matches_event_field(r, "kind", obj.kind)? || !matches_event_field(r, "namespace", obj.ns)? ||
+            !matches_event_field(r, "name", obj.name)? { return false }
+    }
+    matches_event_field(doc, "reportingController", e.controller)? &&
+        matches_event_field(doc, "reportingInstance", e.instance)? &&
+        matches_event_field(doc, "type", e.category)? &&
+        matches_event_field(doc, "reason", e.reason)? &&
+        matches_event_field(doc, "action", e.action)? &&
+        matches_event_field(doc, "note", e.note)?
+}
+
+priv fn accept_series(mut cache: EventSeriesCache, e: KubernetesEvent, prev: SeriesRecord, observed: u64,
+    count: u64, data: str)
+    fails { Error, std.json.Bad } {
+    let doc = document(data)?
+    if doc.str_or("kind", "")? != "Event" || doc.str_or("apiVersion", "")? != "events.k8s.io/v1" { return }
+    let meta = doc.field("metadata")?
+    let name = meta.str_or("name", "")?
+    let uid = meta.str_or("uid", "")?
+    let version = meta.str_or("resourceVersion", "")?
+    if meta.str_or("namespace", "")? != e.metadata.ns || !valid_name(name, true) ||
+        uid.is_empty() || version.is_empty() || !matches_recorded_event(e, doc)? { return }
+    if prev.count != 0 && (prev.name != name || prev.uid != uid || prev.version == version) { return }
+    if doc.opt_field("series")? is .Some(series) {
+        if prev.count == 0 || series.u64_or("count", 0)? != count { return }
+    }
+    put_series(mut cache, series_key(e), SeriesRecord { name, version, uid, count, observed, stamp: e.stamp.clone() })
+}

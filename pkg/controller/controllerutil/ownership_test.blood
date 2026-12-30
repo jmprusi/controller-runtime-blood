@@ -1,0 +1,31 @@
+namespace mirror.runtime
+
+test "a cluster owner can watch children in selected scopes and a separate cluster branch" {
+    let root = Resource { version: "v1", kind: "Node" }
+    let teams = Resource { version: "apps/v1", kind: "Deployment", ns: "dev+qa" }
+    let pod = Resource { version: "v1", kind: "Pod", ns: "qa" }
+    let ns = Resource { version: "v1", kind: "Namespace" }
+    let manager = Manager.operators()
+    let config = Registration.new("8001", root, "")
+    config.watching = true
+    config.cached = true
+    manager.register_operator("nodes", move config)?
+    assert (try manager.owns("nodes", "v1", "Pod")).is_err()
+    manager.owns_from("nodes", teams, .None)?
+    for scope in ["", "*", "prod", "dev+prod"] {
+        let invalid = Resource { version: "v1", kind: "Pod", ns: scope.clone() }
+        assert (try manager.owns_from("nodes", invalid, .None)).is_err()
+    }
+    let different = Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }
+    assert (try manager.owns_from("nodes", pod, .Some(different))).is_err()
+    manager.owns_from("nodes", pod, .None)?
+    manager.owns_from("nodes", ns, .Some(root))?
+    manager.allow_owner_version("nodes", teams.version, teams.kind, "apps/v1beta2")?
+    let entry = manager.entries[0]
+    assert entry.children.len() == 3 && entry.parents.len() == 3
+    assert entry.parents[0] == 0 && entry.parents[1] == 1 && entry.parents[2] == 0
+    assert entry.children[0].ns == teams.ns && entry.children[1].ns == pod.ns && entry.children[2].ns.is_empty()
+    assert entry.owner_versions.len() == 1 && entry.owner_versions[0].resource.ns == teams.ns
+    assert includes_dependent("dev+qa", "qa+dev")
+    assert includes_dependent("*", "qa+prod") && !includes_dependent("*", "")
+}

@@ -1,0 +1,91 @@
+namespace crdgen
+
+// Kubernetes uses either a direct ref or one allOf wrapper around it.
+// Never follow external URLs or use untrusted component text as Blood code.
+priv fn model_link(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> from {} fails { Problem } {
+    let source = node
+    if doc.get(node, "allOf") is .Some(all) {
+        if doc.kind(all) != .Seq || doc.get(node, "$$ref").is_some() { fail bad("ambiguous OpenAPI reference") }
+        source = doc.first_child(all) ?? fail bad("empty OpenAPI allOf")
+        if doc.next_child(all, source).is_some() || doc.get(source, "$$ref").is_none() {
+            fail bad("only a single referenced OpenAPI allOf schema is supported")
+        }
+    }
+    let .Some(link) = doc.get(source, "$$ref") else { return .None }
+    for key in ["properties", "type", "items", "oneOf", "anyOf", "additionalProperties"] {
+        if doc.get(node, key).is_some() || doc.get(source, key).is_some() { fail bad("ambiguous OpenAPI schema") }
+    }
+    let raw = text(doc, link)?
+    let prefix = "#/components/schemas/"
+    if !raw.starts_with(prefix) || raw.len() <= prefix.len() || raw.len() > 1024 {
+        fail bad("expected a local OpenAPI component")
+    }
+    let id = raw[prefix.len()..]
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !word(c) && c != '.' && c != '-' && c != '_' { fail bad("invalid OpenAPI component name") }
+    }
+    .Some(id.clone())
+}
+
+priv fn model_struct_name(id: str, out: Output) -> str from {} fails { Problem } {
+    let last = 0u64
+    for i in 0..id.len() { if id.byte(i) == '.' { last = i+1 } }
+    let suffix = id[last..]
+    check_kind(suffix)?
+    // Strip only the canonical root qualifiers. PodAffinity and Affinity
+    // are distinct schemas in the same graph.
+    if suffix == "${out.kind}Spec" || suffix == "${out.kind}Status" {
+        return "${out.prefix}${suffix[out.kind.len()..]}"
+    }
+    "${out.prefix}$suffix"
+}
+
+// Each component has one type in each of the read and apply graphs. When
+// Kubernetes models recurse (e.g. JSONSchemaProps) retain a raw JSON value
+// at the back edge so the generated value type has finite size.
+priv fn referenced_field(doc: yaml.Doc, models: yaml.NodeId, id: str, mut out: Output)
+    -> str from {} fails { Problem } {
+    if out.resolved.get_cloned(id) is .Some(typ) { return typ.clone() }
+    let node = doc.get(models, id) ?? fail bad("unresolved OpenAPI component $id")
+    if doc.kind(node) != .Map || doc.get(node, "$$ref").is_some() || doc.get(node, "allOf").is_some() {
+        fail bad("expected a concrete OpenAPI component")
+    }
+    if out.active.contains(id) { return "std.json.Value" }
+    if out.active.len() >= 64 { fail bad("OpenAPI component graph is too deep") }
+    let name = model_struct_name(id, out)?
+    out.active.insert(id.clone(), true)
+    let typ = field_type(doc, node, name, mut out)?
+    let _ = out.active.remove(id)
+    out.resolved.insert(id.clone(), typ.clone())
+    typ
+}
+
+priv fn openapi_scalar_union(doc: yaml.Doc, node: yaml.NodeId, choices: yaml.NodeId) -> str from {} fails { Problem } {
+    if doc.kind(choices) != .Seq || doc.get(node, "type").is_some() || doc.get(node, "properties").is_some() {
+        fail bad("invalid OpenAPI scalar union")
+    }
+    let types = Map.new<str, bool>()
+    let next = doc.first_child(choices)
+    while next is .Some(value) {
+        next = doc.next_child(choices, value)
+        let typ = read(doc, value, "type")?
+        if doc.pair_count(value) != 1 || types.contains(typ) { fail bad("ambiguous OpenAPI scalar union") }
+        types.insert(move typ, true)
+    }
+    if types.len() != 2 || !types.contains("string") || (!types.contains("integer") && !types.contains("number")) {
+        fail bad("unsupported OpenAPI scalar union")
+    }
+    "std.json.Value"
+}
+
+priv fn status_shape(doc: yaml.Doc, target: Schema) -> Option<yaml.NodeId> fails { Problem } {
+    let .Some(props) = doc.get(target.root, "properties") else { return .None }
+    let .Some(field) = doc.get(props, "status") else { return .None }
+    let node = field
+    if target.models is .Some(models) && model_link(doc, field)? is .Some(id) {
+        node = doc.get(models, id) ?? fail bad("unresolved status schema")
+    }
+    if doc.get(node, "properties").is_none() || doc.get(node, "additionalProperties").is_some() { return .None }
+    .Some(node)
+}

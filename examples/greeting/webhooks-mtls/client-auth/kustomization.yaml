@@ -1,0 +1,30 @@
+# Provide only the public CA bundle for authenticating admission callers.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+configMapGenerator:
+  - name: webhook-client-ca
+    namespace: greeting-lab
+    files:
+      - client-ca.crt
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: greeting-webhook
+    patch: |-
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: clients
+          configMap:
+            name: webhook-client-ca
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: clients
+          mountPath: /clients
+          readOnly: true
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --webhook-client-ca-file=/clients/client-ca.crt

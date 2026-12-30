@@ -1,0 +1,70 @@
+namespace mirror.runtime
+
+test "collection reads share name and field watches, including old matches and removals" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let peer = CacheReader { feeds, id: 1, root: .Some(root) }
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let query = CacheQuery {}
+    assert reader.read_collection(target, "members", query, root)?.is_none()
+    assert peer.read_object(target, "", "all", root)? is .Pending
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 2
+    assert peer.read_object(target, "", "all", root)? is .Missing
+    assert reader.read_collection(target, "members", query, root)? is .Some(empty) && empty.is_empty()
+    let original = watch_set_item("all", "1", r#"["x","y"]"#, "west")
+    assert set_event(feeds, "b", "1", r#""x""#, "west")?.len() == 1
+    let events = dynamic_publish(feeds, 0, 1, .Upsert { obj: original.clone() })?
+    assert events.len() == 2
+    query.labels.insert("empty", "")
+    query.fields.insert("spec.groups", "y")
+    query.fields.insert("spec.zone", "west")
+    let .Some(rows) = reader.read_collection(target, "members", query, root)? else { assert false; return }
+    assert rows.len() == 1 && rows[0].metadata.name == "all" && dynamic_valid(feeds, events[0])
+    rows[0].metadata.name = "changed"
+    assert peer.read_object(target, "", "all", root)? is .Present { obj } && obj.metadata.name == "all"
+    assert reader.watch_field_slot(target, "field", "spec.groups", ["y", "*"], root)?
+    assert reader.watch_object_slot(target, "name", "all", root)?
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: original.clone() })?.is_empty()
+    let next = watch_set_item("all", "2", r#""z""#, "east")
+    let overlap = dynamic_publish(feeds, 0, 1, .Upsert { obj: next.clone() })?
+    assert overlap.len() == 2
+    assert reader.unwatch_slot(target, "members", root)?
+    assert reader.unwatch_slot(target, "name", root)?
+    assert !dynamic_valid(feeds, events[0]) && dynamic_valid(feeds, overlap[0])
+    assert set_event(feeds, "b", "2", r#""z""#, "west")?.is_empty()
+    assert reader.watch_collection(target, "members", root)?
+    assert dynamic_publish(feeds, 0, 1, .Delete { obj: original })?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Delete { obj: next })?.len() == 2
+    assert dynamic_request(feeds, 1).is_none()
+}
+
+test "collection reads preserve a complete snapshot during relist and reject stale root workers" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_collection(target, "", root)?
+    let first = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("row", "1")] })?
+    assert first.len() == 1
+    let bad = CacheQuery {}
+    bad.fields.insert("a[]", "x")
+    assert (try reader.read_collection(target, "", bad, root)).is_err()
+    assert (try reader.watch_collection(target, "bad.slot", root)).is_err()
+    assert dynamic_valid(feeds, first[0])
+    assert dynamic_publish(feeds, 0, 1, .Expired)?.is_empty()
+    assert reader.read_collection(target, "", CacheQuery {}, root)? is .Some(previous) && previous.len() == 1
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 1
+    assert reader.read_collection(target, "", CacheQuery {}, root)? is .Some(current) && current.is_empty()
+    assert reader.read_object(target, "", "", root)? is .Missing
+    assert dynamic_request(feeds, 0).is_none()
+    assert !reader.watch_collection(target, "again", root)?
+    assert !dynamic_valid(feeds, first[0]) && dynamic_current(feeds, 0, 2)
+    dynamic_forget(feeds, 0, root)
+    assert reader.read_collection(target, "", CacheQuery {}, root)?.is_none()
+    assert dynamic_request(feeds, 0).is_none()
+}

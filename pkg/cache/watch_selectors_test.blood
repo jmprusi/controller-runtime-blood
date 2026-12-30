@@ -1,0 +1,24 @@
+namespace mirror.runtime
+
+test "field selector validation keeps escapes and rejects empty terms and invalid paths" {
+    for field in ["spec.nodeName=", "custom.id==foo", "a-b_1=x,status.phase!=Running", r#"x=value\,one\=two\\three"#] {
+        assert valid_field_selector(field)
+    }
+    for field in ["", "spec..name=demo", "a=x,", r#"a=bad\!"#, "bad[]=a", "a=1=b", "a===", "a=b\rc"] {
+        assert !valid_field_selector(field)
+    }
+    assert watch_labels("enabled=true", "app in (db,web)") == "enabled=true,app in (db,web)"
+}
+
+test "metadata projection can share options with either watch selector" {
+    let m = Manager.requests()
+    let target = Resource { version: "v1", kind: "Pod", ns: "*" }
+    m.register_request("pods", Registration.requests("8001", target, ""))?
+    m.select_watch("pods", "v1", "Pod", WatchSelectors { field: "spec.nodeName=one" })?
+    m.watch_metadata("pods", "v1", "Pod")?
+    m.select_watch("pods", "v1", "Pod", WatchSelectors { label: "env in (a,b)" })?
+    assert (try m.select_watch("pods", "v1", "Pod", WatchSelectors { field: "spec.nodeName=two" })).is_err()
+    assert m.entries[0].sources.len() == 1
+    let opts = m.entries[0].sources[0].options
+    assert opts.metadata_only && opts.selectors.field == "spec.nodeName=one" && opts.selectors.label == "env in (a,b)"
+}

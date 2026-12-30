@@ -1,0 +1,58 @@
+namespace mirror.runtime
+
+// Store JSON members as raw fragments. Neither an unstructured GET nor a
+// merge of an unrelated property should round an integer through a float.
+priv fn fake_fields(raw: str) -> Map<str, str> from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let fields = Map.new<str, str>()
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let value = std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid fake object" }
+        fields.insert(field.key_str()?, move value)
+    }
+    fields
+}
+
+priv fn fake_object(fields: Map<str, str>) -> str from {} {
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let comma = false
+    for key in fields.keys_view() {
+        let .Some(raw) = fields.get_view(key) else { continue }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(raw)
+    }
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+// RFC 7386: objects merge recursively, arrays and scalars replace whole
+// values, and a null member removes the matching field if there is one.
+priv fn fake_merge(before: str, patch: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    let fields = if before.starts_with("{") { fake_fields(before)? } else { Map.new<str, str>() }
+    let changes = patch
+    loop {
+        let .Some(field) = changes.next_field()? else { break }
+        let key = field.key_str()?
+        let previous = fields.remove(key) ?? ""
+        if field.value.kind()? is .Null { continue }
+        let value = if field.value.kind()? is .Object { fake_merge(previous, field.value)? }
+        else { std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid patch" } }
+        fields.insert(move key, move value)
+    }
+    fake_object(fields)
+}
+
+priv fn fake_copy(mut fields: Map<str, str>, original: Map<str, str>, name: str) {
+    if original.get_cloned(name) is .Some(value) { fields.insert(name.clone(), move value) }
+    else { let _ = fields.remove(name) }
+}
+
+priv fn fake_spec_changed(before: Map<str, str>, after: Map<str, str>) -> bool fails { Error, std.json.Bad } {
+    let .Some(a) = before.get_view("spec") else { return after.contains("spec") }
+    let .Some(b) = after.get_view("spec") else { return true }
+    !child_matches(document(a)?, document(b)?, true)?
+}

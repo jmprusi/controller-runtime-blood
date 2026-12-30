@@ -1,0 +1,61 @@
+namespace mirror.runtime
+
+// Compatibility probes accept ordinary method tokens but never turn this
+// loopback listener into a tunnel. No header or body reaches a checker.
+priv fn valid_probe_method(method: str) -> bool {
+    if method.is_empty() { return false }
+    for i in 0..method.len() { if !http_token_char(method.byte(i)) { return false } }
+    true
+}
+
+priv struct ProbeUpload {
+    framing: Headers = Headers { code: 200 },
+    expect: bool = false,
+    reject: u64 = 0,
+}
+
+priv fn probe_header(mut upload: ProbeUpload, line: str) {
+    if upload.reject != 0 { return }
+    let field = std.text.split_once(line, ":") ?? { upload.reject = 400; return }
+    if !valid_probe_method(field.before) { upload.reject = 400; return }
+    match std.text.lower(field.before) {
+        "upgrade" => upload.reject = 405,
+        "connection" => {
+            for part in std.text.lower(field.after).split(",") {
+                if part.trim() == "upgrade" { upload.reject = 405 }
+            }
+        },
+        "expect" => {
+            if std.text.lower(field.after.trim()) == "100-continue" { upload.expect = true }
+            else { upload.reject = 417 }
+        },
+        "content-length" | "transfer-encoding" => {
+            if (try parse_response_field(mut upload.framing, line)).is_err() { upload.reject = 400 }
+        },
+        _ => {},
+    }
+}
+
+// One bounded body, sharing the request deadline and HTTP framing decoder.
+// The diagnostics TLS listener is metrics-only, never a probe listener.
+priv fn consume_probe_body(mut slot: std.sync.IoSlot, fd: std.os.Fd, upload: ProbeUpload, pending: [u8], deadline: u64)
+    -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if upload.reject != 0 { return upload.reject }
+    if !upload.framing.chunked && (upload.framing.length ?? 0) == 0 { return 0 }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(pending)
+    let transfer = new_transfer(upload.framing.clone(), move buf)?
+    if upload.expect {
+        let interim = std.bytes.Bytes.new()
+        interim.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        send_raw(mut slot, fd, interim, deadline)?
+    }
+    let body = std.bytes.Bytes.new()
+    defer body.zeroize()
+    loop {
+        decode_body(mut transfer, mut body, false)?
+        if body.len() > 65536 { return 413 }
+        if transfer.phase is .Done { return 0 }
+        if receive_raw(mut slot, fd, mut transfer.buf, deadline)? == 0 { return 400 }
+    }
+}

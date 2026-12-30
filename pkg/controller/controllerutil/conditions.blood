@@ -1,0 +1,201 @@
+namespace mirror.runtime
+
+/// Kubernetes metav1.Condition.status is a string enum, not a JSON boolean.
+@derive(Copy, Eq)
+pub enum ConditionStatus { True, False, Unknown }
+
+/// The condition's wire "type" is called kind here. Leave last_transition_time
+/// empty when setting a condition to use the current time on a transition.
+pub struct Condition {
+    pub kind: str,
+    pub status: ConditionStatus,
+    pub observed_generation: u64 = 0,
+    pub reason: str,
+    pub message: str = "",
+    pub last_transition_time: str = "",
+}
+
+priv struct ConditionRow {
+    value: Condition,
+    raw: str,
+    extensions: str,
+}
+
+/// An ordered snapshot of status.conditions. Merge patches replace an array
+/// in full, so rows keep their original JSON and any unrecognized fields.
+pub struct Conditions { priv rows: Vec<ConditionRow> }
+
+priv fn condition_reason(reason: str) -> bool {
+    if reason.is_empty() || reason.len() > 1024 { return false }
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { continue }
+        if i == 0 { return false }
+        if (b >= '0' && b <= '9') || b == '_' { continue }
+        if i + 1 == reason.len() || (b != ',' && b != ':') { return false }
+    }
+    true
+}
+
+priv fn check_condition(item: Condition) fails { Error } {
+    if !valid_label(item.kind, "") { fail Error { message: "invalid condition type" } }
+    if !condition_reason(item.reason) { fail Error { message: "invalid condition reason" } }
+    if item.message.len() > 32768 || item.observed_generation > 9223372036854775807 {
+        fail Error { message: "condition message or observedGeneration exceeds its limit" }
+    }
+    let stamp = item.last_transition_time
+    if stamp.len() < 20 || stamp.byte(10) != 'T' || stamp.ends_with("z") || stamp.byte(17) > '5' ||
+       (try std.time.parse_rfc3339(stamp)).is_err() {
+        fail Error { message: "invalid condition lastTransitionTime" }
+    }
+}
+
+priv fn condition_row(doc: std.json.Cursor) -> ConditionRow from {} fails { Error, std.json.Bad } {
+    let status: ConditionStatus = match doc.field("status")?.as_str()? {
+        "True" => .True,
+        "False" => .False,
+        "Unknown" => .Unknown,
+        _ => fail Error { message: "invalid condition status" },
+    }
+    let generation = if doc.get_field("observedGeneration")? is .Some(g) { g.as_u64()? } else { 0 }
+    let value = Condition {
+        kind: doc.field("type")?.as_str()?, status,
+        observed_generation: generation, last_transition_time: doc.field("lastTransitionTime")?.as_str()?,
+        reason: doc.field("reason")?.as_str()?, message: doc.field("message")?.as_str()?,
+    }
+    check_condition(value)?
+    let seen = Map.new<str, bool>()
+    let extra = std.text.Builder.new()
+    let fields = doc
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        if seen.contains(key) { fail Error { message: "duplicate condition field" } }
+        match key {
+            "type" | "status" | "observedGeneration" | "lastTransitionTime" | "reason" | "message" => {},
+            _ => {
+                let raw = std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid condition extension" }
+                extra.push_str(",${std.json.encode(key)}:$raw")
+            },
+        }
+        seen.insert(key, true)
+    }
+    let raw = std.bytes.to_str(doc.raw()?) ?? fail Error { message: "invalid condition JSON" }
+    ConditionRow { value, raw, extensions: std.text.Builder.finish(move extra) }
+}
+
+// Do not choose an arbitrary revision when a payload repeats a managed key.
+// A null member still counts as a declaration for duplicate detection.
+priv fn condition_member(doc: std.json.Cursor, key: str) -> Option<std.json.Cursor>
+    fails { Error, std.json.Bad } {
+    let found = false
+    let fields = doc
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        if field.key_str()? != key { continue }
+        if found { fail Error { message: "duplicate $key field" } }
+        found = true
+    }
+    if !found { return .None }
+    doc.opt_field(key)?
+}
+
+/// Missing or null status/conditions means an empty collection. Ambiguous
+/// or malformed entries cause an error before any status write.
+pub fn conditions_for(obj: Object) -> Conditions from {} fails { Error, std.json.Bad } {
+    let doc = document(obj.raw)?
+    let result = Conditions { rows: Vec.new<ConditionRow>() }
+    let .Some(status) = condition_member(doc, "status")? else { return result }
+    let .Some(items) = condition_member(status, "conditions")? else { return result }
+    if !(items.kind()? is .Array) { fail Error { message: "expected a conditions array" } }
+    let types = Map.new<str, bool>()
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let row = condition_row(item)?
+        if types.contains(row.value.kind) { fail Error { message: "duplicate condition type" } }
+        types.insert(row.value.kind.clone(), true)
+        result.rows.push(move row)
+    }
+    result
+}
+
+priv fn condition_index(c: Conditions, kind: str) -> Option<u64> {
+    for i in 0..c.rows.len() {
+        if c.rows[i].value.kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Conditions.find(c: Conditions, kind: str) -> Option<Condition> from {} {
+    let .Some(i) = condition_index(c, kind) else { return .None }
+    .Some(c.rows[i].value.clone())
+}
+
+pub fn Conditions.remove(mut c: Conditions, kind: str) -> bool {
+    let .Some(i) = condition_index(c, kind) else { return false }
+    (try c.rows.remove(i)).is_ok()
+}
+
+priv fn condition_wire(item: Condition, extra: str) -> str from {} {
+    let status = match item.status { .True => "True", .False => "False", .Unknown => "Unknown" }
+    let fields = "{\"type\":${std.json.encode(item.kind)},\"status\":\"$status\",\"observedGeneration\":${item.observed_generation}"
+    let info = "\"reason\":${std.json.encode(item.reason)},\"message\":${std.json.encode(item.message)}"
+    "$fields,$info,\"lastTransitionTime\":${std.json.encode(item.last_transition_time)}$extra}"
+}
+
+/// Returns true for an insert or update. Only a change of status advances
+/// lastTransitionTime. A no-op keeps the original row byte-for-byte.
+pub fn Conditions.set(mut c: Conditions, next: Condition) -> bool needs { std.sys.Clock } fails { Error } {
+    let value = next.clone()
+    if value.last_transition_time.is_empty() { value.last_transition_time = micro_time(std.sys.Clock.wall()) }
+    check_condition(value)?
+    if condition_index(c, value.kind) is .Some(i) {
+        let old = c.rows[i].value
+        if old.status == value.status {
+            if old.reason == value.reason && old.message == value.message &&
+                old.observed_generation == value.observed_generation { return false }
+            value.last_transition_time = old.last_transition_time.clone()
+        }
+        c.rows[i].raw = condition_wire(value, c.rows[i].extensions)
+        c.rows[i].value = value
+    } else {
+        let raw = condition_wire(value, "")
+        c.rows.push(ConditionRow { value, raw, extensions: "" })
+    }
+    true
+}
+
+priv fn conditions_status(c: Conditions, prefix: str) -> str from {} {
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+        out.push_str(",")
+    }
+    out.push_str("\"conditions\":[")
+    for i in 0..c.rows.len() {
+        if i != 0 { out.push_str(",") }
+        out.push_str(c.rows[i].raw)
+    }
+    out.push_str("]}")
+    std.text.Builder.finish(move out)
+}
+
+/// Returns an object ready for ApiClient.patch_status.
+pub fn Conditions.status(c: Conditions) -> str from {} {
+    conditions_status(c, "")
+}
+
+/// Include additional managed status fields in the same optimistic patch.
+pub fn Conditions.status_with(c: Conditions, fields: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(fields)?
+    let seen = Map.new<str, bool>()
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "conditions" || seen.contains(key) { fail Error { message: "duplicate status field" } }
+        seen.insert(key, true)
+    }
+    let text = fields.trim()
+    conditions_status(c, text[1..text.len() - 1].trim())
+}

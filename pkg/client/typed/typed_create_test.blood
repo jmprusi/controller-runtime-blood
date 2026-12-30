@@ -1,0 +1,72 @@
+namespace mirror.runtime
+
+@derive(Copy, std.Json)
+priv struct CreationView { spec: CreationSpec }
+@derive(Copy, std.Json)
+priv struct CreationSpec { count: u64 }
+
+test "typed create projects a spec-only view and retains generated identity and admission data" {
+    let target = Resource { version: "lab.example/v1", kind: "Item", ns: "dev" }
+    let options = CreateOptions { generate_name: "child-", field_manager: "app/manager", field_validation: "Strict" }
+    let op = typed_create_operation(target, "", options)?
+    let desired = CreationView { spec: CreationSpec { count: 9007199254740993 } }
+    let body = typed_create_body(op, "", "child-", std.json.encode(desired))?
+    let expected = r#"{"apiVersion":"lab.example/v1","kind":"Item","metadata":{"generateName":"child-","namespace":"dev"},"spec":{"count":9007199254740993}}"#
+    assert child_matches(document(expected)?, document(body)?, true)?
+    let reply = r#"{"apiVersion":"lab.example/v1","kind":"Item","metadata":{"generateName":"child-","name":"child-abcde","namespace":"dev","uid":"uid","resourceVersion":"14"},"spec":{"count":9007199254740994,"injected":true}}"#
+    let binding = target.typed<CreationView>()?
+    let result = typed_created(binding, "", options, reply)?
+    assert result.observed.raw == reply
+    assert result.observed.metadata.name == "child-abcde" && result.value.spec.count == 9007199254740994
+    for invalid in [
+        reply.replace("child-abcde", "other-name"),
+        reply.replace("child-abcde", "child-"),
+        reply.replace("9007199254740994", "false"),
+        reply.replace("\"14\"", "null"),
+        reply.replace("\"uid\":", "\"UID\":\"other\",\"uid\":"),
+    ] {
+        let rejected: Option<TypedObject<CreationView>> = try typed_created(binding, "", options, invalid)
+        assert rejected.is_none()
+    }
+}
+
+test "typed create preserves finalizers and owners and rejects conflicting or injected metadata" {
+    let target = Resource { version: "lab.example/v1", kind: "Item" }
+    let op = typed_create_operation(target, "new", CreateOptions {})?
+    let desired = r#"{"metadata":{"labels":{"example":"yes"},"annotations":{"key":"1"},"finalizers":["example.org/cleanup"],"ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"n","uid":"u","controller":true,"blockOwnerDeletion":false}]}}"#
+    let body = typed_create_body(op, "new", "", desired)?
+    let meta = document(body)?.field("metadata")?
+    assert meta.get_field("namespace")?.is_none() && meta.field("name")?.as_str()? == "new"
+    assert child_matches(document(desired)?, document(body)?, false)?
+    for invalid in [
+        desired.replace("true", "\"yes\""),
+        desired.replace("cleanup", "bad key"),
+        desired.replace("\"labels\":", "\"resourceVersion\":\"41\",\"labels\":"),
+        r#"{"metadata":{"uid":"old"}}"#,
+        r#"{"metadata":{"creationTimestamp":null}}"#,
+        r#"{"metadata":{"managedFields":[]}}"#,
+        r#"{"metadata":{"name":"new","\u006eame":"new"}}"#,
+        r#"{"metadata":{"namespace":"dev"}}"#,
+        r#"{"metadata":{"generateName":"child-"}}"#,
+        r#"{"metadata":{"ownerReferences":[{"uid":"u"}]}}"#,
+        r#"{"Status":null}"#,
+    ] {
+        let rejected: Option<str> = try typed_create_body(op, "new", "", invalid)
+        assert rejected.is_none()
+    }
+    for ns in ["*", "dev+qa"] {
+        let resource = Resource { version: "lab.example/v1", kind: "Item", ns: ns.clone() }
+        assert (try typed_create_operation(resource, "new", CreateOptions {})).is_err()
+    }
+}
+
+test "typed create dry run permits a missing revision without authorizing updates" {
+    let target = Resource { version: "lab.example/v1", kind: "Item" }
+    let binding = target.typed<CreationView>()?
+    let reply = r#"{"apiVersion":"lab.example/v1","kind":"Item","metadata":{"name":"new","uid":"temporary"},"spec":{"count":1}}"#
+    let rejected: Option<TypedObject<CreationView>> = try typed_created(binding, "new", CreateOptions {}, reply)
+    assert rejected.is_none()
+    let preview = typed_created(binding, "new", CreateOptions { dry_run: true }, reply)?
+    assert preview.value.spec.count == 1 && preview.observed.metadata.version.is_empty()
+    assert (try require_revision(preview.observed)).is_err()
+}

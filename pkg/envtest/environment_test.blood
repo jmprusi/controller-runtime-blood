@@ -1,0 +1,44 @@
+namespace mirror.envtest
+
+test "native fixture only accepts a canonical local HTTPS endpoint and a physical client path" {
+    let dir = "/work/isolated/client"
+    let host = "https://127.0.0.1:12345"
+    let env = fixture_environment(host, dir)?
+    let opts = env.config()?.registration(mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "demo" }, "app=web")
+    assert opts.endpoint == host && opts.ca_file == "$dir/ca.crt" && opts.token_file == "$dir/token"
+    assert opts.http2 && opts.selector == "app=web" && !opts.watching
+    for bad in ["", "http://127.0.0.1:443", "https://127.0.0.1", "https://localhost:12345", "https://127.0.0.1:0",
+                "https://127.0.0.1:01", "https://127.0.0.1:+1", "https://127.0.0.1:65536", "$host@other:443", "$host/path",
+                "$host?token=other", "$host#fragment", "in-cluster"] {
+        assert (try fixture_environment(bad, dir)).is_err()
+    }
+    for bad in ["", "/client", "/work", "/work//client", "/work/../client", "/work/./client",
+                "work/client", "/work/client/", "/work/client/server", "/work\n/client"] {
+        assert (try fixture_environment(host, bad)).is_err()
+    }
+}
+
+test "native fixture validates the CRD name scope and unique served versions before POST" {
+    let raw = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"widgets.lab.example"},"spec":{"group":"lab.example","names":{"plural":"widgets","kind":"Widget"},"scope":"Namespaced","versions":[{"name":"v1","storage":true,"served":true},{"name":"v2","storage":false,"served":false}]}}"#
+    assert definition(raw)?.spec.versions.len() == 2
+    assert definition(raw.replace("Namespaced", "Cluster"))?.spec.scope == "Cluster"
+    for bad in [raw.replace("widgets.lab", "wrong.lab"), raw.replace("Namespaced","namespace"),
+                raw.replace("v2", "v1"), raw.replace("v1\"", "v1beta1\""), raw.replace("true", "false"),
+                raw.replace("false", "true"), raw.replace("CustomResourceDefinition", "Secret"),
+                raw.replace(r#""metadata":{"#, r#""metadata":{"namespace":"dev","#)] {
+        let refused: Option<Definition> = try definition(bad)
+        assert refused is .None
+    }
+}
+
+test "native fixture waits for established and rejects name conflicts or termination even after establishment" {
+    assert !established(r#"{"status":{"conditions":null}}"#)?
+    assert !established("{}")? && !established(r#"{"status":{}}"#)?
+    let raw = r#"{"status":{"conditions":[{"type":"Established","status":"True"},{"type":"NamesAccepted","status":"True"}]}}"#
+    assert established(raw)?
+    assert !established(raw.replace("True", "Unknown"))?
+    let conflict: Option<bool> = try established(raw.replace(r#""NamesAccepted","status":"True""#, r#""NamesAccepted","status":"False""#))
+    assert conflict is .None
+    let terminating: Option<bool> = try established(raw.replace("NamesAccepted", "Terminating"))
+    assert terminating is .None
+}

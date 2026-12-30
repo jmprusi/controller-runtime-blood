@@ -1,0 +1,50 @@
+namespace mirror.runtime
+
+test "metadata projection validates identity and preserves revision without the original payload" {
+    let op = Operation { verb: "get", version: "v1", kind: "Secret", ns: "dev", name: "keys", metadata_only: true }
+    let raw = r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"keys","namespace":"dev","uid":"one","resourceVersion":"23","generation":9007199254740993,"extra":42},"data":{"private":"sensitive"}}"#
+    let obj = checked_metadata_get(Response { code: 200, body: raw.clone() }, op)?
+    assert obj.kind == "Secret" && obj.version == "v1" && obj.data.is_none()
+    assert obj.metadata.uid == "one" && obj.metadata.generation == 9007199254740993
+    assert obj.raw.contains("PartialObjectMetadata") && obj.raw.contains("\"extra\":42") && !obj.raw.contains("sensitive")
+    for bad in [
+        raw.replace("Secret", "PartialObjectMetadata"),
+        raw.replace("keys", "other"),
+        raw.replace("dev", "prod"),
+        raw.replace("\"uid\":\"one\",", ""),
+        raw.replace("\"resourceVersion\":\"23\",", ""),
+    ] {
+        let rejected: Option<Object> = try checked_metadata_get(Response { code: 200, body: bad.clone() }, op)
+        assert rejected.is_none()
+    }
+}
+
+test "metadata list accepts mixed fallback types but rejects incomplete all-namespace identities" {
+    let scope = Resource { version: "v1", kind: "Secret", ns: "*" }
+    let options = ListOptions { metadata_only: true }
+    let page = ObjectList { api_version: METADATA_VERSION, kind: METADATA_LIST_KIND }
+    let keys = Map.new<str, bool>()
+    let first = r#"{"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":"24","continue":"next"},"items":[{"metadata":{"name":"keys","namespace":"dev","uid":"one","resourceVersion":"23"},"data":{"private":"sensitive"}}]}"#
+    let second = r#"{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","metadata":{"resourceVersion":"24"},"items":[{"apiVersion":"v1","kind":"Secret","metadata":{"name":"keys","namespace":"prod","uid":"other","resourceVersion":"22"}}]}"#
+    append_page(mut page, scope, first, mut keys, options)?
+    assert page.continuation == "next" && list_json(page).contains("\"continue\":\"next\"")
+    let missing = second.replace("\"namespace\":\"prod\",", "")
+    let invalid: Option<()> = try append_page(mut page, scope, missing, mut keys, options)
+    assert invalid.is_none()
+    append_page(mut page, scope, second, mut keys, options)?
+    assert page.items.len() == 2 && page.items[0].kind == "Secret" && page.items[1].metadata.ns == "prod"
+    assert !list_json(page).contains("sensitive") && page.continuation.is_empty()
+}
+
+test "metadata bookmarks need a cursor and status errors only expose recognized reasons" {
+    let scope = Resource { version: "v1", kind: "Secret", ns: "*" }
+    let pending = std.bytes.Bytes.new()
+    pending.push_str(r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"23"},"other":"sensitive"}}"#)
+    let .Some(event) = next_event(mut pending, true, .Some(scope.clone()))? else { assert false; return }
+    assert event.contains("BOOKMARK") && event.contains("PartialObjectMetadata") && !event.contains("sensitive")
+    let bad = document(r#"{"metadata":{}}"#)?
+    let rejected: Option<Object> = try metadata_object(bad, scope, false, true)
+    assert rejected.is_none()
+    let err = metadata_error(Error { code: 403, message: "sensitive", reason: "sensitive", retry_after_ms: 1000 })
+    assert err.code == 403 && err.reason.is_empty() && !err.message.contains("sensitive") && err.retry_after_ms == 1000
+}

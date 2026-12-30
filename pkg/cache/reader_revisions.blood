@@ -1,0 +1,48 @@
+namespace mirror.runtime
+
+/// A specific incarnation and version of a cached object. No annotations
+/// or resource payloads are copied to the worker.
+pub struct ObjectRevision { pub uid: str, pub version: str }
+
+/// Read selected object revisions from one snapshot. Missing names are
+/// omitted. As with get, specify a concrete namespace for namespaced kinds.
+pub fn CacheReader.revisions(reader: CacheReader, resource: Resource, names: Vec<str>)
+    -> Map<str, ObjectRevision> from {} fails { Error } {
+    if multi_scope(resource.ns) { fail Error { message: "revisions requires a concrete namespace" } }
+    if reader_slot(reader, resource) is .Some(slot) {
+        if reader.feeds.sources[slot].consistent {
+            for name in names {
+                wait_cache(reader, slot, scope_key(reader.feeds.sources[slot].resource.ns, resource.ns, name))?
+            }
+        }
+        return reader.feeds.stores[slot].with { mut store => read_revisions(store, resource.ns, names) }
+    }
+    let generation = 0u64
+    if !reader.bypass_writes && !reader.feeds.progress.is_empty() {
+        for name in names {
+            let current = wait_dynamic(reader, resource, name)?
+            if generation != 0 && generation != current { fail retired_feed_error() }
+            generation = current
+        }
+    }
+    dynamic_revisions(reader.feeds, reader.id, reader.root, resource, generation, names)?
+}
+
+priv fn dynamic_revisions(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, names: Vec<str>)
+    -> Map<str, ObjectRevision> from {} fails { Error } {
+    let scope = root_resource(feeds, id).ns
+    feeds.dynamic.state.with { mut state =>
+        let store = dynamic_store(state, scope, id, root, resource, generation)?
+        read_revisions(store, resource.ns, names)
+    }
+}
+
+priv fn read_revisions(store: ReaderStore, ns: str, names: Vec<str>) -> Map<str, ObjectRevision> from {} {
+    let result = Map.new<str, ObjectRevision>()
+    for name in names {
+        let key = scope_key(store.resource.ns, ns, name)
+        let .Some(obj) = store.objects.get_view(key) else { continue }
+        result.insert(name.clone(), ObjectRevision { uid: obj.metadata.uid.clone(), version: obj.metadata.version.clone() })
+    }
+    result
+}

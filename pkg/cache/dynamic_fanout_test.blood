@@ -1,0 +1,77 @@
+namespace mirror.runtime
+
+priv fn test_drain(feeds: SharedFeeds, id: u64, dynamic: bool) -> Vec<DynamicTrigger> from {} {
+    let updates = feed_channel(feeds, id)
+    let .Ok(update) = updates.try_recv() else { assert false; return Vec.new<DynamicTrigger>() }
+    assert (update.change is .DynamicWake) == dynamic
+    feeds.dynamic.state.with { mut state =>
+        take_batch(mut state.inboxes[id], state.sources, updates, dynamic)
+    }
+}
+
+test "dynamic fanout coalesces behind a full channel without blocking another controller" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    for i in 0..2 { feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(1)) }
+    defer close_feeds(move feeds)
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    for id in 0..2 {
+        let reader = CacheReader { feeds, id, root: .Some(root) }
+        assert !reader.watch_object(resource, "red", root)?
+    }
+    for i in 0..160 {
+        let item = reader_item("root-$i", "1", "null")
+        feeds.stores[0].with { mut store => change_reader(mut store, item, false)? }
+        dynamic_observe(feeds, 0, item, true)
+        let reader = CacheReader { feeds, id: 0, root: .Some(item) }
+        assert !reader.watch_object(resource, "red", item)?
+    }
+    let triggers = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert triggers.len() == 162
+    deliver_change(feed_channel(feeds, 0), 0, .Expired)?
+    provide { std.tasks.Tasks.Deterministic } {
+        for i in 0..8 { fanout_dynamic(feeds, triggers)? }
+    }
+    let peer = test_drain(feeds, 1, true)
+    assert peer.len() == 1 && peer[0].id == 1
+    assert feeds.dynamic.state.with { mut state => state.inboxes[0].order.len() == 161 }
+    let first = test_drain(feeds, 0, false)
+    assert first.len() == DYNAMIC_BATCH
+    queue_batch(feeds, triggers, 0, DYNAMIC_BATCH + 1)
+    let next = DYNAMIC_BATCH
+    while next < 161 + DYNAMIC_BATCH {
+        let batch = test_drain(feeds, 0, true)
+        assert !batch.is_empty() && batch.len() <= DYNAMIC_BATCH
+        for t in batch {
+            assert t.name == triggers[next % 161].name
+            next += 1
+        }
+    }
+    assert feed_channel(feeds, 0).try_recv().is_err()
+}
+
+test "dynamic fanout removes old revisions even if a notification is in flight" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(1))
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object(resource, "red", root)?
+    for i in 0..100 {
+        let wakes = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+        queue_batch(feeds, wakes, 0, 1)
+        assert reader.watch_object(resource, "watch-$i", root)?
+        queue_batch(feeds, wakes, 0, 1)
+        assert feeds.dynamic.state.with { mut state => state.inboxes[0].order.is_empty() }
+    }
+    let latest = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    queue_batch(feeds, latest, 0, 1)
+    let accepted = test_drain(feeds, 0, true)
+    assert accepted.len() == 1 && accepted[0].revision == latest[0].revision
+    queue_batch(feeds, latest, 0, 1)
+    dynamic_forget(feeds, 0, root)
+    assert test_drain(feeds, 0, true).is_empty()
+}

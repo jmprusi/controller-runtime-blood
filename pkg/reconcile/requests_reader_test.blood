@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+test "request identities scope dynamic reads to the selected root and reject replacement UIDs" {
+    let dev = reader_item("same", "1", "null")
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let base = CacheReader { feeds, id: 0 }
+    let scope = root_resource(feeds, 0)
+    let req = request_for("keys", scope, "dev/same")?
+    let .Some(identity) = request_identity(base, req) else { assert false; return }
+    assert identity.metadata.uid == dev.metadata.uid && identity.metadata.ns == "dev"
+    assert identity.raw.is_empty() && identity.data.is_none()
+    let bound = CacheReader { feeds, id: 0, root: .Some(identity) }
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let wrong = Resource { version: "v1", kind: "ConfigMap", ns: "prod" }
+    assert (try bound.watch_object(wrong, "cfg", prod)).is_err()
+    assert !bound.watch_object(target, "cfg", dev)?
+    let next = reader_item("same", "2", "null")
+    feeds.stores[1].with { mut store => change_reader(mut store, next, false)? }
+    dynamic_observe(feeds, 0, next, true)
+    assert (try bound.watch_object(target, "cfg", next)).is_err()
+    assert !bound.watch_object(target, "cfg", dev)?
+    assert dynamic_request(feeds, 0).is_none()
+    let .Some(retry) = request_identity(base, req) else { assert false; return }
+    assert retry.metadata.uid == next.metadata.uid
+    feeds.stores[1].with { mut store => change_reader(mut store, next, true)? }
+    dynamic_forget(feeds, 0, next)
+    assert request_identity(base, req).is_none()
+    assert (try base.watch_object(target, "cfg", next)).is_err()
+    assert dynamic_request(feeds, 0).is_none()
+    assert request_identity(base, request_for("keys", scope, "prod/same")?) is .Some(sibling) &&
+        sibling.metadata.uid == "other"
+}
+
+test "request identities retain wildcard keys and release retired dependency pins" {
+    let root = reader_item("same", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, root, "*")?
+    let target = Resource { version: "v1", kind: "Namespace" }
+    feeds.dynamic.options.push([WatchSource { resource: target.clone(), dynamic: true, options: WatchOptions { cluster: true } }])
+    defer close_feeds(move feeds)
+    let base = CacheReader { feeds, id: 0 }
+    let req = request_for("keys", root_resource(feeds, 0), "dev/same")?
+    let .Some(identity) = request_identity(base, req) else { assert false; return }
+    let bound = CacheReader { feeds, id: 0, root: .Some(identity) }
+    assert bound.read_object(target, "", "dev", root)? is .Pending
+    let item = dynamic_item("dev", "1")
+    item.kind = "Namespace"
+    item.metadata.ns = ""
+    let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [item] })?
+    assert initial.len() == 1 && initial[0].name == "dev/same"
+    assert bound.read_object(target, "", "dev", root)? is .Present { .. }
+    dynamic_forget(feeds, 0, root)
+    assert bound.get(target, "dev")?.is_some()
+    unpin_dynamic(bound)
+    assert feeds.dynamic.state.with { mut state => state.retired.is_empty() }
+    assert (try bound.get(target, "dev")).is_err()
+}

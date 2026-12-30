@@ -1,0 +1,7 @@
+Package {
+    name: "webhookcert",
+    entry: "webhookcert.main",
+    caps: [.Env, .Stdio, .Clock, .Random, .Fs],
+    test_caps: [.Fs, .Random],
+    deps: [Dep { name: "tls", caps: [.Fs] }],
+}

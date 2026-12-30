@@ -1,0 +1,167 @@
+namespace mirror.runtime
+
+// Source identity includes the resolved file pair and policy. Two mounts can
+// contain the same initial chain and rotate independently thereafter.
+@derive(Eq, Hash)
+priv struct ClientFiles {
+    cert: str = "",
+    key: str = "",
+    reload: bool = false,
+    refresh_ms: u64 = 0,
+}
+
+// By default bindings borrow the initial identity and the final close wipes
+// the key. A rotating endpoint retains no key between TLS handshakes.
+priv linear struct PreparedEndpoint {
+    endpoint: Endpoint,
+    identity: std.sync.Mutex<Option<tls.ClientIdentity>>,
+}
+
+priv fn drop_endpoint(move loaded: PreparedEndpoint) {
+    let PreparedEndpoint { identity, .. } = move loaded
+    if move std.sync.Mutex.into_inner(move identity) is .Some(id) { tls.ClientIdentity.wipe(move id) }
+}
+
+priv fn drop_endpoints(move loaded: Vec<PreparedEndpoint>) {
+    for entry in move loaded { drop_endpoint(move entry) }
+}
+
+priv fn check_identity_files(endpoint: str, ca: str, token: str, cert: str, key: str) fails { Error } {
+    if cert.is_empty() && key.is_empty() { return }
+    if cert.is_empty() || key.is_empty() || !endpoint.starts_with("https://") || ca.is_empty() || !token.is_empty() {
+        fail Error { message: "expected a client certificate and key with a verified HTTPS endpoint and no token" }
+    }
+}
+
+priv fn identity_error() -> Error { Error { message: "invalid or unsupported client certificate or private key" } }
+
+priv fn file_identity(cert_file: str, key_file: str) -> tls.ClientIdentity from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cert = std.sys.Fs.read_regular_bounded(cert_file, 1048576) ?? fail identity_error()
+    let key = std.sys.Fs.read_regular_bounded(key_file, 1048576) ?? fail identity_error()
+    defer key.zeroize()
+    tls.ClientIdentity.from_pem(cert, key, std.sys.Clock.wall()) ?? fail identity_error()
+}
+
+priv fn read_identity(settings: ConnectionConfig) -> Option<tls.ClientIdentity> from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let files = !settings.cert_file.is_empty() || !settings.key_file.is_empty()
+    let inline = !settings.cert_data.is_empty() || !settings.key_data.is_empty()
+    check_client_refresh(settings.client_certificate_refresh_ms, settings.reload_client_certificate)?
+    if settings.reload_client_certificate && (settings.cert_file.is_empty() || settings.key_file.is_empty()) {
+        fail identity_error()
+    }
+    if !files && !inline { return .None }
+    if files == inline || !settings.endpoint.starts_with("https://") || !settings.token.is_empty() ||
+        !settings.token_file.is_empty() { fail identity_error() }
+    let limit = 1048576u64
+    if files { return .Some(file_identity(settings.cert_file, settings.key_file)?) }
+    if settings.cert_data.len() > limit || settings.key_data.len() > limit { fail identity_error() }
+    .Some(tls.ClientIdentity.from_pem(settings.cert_data, settings.key_data, std.sys.Clock.wall()) ?? fail identity_error())
+}
+
+priv fn prepare_endpoint(move settings: ConnectionConfig) -> PreparedEndpoint from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    defer settings.key_data.zeroize()
+    let identity = read_identity(settings)?
+    errdefer { if move identity is .Some(id) { tls.ClientIdentity.wipe(move id) } }
+    let endpoint = configured_endpoint(settings)?
+    if identity is .Some(id) {
+        endpoint.client_identity = std.enc.hex_32(id.fingerprint())
+        endpoint.client_files = ClientFiles {
+            cert: settings.cert_file.clone(), key: settings.key_file.clone(), reload: settings.reload_client_certificate,
+            refresh_ms: settings.client_certificate_refresh_ms,
+        }
+        endpoint.client_subject = id.subject_fingerprint()
+    }
+    if settings.reload_client_certificate {
+        if move identity.take() is .Some(id) { tls.ClientIdentity.wipe(move id) }
+    }
+    PreparedEndpoint { endpoint, identity: std.sync.Mutex.new(move identity) }
+}
+
+priv fn registration_endpoint(config: Registration) -> PreparedEndpoint from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let settings = connection_for(config.endpoint, config.ca_file, config.token_file, config.kubeconfig)?
+    settings.http2 = config.http2
+    if config.reload_client_certificate { settings.reload_client_certificate = true }
+    if config.client_certificate_refresh_ms > 0 { settings.client_certificate_refresh_ms = config.client_certificate_refresh_ms }
+    if !config.client_cert_file.is_empty() {
+        settings.cert_file = config.client_cert_file.clone()
+        settings.key_file = config.client_key_file.clone()
+    }
+    prepare_endpoint(move settings)?
+}
+
+priv fn retained_identity(identity: Option<tls.ClientIdentity>) -> Option<tls.ClientIdentity> from {} {
+    if identity is .Some(id) { return .Some(id.duplicate()) }
+    .None
+}
+
+// Validate the replacement before a new socket exists. No stale key or
+// anonymous fallback is available if either projected file cannot be used.
+priv fn dial_identity(client: Client) -> Option<tls.ClientIdentity> from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let files = client.endpoint.client_files
+    if !files.reload { return retained_identity(client.identity) }
+    let id = file_identity(files.cert, files.key)?
+    if id.subject_fingerprint() != client.endpoint.client_subject {
+        tls.ClientIdentity.wipe(move id)
+        fail identity_error()
+    }
+    .Some(move id)
+}
+
+priv fn fresh_connection(client: Client) -> Client from {} {
+    let rest = if client.rest is .Some(m) { Option.Some(RestCounters { shared: m.shared.share(), options: m.options }) }
+        else { Option.None<RestCounters> }
+    let fresh = connect_measured(client.endpoint.clone(), retained_identity(client.identity), move rest)
+    fresh.max_retries = client.max_retries
+    fresh.watch_retries = client.watch_retries
+    if client.rate is .Some(rate) { install_api_rate(mut fresh, rate.share()) }
+    move fresh
+}
+
+priv fn open_configured(move config: ConnectionConfig) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let PreparedEndpoint { endpoint, identity } = move prepare_endpoint(move config)?
+    let connection = connect_identity(move endpoint, std.sync.Mutex.into_inner(move identity))
+    ApiClient { connection, discovered: Map.new<str, Discovery>() }
+}
+
+/// Open a verified HTTPS connection using a PEM client certificate chain and unencrypted PEM key.
+pub fn ApiClient.open_mtls(endpoint: str, ca_file: str, cert_file: str, key_file: str) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    open_with_certificate(endpoint, ca_file, cert_file, key_file, false, false, 0)?
+}
+
+/// Require HTTP/2 as well as a verified TLS server requesting this identity.
+pub fn ApiClient.open_mtls_http2(endpoint: str, ca_file: str, cert_file: str, key_file: str) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    open_with_certificate(endpoint, ca_file, cert_file, key_file, true, false, 0)?
+}
+
+/// Revalidate both PEM files on every new TLS connection. Require the exact
+/// initial Subject. Existing sockets, including watches, continue normally.
+pub fn ApiClient.open_mtls_reloading(endpoint: str, ca_file: str, cert_file: str, key_file: str, http2: bool) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    open_with_certificate(endpoint, ca_file, cert_file, key_file, http2, true, 0)?
+}
+
+
+/// Like open_mtls_reloading, also check whether a pooled connection has
+/// been superseded before reuse. The interval is 50 through 3600000 ms.
+pub fn ApiClient.open_mtls_refreshing(endpoint: str, ca_file: str, cert_file: str, key_file: str, http2: bool, interval_ms: u64)
+    -> ApiClient from {} needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if interval_ms == 0 { fail identity_error() }
+    open_with_certificate(endpoint, ca_file, cert_file, key_file, http2, true, interval_ms)?
+}
+
+priv fn open_with_certificate(endpoint: str, ca_file: str, cert_file: str, key_file: str, http2: bool, reload: bool, refresh_ms: u64) -> ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if cert_file.is_empty() || key_file.is_empty() { fail identity_error() }
+    open_configured(ConnectionConfig {
+        endpoint: endpoint.clone(), ca_file: ca_file.clone(), cert_file: cert_file.clone(), key_file: key_file.clone(),
+        http2, reload_client_certificate: reload, client_certificate_refresh_ms: refresh_ms,
+    })?
+}

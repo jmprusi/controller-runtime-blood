@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct WarmupSource {}
+impl Managed for WarmupSource {
+    fn predicate(r: WarmupSource) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: WarmupSource, emitter: RequestEmitter) fails { Error } {
+        for _ in 0..1024 { emitter.emit("dev", "coalesced", 8)? }
+        emitter.emit("dev", "marker", 1)?
+    }
+}
+
+test "standby consumes a bounded request source but does not dispatch before the Lease" {
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let lifecycle = new_lifecycle(1)
+    lifecycle.activation = .Some(gate)
+    lifecycle.warming = 1
+    let observer = Observer { lifecycle, id: 0 }
+    let updates = std.sync.Channel.new<InformerUpdate>(2)
+    defer std.sync.Channel.release(move updates)
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let emitter = RequestEmitter { name: "test", target, updates }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        let slot = std.sync.IoSlot.new()
+        defer { std.sync.IoSlot.close(move slot) ?? () }
+        let rx = updates.with_receiver { r => r.share() }
+        let input = slot.chan(rx)
+        std.sync.Receiver.release(move rx)
+        defer { let _ = slot.remove_chan(move input) }
+        scope {
+            let producer = fork {
+                run_request_source(WarmupSource {}, emitter)
+                let _ = updates.send(InformerUpdate { level: 0, change: .Expired })
+                assert !is_ready(lifecycle)
+                set_leader(lifecycle, true)
+                std.sync.Channel.close(gate)
+                let _ = updates.send(InformerUpdate { level: 0, change: .Replace { items: [] } })
+            }
+            let done: Option<()> = try check_warmup(observer, updates, mut slot, input, gate)
+            std.sync.Channel.close(updates)
+            std.tasks.Task.join_ok(move producer)
+            assert done.is_some()
+        }
+    }
+}
+
+priv fn check_warmup(observer: Observer, updates: std.sync.Channel<InformerUpdate>,
+    mut slot: std.sync.IoSlot, input: std.sync.ChanSource<InformerUpdate>, gate: std.sync.Channel<()>)
+    needs { std.sys.Poll } fails { Error, std.sys.IoError } {
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, watching: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
+    let stale = Map.new<u64, bool>()
+    warmup(mut src, mut routes, observer, updates, .None, mut stale, mut slot, input, gate)?
+    assert is_ready(observer.lifecycle) && stale.is_empty() && gate.is_closed()
+    assert src.queue.pending() == 2 && src.queue.running() == 0
+    assert src.queue.take(0) == .Some("coalesced") && src.queue.take(0) == .Some("marker")
+}

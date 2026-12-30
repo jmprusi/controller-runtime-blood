@@ -1,0 +1,58 @@
+namespace mirror.runtime
+
+test "offline API script retains a mismatched request even if a callback catches it" {
+    let script = ApiScript.new([ApiStep { method: "POST", path: "/expected", reply: "{}" }])?
+    defer ApiScript.close(move script)
+    assert (try script.verify()).is_err()
+    assert (try scripted_reply(script, WireRequest { method: "GET", path: "/expected" })).is_err()
+    assert (try scripted_reply(script, WireRequest { method: "POST", path: "/expected" })).is_err()
+    assert (try script.verify()).is_err()
+}
+
+test "offline API script enforces paths, counts and response status" {
+    let script = ApiScript.new([ApiStep { method: "GET", path: "/a" }])?
+    defer ApiScript.close(move script)
+    assert (try scripted_reply(script, WireRequest { method: "GET", path: "/b" })).is_err()
+    assert (try script.verify()).is_err()
+    let empty = ApiScript.new(Vec.new<ApiStep>())?
+    defer ApiScript.close(move empty)
+    assert empty.verify()?.is_empty()
+    assert (try scripted_reply(empty, WireRequest { method: "GET", path: "/a" })).is_err()
+    assert (try empty.verify()).is_err()
+    let expected = ApiScript.new([ApiStep { method: "POST", path: "/a", status: 429, retry_after_ms: 1320,
+        reply: r#"{"kind":"Status","status":"Failure","code":429,"reason":"TooManyRequests"}"# }])?
+    defer ApiScript.close(move expected)
+    let reply = scripted_reply(expected, WireRequest { method: "POST", path: "/a", media: "application/json", body: "{}" })?
+    assert reply.http_code == 429 && reply.code == 429 && reply.retry_after_ms == 1320
+    let calls = expected.verify()?
+    assert calls[0].method == "POST" && calls[0].path == "/a" && calls[0].body == "{}"
+    assert (try scripted_reply(expected, WireRequest { method: "POST", path: "/a" })).is_err()
+    assert (try expected.verify()).is_err()
+}
+
+test "offline API scripts distinguish transport interruption and embedded status" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/x", interrupted: true },
+        ApiStep { method: "GET", path: "/x", reply: r#"{"kind":"Status","status":"Failure","code":404,"reason":"NotFound"}"# },
+    ])?
+    defer ApiScript.close(move script)
+    try {
+        let _ = scripted_reply(script, WireRequest { method: "GET", path: "/x" })?
+        assert false
+    } catch { Error { reason, .. } => { assert reason == "TransportError" } }
+    let reply = scripted_reply(script, WireRequest { method: "GET", path: "/x" })?
+    assert reply.http_code == 200 && reply.code == 404 && !object_not_found(reply)
+    assert script.verify()?.len() == 2
+}
+
+test "observed JSON roots require unique keys and a concrete revision" {
+    let raw = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-1","uid":"abc","resourceVersion":"7"},"spec":{"id":9007199254740993}}"#
+    let node = Object.from_json(raw)?
+    assert node.metadata.ns.is_empty() && node.metadata.name == "node-1" && node.raw == raw
+    for bad in [raw.replace("node-1", ".."), raw.replace("\"uid\":\"abc\",", ""), raw.replace("\"7\"", "\"\""),
+        raw.replace("\"Node\"", "null"), raw.replace("\"spec\":", "\"sp\\u0065c\":{},\"spec\":"),
+        raw.replace("\"uid\"", "\"namespace\":\"*\",\"uid\"")] {
+        let invalid: Option<Object> = try Object.from_json(bad)
+        assert invalid.is_none()
+    }
+}

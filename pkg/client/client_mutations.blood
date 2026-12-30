@@ -1,0 +1,119 @@
+namespace mirror.runtime
+
+priv fn has_delete_options(op: Operation) -> bool {
+    op.verb == "delete-collection" || (op.verb == "delete" && op.dry_run) ||
+        !op.precondition_uid.is_empty() || !op.precondition_resource_version.is_empty() ||
+        !op.propagation_policy.is_empty() || op.grace_period_seconds.is_some()
+}
+
+priv fn validate_mutation_options(op: Operation) fails { Error } {
+    if !op.patch_type.is_empty() && (op.verb != "patch" ||
+        (op.patch_type != "json" && op.patch_type != "merge" && op.patch_type != "strategic")) {
+        fail Error { message: "invalid patch type" }
+    }
+    let deleting = op.verb == "delete" || op.verb == "delete-collection"
+    if op.dry_run && !deleting && !has_body(op) { fail Error { message: "dry-run requires a write" } }
+    let mode = op.field_validation
+    if !mode.is_empty() && (!has_body(op) || (mode != "Ignore" && mode != "Warn" && mode != "Strict")) {
+        fail Error { message: "invalid field validation option" }
+    }
+    if !has_delete_options(op) { return }
+    if !deleting { fail Error { message: "delete options require delete" } }
+    if op.verb == "delete-collection" && (!op.precondition_uid.is_empty() || !op.precondition_resource_version.is_empty()) {
+        fail Error { message: "collection deletion cannot use an object precondition" }
+    }
+    let policy = op.propagation_policy
+    if !policy.is_empty() && policy != "Orphan" && policy != "Background" && policy != "Foreground" {
+        fail Error { message: "invalid propagation policy" }
+    }
+    if op.grace_period_seconds is .Some(seconds) && seconds > 9223372036854775807 {
+        fail Error { message: "invalid grace period" }
+    }
+    check_precondition(op.precondition_uid)?
+    check_precondition(op.precondition_resource_version)?
+}
+
+priv fn check_precondition(value: str) fails { Error } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { fail Error { message: "invalid delete precondition" } }
+    }
+}
+
+@derive(std.Json)
+priv struct DeletePreconditions {
+    @std.Json(omit_empty) uid: str,
+    @std.Json(rename: "resourceVersion", omit_empty) version: str,
+}
+
+@derive(std.Json)
+priv struct DeleteOptions {
+    @std.Json(rename: "apiVersion") version: str = "v1",
+    kind: str = "DeleteOptions",
+    @std.Json(rename: "gracePeriodSeconds", omit_empty) grace: Option<u64>,
+    @std.Json(omit_empty) preconditions: Option<DeletePreconditions>,
+    @std.Json(rename: "propagationPolicy", omit_empty) policy: str,
+    @std.Json(rename: "dryRun", omit_empty) dry_run: Option<Vec<str>>,
+}
+
+priv fn delete_options_body(op: Operation) -> str from {} {
+    let preconditions: Option<DeletePreconditions> = .None
+    if !op.precondition_uid.is_empty() || !op.precondition_resource_version.is_empty() {
+        preconditions = .Some(DeletePreconditions {
+            uid: op.precondition_uid.clone(), version: op.precondition_resource_version.clone(),
+        })
+    }
+    let dry_run: Option<Vec<str>> = if op.dry_run { Option.Some(["All"]) } else { Option.None }
+    std.json.encode(DeleteOptions { grace: op.grace_period_seconds, preconditions, policy: op.propagation_policy.clone(), dry_run })
+}
+
+// Preserve the input bytes and operation order. A value may be any JSON,
+// including null or a number that cannot be represented exactly by a float.
+priv fn validate_json_patch(body: str) fails { Error, std.json.Bad } {
+    let ops = document(body)?
+    if !(ops.kind()? is .Array) { fail Error { message: "expected a JSON patch array" } }
+    loop {
+        let .Some(item) = ops.next_elem()? else { break }
+        validate_patch_operation(item)?
+    }
+}
+
+priv fn validate_patch_operation(item: std.json.Cursor) fails { Error, std.json.Bad } {
+    if !(item.kind()? is .Object) { fail Error { message: "expected a JSON patch operation" } }
+    let fields = item
+    let seen = Map.new<str, bool>()
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        if key != "op" && key != "path" && key != "value" && key != "from" { continue }
+        if seen.contains(key) { fail Error { message: "duplicate JSON patch member $key" } }
+        seen.insert(move key, true)
+    }
+    let op = item.field("op")?.as_str()?
+    let path = json_pointer(item, "path")?
+    match op {
+        "add" | "replace" | "test" => {
+            if !seen.contains("value") { fail Error { message: "$op requires value" } }
+        },
+        "move" | "copy" => {
+            let from_path = json_pointer(item, "from")?
+            if op == "move" && path.starts_with("$from_path/") {
+                fail Error { message: "cannot move into a descendant" }
+            }
+        },
+        "remove" => (),
+        _ => fail Error { message: "unsupported JSON patch operation" },
+    }
+}
+
+priv fn json_pointer(item: std.json.Cursor, key: str) -> str from {} fails { Error, std.json.Bad } {
+    let path = item.field(key)?.as_str()?
+    if !path.is_empty() && !path.starts_with("/") { fail Error { message: "invalid JSON pointer" } }
+    for i in 0..path.len() {
+        if path.byte(i) != '~' { continue }
+        if i + 1 == path.len() || (path.byte(i + 1) != '0' && path.byte(i + 1) != '1') {
+            fail Error { message: "invalid JSON pointer escape" }
+        }
+    }
+    path
+}

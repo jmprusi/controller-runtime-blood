@@ -1,0 +1,5 @@
+Package {
+    name: "ctrl",
+    caps: [.Fs],
+    deps: [Dep { name: "mirror", caps: [.Fs] }],
+}

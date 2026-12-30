@@ -1,0 +1,104 @@
+namespace mirror.runtime
+
+priv const CACHE_SYNC_DEFAULT_MS: u64 = 120000
+priv const CACHE_SYNC_MAX_MS: u64 = 86400000
+
+/// Override the startup deadline for one registration. Forward references
+/// are allowed. Unknown names fail before any controller opens a connection.
+pub fn Manager.set_cache_sync_timeout<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    milliseconds: u64) fails { Error } {
+    if name.is_empty() || milliseconds == 0 || milliseconds > CACHE_SYNC_MAX_MS {
+        fail Error { message: "expected a controller name and cache sync timeout from 1ms to 24h" }
+    }
+    if m.sync_timeouts.contains(name) { fail Error { message: "duplicate cache sync timeout for controller $name" } }
+    m.sync_timeouts.insert(name.clone(), milliseconds)
+}
+
+priv fn cache_sync_ms(value: str) -> u64 fails { Error } {
+    let ms = std.num.parse_u64(value) ?? 0
+    if ms == 0 || ms > CACHE_SYNC_MAX_MS || value.starts_with("+") {
+        fail Error { message: "expected --cache-sync-timeout-ms=[NAME,]MS from 1 to 86400000" }
+    }
+    ms
+}
+
+priv fn cache_sync_flag<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, value: str) fails { Error } {
+    let pair: Option<std.text.Pair> = try std.text.split_once(value, ",")
+    if pair is .Some(named) { return m.set_cache_sync_timeout(named.before, cache_sync_ms(named.after)?)? }
+    if m.cache_sync_timeout_ms != 0 { fail Error { message: "duplicate default cache sync timeout" } }
+    m.cache_sync_timeout_ms = cache_sync_ms(value)?
+}
+
+priv fn validate_cache_sync<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    if m.cache_sync_timeout_ms > CACHE_SYNC_MAX_MS { fail Error { message: "cache sync timeout exceeds 24h" } }
+    for name in m.sync_timeouts.keys_view() {
+        let known = for entry in m.entries {
+            if entry.name == name { break true }
+        } else { false }
+        if !known { fail Error { message: "unknown cache sync controller $name" } }
+    }
+    for entry in m.entries {
+        if (m.cache_sync_timeout_ms != 0 || m.sync_timeouts.contains(entry.name)) &&
+            (!entry.config.watching || !entry.config.cached) {
+            fail Error { message: "--cache-sync-timeout-ms requires --watch and --cache" }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CacheDeadline { id: u64, at: u64 }
+
+// Start after discovery and cold leadership acquisition. Each controller
+// keeps its own deadline even when its streams are shared with others.
+priv fn cache_deadlines<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, start: u64, members: u64) -> Vec<CacheDeadline> from {} {
+    let limits = Vec.new<CacheDeadline>()
+    let fallback = if m.cache_sync_timeout_ms == 0 { CACHE_SYNC_DEFAULT_MS } else { m.cache_sync_timeout_ms }
+    for i in 0..m.entries.len() {
+        if (members & (1u64 << i)) == 0 { continue }
+        let entry = m.entries[i]
+        if !entry.config.watching || !entry.config.cached { continue }
+        let delay = m.sync_timeouts.get_cloned(entry.name) ?? fallback
+        limits.push(CacheDeadline { id: i, at: start.saturating_add(delay * 1_000_000) })
+    }
+    limits.sort_by { a, b => a.at.cmp(b.at) }
+    limits
+}
+
+// First sync is monotonic. Losing readiness during a later relist does
+// not re-arm the startup timer or consume a warm follower's budget.
+priv fn first_cache_sync(state: Lifecycle, id: u64) {
+    if state.required == 0 { return }
+    let bit = 1u64 << id
+    let previous = state.initialized.fetch_or(bit, .Release)
+    if (previous | bit) == state.required && previous != state.required { state.all_initial.notify_all() }
+}
+
+priv fn initial_counts(slots: Vec<Vec<u64>>) -> Vec<u64> from {} {
+    let pending = Vec.new<u64>()
+    for registration in slots { pending.push(registration.len()) }
+    pending
+}
+
+priv fn snapshot_synced(mut pending: Vec<u64>, source: Feed, state: Lifecycle) {
+    for sub in source.subscribers {
+        pending[sub.id] -= 1
+        if pending[sub.id] == 0 && (state.sync_sources & (1u64 << sub.id)) == 0 {
+            first_cache_sync(state, sub.id)
+        }
+    }
+}
+
+priv fn monitor_initial_sync(deadlines: Vec<CacheDeadline>, state: Lifecycle,
+    manager: std.tasks.CancelToken, expired: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    for deadline in deadlines {
+        let bit = 1u64 << deadline.id
+        if (state.initialized.load(.Acquire) & bit) != 0 { continue }
+        let remaining = deadline.at.saturating_sub(std.sync.wait_clock_ns())
+        if state.all_initial.wait_cancel(.Some(remaining)) || manager.is_cancelled() { return }
+        if (state.initialized.load(.Acquire) & bit) == 0 && std.sync.wait_clock_ns() >= deadline.at {
+            expired.store(deadline.id + 1, .Release)
+            manager.cancel()
+            return
+        }
+    }
+}

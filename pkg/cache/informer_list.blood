@@ -1,0 +1,71 @@
+namespace mirror.runtime
+
+// The one-shot queue and informer path must project the same fields before
+// any policy sees an item, including after a continuation expires.
+priv fn binding_body(binding: Binding, move reply: Response) -> str from {} fails { Error, std.json.Bad } {
+    if binding.metadata_only { return checked_metadata_body(move reply)? }
+    if binding.legacy { return success(move reply, binding.resource.kind)? }
+    checked_body(move reply)?
+}
+
+priv fn binding_page_info(binding: Binding, page: std.json.Cursor) -> (str, str) from {}
+    fails { Error, std.json.Bad } {
+    if !binding.metadata_only { return page_info(page, binding.resource, binding.legacy)? }
+    let version = page.str_or("apiVersion", "")?
+    let kind = page.str_or("kind", "")?
+    let rows = page.field("items")?
+    if !metadata_list_type(binding.resource, "", version, kind) ||
+        (!(rows.kind()? is .Array) && !empty_metadata_items(version, kind, rows)?) {
+        fail Error { message: "invalid metadata list" }
+    }
+    let .Some(meta) = page.opt_field("metadata")? else { return ("", "") }
+    (meta.str_or("resourceVersion", "")?, meta.str_or("continue", "")?)
+}
+
+priv fn binding_list_item(binding: Binding, item: std.json.Cursor, transform: LocalTransform) -> Object from {}
+    fails { Error, std.json.Bad } {
+    if binding.legacy { return config_map(item)? }
+    transform_object(item, binding.resource, true, false, binding.metadata_only, binding.strip_managed_fields, transform, binding.excluded)?
+}
+
+// Each producer owns a connection and cursor. Only the dispatcher updates
+// indexes, computes owner routes and schedules the shared root queue.
+priv fn informer_list(binding: Binding, selector: str, transform: LocalTransform) -> Snapshot from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if selected_scope(binding.resource.ns) { fail Error { message: "selected scope requires individual namespace lists" } }
+    let client = binding_client(binding)
+    defer close_client(move client)
+    let pages = ListProgress {}
+    let items = Vec.new<Object>()
+    try {
+        loop {
+            let reply = controller_page(binding, mut client, selector, pages.token)?
+            if restart_list(mut pages, reply.code) {
+                items = Vec.new<Object>()
+                continue
+            }
+            let data = binding_body(binding, move reply)?
+            let page = document(data)?
+            let (rv, next) = binding_page_info(binding, page)?
+            advance_list(mut pages, move rv, move next, true)?
+            if page.opt_field("items")? is .Some(raw_items) {
+                let rows = raw_items
+                loop {
+                    let .Some(item) = rows.next_elem()? else { break }
+                    let obj = binding_list_item(binding, item, transform)?
+                    // A shared producer can start watching before the
+                    // dispatcher sees its first item. Validate before
+                    // publishing a snapshot to any subscriber.
+                    check_key(obj.metadata, binding.resource.ns, binding.legacy)?
+                    items.push(move obj)
+                }
+            }
+            if pages.token.is_empty() { break }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail Error { message: "$path: $kind" },
+        std.json.Bad { .. } => fail Error { message: "invalid informer list" },
+        err => fail err,
+    }
+    Snapshot { version: pages.version, items }
+}

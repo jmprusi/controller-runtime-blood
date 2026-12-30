@@ -1,0 +1,78 @@
+namespace mirror.workqueue
+
+priv fn stateful_count(state: RetryState, key: str) -> u64 { state.counts.lookup(key) ?? 0 }
+
+priv fn stateful_when(mut state: RetryState, key: str) -> u64 {
+    let count = stateful_count(state, key) + 1
+    state.counts.insert(key.clone(), count)
+    state.values.insert("last", key.clone())
+    if count == 1 { 25 } else { 50 }
+}
+
+priv fn stateful_forget(mut state: RetryState, key: str) {
+    let _ = state.counts.remove(key)
+    state.values.insert("forgot", key.clone())
+}
+
+priv fn stateful_policy() -> RateLimiter {
+    RateLimiter { when: stateful_when, forget: stateful_forget, num_requeues: stateful_count }
+}
+
+test "stateful controller reservations compose with server floors, bucket and dirty retries" {
+    let policy = RetryPolicy { base_ms: 10, max_ms: 30, attempts: 3, qps: 1, burst: 1 }
+    let callbacks = stateful_policy()
+    let q = Queue.with_limiter(policy, "dev+qa", .Some(callbacks))
+    let other = Queue.with_limiter(RetryPolicy { base_ms: 10, max_ms: 30 }, "dev", .Some(callbacks))
+    q.add("dev/same")
+    assert q.take(0) == .Some("dev/same")
+    q.add_priority("dev/same", 7)
+    assert q.retry("dev/same", 0, 100)
+    assert q.next_deadline() == .Some(100_000_000)
+    assert q.num_requeues("dev/same") == 1
+    assert q.num_requeues("qa/same") == 0
+    q.add("qa/same")
+    assert q.take(0) == .Some("qa/same")
+    assert q.retry("qa/same", 0, 0)
+    assert q.take(100_000_000) == .Some("dev/same")
+    assert q.retry("dev/same", 100_000_000, 0)
+    assert q.priority("dev/same") == .Some(7)
+    assert q.num_requeues("dev/same") == 2 && q.num_requeues("qa/same") == 1
+    assert other.num_requeues("same") == 0
+    other.add("same")
+    assert other.take(0) == .Some("same")
+    assert other.retry("same", 0, 0)
+    assert other.retry_state.values.get_cloned("last") == .Some("dev/same")
+    assert other.take(25_000_000) == .Some("same")
+    assert other.retry("same", 25_000_000, 0)
+    assert other.next_deadline() == .Some(55_000_000)
+    assert q.take(1_000_000_000) == .Some("qa/same")
+    assert q.finish_after("qa/same", 1_000_000_000, 60_000)
+    assert q.num_requeues("qa/same") == 0 && q.num_requeues("dev/same") == 2
+    assert q.take(2_000_000_000) == .Some("dev/same")
+    q.add("dev/same")
+    assert !q.retry("dev/same", 2_000_000_000, 0)
+    assert q.has_ready() && q.num_requeues("dev/same") == 0
+    assert q.retry_state.values.get_cloned("forgot") == .Some("dev/same")
+    assert other.num_requeues("same") == 2
+    other.forget_retries()
+    assert other.num_requeues("same") == 0
+    assert other.retry_state.values.get_cloned("forgot") == .Some("dev/same")
+}
+
+test "limiter resets on dirty success and receives a concrete key under every scope" {
+    for scope in ["", "dev", "*", "dev+qa"] {
+        let q = Queue.with_limiter(RetryPolicy {}, scope, .Some(stateful_policy()))
+        let key = if scope == "" || scope == "dev" { "same" } else { "dev/same" }
+        let want = if scope == "" { "same" } else { "dev/same" }
+        q.add(key)
+        assert q.take(0) == .Some(key.clone())
+        assert q.retry(key, 0, 0)
+        assert q.num_requeues(key) == 1
+        assert q.retry_state.values.get_cloned("last") == .Some(want.clone())
+        assert q.take(25_000_000) == .Some(key.clone())
+        q.add(key)
+        assert q.finish(key)
+        assert q.has_ready() && q.num_requeues(key) == 0
+        assert q.retry_state.values.get_cloned("forgot") == .Some(want.clone())
+    }
+}

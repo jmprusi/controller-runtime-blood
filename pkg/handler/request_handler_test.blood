@@ -1,0 +1,106 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct EventRouting {}
+impl Reconciler for EventRouting {}
+impl Managed for EventRouting {
+    fn predicate(r: EventRouting) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_handler(r: EventRouting, resource: Resource) -> Option<fn(ObjectEvent) -> Vec<RequestKey>> {
+        if resource.kind == "ConfigMap" { return .Some(secondary_event_keys) }
+        .None
+    }
+}
+
+priv fn secondary_event_keys(event: ObjectEvent) -> Vec<RequestKey> from {} {
+    let name = match event.kind {
+        .Initial => "initial",
+        .Added => "create",
+        .Updated => {
+            let .Some(old) = event.old else { return [] }
+            let .Some(current) = event.current else { return [] }
+            "update-${old.metadata.version}-${current.metadata.version}"
+        },
+        .Deleted => {
+            let .Some(item) = event.old else { return [] }
+            "deleted-${item.metadata.version}"
+        },
+        .Lost => {
+            let .Some(item) = event.old else { return [] }
+            if !event.delete_state_unknown { return [] }
+            "lost-${item.metadata.version}"
+        },
+    }
+    let key = RequestKey { ns: "dev", name }
+    [key.clone(), key, RequestKey { ns: "prod", name: "other" }, RequestKey { ns: "dev", name: "../bad" }]
+}
+
+priv fn allow_secondary_version(event: ObjectEvent) -> bool {
+    !(event.current is .Some(item) && item.metadata.version == "2")
+}
+
+test "request handlers see filtered history, atomic updates, wire deletes and relist tombstones" {
+    let root = Resource { version: "v1", kind: "Pod", ns: "dev+prod" }
+    let child = Resource { version: "v1", kind: "ConfigMap", ns: root.ns.clone() }
+    let config = Registration.requests("1234", root, "")
+    config.watching = true
+    let m = Manager.new<EventRouting>()
+    m.share_informers = true
+    m.register("keys", move config, EventRouting {})?
+    assert (try m.handle_requests("keys", root)).is_err()
+    assert (try m.handle_requests("keys", Resource { version: "v1", kind: "ConfigMap", ns: "dev" })).is_err()
+    assert (try m.handle_requests("keys", Resource { version: "v1", kind: "Secret", ns: root.ns.clone() })).is_err()
+    m.handle_requests("keys", child)?
+    assert (try m.map_request_field("keys", child, "metadata.name")).is_err()
+    let maps = prepare_mappings(m.entries[0].mappings, EventRouting {})?
+    maps.predicates.push(SecondaryPredicate { custom: .Some(allow_secondary_version) })
+    let routes = InformerRoutes { maps, parents: [], stores: [IndexedStore.new(child)] }
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev+prod", false), cached: true, keyed: true, watching: true, initial: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    let item = dynamic_item("secondary", "1")
+    replace_level(mut src, mut routes, .None, 1, [item.clone()])?
+    assert src.queue.priority("dev/initial") == .Some(-100)
+    assert src.queue.take(0) == .Some("dev/initial") && src.queue.finish("dev/initial")
+    src.initial = false
+    item.metadata.version = "2"
+    change_object(mut src, mut routes, .None, 1, item.clone(), false)?
+    assert src.queue.pending() == 0
+    item.metadata.version = "3"
+    change_object(mut src, mut routes, .None, 1, item.clone(), false)?
+    assert src.queue.take(0) == .Some("dev/update-2-3") && src.queue.finish("dev/update-2-3")
+    change_object(mut src, mut routes, .None, 1, item.clone(), false)?
+    assert src.queue.pending() == 0
+    item.metadata.version = "4"
+    change_object(mut src, mut routes, .None, 1, item.clone(), true)?
+    assert src.queue.take(0) == .Some("dev/deleted-4") && src.queue.finish("dev/deleted-4")
+    item.metadata.version = "5"
+    change_object(mut src, mut routes, .None, 1, move item, false)?
+    assert src.queue.take(0) == .Some("dev/create") && src.queue.finish("dev/create")
+    replace_level(mut src, mut routes, .None, 1, [])?
+    assert src.queue.take(0) == .Some("dev/lost-5") && src.queue.finish("dev/lost-5")
+    assert src.queue.pending() == 0 && src.live.is_empty()
+}
+
+test "request handler fields validate phases and union old and new names in stable order" {
+    let fields = RequestEventFields.new()
+    fields.add("update-old", "spec.groups")?
+    fields.add("update-new", "spec.node")?
+    assert (try fields.add("update-new", "metadata.name")).is_err()
+    assert (try fields.add("unknown", "metadata.name")).is_err()
+    assert (try fields.add("delete", "spec..name")).is_err()
+    let handler = RequestHandler.Fields { rules: fields.rules }
+    let old = reader_item("a", "1", r#"["beta","bad/key","west","beta"]"#)
+    let current = reader_item("a", "2", "null")
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, policy: Predicate.operator(|_obj| true),
+    }
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Deleted, old: .Some(old) })
+    assert src.queue.pending() == 0
+    enqueue_handler(mut src, handler, ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(current) })
+    assert src.queue.take(0) == .Some("beta") && src.queue.finish("beta")
+    assert src.queue.take(0) == .Some("west") && src.queue.finish("west")
+    assert src.queue.pending() == 0
+}

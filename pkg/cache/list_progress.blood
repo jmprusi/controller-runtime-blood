@@ -1,0 +1,86 @@
+namespace mirror.runtime
+
+// Page retry and snapshot restart have separate budgets. A 410 is only
+// recoverable when a previous page actually provided a continuation token.
+priv struct ListProgress {
+    version: str = "",
+    token: str = "",
+    seen: Map<str, bool> = Map.new<str, bool>(),
+    restarts: u64 = 0,
+}
+
+priv fn restart_list(mut pages: ListProgress, code: u64) -> bool {
+    if code != 410 || pages.token.is_empty() || pages.restarts >= 2 { return false }
+    let restarts = pages.restarts + 1
+    pages = ListProgress { restarts }
+    true
+}
+
+priv fn advance_list(mut pages: ListProgress, move version: str, move next: str, watching: bool)
+    fails { Error } {
+    if watching && version.is_empty() { fail Error { message: "list missing resourceVersion" } }
+    if !pages.token.is_empty() && pages.version != version {
+        fail Error { message: "inconsistent list resourceVersion" }
+    }
+    if !next.is_empty() {
+        if pages.seen.contains(next) { fail Error { message: "repeated list continuation" } }
+        pages.seen.insert(next.clone(), true)
+    }
+    pages.version = move version
+    pages.token = move next
+}
+
+// This loop is only used by discovered controllers. The generic API client
+// returns the first error so its caller controls retries and snapshot policy.
+priv fn controller_page(binding: Binding, mut client: Client, selector: str, token: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, std.sys.IoError } {
+    if binding.legacy { return binding_list(binding, mut client, selector, token)? }
+    let recovery = WatchRecovery {}
+    loop {
+        let attempt = try {
+            let reply = binding_list(binding, mut client, selector, token)?
+            if !watch_retry_code(reply.code) { return move reply }
+            let error = watch_api_error(reply.code, reply.body, reply.retry_after_ms)
+            if binding.metadata_only { error = metadata_error(error) }
+            WatchAttempt.Failed { error }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if !watch_io_failure(kind) { fail std.sys.IoError { path, kind } }
+                WatchAttempt.Failed { error: interrupted_exchange("$path: $kind") }
+            },
+            err => WatchAttempt.Failed { error: err },
+        }
+        let delay = watch_delay(mut recovery, move attempt, false)?
+        std.tasks.sleep(std.time.millis(delay.to_i64())) ?? fail Error { message: "list cancelled" }
+    }
+}
+
+test "continuation restart discards the old revision and token history with a bound" {
+    let pages = ListProgress {}
+    assert !restart_list(mut pages, 410)
+    for i in 0..2 {
+        advance_list(mut pages, "old", "opaque+/=", true)?
+        assert !restart_list(mut pages, 403)
+        assert restart_list(mut pages, 410)
+        assert pages.token.is_empty() && pages.version.is_empty() && pages.seen.is_empty()
+        assert pages.restarts == i + 1
+    }
+    advance_list(mut pages, "new", "opaque+/=", true)?
+    assert !restart_list(mut pages, 410)
+    assert (try advance_list(mut pages, "bad", "", true)).is_err()
+    assert (try advance_list(mut pages, "new", "opaque+/=", true)).is_err()
+    advance_list(mut pages, "new", "", true)?
+    assert pages.version == "new" && pages.token.is_empty()
+}
+
+test "controller list size is an optional positive signed 32-bit limit" {
+    let config = Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    assert config.list_page_size == 0
+    for value in ["0", "+1", "-1", "2147483648", "one"] {
+        assert (try config.options(["--list-page-size=$value"])).is_err()
+    }
+    config.options(["--list-page-size=2147483647"])?
+    assert config.list_page_size == 2147483647
+    assert (try config.options(["--list-page-size=10"])).is_err()
+}

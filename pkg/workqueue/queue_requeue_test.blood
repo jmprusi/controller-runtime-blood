@@ -1,0 +1,43 @@
+namespace mirror.workqueue
+
+test "polls share rate reservations but reset the failure budget and retain priority" {
+    let q = Queue.with_limiter(RetryPolicy { attempts: 2 }, "dev", .Some(stateful_policy()))
+    q.add_priority("old", 4)
+    let now = 0u64
+    for i in 1..6 {
+        assert q.take(now) == .Some("old")
+        if i == 1 { q.add_priority("old", 7) }
+        if i % 2 == 0 { assert q.retry("old", now, 0) }
+        else { assert q.poll_with("old", now, .None) }
+        assert q.drained() == (i % 2 != 0)
+        assert q.num_requeues("old") == i
+        assert q.needs_live("old") && !q.waiting_requeue("old")
+        q.add_priority("old", 5)
+        assert q.priority("old") == .Some(7)
+        now += if i == 1 { 25_000_000u64 } else { 50_000_000u64 }
+        assert q.take(now - 1).is_none()
+    }
+    assert q.take(now) == .Some("old")
+    assert q.finish_after("old", now, 17)
+    assert q.num_requeues("old") == 0 && q.waiting_requeue("old")
+    q.add("old")
+    assert q.take(now) == .Some("old")
+    assert q.poll_with("old", now, .None)
+    assert q.num_requeues("old") == 1
+    assert q.take(now + 25_000_000) == .Some("old")
+    assert q.finish("old") && q.num_requeues("old") == 0
+    q.add("old")
+    assert q.take(now + 25_000_000) == .Some("old")
+    assert q.poll_with("old", now + 25_000_000, .None)
+    q.forget_retries()
+    assert q.num_requeues("old") == 0
+}
+
+test "zero-delay polls must yield" {
+    let q = Queue.new()
+    q.add("key")
+    assert q.take(0) == .Some("key")
+    assert q.poll_with("key", 0, .Some(|_key, _retry| 0u64))
+    assert q.num_requeues("key") == 1 && q.take(999_999).is_none()
+    assert q.take(1_000_000) == .Some("key")
+}

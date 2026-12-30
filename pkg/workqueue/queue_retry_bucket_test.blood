@@ -1,0 +1,58 @@
+namespace mirror.workqueue
+
+test "retry bucket retains fractional tokens and refills after idle" {
+    let bucket = RetryBucket {}
+    let policy = RetryPolicy { qps: 3, burst: 2 }
+    for delay in [0u64, 0, 333_333_334, 666_666_667, 1_000_000_000] {
+        assert reserve_retry(mut bucket, 0, policy) == delay
+    }
+    assert reserve_retry(mut bucket, 1_500_000_000, policy) == 0
+    assert reserve_retry(mut bucket, 1_500_000_000, policy) == 166_666_667
+    assert reserve_retry(mut bucket, 86_400_000_000_000, policy) == 0
+    assert reserve_retry(mut bucket, 86_400_000_000_000, policy) == 0
+    assert reserve_retry(mut bucket, 86_400_000_000_000, policy) == 333_333_334
+}
+
+test "retry bucket is independent per controller and composes with the callback and server floor" {
+    let policy = RetryPolicy { qps: 2, burst: 1, max_ms: 300 }
+    let q = Queue.with_policy(policy)
+    let other = Queue.with_policy(policy)
+    for key in ["a", "b", "c"] {
+        q.add(key)
+        assert q.take(0) == .Some(key.clone())
+        let floor = if key == "b" { 2000u64 } else { 0u64 }
+        assert q.retry_with(key, 0, floor, .Some(|_name, retry| if retry == 1 { 999u64 } else { 0u64 }))
+    }
+    other.add("c")
+    assert other.take(0) == .Some("c")
+    assert other.retry_with("c", 0, 0, .Some(|_name, _retry| 999u64))
+    assert other.next_deadline() == .Some(300_000_000)
+    assert q.next_deadline() == .Some(300_000_000)
+    assert q.take(300_000_000) == .Some("a")
+    // The second reservation was consumed even though its server floor won.
+    assert q.next_deadline() == .Some(1_000_000_000)
+    assert q.take(1_000_000_000) == .Some("c")
+    assert q.next_deadline() == .Some(2_000_000_000)
+    assert q.take(2_000_000_000) == .Some("b")
+}
+
+test "retry bucket is untouched by fresh keys, success, requeues and exhausted attempts" {
+    let q = Queue.with_policy(RetryPolicy { qps: 1, burst: 1, attempts: 2 })
+    for key in ["done", "verify", "retry"] {
+        q.add(key)
+        assert q.take(0) == .Some(key.clone())
+    }
+    assert q.finish("done")
+    assert q.finish_after("verify", 0, 5000)
+    assert !q.retry("unknown", 0, 0)
+    assert q.bucket.debt == 0
+    assert q.retry("retry", 0, 0)
+    assert q.next_deadline() == .Some(100_000_000)
+    assert q.take(100_000_000) == .Some("retry")
+    assert !q.retry("retry", 100_000_000, 0)
+    assert q.bucket.last == 0 && q.bucket.debt == 1_000_000_000
+    q.add("fresh")
+    assert q.take(100_000_000) == .Some("fresh")
+    assert q.retry("fresh", 100_000_000, 0)
+    assert q.next_deadline() == .Some(1_000_000_000)
+}

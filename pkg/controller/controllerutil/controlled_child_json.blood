@@ -1,0 +1,91 @@
+namespace mirror.runtime
+
+// Strings and numbers are compared by value. Map matches are partial except
+// under an array, where merge patch replaces the complete array value.
+priv fn child_matches(want: std.json.Cursor, have: std.json.Cursor, exact: bool) -> bool fails { Error, std.json.Bad } {
+    let kind = want.kind()?
+    if kind != have.kind()? { return false }
+    match kind {
+        .Null => true,
+        .Bool => want.as_bool()? == have.as_bool()?,
+        .Str => want.as_str()? == have.as_str()?,
+        .Number => {
+            let a = std.bytes.to_str(want.raw()?) ?? fail Error { message: "invalid desired number" }
+            let b = std.bytes.to_str(have.raw()?) ?? fail Error { message: "invalid observed number" }
+            a == b || equal_child_number(a, b)
+        },
+        .Array => {
+            let left = want
+            let right = have
+            loop {
+                let .Some(item) = left.next_elem()? else { break }
+                let .Some(other) = right.next_elem()? else { return false }
+                if !child_matches(item, other, true)? { return false }
+            }
+            right.next_elem()?.is_none()
+        },
+        .Object => {
+            let fields = want
+            let count = 0u64
+            loop {
+                let .Some(field) = fields.next_field()? else { break }
+                let .Some(other) = have.get_field(field.key_str()?)? else { return false }
+                if !child_matches(field.value, other, exact)? { return false }
+                count += 1
+            }
+            if !exact { return true }
+            let actual = have
+            loop {
+                let .Some(_) = actual.next_field()? else { break }
+                if count == 0 { return false }
+                count -= 1
+            }
+            count == 0
+        },
+    }
+}
+
+// Store the exponent as decimal digits. Its magnitude need not fit any
+// machine word and must never determine a buffer size.
+priv struct DecimalParts {
+    digits: str, negative: bool, shift: i64, power: str, sign: i64,
+}
+
+priv fn decimal_parts(raw: str) -> DecimalParts from {} {
+    let number = std.text.lower(raw)
+    let pair = std.text.split_once(number, "e") ?? std.text.Pair { before: number, after: "" }
+    let negative = pair.before.starts_with("-")
+    let mantissa = pair.before.replace("-", "")
+    let dot = std.text.split_once(mantissa, ".") ?? std.text.Pair { before: mantissa, after: "" }
+    let digits = "${dot.before}${dot.after}"
+    let start = 0u64
+    let end = digits.len()
+    while start < end && digits.byte(start) == '0' { start += 1 }
+    while end > start && digits.byte(end - 1) == '0' { end -= 1 }
+    let shift = (digits.len() - end).to_i64() - dot.after.len().to_i64()
+    let power = pair.after.replace("+", "").replace("-", "")
+    let sign = if pair.after.starts_with("-") { -1i64 } else { 1i64 }
+    DecimalParts { digits: digits[start..end].clone(), negative, shift, power, sign }
+}
+
+priv fn power_digit(parts: DecimalParts, i: u64) -> i64 {
+    if i >= parts.power.len() { return 0 }
+    (parts.power.byte(parts.power.len() - 1 - i) - '0').to_i64() * parts.sign
+}
+
+priv fn equal_child_number(a: str, b: str) -> bool {
+    let x = decimal_parts(a)
+    let y = decimal_parts(b)
+    if x.digits != y.digits { return false }
+    if x.digits.is_empty() { return true }
+    if x.negative != y.negative { return false }
+    // The total exponent difference is zero iff subtraction leaves zero
+    // at every decimal position, including the decimal point adjustments.
+    let carry = x.shift - y.shift
+    for i in 0..std.num.max(x.power.len(), y.power.len()) {
+        carry += power_digit(x, i) - power_digit(y, i)
+        if carry % 10 != 0 { return false }
+        carry = carry / 10
+    }
+    carry == 0
+}

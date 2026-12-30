@@ -1,0 +1,42 @@
+namespace mirror.runtime
+
+// Group order, resource lists and the alias indexes derived from them form
+// one snapshot. One expiry per client keeps them coherent even when a
+// group gains a preferred version while the old version is still served.
+@derive(Copy)
+priv struct DiscoveryAge {
+    ttl_ms: u64 = 0,
+    started: Option<u64> = .None,
+}
+
+/// Opt into lazy discovery expiry on this client. Changing to a nonzero
+/// interval drops undated entries. Reapplying the same setting is harmless.
+/// Zero disables the policy without discarding the current cache. Informer
+/// bindings, open watches and previously detached mappers are unaffected.
+pub fn ApiClient.set_discovery_ttl(mut api: ApiClient, milliseconds: u64) {
+    if api.discovery_age.ttl_ms == milliseconds { return }
+    api.discovery_age = DiscoveryAge { ttl_ms: milliseconds }
+    if milliseconds > 0 { clear_discovery(mut api) }
+}
+
+priv fn clear_discovery(mut api: ApiClient) {
+    api.discovered = Map.new<str, Discovery>()
+    api.mapper_indexes = Map.new<str, MapperVersion>()
+    api.groups = Map.new<str, Vec<str>>()
+}
+
+// Check once per logical resolution, never between the versions of a
+// single lookup or between sending a mutation and checking its response.
+priv fn begin_discovery(mut api: ApiClient) needs { std.sys.Clock } {
+    if api.discovery_age.ttl_ms > 0 { expire_discovery_at(mut api, std.sys.Clock.now()) }
+}
+
+priv fn expire_discovery_at(mut api: ApiClient, now: u64) {
+    let age = api.discovery_age
+    if age.ttl_ms == 0 { return }
+    if age.started is .Some(start) {
+        if now >= start && now - start < age.ttl_ms.saturating_mul(1_000_000) { return }
+        clear_discovery(mut api)
+    }
+    api.discovery_age.started = .Some(now)
+}

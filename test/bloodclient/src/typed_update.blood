@@ -1,0 +1,108 @@
+namespace bloodclient
+
+// Create with two metadata fields deliberately absent from the generated
+// read projection. Every full PUT must carry them forward.
+@derive(std.Json)
+priv struct WriterMetadata { labels: Map<str, str>, annotations: Map<str, str> }
+@derive(std.Json)
+priv struct NewGreeting { metadata: WriterMetadata, spec: GreetingV1Spec }
+
+priv fn rewrite_message(op: mirror.runtime.Operation, body: str) -> Result<str, mirror.runtime.Error> from {} {
+    let bad = mirror.runtime.Error { message: "unexpected parent operation" }
+    if op.kind != "Greeting" || op.manager != "writer" || op.status || op.field_validation != "Strict" {
+        return .Err(bad)
+    }
+    let item = mirror.runtime.Unstructured.new(body) ?? return .Err(bad)
+    let path: Vec<str> = ["spec", "message"]
+    let .Some(message) = item.nested_string(path) ?? return .Err(bad) else { return .Err(bad) }
+    if message == "forbidden" { return .Err(mirror.runtime.Error { message: "write rejected" }) }
+    if message != "draft" { return .Err(bad) }
+    let replacement = if op.verb == "create" { "created" } else { "updated" }
+    let _ = item.set_nested_json(path, std.json.encode(replacement)) ?? return .Err(bad)
+    .Ok(item.raw())
+}
+
+priv fn typed_writes(mut api: mirror.runtime.ApiClient, ns: str) -> mirror.runtime.TypedObject<GreetingV1> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let binding = greeting_v1(ns)?
+    let input = binding.resource().typed<NewGreeting>()?
+    let metadata = WriterMetadata { labels: Map.new<str, str>(), annotations: Map.new<str, str>() }
+    metadata.labels.insert("other", "keep")
+    metadata.annotations.insert("example.com/source", "original")
+    let desired = NewGreeting { metadata, spec: GreetingV1Spec { message: "draft" } }
+    let create = mirror.runtime.CreateOptions { field_manager: "writer", field_validation: "Strict" }
+    let saved = api.create_typed(input, "sample", desired, create)?
+    let current = binding.observe(saved.observed.clone())?
+    let options = mirror.runtime.UpdateOptions { field_manager: "writer", field_validation: "Strict" }
+    if current.value.spec.message != "created" ||
+        api.update_typed(binding, current.observed, current.value, options)?.is_some() {
+        fail mirror.runtime.Error { message: "expected a transformed POST and no-op" }
+    }
+    let change = current.value.clone()
+    change.spec.message = "forbidden"
+    let rejected = try {
+        let _ = api.update_typed(binding, current.observed, change, options)?
+        false
+    } catch {
+        mirror.runtime.Error { message: "write rejected", .. } => true,
+        err => fail err,
+    }
+    if !rejected { fail mirror.runtime.Error { message: "expected local rejection" } }
+    change.spec.message = "draft"
+    options.dry_run = true
+    let preview = api.update_typed(binding, current.observed, change, options)? ??
+        fail mirror.runtime.Error { message: "no dry-run preview" }
+    if preview.value.spec.message != "updated" || preview.observed.metadata.uid != current.observed.metadata.uid {
+        fail mirror.runtime.Error { message: "unexpected dry-run preview" }
+    }
+    options.dry_run = false
+    let updated = api.update_typed(binding, current.observed, change, options)? ??
+        fail mirror.runtime.Error { message: "no PUT reply" }
+    if updated.value.spec.message != "updated" || updated.observed.metadata.version == current.observed.metadata.version {
+        fail mirror.runtime.Error { message: "unexpected PUT reply" }
+    }
+    let health = mirror.runtime.UpdateOptions { field_manager: "health", field_validation: "Strict" }
+    let status = GreetingV1Status { ready: .Some(true), observed_generation: .Some(2), reason: .None, conditions: .None }
+    current.value.status = .Some(status.clone())
+    let stale = try {
+        let _ = api.update_status_typed(binding, current.observed, current.value, health)?
+        false
+    } catch {
+        mirror.runtime.Error { code: 409, .. } => true,
+        err => fail err,
+    }
+    if !stale { fail mirror.runtime.Error { message: "stale status accepted" } }
+    updated.value.status = .Some(move status)
+    let latest = api.update_status_typed(binding, updated.observed, updated.value, health)? ??
+        fail mirror.runtime.Error { message: "no status acknowledgment" }
+    let conflict = try {
+        let _ = api.update_typed(binding, updated.observed, change, options)?
+        false
+    } catch {
+        mirror.runtime.Error { code: 409, .. } => true,
+        err => fail err,
+    }
+    if !conflict { fail mirror.runtime.Error { message: "stale parent accepted" } }
+    move latest
+}
+
+priv fn typed_update(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = mirror.runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true }
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer mirror.runtime.ApiClient.close(move api)
+    let written = api.with_write_transform<Result<mirror.runtime.TypedObject<GreetingV1>, mirror.runtime.Error>>(rewrite_message) { mut scoped =>
+        try {
+            Result.Ok(typed_writes(mut scoped, ns)?)
+        } catch {
+            mirror.runtime.Error { message, code, .. } => .Err(mirror.runtime.Error { message, code }),
+            _ => .Err(mirror.runtime.Error { message: "typed client response failed" }),
+        }
+    }?
+    let latest = written?
+    latest.value.spec.message = "unwrapped"
+    let options = mirror.runtime.UpdateOptions { field_manager: "writer", field_validation: "Strict" }
+    let _ = api.update_typed(greeting_v1(ns)?, latest.observed, latest.value, options)?
+}

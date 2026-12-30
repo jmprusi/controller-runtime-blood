@@ -1,0 +1,212 @@
+namespace mirror.runtime
+
+/// Choose a generate_name prefix instead of the name argument. The 58-byte
+/// limit avoids truncation by Kubernetes' default name generator.
+pub struct CreateOptions {
+    pub generate_name: str = "",
+    pub field_manager: str = "",
+    pub field_validation: str = "",
+    pub dry_run: bool = false,
+}
+
+priv fn typed_create_operation(target: Resource, name: str, options: CreateOptions) -> Operation from {} fails { Error } {
+    let prefix = options.generate_name
+    if prefix.is_empty() {
+        if !object_name(name) { fail Error { message: "expected a concrete name or generateName" } }
+    } else if !name.is_empty() || prefix.len() > 58 || prefix.ends_with(".") || !valid_name("${prefix}x", true) {
+        fail Error { message: "invalid or conflicting create name prefix" }
+    }
+    collection_create_operation(target, options)?
+}
+
+priv fn collection_create_operation(target: Resource, options: CreateOptions) -> Operation from {} fails { Error } {
+    let manager = options.field_manager
+    if manager.len() > 128 || (!manager.is_empty() && manager.trim().is_empty()) {
+        fail Error { message: "invalid create field manager" }
+    }
+    for i in 0..manager.len() {
+        if manager.byte(i) < 32 || manager.byte(i) == 127 { fail Error { message: "invalid create field manager" } }
+    }
+    let op = Operation {
+        verb: "create", ns: target.ns.clone(), kind: target.kind.clone(), version: target.version.clone(),
+        manager: manager.clone(), field_validation: options.field_validation.clone(), dry_run: options.dry_run,
+    }
+    validate_op(op)?
+    move op
+}
+
+priv fn create_owners(refs: std.json.Cursor) fails { Error, std.json.Bad } {
+    let uids = Map.new<str, bool>()
+    let names = Map.new<str, bool>()
+    let controller = false
+    let items = refs
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let link = validate_link(item)?
+        let fields = item
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            match field.key_str()? {
+                "apiVersion" | "kind" | "name" | "uid" => {},
+                "controller" | "blockOwnerDeletion" => { let _ = field.value.as_bool()? },
+                _ => fail Error { message: "unknown owner reference property" },
+            }
+        }
+        let key = owner_ref_key(link.version, link.kind, link.name)
+        if names.contains(key) || uids.contains(link.uid) || (link.controller && controller) {
+            fail Error { message: "ambiguous owner references" }
+        }
+        if link.controller { controller = true }
+        names.insert(move key, true)
+        uids.insert(link.uid.clone(), true)
+    }
+}
+
+priv fn create_finalizers(raw: std.json.Cursor) fails { Error, std.json.Bad } {
+    let items = raw
+    let seen = Map.new<str, bool>()
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let key = item.as_str()?
+        if !valid_label(key, "") || seen.contains(key) { fail Error { message: "invalid or duplicate finalizer" } }
+        seen.insert(move key, true)
+    }
+}
+
+priv fn create_identity_field(value: std.json.Cursor, expected: str) fails { Error, std.json.Bad } {
+    let actual = value.as_str()?
+    if !actual.is_empty() && actual != expected { fail Error { message: "conflicting create identity" } }
+}
+
+priv fn put_create_field(mut out: std.text.Builder, key: str, value: std.json.Cursor) fails { Error, std.json.Bad } {
+    let raw = std.bytes.to_str(value.raw()?) ?? fail Error { message: "invalid create field" }
+    out.push_str(",")
+    out.push_str(std.json.encode(key))
+    out.push_str(":")
+    out.push_str(raw)
+}
+
+priv fn create_metadata(mut out: std.text.Builder, meta: std.json.Cursor, op: Operation, name: str, prefix: str)
+    fails { Error, std.json.Bad } {
+    let fields = meta
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        match key {
+            "name" => { create_identity_field(field.value, name)?; continue },
+            "namespace" => { create_identity_field(field.value, op.ns)?; continue },
+            "generateName" => { create_identity_field(field.value, prefix)?; continue },
+            "labels" | "annotations" => {
+                let entries = field.value
+                loop {
+                    let .Some(entry) = entries.next_field()? else { break }
+                    if !(entry.value.kind()? is .Str) { fail Error { message: "expected string values in metadata.$key" } }
+                }
+            },
+            "finalizers" => create_finalizers(field.value)?,
+            "ownerReferences" => create_owners(field.value)?,
+            _ => fail Error { message: "cannot create server metadata" },
+        }
+        put_create_field(mut out, key, field.value)?
+    }
+}
+
+priv fn typed_create_body(op: Operation, name: str, prefix: str, desired: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(desired)?
+    unique_patch_keys(doc)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":")
+    out.push_str(std.json.encode(op.version))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(op.kind))
+    out.push_str(",\"metadata\":{")
+    if prefix.is_empty() {
+        out.push_str("\"name\":")
+        out.push_str(std.json.encode(name))
+    } else {
+        out.push_str("\"generateName\":")
+        out.push_str(std.json.encode(prefix))
+    }
+    if !op.ns.is_empty() {
+        out.push_str(",\"namespace\":")
+        out.push_str(std.json.encode(op.ns))
+    }
+    if doc.get_field("metadata")? is .Some(meta) { create_metadata(mut out, meta, op, name, prefix)? }
+    out.push_str("}")
+    create_payload(mut out, op, doc)?
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+priv fn create_payload(mut out: std.text.Builder, op: Operation, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let cursor = doc
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "kind" { create_identity_field(field.value, op.kind)?; continue }
+        if key == "apiVersion" { create_identity_field(field.value, op.version)?; continue }
+        if key == "metadata" { continue }
+        match std.text.lower(key) {
+            "apiversion" | "kind" | "metadata" | "status" => fail Error { message: "invalid create field" },
+            _ => put_create_field(mut out, key, field.value)?,
+        }
+    }
+}
+
+priv fn check_created_keys(doc: std.json.Cursor, expected: Vec<str>) fails { Error, std.json.Bad } {
+    let cursor = doc
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        let lower = std.text.lower(key)
+        for k in expected {
+            if key != k && lower == std.text.lower(k) { fail Error { message: "ambiguous create response identity" } }
+        }
+    }
+}
+
+priv fn typed_created<T: std.Json>(binding: TypedResource<T>, name: str, options: CreateOptions, reply: str)
+    -> TypedObject<T> from {} fails { Error, std.json.Bad } {
+    let doc = document(reply)?
+    unique_patch_keys(doc)?
+    let meta = doc.field("metadata")?
+    check_created_keys(doc, ["apiVersion", "kind", "metadata"])?
+    check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+    let obj = resource_object(doc, binding.target, false)?
+    let prefix = options.generate_name
+    let actual = obj.metadata.name
+    match_identity(meta, "generateName", prefix)?
+    match_identity(meta, "namespace", binding.target.ns)?
+    match_identity(meta, "resourceVersion", obj.metadata.version)?
+    if !object_name(actual) || (prefix.is_empty() && actual != name) ||
+        (!prefix.is_empty() && (actual == prefix || !actual.starts_with(prefix))) {
+        fail Error { message: "unexpected created object name" }
+    }
+    // A dry-run admission has a UID but no persisted revision. Preserve it
+    // without relaxing the revision requirement for later writes.
+    if obj.metadata.ns != binding.target.ns || obj.metadata.uid.is_empty() ||
+        (!options.dry_run && obj.metadata.version.is_empty()) {
+        fail Error { message: "invalid created identity or revision" }
+    }
+    let value = std.json.decode<T>(obj.raw)?
+    TypedObject { observed: obj, value }
+}
+
+/// Create one object from a typed projection, retaining the complete server
+/// reply and its typed value. Errors and conflicts never replay the POST.
+pub fn ApiClient.create_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, name: str,
+    desired: T, options: CreateOptions) -> TypedObject<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let effective = options.clone()
+    effective.dry_run = effective.dry_run || api.defaults.dry_run
+    let op = typed_create_operation(binding.target, name, effective)?
+    let body = typed_create_body(op, name, effective.generate_name, std.json.encode(desired))?
+    if op.ns.is_empty() && !api.defaults.ns.is_empty() {
+        // On a typed binding, the empty namespace explicitly means cluster.
+        // Verify that contract before the scoped client can issue a POST.
+        let _ = resolve_target(mut api, op)?
+    }
+    let reply = api.execute(op, body)?
+    typed_created(binding, name, effective, reply)?
+}

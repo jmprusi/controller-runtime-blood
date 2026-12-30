@@ -1,0 +1,84 @@
+namespace mirror.runtime
+
+@derive(Copy, std.Eq)
+pub enum PatchOperation { Created, Updated, Unchanged, Terminating, UpdatedStatusOnly, UpdatedStatus }
+
+pub fn PatchOperation.as_str(op: PatchOperation) -> str from {} {
+    match op {
+        .Created => "created",
+        .Updated => "updated",
+        .Unchanged => "unchanged",
+        .Terminating => "terminating",
+        .UpdatedStatusOnly => "updatedStatusOnly",
+        .UpdatedStatus => "updatedStatus",
+    }
+}
+
+/// A checked write acknowledgment, or the live observation when no write was needed.
+pub struct CreateOrPatchResult {
+    pub operation: PatchOperation,
+    pub object: Object,
+}
+
+/// Reconcile one named object without claiming ownership. Map fields are a
+/// subset, arrays are whole values, and null map deletions are not permitted.
+/// A terminating object is read-only. Conflicts and races return to the caller.
+pub fn ApiClient.create_or_patch(mut api: ApiClient, resource: Resource, name: str, desired_json: str)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    write_named(mut api, resource, name, desired_json, false)?
+}
+
+priv fn named_fields(body: str) -> std.json.Cursor fails { Error, std.json.Bad } {
+    let desired = document(body)?
+    if !validate_desired_fields(desired)? { fail Error { message: "expected non-empty desired fields" } }
+    desired
+}
+
+priv fn observed_named(mut api: ApiClient, resource: Resource, name: str)
+    -> Option<Object> from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let live = api.get_object(resource, name)?
+    if live is .Some(obj) { validate_merge_document(obj, document(obj.raw)?)? }
+    move live
+}
+
+priv fn write_named(mut api: ApiClient, resource: Resource, name: str, desired_json: str, replace: bool)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    resource.validate_key(name)?
+    let desired = named_fields(desired_json)?
+    let live = observed_named(mut api, resource, name)?
+    persist_named(mut api, resource, name, move live, desired, replace)?
+}
+
+priv fn persist_named(mut api: ApiClient, resource: Resource, name: str, move observed: Option<Object>, desired: std.json.Cursor, replace: bool)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(live) = move observed else {
+        let body = create_object_body(resource, name, desired, .None)?
+        let op = Operation { verb: "create", version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone() }
+        let reply = api.execute(op, body)?
+        op.name = name.clone()
+        apply_response_defaults(api, mut op)?
+        let object = applied_object(op, reply, "")?
+        return CreateOrPatchResult { operation: .Created, object }
+    }
+    let have = document(live.raw)?
+    if live.metadata.deleting.is_some() {
+        return CreateOrPatchResult { operation: .Terminating, object: live }
+    }
+    if child_matches(desired, have, false)? {
+        return CreateOrPatchResult { operation: .Unchanged, object: live }
+    }
+    let body = if replace {
+        update_body(have, desired)?
+    } else {
+        let json = std.bytes.to_str(desired.raw()?) ?? fail Error { message: "invalid desired JSON" }
+        observed_patch(live, json)?
+    }
+    let op = live.operation(if replace { "update" } else { "patch" })
+    let reply = api.execute(op, body)?
+    let object = applied_object(op, reply, live.metadata.uid)?
+    CreateOrPatchResult { operation: .Updated, object }
+}

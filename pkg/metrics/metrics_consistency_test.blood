@@ -1,0 +1,45 @@
+namespace mirror.runtime
+
+test "consistency metrics count only completed reads and separate interrupted attempts" {
+    let waits = wait_metrics(true)
+    defer close_wait_metrics(move waits)
+    let interrupted = std.sync.Mutex.new(InterruptedWaits {})
+    defer { let _ = std.sync.Mutex.into_inner(move interrupted) }
+    let lifecycle = new_lifecycle(0)
+    lifecycle.consistency = .Some(waits)
+    let root = reader_item("a", "1", "null")
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, interrupted: .Some(interrupted) }
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let bypass = reader.without_read_your_writes()
+    assert bypass.get(target, "absent")?.is_none()
+    assert !metrics_text(lifecycle).contains("consistency_wait")
+    assert reader.get(target, "absent")?.is_none()
+    assert metrics_text(lifecycle).contains("_count{operation=\"get\",result=\"success\"} 1\n")
+    feeds.progress[0].with { mut state => state.pending.insert("dev/a", 3) }
+    provide { std.tasks.PoolTasks } { verify_cancelled_waits(reader, target, target) }
+    assert !metrics_text(lifecycle).contains("result=\"timeout\"")
+    flush_interrupted(lifecycle, interrupted, true)
+    assert metrics_text(lifecycle).contains("_count{operation=\"get\",result=\"timeout\"} 2\n")
+    assert metrics_text(lifecycle).contains("_count{operation=\"list\",result=\"timeout\"} 2\n")
+    interrupted.with { mut local => count_wait(mut local.get, 0) }
+    flush_interrupted(lifecycle, interrupted, false)
+    assert metrics_text(lifecycle).contains("_count{operation=\"get\",result=\"error\"} 1\n")
+}
+
+test "consistency metrics include observations at inclusive bounds and overflow" {
+    let waits = wait_metrics(true)
+    defer close_wait_metrics(move waits)
+    let state = new_lifecycle(0)
+    state.consistency = .Some(waits)
+    waits.rows[0].with { mut row =>
+        for elapsed in [5000000u64, 5000001, 10000000000, 10000000001] { count_wait(mut row, elapsed) }
+    }
+    let text = metrics_text(state)
+    assert text.contains("_bucket{operation=\"get\",result=\"success\",le=\"0.005\"} 1\n")
+    assert text.contains("_bucket{operation=\"get\",result=\"success\",le=\"0.01\"} 2\n")
+    assert text.contains("_bucket{operation=\"get\",result=\"success\",le=\"10\"} 3\n")
+    assert text.contains("_bucket{operation=\"get\",result=\"success\",le=\"+Inf\"} 4\n")
+    assert text.contains("_sum{operation=\"get\",result=\"success\"} 20.010000002\n")
+}

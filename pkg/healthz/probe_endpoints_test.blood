@@ -1,0 +1,68 @@
+namespace mirror.runtime
+
+test "probe endpoint names require disjoint segment paths and preserve sibling prefixes" {
+    let m = Manager.operators()
+    assert probe_names(m).live == "/healthz" && probe_names(m).ready == "/readyz"
+    for path in ["", "/", "/x//y", "/x/", "/x/..", "/a/./b", "relative", "/%77", "/x?ok", "/x#bad",
+        "/metrics", "/metrics/results", "/readyz", "/readyz/ping"] {
+        assert (try validate_probe_names(ProbeEndpoints { live: path.clone() })).is_err()
+    }
+    assert (try validate_probe_names(ProbeEndpoints { live: "/reader/live", ready: "/reader" })).is_err()
+    let args: Vec<str> = ["--liveness-endpoint-name=/probe/V1~live._-A", "--readiness-endpoint-name=/probe/V1"]
+    let opts = Vec.new<str>()
+    let _ = m.options(args, mut opts)?
+    let endpoints = probe_names(m)
+    validate_probe_names(endpoints)?
+    assert opts.is_empty() && endpoints.live == "/probe/V1~live._-A" && endpoints.ready == "/probe/V1"
+}
+
+test "probe endpoint routes preserve independent checks gate and compatibility methods" {
+    let m = Manager.operators()
+    m.register_operator("work", Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""))?
+    m.liveness_endpoint_name = "/ops/live"
+    m.readiness_endpoint_name = "/ops/ready"
+    m.add_healthz_check("up", .Ping)?
+    let state = managed_lifecycle(m)
+    let routes = Routes { probes: true, metrics: true }
+    provide { BuiltinChecks } {
+        assert probe_result("/ops/live/up", state) == ("200 OK", "ok\n")
+        assert probe_result("/ops/ready", state) == ("503 Service Unavailable", "not ready\n")
+        assert probe_reply("POST /ops/live HTTP/1.1", state, routes).starts_with("HTTP/1.1 405 ")
+        state.probe_compat = true
+        for path in ["/healthz", "/readyz", "/ops/live//", "/ops/live//up", "/ops/live/up//", "/ops/readyz",
+            "/ops/live/up/down", "/ops/%6Cive", "/ops/./live", "/ops/live/%75p"] {
+            assert probe_result(path, state) == ("404 Not Found", "404 page not found\n")
+        }
+        let live = probe_reply("HEAD /ops/live/up/ HTTP/1.1", state, routes)
+        assert live.starts_with("HTTP/1.1 200 ") && live.ends_with("Content-Length: 2\r\n\r\n")
+        assert !live.contains("X-Content-Type-Options")
+        for method in ["POST", "DELETE", "OPTIONS", "A-B.c_1"] {
+            let result = probe_reply("$method /ops/ready?exclude=cache-sync HTTP/1.1", state, routes)
+            assert result.starts_with("HTTP/1.1 500 ") && result.contains("X-Content-Type-Options: nosniff")
+            assert probe_reply("$method /metrics HTTP/1.1", state, routes).starts_with("HTTP/1.1 405 ")
+        }
+        assert probe_reply("CONNECT /ops/live HTTP/1.1", state, routes).starts_with("HTTP/1.1 405 ")
+        assert probe_reply("BAD( /ops/live HTTP/1.1", state, routes).starts_with("HTTP/1.1 400 ")
+        set_ready(state, 0, true)
+        assert probe_reply("PATCH /ops/ready HTTP/1.1", state, routes).ends_with("\r\n\r\nok")
+    }
+}
+
+test "probe endpoint request guards cannot enable protocol upgrades or ambiguous uploads" {
+    for h in ["Connection: Keep-Alive, Upgrade", "Upgrade: arbitrary"] {
+        let upload = ProbeUpload {}
+        probe_header(mut upload, h)
+        assert upload.reject == 405
+    }
+    for h in ["Bad Name: x", "Transfer-Encoding: gzip", "Content-Length: -1", "missing-colon"] {
+        let upload = ProbeUpload {}
+        probe_header(mut upload, h)
+        assert upload.reject == 400
+    }
+    let upload = ProbeUpload {}
+    probe_header(mut upload, "Expect: 100-continue")
+    probe_header(mut upload, "Content-Length: 42")
+    assert upload.expect && upload.framing.length == .Some(42) && upload.reject == 0
+    probe_header(mut upload, "content-length: 41")
+    assert upload.reject == 400
+}

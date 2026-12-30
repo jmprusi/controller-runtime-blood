@@ -1,0 +1,88 @@
+namespace mirror.runtime
+
+@derive(Eq, Hash)
+priv struct NamespaceSelectorKey { version: str, kind: str, ns: str }
+
+priv fn namespace_selector_key(resource: Resource, ns: str) -> NamespaceSelectorKey from {} {
+    NamespaceSelectorKey { version: resource.version.clone(), kind: resource.kind.clone(), ns: ns.clone() }
+}
+
+priv fn namespace_filters<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource,
+    ns: str, defaults: WatchSelectors) -> WatchSelectors from {} {
+    if entry.namespace_selectors.is_empty() { return defaults.clone() }
+    let key = namespace_selector_key(resource, ns)
+    let .Some(local) = entry.namespace_selectors.get_view(key) else { return defaults.clone() }
+    WatchSelectors {
+        label: if local.label.is_empty() { defaults.label.clone() } else { local.label.clone() },
+        field: if local.field.is_empty() { defaults.field.clone() } else { local.field.clone() },
+    }
+}
+
+/// Override the label or field filter for one namespace of a selected or
+/// wildcard static watch. On a wildcard watch, "*" targets the remaining
+/// namespaces. Empty dimensions inherit the generic filters. Registration
+/// labels continue to constrain every root watch.
+pub fn Manager.select_namespace_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, ns: str, move selectors: WatchSelectors) fails { Error } {
+    if selectors.label.is_empty() && selectors.field.is_empty() {
+        fail Error { message: "empty namespace selectors" }
+    }
+    validate_selectors(selectors)?
+    configure_namespace(mut m, name, version, kind, ns, move selectors, .None, .None)?
+}
+
+// Each distinct namespace contributes exactly one physical feed, even
+// when selectors, transforms and bookmarks target the same namespace.
+priv fn configure_namespace<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, ns: str, move selectors: WatchSelectors, projection: Option<CacheProjection>,
+    bookmarks: Option<bool>) fails { Error } {
+    if ns != "*" && !valid_name(ns, false) { fail Error { message: "invalid namespace override" } }
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let .Some(source) = static_resource(m.entries[i], resource) else {
+            fail Error { message: "controller $name requires a static watch for $kind" }
+        }
+        if source.ns != "*" && (!selected_scope(source.ns) || !scope_accepts(source.ns, ns)) {
+            fail Error { message: "namespace selector requires a member of a multi-namespace static source" }
+        }
+        if watch_options(m.entries[i].sources, resource) is .Some(options) && options.bypass {
+            fail Error { message: "controller $name: namespace selector conflicts with static bypass" }
+        }
+        let key = namespace_selector_key(resource, ns)
+        if m.entries[i].namespace_selectors.get_view(key) is .Some(previous) {
+            if (!previous.label.is_empty() && !selectors.label.is_empty()) ||
+                (!previous.field.is_empty() && !selectors.field.is_empty()) {
+                fail Error { message: "duplicate namespace selector for controller $name" }
+            }
+            if selectors.label.is_empty() { selectors.label = previous.label.clone() }
+            if selectors.field.is_empty() { selectors.field = previous.field.clone() }
+        } else if source.ns == "*" && ns != "*" && namespace_overrides(m.entries[i], resource).len() >= 32 {
+            fail Error { message: "at most 32 namespace overrides per watch" }
+        }
+        if bookmarks is .Some(enabled) {
+            if m.entries[i].namespace_bookmarks.contains(key) {
+                fail Error { message: "duplicate namespace bookmark policy for controller $name" }
+            }
+            m.entries[i].namespace_bookmarks.insert(key.clone(), enabled)
+        }
+        if projection is .Some(p) {
+            if m.entries[i].namespace_transforms.contains(key) {
+                fail Error { message: "duplicate namespace transform for controller $name" }
+            }
+            if !(p.transform is .None) && watch_options(m.entries[i].sources, resource) is .Some(opts) && opts.metadata_only {
+                fail Error { message: "cache transforms require full objects" }
+            }
+            if p.transform is .NamespaceCallback {
+                let target = Resource { version: version.clone(), kind: kind.clone(), ns: ns.clone() }
+                if m.entries[i].reconciler.transform(target).is_none() {
+                    fail Error { message: "controller $name has no cache transform for $kind" }
+                }
+            }
+            m.entries[i].namespace_transforms.insert(key.clone(), p)
+        }
+        m.entries[i].namespace_selectors.insert(move key, move selectors)
+        return
+    }
+    fail Error { message: "unknown controller $name for namespace selector" }
+}

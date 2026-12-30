@@ -1,0 +1,74 @@
+namespace mirror.runtime
+
+test "admission request distinguishes converted identity, subject details, explicit false and opaque options" {
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"u","operation":"DELETE","kind":{"group":"apps","version":"v1","kind":"Deployment"},"resource":{"group":"apps","version":"v1","resource":"deployments"},"subResource":"status","requestKind":{"group":"apps","version":"v1beta1","kind":"Deployment"},"requestResource":{"group":"apps","version":"v1beta1","resource":"deployments"},"requestSubResource":"custom","name":"example","namespace":"test","userInfo":{"username":"alice","uid":"42","groups":["first","second"],"extra":{"example.org/scopes":["prod","test"]}},"oldObject":{"apiVersion":"apps/v1","kind":"Deployment"},"options":{"revision":9007199254740993},"dryRun":false}}"#
+    let req = admission_request(body, "apps/v1", "Deployment", "deployments")?
+    assert req.kind.group == "apps" && req.kind.version == "v1" && req.kind.kind == "Deployment"
+    assert req.resource.resource == "deployments" && req.sub_resource == "status"
+    assert req.request_kind is .Some(k) && k.version == "v1beta1"
+    assert req.request_resource is .Some(r) && r.version == "v1beta1"
+    assert req.request_sub_resource == "custom"
+    assert req.name == "example" && req.ns == "test" && req.uid == "u"
+    assert req.user_info.username == "alice" && req.user_info.uid == "42"
+    assert req.user_info.groups == ["first", "second"]
+    assert req.user_info.extra.get_cloned("example.org/scopes") is .Some(scopes) && scopes == ["prod", "test"]
+    assert req.old_object.is_some() && req.object.is_none()
+    assert req.dry_run_set && !req.dry_run
+    assert req.options is .Some(options) && options == r#"{"revision":9007199254740993}"#
+    let denied = AdmissionDecision.deny("policy")
+    denied.annotate("kind", req.kind.kind)
+    denied.warn("first")
+    denied.warn("second")
+    let answer = req.respond(denied)?
+    assert !answer.body.contains("alice") && !answer.body.contains("9007199254740993")
+    let response = document(answer.body)?.field("response")?
+    assert response.field("status")?.field("code")?.as_u64()? == 403
+    assert response.field("status")?.field("reason")?.as_str()? == "Forbidden"
+    assert response.field("auditAnnotations")?.field("kind")?.as_str()? == "Deployment"
+    assert review_raw(response.field("warnings")?)? == r#"["first","second"]"#
+}
+
+test "admission helpers wrap the request UID and preserve absent fields" {
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"caller","operation":"CREATE","kind":{"version":"v1","kind":"Pod"},"object":{"apiVersion":"v1","kind":"Pod"}}}"#
+    let req = admission_request(body, "v1", "Pod", "pods")?
+    assert !req.dry_run_set && !req.dry_run && req.request_kind.is_none() && req.options.is_none()
+    let allowed = req.respond(AdmissionDecision.allow(""))?
+    let result = document(allowed.body)?.field("response")?
+    assert result.field("allowed")?.as_bool()? && result.field("status")?.field("code")?.as_u64()? == 200
+    assert result.get_field("auditAnnotations")?.is_none() && result.get_field("warnings")?.is_none()
+    let err = req.respond(AdmissionDecision.errored(500, "unavailable"))?
+    let failure = document(err.body)?.field("response")?
+    assert err.code == 200 && failure.field("uid")?.as_str()? == "caller"
+    assert !failure.field("allowed")?.as_bool()? && failure.field("status")?.field("code")?.as_u64()? == 500
+    let patched = req.respond(AdmissionDecision.patched("patched", r#"[{"op":"add","path":"/spec","value":{}}]"#))?
+    assert document(patched.body)?.field("response")?.field("patchType")?.as_str()? == "JSONPatch"
+}
+
+priv layer LegacyAdmission: Webhooks {
+    fn review(path: str, body: str) -> WebhookResponse fails { Error, std.json.Bad } {
+        WebhookResponse { code: 200, body: "$path $body" }
+    }
+}
+
+test "admission HTTP context isolates credentials and preserves repeated allowed fields and query" {
+    let h = ReviewHead {}
+    parse_review_line(mut h, "POST /review?one=1?two HTTP/1.1")?
+    parse_review_line(mut h, "Host: svc.example")?
+    parse_review_line(mut h, "Authorization: Bearer private")?
+    parse_review_line(mut h, "Cookie: session=private")?
+    parse_review_line(mut h, "X-Custom: private")?
+    parse_review_line(mut h, "AUDIT-ID: First")?
+    parse_review_line(mut h, "Audit-ID: Second")?
+    let req = WebhookRequest {
+        method: h.method, host: h.authority, path: h.path, raw_query: h.raw_query, headers: h.headers,
+    }
+    assert req.method == "POST" && req.path == "/review" && req.host == "svc.example"
+    assert req.raw_query == "one=1?two" && req.header("audit-id") == "First"
+    assert req.header_values("Audit-Id") == ["First", "Second"]
+    assert req.header("authorization").is_empty() && req.header_values("Cookie").is_empty()
+    assert req.header("X-Custom").is_empty()
+    provide { LegacyAdmission, ForwardWebhooks } {
+        let reply = WebhookHTTP.review(req, "body")?
+        assert reply.body == "/review body"
+    }
+}

@@ -1,0 +1,143 @@
+namespace mirror.runtime
+
+// controller-runtime v0.25.3 ReconcileTime, expressed in milliseconds.
+// Workers increment a single noncumulative bucket. Scrapes sum the prefixes.
+priv const RECONCILE_BOUNDS: [u64; 40] = [
+    5, 10, 25, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000,
+    1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000, 4500, 5000, 6000, 7000, 8000, 9000,
+    10000, 15000, 20000, 25000, 30000, 40000, 50000, 60000,
+]
+
+priv struct AttemptMetrics {
+    workers: u64,
+    active: u64 = 0,
+    success: u64 = 0,
+    errors: u64 = 0,
+    terminal: u64 = 0,
+    timeouts: u64 = 0,
+    after: u64 = 0,
+    requeue: u64 = 0,
+    buckets: [u64; 41] = [0; 41],
+    seconds: u64 = 0,
+    nanos: u64 = 0,
+}
+
+priv fn close_measures(move items: Vec<std.sync.Mutex<AttemptMetrics>>) {
+    for slot in move items { let _ = std.sync.Mutex.into_inner(move slot) }
+}
+
+priv fn observe_attempt(slot: std.sync.Mutex<AttemptMetrics>, outcome: Outcome, elapsed: u64, expired: bool) {
+    record_attempt(slot, attempt_result(outcome), elapsed, expired)
+}
+
+priv fn attempt_result(outcome: Outcome) -> AttemptResult {
+    match outcome {
+        .Done => AttemptResult.Success,
+        .Poll { .. } => AttemptResult.Poll,
+        .Requeue { .. } => AttemptResult.After,
+        .Retry { .. } => AttemptResult.Failure { terminal: false },
+        .Failed { error } => AttemptResult.Failure { terminal: error.is_terminal },
+    }
+}
+
+@derive(Copy)
+priv enum AttemptResult { Success, Poll, After, Failure { terminal: bool } }
+
+priv fn record_attempt(slot: std.sync.Mutex<AttemptMetrics>, result: AttemptResult, elapsed: u64, expired: bool) {
+    let i = 0u64
+    while i < 40 && elapsed > RECONCILE_BOUNDS[i] * 1_000_000 { i += 1 }
+    slot.with { mut value =>
+        if expired { value.timeouts += 1 }
+        match result {
+            .Success => { value.success += 1 },
+            .Poll => { value.requeue += 1 },
+            .After => { value.after += 1 },
+            .Failure { terminal } => {
+                value.errors += 1
+                if terminal { value.terminal += 1 }
+            },
+        }
+        value.buckets[i] += 1
+        value.nanos += elapsed % 1_000_000_000
+        value.seconds += elapsed / 1_000_000_000 + value.nanos / 1_000_000_000
+        value.nanos %= 1_000_000_000
+    }
+}
+
+// One coherent copy per registration for both metric namespaces. Never
+// hold a worker lock while serializing text or writing a scrape response.
+priv fn attempt_snapshots(state: Lifecycle) -> Vec<AttemptMetrics> from {} {
+    let snapshots = Vec.with_capacity<AttemptMetrics>(state.controllers.len())
+    for i in 0..state.controllers.len() {
+        let c = state.controllers.get_view(i) ?? continue
+        let sample = if state.measures is .Some(meters) {
+            meters[i].with { mut counts => counts.clone() }
+        } else {
+            AttemptMetrics { workers: 0, success: counter_value(c.success), errors: counter_value(c.errors) }
+        }
+        sample.active = counter_value(c.active)
+        snapshots.push(move sample)
+    }
+    move snapshots
+}
+
+priv fn seconds_text(seconds: u64, nanos: u64) -> str from {} {
+    if nanos == 0 { return "$seconds" }
+    let digits = "${1_000_000_000 + nanos}"
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    "$seconds.${digits[1..end]}"
+}
+
+priv fn runtime_family(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP controller_runtime_$name $help\n# TYPE controller_runtime_$name $kind\n")
+}
+
+priv fn runtime_metrics(mut out: std.bytes.Bytes, state: Lifecycle, samples: Vec<AttemptMetrics>) {
+    if state.measures.is_none() { return }
+    runtime_family(mut out, "reconcile_total", "counter", "Total number of reconciliations per controller")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        let v = samples[i]
+        out.push_str("controller_runtime_reconcile_total{controller=\"$name\",result=\"success\"} ${v.success}\n")
+        out.push_str("controller_runtime_reconcile_total{controller=\"$name\",result=\"error\"} ${v.errors}\n")
+        out.push_str("controller_runtime_reconcile_total{controller=\"$name\",result=\"requeue_after\"} ${v.after}\n")
+        out.push_str("controller_runtime_reconcile_total{controller=\"$name\",result=\"requeue\"} ${v.requeue}\n")
+    }
+    runtime_family(mut out, "reconcile_errors_total", "counter", "Total number of reconciliation errors per controller")
+    for i in 0..samples.len() {
+        out.push_str("controller_runtime_reconcile_errors_total{controller=\"${state.controllers[i].name}\"} ${samples[i].errors}\n")
+    }
+    runtime_family(mut out, "terminal_reconcile_errors_total", "counter", "Total number of terminal reconciliation errors per controller")
+    for i in 0..samples.len() {
+        out.push_str("controller_runtime_terminal_reconcile_errors_total{controller=\"${state.controllers[i].name}\"} ${samples[i].terminal}\n")
+    }
+    runtime_family(mut out, "reconcile_timeouts_total", "counter", "Total number of reconciliation timeouts per controller")
+    for i in 0..samples.len() {
+        out.push_str("controller_runtime_reconcile_timeouts_total{controller=\"${state.controllers[i].name}\"} ${samples[i].timeouts}\n")
+    }
+    runtime_family(mut out, "active_workers", "gauge", "Number of currently used workers per controller")
+    for i in 0..samples.len() {
+        out.push_str("controller_runtime_active_workers{controller=\"${state.controllers[i].name}\"} ${samples[i].active}\n")
+    }
+    runtime_family(mut out, "max_concurrent_reconciles", "gauge", "Maximum number of concurrent reconciles per controller")
+    for i in 0..samples.len() {
+        out.push_str("controller_runtime_max_concurrent_reconciles{controller=\"${state.controllers[i].name}\"} ${samples[i].workers}\n")
+    }
+    runtime_family(mut out, "reconcile_time_seconds", "histogram", "Length of time per reconciliation per controller")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        let v = samples[i]
+        let count = 0u64
+        for n in 0..40 {
+            count += v.buckets[n]
+            let ms = RECONCILE_BOUNDS[n]
+            let le = seconds_text(ms / 1000, (ms % 1000) * 1_000_000)
+            out.push_str("controller_runtime_reconcile_time_seconds_bucket{controller=\"$name\",le=\"$le\"} $count\n")
+        }
+        count += v.buckets[40]
+        out.push_str("controller_runtime_reconcile_time_seconds_bucket{controller=\"$name\",le=\"+Inf\"} $count\n")
+        out.push_str("controller_runtime_reconcile_time_seconds_sum{controller=\"$name\"} ${seconds_text(v.seconds, v.nanos)}\n")
+        out.push_str("controller_runtime_reconcile_time_seconds_count{controller=\"$name\"} $count\n")
+    }
+}

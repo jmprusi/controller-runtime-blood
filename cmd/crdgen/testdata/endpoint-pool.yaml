@@ -1,0 +1,38 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: endpointpools.lab.example
+spec:
+  scope: Namespaced
+  group: lab.example
+  names:
+    kind: EndpointPool
+    plural: endpointpools
+    singular: endpointpool
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              properties:
+                ports:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [protocol, port]
+                  items:
+                    type: object
+                    required: [protocol, port]
+                    properties:
+                      protocol: {type: string}
+                      port: {type: integer, format: int32}
+                      target: {type: string}
+                regions:
+                  type: array
+                  x-kubernetes-list-type: set
+                  items: {type: string}

@@ -1,0 +1,76 @@
+namespace mirror.runtime
+
+test "API read retries accept only one bounded integer header with an eligible status" {
+    for value in ["", "+2", "-1", "61", "0, 0", "0.5", "Tue, 27 Dec 2022 03:00:00 GMT", "18446744073709551616"] {
+        let h = Headers { code: 429 }
+        parse_response_field(mut h, "Retry-After: $value")?
+        assert read_retry_delay(h).is_none()
+    }
+    for code in [200u64, 403, 409, 410, 429, 499, 500, 599, 600] {
+        let h = Headers { code }
+        parse_response_field(mut h, "retry-after: 060")?
+        let expected = code == 429 || code == 500 || code == 599
+        assert read_retry_delay(h).is_some() == expected
+        if expected { assert read_retry_delay(h) == .Some(60) }
+        parse_response_field(mut h, "Retry-After: 0")?
+        assert read_retry_delay(h).is_none()
+    }
+    let h = Headers { code: 429 }
+    parse_response_field(mut h, "Retry-After: 0")?
+    assert read_retry_delay(h) == .Some(0)
+    parse_response_field(mut h, "Retry-After: 0")?
+    assert read_retry_delay(h).is_none()
+}
+
+test "API read retries validate manager flags and persist on every live pool session" {
+    let m = Manager.operators()
+    let other = Vec.new<str>()
+    let _ = m.options(["--api-max-retries=10", "--watch"], mut other)?
+    assert m.api_max_retries == 10 && other == ["--watch"]
+    assert (try m.options(["--api-max-retries=1"], mut other)).is_err()
+    for bad in ["", "+1", "-1", "0", "11", "1.5", "1_0"] { assert (try api_retry_value(bad)).is_err() }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let offline = script.client()
+        defer ApiClient.close(move offline)
+        assert (try offline.set_api_max_retries(1)).is_err()
+        let pool = {
+            let client = pool_template()
+            defer ApiClient.close(move client)
+            assert (try client.set_api_max_retries(0)).is_err()
+            assert (try client.set_api_max_retries(11)).is_err()
+            client.set_api_max_retries(3)?
+            assert (try client.set_api_max_retries(1)).is_err()
+            client.pool(2)?
+        }
+        defer ApiClientPool.close(move pool)
+        let handle = pool.borrow()
+        for _ in 0..2 {
+            let limit = handle.with_client<u64> { mut session => session.connection.max_retries }?
+            assert limit == 3
+        }
+    }
+}
+
+test "API read retries count subsequent HTTP results only and keep a bounded label set" {
+    let options = parse_rest_metrics("retries")?
+    assert options.retries && rest_enabled(options)
+    assert (try parse_rest_metrics("retries,retries")).is_err()
+    let slots = open_rest_counters(true, options)
+    defer close_rest_slot(move slots)
+    let state = new_lifecycle(0)
+    state.rest = .Some(slots[0])
+    slots[0].with { mut m => count_rest(m, "api:443", "GET", 503) }
+    assert !metrics_text(state).contains("rest_client_request_retries_total")
+    slots[0].with { mut m =>
+        let retry = RESTAttempt { retry: true }
+        count_rest_headers(m, "api:443", "GET", 200, retry)
+        count_rest_headers(m, "api:443", "GET", 0, retry)
+        count_rest_headers(m, "api:443/private", "GET", 403, retry)
+    }
+    let text = metrics_text(state)
+    assert text.contains("rest_client_request_retries_total{code=\"200\",host=\"api:443\",verb=\"GET\"} 1\n")
+    assert text.contains("rest_client_request_retries_total{code=\"<error>\",host=\"api:443\",verb=\"GET\"} 1\n")
+    assert !text.contains("rest_client_request_retries_total{code=\"503\"") && !text.contains("private")
+}

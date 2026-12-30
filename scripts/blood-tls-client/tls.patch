@@ -1,0 +1,427 @@
+--- a/handshake.blood
++++ b/handshake.blood
+@@ -60,9 +60,10 @@
+     priv inbox: std.bytes.Bytes
+     /// Index into `cfg.alpn` for the ALPN protocol EncryptedExtensions chose.
+     priv alpn: Option<u64>
+-    /// Whether the server sent a CertificateRequest (§4.3.2), answered with an empty Certificate
+-    /// (§4.4.2): this client has no certificate, and handshake requests carry an empty context.
++    /// Retain the bounded CertificateRequest only for authenticated handshakes.
+     priv cert_request: bool
++    priv signing: bool = false
++    priv client_request: std.bytes.Bytes = std.bytes.Bytes.new()
+     priv ccs_sent: bool
+     priv idle: u8
+ }
+--- a/handshake/wire.blood
++++ b/handshake/wire.blood
+@@ -485,6 +485,7 @@
+     }
+     if !signed { fail RuleBroken { rule: Rule.MissingExtension } }
+     fl.cert_request = true
++    if fl.signing { fl.client_request.push_bytes(msg) }
+     fl.transcript.update(msg)
+ }
+ 
+@@ -509,10 +510,8 @@
+     }
+ }
+ 
+-/// Parses and validates Certificate (§4.4.2) and updates `fl.transcript`, returning the leaf span
+-/// inside `msg` plus its verified key and metadata so a coalesced CertificateVerify can verify
+-/// straight out of `inbox` without copying the public key.
+-priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, PublicKey, i64, u8) fails { RuleBroken, CertRejected } {
++/// Parse the in-handshake Certificate list for either peer.
++priv fn hs_certificate_spans(msg: [u8]) -> Vec<std.bytes.Span> fails { RuleBroken } {
+     let r: HsReader = hs_body(msg)
+     let context: HsReader = hs_vec(mut r, msg, 1)?
+     if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+@@ -525,11 +524,19 @@
+         if hs_left(cert) == 0 { fail RuleBroken { rule: Rule.Decode } }
+         let exts: HsReader = hs_vec(mut list, msg, 2)?
+         // An entry's extensions answer status_request or signed_certificate_timestamp, and
+-        // ClientHello carried neither (§4.4.2.1). Reject immediately without scanning further.
++        // Neither peer requested these (§4.4.2.1). Reject immediately without scanning further.
+         if hs_left(exts) != 0 { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+         certs.push(std.bytes.Span { off: cert.at.to_u32(), len: hs_left(cert).to_u32() })
+     }
+     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
++    certs
++}
++
++/// Parses and validates Certificate (§4.4.2) and updates `fl.transcript`, returning the leaf span
++/// inside `msg` plus its verified key and metadata so a coalesced CertificateVerify can verify
++/// straight out of `inbox` without copying the public key.
++priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, PublicKey, i64, u8) fails { RuleBroken, CertRejected } {
++    let certs = hs_certificate_spans(msg)?
+     let leaf_span: std.bytes.Span = certs[0]
+     let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
+         try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
+@@ -555,28 +562,33 @@
+ /// CertificateVerify (§4.4.3) verified against a borrowed `key_src` (either `Leaf.key_buf` or the
+ /// leaf DER slice inside a coalesced flight `inbox`).
+ priv fn hs_verify_cert_key(mut fl: Flight, key: PublicKey, key_src: [u8], msg: [u8]) -> SigScheme fails { RuleBroken } {
++    hs_verify_peer_signature(mut fl.transcript, .Server, fl.cfg.sig_schemes, key, key_src, msg)?
++}
++
++priv fn hs_verify_peer_signature(mut transcript: Sha2, side: VerifySide, schemes: Vec<SigScheme>,
++    key: PublicKey, key_src: [u8], msg: [u8]) -> SigScheme fails { RuleBroken } {
+     let r: HsReader = hs_body(msg)
+     let code: u16 = hs_u16(mut r, msg)?
+     let sig: HsReader = hs_vec(mut r, msg, 2)?
+     hs_done(r)?
+     let scheme: SigScheme = SigScheme.from_code(code) ?? fail RuleBroken { rule: Rule.BadSignatureScheme }
+     if !scheme.takes(key) { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+-    if fl.cfg.sig_schemes.len() > 0 {
++    if schemes.len() > 0 {
+         let offered: bool = false
+-        for s in fl.cfg.sig_schemes { if s == scheme { offered = true } }
++        for s in schemes { if s == scheme { offered = true } }
+         if !offered { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+     }
+     let signed_buf: [u8; 162] = [0; 162]
+     defer zeroize_bytes(mut signed_buf)
+-    let dlen: u64 = fl.suite.hash().len()
++    let dlen: u64 = transcript.alg().len()
+     let digest_buf: [u8; 64] = [0; 64] // HashAlg is Sha256 (32), Sha384 (48), or Sha512 (64).
+     defer zeroize_bytes(mut digest_buf)
+-    fl.transcript.finish_into(mut digest_buf[0..dlen])
+-    let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest_buf[0..dlen], mut signed_buf)
++    transcript.finish_into(mut digest_buf[0..dlen])
++    let slen: u64 = certificate_verify_input_into(side, digest_buf[0..dlen], mut signed_buf)
+     try {
+         verify_signature(scheme.alg(), key, key_src, signed_buf[0..slen], msg[sig.at..sig.end])?
+     } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify } }
+-    fl.transcript.update(msg)
++    transcript.update(msg)
+     scheme
+ }
+ 
+--- a/handshake/client.blood
++++ b/handshake/client.blood
+@@ -64,14 +64,17 @@
+ /// ClientHello..server Finished, before the client's own flight joins the transcript. The
+ /// borrowed flight is wiped in its caller's slot once the session holds its own keys; the caller
+ /// disarms the guards.
+-priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes) -> Progress {
++priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes, proof: [u8]) -> Progress {
+     let n = flight.suite.hash().len()
+     flight.schedule.enter_master()
+     let read_secret: [u8; 48] = [0; 48]
+     let write_secret: [u8; 48] = [0; 48]
+     hs_traffic(flight.schedule, flight.transcript, .Application, mut write_secret, mut read_secret)
+     if !flight.ccs_sent { push_dummy_ccs(mut tx) }
+-    if flight.cert_request {
++    if proof.len != 0 {
++        srv_seal_flight(mut flight.write, proof, mut tx)
++        flight.transcript.update(proof)
++    } else if flight.cert_request {
+         // RFC 8446 §4.4.2: empty context and empty certificate list.
+         let declined: [u8; 8] = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
+         flight.write.seal(.Handshake, declined, mut tx)
+@@ -95,12 +98,14 @@
+ 
+ /// Steps the protected part of the handshake as far as `rx` allows from `start`, consuming every
+ /// processed record from `rx` once on exit.
+-priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
++priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes, auth: Option<ClientAuth>) -> Progress fails { Error } {
+     let at: u64 = start
+     let end: u64 = rx.len()
+     defer { if at > 0u64 { rx.consume(at) } }
+     loop (fl: Flight = flight, w: HsWait = wait) {
+-        match hs_flight_record(mut fl, mut w, rx.view_range(at, end)) {
++        let proof = std.bytes.Bytes.new()
++        defer proof.zeroize()
++        match client_flight_record(mut fl, mut w, rx.view_range(at, end), auth, mut proof) {
+             HsFlightTook.Partial => break Progress.NeedMore { hs: TlsHandshake { state: hs_waiting(move fl, move w) } }
+             HsFlightTook.More { len } => {
+                 at += len
+@@ -109,7 +114,7 @@
+             HsFlightTook.Verified { len, peer } => {
+                 at += len
+                 hs_end_wait(move w)
+-                let out = hs_establish(mut fl, move peer, mut tx)
++                let out = hs_establish(mut fl, move peer, mut tx, proof.view_of())
+                 hs_disarm_flight(move fl)
+                 break out
+             }
+@@ -130,7 +135,7 @@
+ 
+ /// Steps a handshake whose ClientHello is out as far as `rx` allows, consuming every processed
+ /// record from `rx` once on exit.
+-priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
++priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, auth: Option<ClientAuth>) -> Progress fails { Error } {
+     let at: u64 = 0u64
+     let end: u64 = rx.len()
+     defer { if at > 0u64 { rx.consume(at) } }
+@@ -147,7 +152,7 @@
+                 // consumes `rx` at most once.
+                 at = 0u64
+                 hs_wipe_sent(mut st)
+-                break hs_await_flight(hs_flight(move st, move keyed), HsWait.EncryptedExtensions, mut rx, next_at, mut tx)?
++                break hs_await_flight(hs_flight(move st, move keyed), HsWait.EncryptedExtensions, mut rx, next_at, mut tx, auth)?
+             }
+             HsHelloTook.Stop { error } => {
+                 hs_answer_plain(error, mut tx)
+@@ -247,22 +252,22 @@
+ /// alert, `close_notify` included, ends the handshake with `Error.Alert` (CVE-2024-32650); an application_data record before the
+ /// server's Finished is `UnexpectedMessage`; and more than `HS_MAX_IDLE` dropped records in a
+ /// row is `UnexpectedMessage`.
+-priv fn hs_step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
++priv fn hs_step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, auth: Option<ClientAuth>) -> Progress fails { Error } {
+     let TlsHandshake { state } = hs
+     match state {
+-        HandshakeState.Start { plan } => hs_await_hello(hs_start(move plan, mut tx)?, mut rx, mut tx)?
+-        HandshakeState.WaitServerHello { sent } => hs_await_hello(move sent, mut rx, mut tx)?
+-        HandshakeState.WaitEncryptedExtensions { flight } => hs_await_flight(move flight, HsWait.EncryptedExtensions, mut rx, 0u64, mut tx)?
+-        HandshakeState.WaitCertificate { flight } => hs_await_flight(move flight, HsWait.Certificate, mut rx, 0u64, mut tx)?
+-        HandshakeState.WaitCertificateVerify { flight, leaf } => hs_await_flight(move flight, HsWait.CertificateVerify { leaf }, mut rx, 0u64, mut tx)?
+-        HandshakeState.WaitFinished { flight, leaf } => hs_await_flight(move flight, HsWait.Finished { leaf }, mut rx, 0u64, mut tx)?
++        HandshakeState.Start { plan } => hs_await_hello(hs_start(move plan, mut tx)?, mut rx, mut tx, auth)?
++        HandshakeState.WaitServerHello { sent } => hs_await_hello(move sent, mut rx, mut tx, auth)?
++        HandshakeState.WaitEncryptedExtensions { flight } => hs_await_flight(move flight, HsWait.EncryptedExtensions, mut rx, 0u64, mut tx, auth)?
++        HandshakeState.WaitCertificate { flight } => hs_await_flight(move flight, HsWait.Certificate, mut rx, 0u64, mut tx, auth)?
++        HandshakeState.WaitCertificateVerify { flight, leaf } => hs_await_flight(move flight, HsWait.CertificateVerify { leaf }, mut rx, 0u64, mut tx, auth)?
++        HandshakeState.WaitFinished { flight, leaf } => hs_await_flight(move flight, HsWait.Finished { leaf }, mut rx, 0u64, mut tx, auth)?
+     }
+ }
+ 
+ /// Takes the handshake even when it fails. After every call, also a failed one, send what's in `tx`:
+ /// it can hold the client's last message or an alert.
+ pub fn TlsHandshake.step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+-    hs_step(move hs, mut rx, mut tx)?
++    hs_step(move hs, mut rx, mut tx, .None)?
+ }
+ 
+ /// Ends a handshake that will not finish, and says what it was waiting for, which is the `at`
+@@ -372,6 +377,7 @@
+     f.read.retire()
+     f.write.retire()
+     zeroize_buffer(mut f.inbox)
++    zeroize_buffer(mut f.client_request)
+ }
+ 
+ /// Ends both directions of a session that failed (§6.2). Each key and IV is overwritten and
+--- a/server_config.blood
++++ b/server_config.blood
+@@ -402,6 +402,10 @@
+ /// Validate a leaf-first flight and keep the public key for the identity check. Static server
+ /// configuration has no clock or trust store. A peer still checks time, trust and names.
+ priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigError } {
++    cfg_chain_key_for(chain, false)?
++}
++
++priv fn cfg_chain_key_for(chain: Vec<Vec<u8>>, client: bool) -> PublicKey fails { ServerConfigError } {
+     if chain.len() == 0 { fail ServerConfigError.EmptyChain }
+     cfg_depth(chain.len())?
+     let total: u64 = 8 // handshake header, empty certificate_request_context and list header
+@@ -413,7 +417,7 @@
+     }
+ 
+     let child = cfg_cert(chain[0].view_of(), 0)?
+-    if x509_leaf_policy(child) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
++    if x509_leaf_policy_for(child, client) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
+     let key = child.key
+     let counted: u8 = 0
+     for i in 1..chain.len() {
+@@ -424,7 +428,7 @@
+         if !span_bytes(src, child.issuer).eq(span_bytes(der, issuer.subject)) {
+             fail ServerConfigError.BadChain { fault: CertError.UnknownIssuer, depth }
+         }
+-        if x509_issuer_policy(issuer, counted) is .Some(fault) {
++        if x509_issuer_policy_for(issuer, counted, client) is .Some(fault) {
+             fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+         }
+         try {
+--- a/x509/verify.blood
++++ b/x509/verify.blood
+@@ -429,6 +429,11 @@
+ /// last candidate tried there broke. More than `X509_SIGNATURE_BUDGET` signature checks in one
+ /// call is `SignatureBudget`, at the depth being searched.
+ pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, name: ServerName, now: std.time.Timestamp) -> Verified fails { CertRejected } {
++    verify_peer_chain(roots, src, certs, .Some(name), now)?
++}
++
++priv fn verify_peer_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, server: Option<view ServerName>,
++    now: std.time.Timestamp) -> Verified fails { CertRejected } {
+     if certs.is_empty() { fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+     if certs[0].off.to_u64() + certs[0].len.to_u64() > src.len {
+         fail CertRejected { fault: CertError.BadEncoding, depth: 0 }
+@@ -437,13 +442,19 @@
+     let leaf_der: [u8] = span_bytes(src, certs[0])
+     if roots.is_denied(leaf_der) { fail CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+     let leaf: Cert = Cert.parse(leaf_der)?
+-    if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
+-    let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+-    if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
++    if server is .Some(name) {
++        if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
++        let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
++        if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
++    } else {
++        if leaf.eku.is_none() { fail CertRejected { fault: CertError.ExtendedKeyUsage, depth: 0 } }
++        if x509_leaf_policy_for(leaf, true) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
++        if x509_out_of_date(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
++    }
+     let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
+     for i in 1..certs.len() { sent.push(x509_sent(src, certs[i])) }
+     let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
+-    let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
++    let search: X509Search = X509Search { client: server.is_none(), signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+     if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
+     Verified { leaf, chain_len: path.len().to_u8() }
+ }
+@@ -467,6 +478,7 @@
+ /// What one `verify_server_chain` has spent, and the failure it reports if no path verifies.
+ @derive(Copy)
+ priv struct X509Search {
++    priv client: bool
+     priv signatures: u64
+     priv comparisons: u64
+     /// How many certificates above the leaf the search stood when it met `worst`. It starts
+@@ -500,6 +512,10 @@
+ 
+ /// Usage policy shared with static server configuration, which has no validation clock.
+ priv fn x509_leaf_policy(leaf: Cert) -> Option<CertError> {
++    x509_leaf_policy_for(leaf, false)
++}
++
++priv fn x509_leaf_policy_for(leaf: Cert, client: bool) -> Option<CertError> {
+     if leaf.ca { return .Some(CertError.CaAsLeaf) }
+     // §4.2.1.10 confines nameConstraints to CA certificates.
+     if leaf.name_constraints is Option.Some { return .Some(CertError.NameConstraints) }
+@@ -508,7 +524,8 @@
+         if usage.key_cert_sign || !usage.digital_signature { return .Some(.KeyUsage) }
+     }
+     if leaf.eku is .Some(eku) {
+-        if !eku.server_auth || eku.any_eku || leaf.eku_critical { return .Some(CertError.ExtendedKeyUsage) }
++        let permitted = if client { eku.client_auth } else { eku.server_auth }
++        if !permitted || eku.any_eku || leaf.eku_critical { return .Some(CertError.ExtendedKeyUsage) }
+     }
+     .None
+ }
+@@ -555,12 +572,17 @@
+ }
+ 
+ priv fn x509_issuer_policy(cert: Cert, counted: u8) -> Option<CertError> {
++    x509_issuer_policy_for(cert, counted, false)
++}
++
++priv fn x509_issuer_policy_for(cert: Cert, counted: u8, client: bool) -> Option<CertError> {
+     if !cert.ca { return .Some(CertError.NotCa) }
+     if cert.key_usage is .Some(usage) {
+         if !usage.key_cert_sign { return .Some(CertError.KeyUsage) }
+     }
+     if cert.eku is .Some(eku) {
+-        if !eku.server_auth { return .Some(CertError.ExtendedKeyUsage) }
++        let permitted = if client { eku.client_auth } else { eku.server_auth }
++        if !permitted || (client && (eku.any_eku || cert.eku_critical)) { return .Some(CertError.ExtendedKeyUsage) }
+     }
+     if cert.path_len is .Some(len) {
+         if len < counted { return .Some(CertError.PathLenExceeded) }
+@@ -662,7 +684,10 @@
+             x509_note(mut search, depth + 1, CertError.UnknownIssuer, depth + 1)
+             continue
+         }
+-        if x509_anchor_fault(anchor.cert, counted_for_anchor, when, pinned) is .Some(fault) {
++        let problem = if search.client {
++            x509_client_ca_fault(anchor.cert, counted_for_anchor, when)
++        } else { x509_anchor_fault(anchor.cert, counted_for_anchor, when, pinned) }
++        if problem is .Some(fault) {
+             x509_note(mut search, depth + 1, fault, depth + 1)
+             continue
+         }
+@@ -719,7 +744,10 @@
+         return false
+     }
+     let counted: u8 = x509_counted_intermediates(src, path)
+-    if x509_issuer_fault(issuer.cert, counted, when) is .Some(fault) {
++    let problem = if search.client {
++        x509_client_ca_fault(issuer.cert, counted, when)
++    } else { x509_issuer_fault(issuer.cert, counted, when) }
++    if problem is .Some(fault) {
+         x509_note(mut search, depth, fault, depth)
+         return false
+     }
+--- a/handshake/server.blood
++++ b/handshake/server.blood
+@@ -49,13 +49,13 @@
+     TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared) }
+ }
+ 
+-priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32]) -> ServerHandshake {
+-    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
++priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32], move client_auth: Option<ServerClientCheck>) -> ServerHandshake {
++    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, client_auth, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
+ }
+ 
+ /// Starts waiting for ClientHello. The caller supplies 32 fresh cryptographic random bytes.
+ pub fn TlsServer.handshake(s: TlsServer, seed: [u8; 32]) -> ServerHandshake {
+-    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed)
++    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed, .None)
+ }
+ 
+ /// Releases a listener handle and wipes its long-term private keys once the last handle drops.
+@@ -198,12 +198,14 @@
+     let write_hs = HalfConn.from_secret(suite, server_hs_secret[0..suite.hash().len()])
+     let ch_id: u64 = ch.identity
+     let ch_scheme: SigScheme = ch.scheme
++    let request_len = if hello.client_auth.is_some() { srv_request_len() } else { 0u64 }
+     let protected = std.bytes.Bytes.new()
+     std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
+         let cert_bytes: u64 = 0
+         for cert in cfg.identities[ch_id].chain { cert_bytes += cert.len() }
+-        protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
++        protected.reserve(request_len + srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
+         srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
++        if request_len > 0 { srv_push_client_request(mut protected) }
+         srv_push_certificate(cfg, ch_id, mut protected)
+     })
+     transcript.update(protected.view_of())
+@@ -265,6 +267,7 @@
+     hs_wipe_schedule(mut schedule)
+     hs_disarm_schedule(move schedule)
+     let flight = ServerFlight {
++        client_auth: hello.client_auth.clone(),
+         suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
+         inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
+     }
+@@ -429,10 +432,16 @@
+     match flight.read.open(rx, mut flight.inbox)? {
+         RecordKind.Handshake => {
+             let msg = flight.inbox.view_of()
+-            if hs_finished_size(msg, flight.suite.hash())? is .None {
+-                return SrvFlightTook.More { len: rx.len }
+-            }
+-            hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
++            if flight.client_auth is .Some(check) {
++                if !srv_verify_client(check, mut flight.transcript, flight.client_hs_secret, msg)? {
++                    return SrvFlightTook.More { len: rx.len }
++                }
++            } else {
++                if hs_finished_size(msg, flight.suite.hash())? is .None {
++                    return SrvFlightTook.More { len: rx.len }
++                }
++                hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
++            }
+             SrvFlightTook.Verified { len: rx.len }
+         }
+         RecordKind.Alert => {
+--- a/types.blood
++++ b/types.blood
+@@ -893,6 +893,7 @@
+ }
+ 
+ priv struct ServerHello {
++    priv client_auth: Option<ServerClientCheck>
+     priv cfg: std.sync.Shared<SharedServerConfig>
+     priv seed: [u8; 32]
+     priv inbox: std.bytes.Bytes
+@@ -903,6 +904,7 @@
+ }
+ 
+ priv struct ServerFlight {
++    priv client_auth: Option<ServerClientCheck>
+     priv suite: CipherSuite
+     priv group: Group
+     priv transcript: Sha2

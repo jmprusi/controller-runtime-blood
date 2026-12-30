@@ -1,0 +1,92 @@
+namespace mirror.runtime
+
+test "read-through keeps cache misses local and moves only its own slot across watched kinds" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let pods = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let secret = Resource { version: "v1", kind: "Secret", ns: "dev" }
+    assert local_result(reader, pods, "a", "missing", root)? is .Missing
+    assert local_result(reader, pods, "a", "root", root)? is .Present { .. }
+    assert dynamic_request(feeds, 0).is_none()
+    assert local_result(reader, cm, "a", "red", root)? is .Pending
+    let first = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("red", "1")] })?
+    assert first.len() == 1 && dynamic_valid(feeds, first[0])
+    assert local_result(reader, cm, "a", "red", root)? is .Present { .. }
+    assert local_result(reader, cm, "a", "blue", root)? is .Missing
+    assert !dynamic_valid(feeds, first[0]) && dynamic_current(feeds, 0, 1)
+    for ns in ["*", "prod", "dev+qa", ""] {
+        let other = Resource { version: "v1", kind: "Pod", ns: ns.clone() }
+        assert (try local_result(reader, other, "a", "pod", root)).is_err()
+    }
+    assert reader.watch_object_slot(cm, "a", "manual", root)?
+    assert local_result(reader, pods, "a", "root", root)? is .Present { .. }
+    assert dynamic_current(feeds, 0, 1)
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("blue", "2") })?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("manual", "2") })?.len() == 1
+    assert reader.unwatch_slot(cm, "a", root)?
+    assert !dynamic_current(feeds, 0, 1)
+    assert local_result(reader, cm, "a", "red", root)? is .Pending
+    assert local_result(reader, secret, "a", "blue", root)? is .Pending
+    assert dynamic_current(feeds, 0, 3) && dynamic_request(feeds, 1).is_none()
+    assert local_result(reader, pods, "a", "", root)? is .Missing
+    assert dynamic_request(feeds, 0).is_none() && is_ready(lifecycle)
+    feeds.stores[0].with { mut store => change_reader(mut store, reader_item("root", "2", "null"), false)? }
+    assert local_result(reader, pods, "a", "root", root)? is .Pending
+    assert local_result(reader, cm, "a", "red", root)? is .Pending
+    assert dynamic_request(feeds, 0).is_none()
+}
+
+priv fn local_result(reader: CacheReader, resource: Resource, slot: str, name: str, root: Object)
+    -> ObjectRead from {} fails { Error } {
+    let .Local { result } = plan_read(reader, .None, resource, slot, name, root)? else {
+        fail Error { message: "unexpected live read" }
+    }
+    move result
+}
+
+test "bypass requires the worker credentials and active UID even with a cluster grant" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let node = Resource { version: "v1", kind: "Node" }
+    feeds.dynamic.options.push([WatchSource { resource: node.clone(), dynamic: true, options: WatchOptions { cluster: true, bypass: true } }])
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let endpoint = Endpoint { authority: "fixture", token: "same", addresses: [], config: .None }
+    let foreign = Endpoint { authority: "fixture", token: "wrong", addresses: [], config: .None }
+    let worker = ReadWorker { id: 0, endpoint }
+    let peer = ReadWorker { id: 1, endpoint }
+    let wrong = ReadWorker { id: 0, endpoint: foreign }
+    assert (try plan_read(reader, .None, node, "", "host", root)).is_err()
+    assert (try plan_read(reader, .Some(peer), node, "", "host", root)).is_err()
+    assert (try plan_read(reader, .Some(wrong), node, "", "host", root)).is_err()
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert local_result(reader, cm, "", "red", root)? is .Pending
+    let .Live { key, observed } = plan_read(reader, .Some(worker), node, "", "host", root)? else { assert false; return }
+    assert dynamic_request(feeds, 0).is_none()
+    assert finish_read(feeds, key, observed, .None) is .Missing
+    dynamic_forget(feeds, 0, root)
+    assert finish_read(feeds, key, observed, .None) is .Pending
+    assert plan_read(reader, .Some(worker), node, "", "host", root)? is .Local { result: .Pending }
+}
+
+test "cache bypass cannot override static sources, metadata or selectors" {
+    let manager = Manager.operators()
+    manager.share_informers = true
+    let pod = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let config = Registration.new("8001", pod, "")
+    config.watching = true
+    config.cached = true
+    manager.register_operator("pods", move config)?
+    assert (try manager.bypass_cache("pods", "v1", "Pod")).is_err()
+    manager.bypass_cache("pods", "v1", "Node")?
+    manager.allow_dynamic_cluster("pods", "v1", "Node")?
+    assert (try manager.bypass_cache("pods", "v1", "Node")).is_err()
+    assert (try manager.watch_dynamic_metadata("pods", "v1", "Node")).is_err()
+    manager.select_dynamic_watch("pods", "v1", "ConfigMap", WatchSelectors { label: "team=ops" })?
+    assert (try manager.bypass_cache("pods", "v1", "ConfigMap")).is_err()
+}

@@ -1,0 +1,140 @@
+namespace mirror.workqueue
+
+test "object queue driver enforces one receipt per key including dirty, delayed and active work" {
+    let q = Queue.with_policy(RetryPolicy { base_ms: 10, attempts: 2 })
+    let hooks = ObjectQueueDriver.bounded_fifo(2)
+    assert q.use_driver("poll", "dev", hooks)
+    assert !q.use_driver("again", "dev", hooks)
+    assert !q.use_ready_queue("another", "*", recent_storage())
+    assert !q.use_delay_queue("another", "*", tick_timers())
+    q.add_priority("a", -100)
+    q.add_priority("b", 50)
+    assert q.priority("a") == .Some(0) && q.take(0) == .Some("a")
+    q.add("a")
+    q.add("a")
+    assert q.finish_after("a", 0, 100) && q.next_deadline().is_none()
+    assert q.take(0) == .Some("b") && q.take(0) == .Some("a")
+    assert q.retry("a", 0, 150)
+    assert q.poll_with("b", 0, .None)
+    q.add("a")
+    q.add("b")
+    assert q.pending() == 2 && q.next_deadline() == .Some(10_000_000)
+    assert q.take(9_000_000).is_none() && q.take(10_000_000) == .Some("b")
+    assert q.finish("b")
+    assert q.take(149_000_000).is_none() && q.take(150_000_000) == .Some("a")
+    q.add("a")
+    assert !q.retry("a", 150_000_000, 0)
+    assert q.take(150_000_000) == .Some("a") && !q.is_retry("a")
+    assert q.finish("a") && q.pending() == 0 && q.valid()
+    close_queue_driver(.Some(hooks), q.detach_driver())
+    assert !q.valid() && q.detach_driver().is_none()
+}
+
+test "object queue driver owns ordering and may postpone but never pull deadlines forward" {
+    let q = Queue.new()
+    let hooks = ObjectQueueDriver.bounded_fifo(8)
+    hooks.start = { mut d, name, ns, policy =>
+        d.values.insert("controller", name.clone())
+        d.values.insert("scope", ns.clone())
+        policy.attempts == 3
+    }
+    hooks.take = { mut d =>
+        let key = d.ready.pop_back() ?? return .None
+        let _ = d.keys.modify(key) { mut item => item.running = true }
+        d.running += 1
+        .Some(key)
+    }
+    hooks.complete = { mut d, key, outcome, floor =>
+        fifo_complete(mut d, key, outcome, if floor == 0 { 0 } else { floor + 1_000 })
+    }
+    assert q.use_driver("jobs", "dev+qa", hooks)
+    q.add("dev/a")
+    q.add("qa/b")
+    assert q.take(0) == .Some("qa/b") && q.retry("qa/b", 0, 99)
+    assert q.take(0) == .Some("dev/a") && q.finish_after("dev/a", 0, 80)
+    assert q.next_deadline() == .Some(80_001_000)
+    q.add("dev/a")
+    assert q.take(0) == .Some("dev/a") && q.finish("dev/a")
+    assert q.take(100_000_000).is_none() && q.take(100_001_000) == .Some("qa/b")
+    assert q.running() == 1 && q.valid()
+    let .Some(boxed) = q.detach_driver() else { assert false; return }
+    assert boxed.view().values.get_cloned("controller") == .Some("jobs")
+    assert boxed.view().values.get_cloned("scope") == .Some("dev+qa")
+    close_queue_driver(.Some(hooks), .Some(move boxed))
+}
+
+test "object queue driver rejects bad counts, unknown keys, repeat loans and early retries" {
+    for fault in ["count", "take", "repeat", "early", "timer", "limit"] {
+        let q = Queue.new()
+        let hooks = ObjectQueueDriver.bounded_fifo(2)
+        if fault == "count" {
+            hooks.inspect = { _d => ObjectQueueCounts { ready: 1, running: 0, delayed: 0, next: .None } }
+            assert !q.use_driver("work", "*", hooks) && !q.valid() && q.detach_driver().is_none()
+            continue
+        }
+        if fault == "take" { hooks.take = { mut _d => .Some("unexpected") } }
+        if fault == "repeat" {
+            hooks.take = { mut d =>
+                let _ = fifo_take(mut d)
+                .Some("one")
+            }
+        }
+        if fault == "early" {
+            hooks.complete = { mut d, key, outcome, floor => fifo_complete(mut d, key, outcome, floor - 1) }
+        }
+        if fault == "timer" { hooks.promote = { mut _d, _now => .Some("two") } }
+        assert q.use_driver("work", "*", hooks)
+        q.add("one")
+        q.add("two")
+        if fault == "take" { assert q.take(0).is_none() }
+        else {
+            assert q.take(0) == .Some("one")
+            if fault == "repeat" { assert q.take(0).is_none() }
+            else if fault == "limit" {
+                q.add("one")
+                assert q.valid()
+                q.add("three")
+            } else {
+                assert q.retry("one", 0, 100)
+                q.promote(100_000_000)
+            }
+        }
+        assert !q.valid() && q.take(1_000_000_000).is_none()
+        close_queue_driver(.Some(hooks), q.detach_driver())
+    }
+}
+
+test "object queue driver holds ten thousand timers without retaining obsolete deadlines" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let meter = std.sync.Mutex.new(QueueMetrics.new())
+        defer { let _ = std.sync.Mutex.into_inner(move meter) }
+        let q = Queue.with_metrics(RetryPolicy {}, "*", .None, meter)
+        let hooks = ObjectQueueDriver.bounded_fifo(10_000)
+        assert q.use_driver("large", "*", hooks)
+        for i in 0..10_000 {
+            let key = "ns/item-$i"
+            q.add(key)
+            assert q.take(now) == .Some(key.clone())
+            assert q.finish_after(key, now, 10_000 - i)
+        }
+        // Supersede non-root positions and reinsert in another order.
+        for i in 0..10_000 {
+            let key = "ns/item-${(i * 13) % 10_000}"
+            q.add(key)
+            assert q.take(now) == .Some(key.clone()) && q.finish_after(key, now, 10_001 + i)
+        }
+        assert q.delayed.len() == 10_000 && q.ready.is_empty()
+        q.promote(now + 20_000_000_000)
+        assert q.valid() && q.next_deadline().is_none() && q.ready.is_empty()
+        for i in 0..10_000 {
+            let key = "ns/item-${(i * 13) % 10_000}"
+            assert q.take(now + 20_000_000_000) == .Some(key.clone()) && q.finish(key)
+        }
+        assert q.valid() && q.pending() == 0
+        let snapshot = meter.with { mut value => value.snapshot() }
+        assert snapshot.adds == 30_000 && snapshot.retries == 20_000
+        assert snapshot.classes == 1 && snapshot.depth[0] == 0 && snapshot.unfinished == 0
+        close_queue_driver(.Some(hooks), q.detach_driver())
+    }
+}

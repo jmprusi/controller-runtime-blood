@@ -1,0 +1,74 @@
+namespace mirror.runtime
+
+/// Enqueue concrete keys from Managed.request_mapping even if the primary
+/// object is missing or filtered. Only keys in the event namespace are valid.
+pub fn Manager.map_requests<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource) fails { Error } {
+    register_mapping(mut m, name, FieldMapping {
+        resource: resource.clone(), event_path: [], root_path: [], root_scope: "", explicit_scope: true, direct: true,
+    })?
+}
+
+/// Map one string or a list of strings to root names in the event namespace.
+pub fn Manager.map_request_field<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, path: str) fails { Error } {
+    register_mapping(mut m, name, FieldMapping {
+        resource: resource.clone(), event_path: field_path(path)?, root_path: [], root_scope: "", explicit_scope: true, direct: true,
+    })?
+}
+
+priv enum RequestMapping {
+    Callback { map_keys: fn(Object) -> Vec<RequestKey> },
+    Path { field: FieldPath },
+}
+
+priv fn request_mapper<R: Managed>(mapping: FieldMapping, r: R) -> RequestMapping from {} fails { Error } {
+    if !mapping.event_path.is_empty() {
+        return .Path { field: FieldPath { fields: mapping.event_path.clone() } }
+    }
+    let .Some(map_keys) = r.request_mapping(mapping.resource) else { fail Error { message: "missing request mapper" } }
+    .Callback { map_keys }
+}
+
+priv fn collect_request_keys(scope: str, ns: str, targets: Vec<RequestKey>, mut keys: Map<str, bool>) {
+    for key in targets {
+        if key.ns == ns && object_name(key.name) { keys.insert(scope_key(scope, ns, key.name), true) }
+    }
+}
+
+priv fn collect_field_keys(scope: str, obj: Object, field: FieldPath, mut keys: Map<str, bool>) {
+    for name in move field.values(obj) {
+        if object_name(name) { keys.insert(scope_key(scope, obj.metadata.ns, name), true) }
+    }
+}
+
+priv fn enqueue_request_keys(mut src: Source, keys: Map<str, bool>) {
+    let names = keys.keys()
+    names.sort()
+    for name in move names { enqueue(mut src, name) }
+}
+
+priv fn collect_requests(mapper: RequestMapping, scope: str, obj: Object, mut keys: Map<str, bool>) {
+    if !scope_accepts(scope, obj.metadata.ns) { return }
+    match mapper {
+        .Callback { map_keys } => collect_request_keys(scope, obj.metadata.ns, map_keys(obj), mut keys),
+        .Path { field } => collect_field_keys(scope, obj, field, mut keys),
+    }
+}
+
+// One old/new union per event, including newer revisions whose targets are
+// unchanged. Existing joins still resolve eligible, UID-pinned observations.
+priv fn route_secondary(mut src: Source, mut state: MappingState, level: u64,
+    old: Option<view Object>, current: Option<view Object>) fails { Error } {
+    if level == 0 || level > state.routes.len() { fail Error { message: "unknown mapping level" } }
+    if state.routes[level - 1] is .Requests { mapper } {
+        let keys = Map.new<str, bool>()
+        if old is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
+        if current is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
+        enqueue_request_keys(mut src, keys)
+        return
+    }
+    let .Join { pair_level } = state.routes[level - 1] else { fail Error { message: "missing join" } }
+    let names = mapped_names(mut state, pair_level, old, current, false)?
+    route_matches(mut src, move names)
+}

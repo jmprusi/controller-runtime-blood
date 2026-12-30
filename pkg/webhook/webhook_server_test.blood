@@ -1,0 +1,85 @@
+namespace mirror.runtime
+
+test "webhook TLS options require both files, accept either order and preserve equals" {
+    let args: Vec<str> = ["127.0.0.1:9443", "--tls-key-file=/tmp/k=1", "--tls-cert-file=/tmp/c"]
+    let cfg = webhook_config(args)?
+    assert cfg.address == "127.0.0.1:9443"
+    assert cfg.key_file == "/tmp/k=1" && cfg.cert_file == "/tmp/c"
+    args[2] = "--tls-key-file=/tmp/other"
+    assert (try webhook_config(args)).is_err()
+    args[2] = "--tls-cert-file="
+    assert (try webhook_config(args)).is_err()
+}
+
+test "webhook media accepts JSON with token or quoted parameters" {
+    assert json_media("application/json")
+    assert json_media("Application/JSON; charset=utf-8; profile=\"a;b\"")
+    assert !json_media("application/xml")
+    assert !json_media("application/json; charset=")
+    assert !json_media("application/json; charset")
+    assert !json_media("application/json; profile=\"unterminated")
+}
+
+test "webhook request parsing verifies framing before policy dispatch" {
+    let h = ReviewHead {}
+    parse_review_line(mut h, "POST /review?dryRun=true HTTP/1.1")?
+    parse_review_line(mut h, "Host: localhost")?
+    parse_review_line(mut h, "cOntent-TyPe: application/json; charset=utf-8")?
+    parse_review_line(mut h, "Content-Length: 42")?
+    parse_review_line(mut h, "Expect: 100-continue")?
+    assert h.method == "POST" && h.path == "/review" && h.host && h.expect
+    assert h.has_type && !h.unsupported && h.framing.length is .Some(42)
+    assert (try parse_review_line(mut h, "Content-Length: 12")).is_err()
+    assert (try parse_review_line(mut h, "Host: duplicate")).is_err()
+    assert (try parse_review_line(mut h, "Transfer-Encoding: gzip")).is_err()
+    assert (try parse_review_line(mut h, "Bad Header: invalid")).is_err()
+    parse_review_line(mut h, "Content-Type: application/json")?
+    assert h.unsupported
+    let chunked = ReviewHead {}
+    parse_review_line(mut chunked, "POST / HTTP/1.1")?
+    parse_review_line(mut chunked, "Transfer-Encoding: Chunked")?
+    assert chunked.framing.chunked
+    assert (try parse_review_line(mut chunked, "Transfer-Encoding: chunked")).is_err()
+    parse_review_line(mut chunked, "Content-Encoding: gzip")?
+    assert chunked.unsupported
+}
+
+test "webhook reload interval is opt-in and bounded" {
+    let args: Vec<str> = ["127.0.0.1:9443", "--tls-cert-file=c", "--tls-key-file=k"]
+    assert webhook_config(args)?.reload_ms == 0
+    args.push("--tls-reload-ms=1")
+    assert webhook_config(args)?.reload_ms == 1
+    args[3] = "--tls-reload-ms=86400000"
+    assert webhook_config(args)?.reload_ms == 86_400_000
+    let rest = Vec.new<str>()
+    let .Some(cfg) = WebhookServer.options(["--webhook-bind-address=127.0.0.1:9443", "--tls-reload-ms=50",
+        "--watch", "--tls-cert-file=c", "--tls-key-file=k"], mut rest)? else { assert false; return }
+    assert cfg.reload_ms == 50 && rest == ["--watch"]
+    for value in ["", "0", "-1", "+1", "1.2", "86400001", "18446744073709551616"] {
+        args[3] = "--tls-reload-ms=$value"
+        assert (try webhook_config(args)).is_err()
+    }
+    assert (try webhook_config(["addr", "--tls-reload-ms=1", "--tls-key-file=x"])).is_err()
+    assert (try webhook_config(["addr", "--tls-reload-ms=1", "--tls-reload-ms=2", "--tls-key-file=x"])).is_err()
+}
+
+test "webhook client CA is independent from service identity and optional" {
+    let args: Vec<str> = ["127.0.0.1:9443", "--tls-cert-file=c", "--tls-key-file=k"]
+    assert webhook_config(args)?.client_ca_file == ""
+    args.push("--webhook-client-ca-file=trusted=clients")
+    let standalone = webhook_config(args)?
+    assert standalone.client_ca_file == "trusted=clients" && standalone.ca_file == ""
+    args.push("--webhook-service-name=review.dev.svc")
+    args.push("--webhook-ca-file=service")
+    args.push("--tls-reload-ms=100")
+    assert webhook_config(args)?.client_ca_file == "trusted=clients"
+    args[0] = "--webhook-bind-address=127.0.0.1:9443"
+    args.push("--watch")
+    let rest = Vec.new<str>()
+    let .Some(cfg) = WebhookServer.options(args, mut rest)? else { assert false; return }
+    assert rest == ["--watch"] && cfg.client_ca_file == "trusted=clients" && cfg.ca_file == "service"
+    assert (try webhook_config(["ip", "--tls-cert-file=c", "--tls-key-file=k", "--webhook-client-ca-file="])).is_err()
+    assert (try webhook_config(["ip", "--tls-cert-file=c", "--tls-key-file=k", "--webhook-client-ca-file=a",
+        "--webhook-client-ca-file=b"])).is_err()
+    assert (try tls.ClientRoots.from_pem("invalid PEM", std.time.Timestamp { ns: 0 })).is_err()
+}

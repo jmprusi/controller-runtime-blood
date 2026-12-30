@@ -1,0 +1,46 @@
+namespace mirror.runtime
+
+test "watch bookmarks inherit independently across static, namespace and dynamic watches" {
+    let m = Manager.operators()
+    m.share_informers = true
+    m.default_enable_watch_bookmarks = .Some(false)
+    let resource = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let cfg = Registration.new("8001", resource, "")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    m.set_watch_bookmarks("work", "v1", "Pod", true)?
+    m.set_namespace_watch_bookmarks("work", "v1", "Pod", "dev", false)?
+    m.select_namespace_watch("work", "v1", "Pod", "qa", WatchSelectors { label: "tier=web" })?
+    m.set_namespace_watch_bookmarks("work", "v1", "Pod", "*", false)?
+    m.set_dynamic_watch_bookmarks("work", "v1", "Secret", true)?
+    assert (try m.set_watch_bookmarks("work", "v1", "Pod", false)).is_err()
+    assert (try m.set_namespace_watch_bookmarks("work", "v1", "Pod", "dev", true)).is_err()
+    assert (try m.set_dynamic_watch_bookmarks("work", "v1", "Secret", true)).is_err()
+    let entry = m.entries[0]
+    let plan = watch_partitions(entry, resource)
+    assert plan.excluded == "dev+qa"
+    let b = Binding {
+        resource, legacy: false, collection: "/api/v1/pods", bookmarks: m.default_enable_watch_bookmarks ?? true,
+        endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
+    }
+    configure_binding(mut b, entry.sources, false)
+    assert b.bookmarks && partition_bookmarks(entry, b, "qa")
+    assert !partition_bookmarks(entry, b, "*") && !partition_bookmarks(entry, b, "dev")
+    let target = Resource { version: "v1", kind: "Secret", ns: "dev" }
+    let .Some(options) = watch_options(entry.sources, target) else { assert false; return }
+    assert options.bookmarks == .Some(true)
+}
+
+test "watch bookmarks keep the initial streaming marker and omit disabled ordinary query entirely" {
+    let b = Binding {
+        resource: Resource { version: "v1", kind: "Pod", ns: "*" }, legacy: false, collection: "/api/v1/pods",
+        endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
+    }
+    assert binding_watch_path(b, "", "10")? == "/api/v1/pods?watch=true&allowWatchBookmarks=true&resourceVersion=10"
+    let bootstrap = watch_list_path(b, "")?
+    assert bootstrap == "/api/v1/pods?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan"
+    b.bookmarks = false
+    assert binding_watch_path(b, "", "10")? == "/api/v1/pods?watch=true&resourceVersion=10"
+    assert watch_list_path(b, "")? == bootstrap
+}

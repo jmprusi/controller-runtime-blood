@@ -1,0 +1,71 @@
+namespace crdgen
+
+priv fn review_doc() -> str {
+    r#"openapi: 3.0.0
+paths:
+  /apis/lab/v1/namespaces/{namespace}/checks:
+    post:
+      x-kubernetes-action: post
+      x-kubernetes-group-version-kind: {group: lab, version: v1, kind: Check}
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {$ref: '#/components/schemas/com.lab.Check'}
+      responses:
+        "201":
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/com.lab.Check'}
+components:
+  schemas:
+    com.lab.Check:
+      type: object
+      x-kubernetes-group-version-kind: [{group: lab, version: v1, kind: Check}]
+      required: [spec]
+      properties:
+        spec:
+          type: object
+          required: [verb]
+          properties: {verb: {type: string}, user: {type: string}}
+        status:
+          type: object
+          required: [allowed]
+          properties: {allowed: {type: boolean}}"#
+}
+
+test "crdgen OpenAPI creates distinct input and result types for a namespaced action" {
+    let source = review_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Check" }
+    let code = generate_mode(source, "model", "", "", "", mode)?
+    assert code.contains("pub fn check_v1(ns: str) -> mirror.runtime.TypedAction<CheckV1Request, CheckV1>")
+    assert code.contains("pub spec: CheckV1RequestSpec,") && code.contains("pub verb: str,")
+    assert code.contains("pub user: Option<str> = .None") && code.contains("pub allowed: bool,")
+    assert code.contains("pub status: CheckV1Status,") && code.contains(r#">("checks", true)"#)
+    assert !code.contains("LIST_KIND") && !code.contains("SchemeType") && !code.contains("Apply")
+    let cluster = source.replace("namespaces/{namespace}/", "").replace("*/*", "application/json")
+    let other = generate_mode(cluster, "model", "", "Core", "", mode)?
+    assert other.contains("pub fn core_check_v1() -> mirror.runtime.TypedAction<CoreCheckV1Request, CoreCheckV1>")
+    assert other.contains(r#">("checks", false)"#)
+    mode.apply = true
+    assert (try generate_mode(source, "model", "", "", "", mode)).is_err()
+}
+
+test "crdgen OpenAPI rejects ambiguous create-only routes and mismatched payloads" {
+    let source = review_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Check" }
+    for raw in [
+        source.replace("    post:", "    get: {}\n    post:"),
+        source.replace("components:", "  /apis/lab/v1/namespaces/{namespace}/checks/{name}: {}\ncomponents:"),
+        source.replace("checks:", "pods/{name}/checks:"),
+        source.replace("checks:", "bad.path:"),
+        source.replace("action: post", "action: get"),
+        source.replace("required: true", "required: false"),
+        source.replace("version: v1, kind: Check}]", "version: v2, kind: Check}]"),
+        source.replace("status:", "other:"),
+        source.replace("201", "401"),
+        source.replace("*/*", "text/plain"),
+        source.replace("com.lab.Check'}\n      responses:", "com.lab.Other'}\n      responses:"),
+        source.replace("#/components/schemas/com.lab.Check", "https://invalid.example/"),
+    ] { assert (try generate_mode(raw, "model", "", "", "", mode)).is_err() }
+}

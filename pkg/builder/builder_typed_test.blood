@@ -1,0 +1,192 @@
+namespace mirror.runtime
+
+@derive(Eq, Hash)
+priv struct DeliveryKey { name: str, shard: i32 }
+
+test "typed builder configures existing handlers and installs both stages atomically" {
+    let m = Manager.new<BuilderPolicy>()
+    m.share_informers = true
+    let plan = request_plan()
+    let svc = builder_resource("Service")
+    let owner = builder_resource("Secret")
+    plan.name = "deliveries"
+    plan.watches(svc, .Handler)
+    plan.owns(owner)
+    plan.watch_filter(svc, "labels")
+    plan.watch_metadata(owner)
+    plan.index_callback(owner, "@key")
+    plan.config.event_filters.add("generation")?
+    plan.election = .Some(.All)
+    plan.cache_sync_timeout_ms = 31
+    let route = plan.complete_typed_with<BuilderPolicy, DeliveryKey>(mut m, BuilderPolicy {}, TypedController { workers: 3 })?
+    assert route.name == "deliveries" && route.config.workers == 3
+    assert m.runnables.len() == 1 && m.entries.len() == 1
+    let entry = m.entries[0]
+    assert entry.config.keyed && entry.config.event_filters.generation && entry.config.workers == 1
+    assert entry.mappings.len() == 1 && entry.mappings[0].handler && entry.watch_filters[0].filters.fields.labels
+    assert entry.indexes[0].callback && watch_options(entry.sources, owner) is .Some(opts) && opts.metadata_only
+    assert entry.election is .Some(.All) && m.sync_timeouts.get_cloned("deliveries") == .Some(31)
+    assert !m.runnables[0].needs_leader && m.runnables[0].entry == 0 && m.runnables[0].typed_workers == 3
+
+    m.set_cache_sync_timeout("reserved", 99)?
+    for mode in ["reserved", "unknown", "workers", "duplicate"] {
+        let next = request_plan()
+        next.name = if mode == "duplicate" { "deliveries" } else { mode.clone() }
+        next.election = .Some(.Warm)
+        next.cache_sync_timeout_ms = 1
+        if mode == "unknown" { next.watches(builder_resource("Pod"), .Handler) }
+        let controller = TypedController { workers: if mode == "workers" { 0u64 } else { 1u64 } }
+        assert (try next.complete_typed_with<BuilderPolicy, str>(mut m, BuilderPolicy {}, controller)).is_err()
+        assert m.entries.len() == 1 && m.runnables.len() == 1 && !m.runnables[0].needs_leader
+        assert m.sync_timeouts.len() == 2 && m.sync_timeouts.get_cloned("reserved") == .Some(99)
+    }
+    let plain = request_plan()
+    plain.name = "next"
+    plain.complete(mut m, BuilderPolicy {})?
+    assert m.entries.len() == 2 && m.runnables.len() == 1
+}
+
+priv fn project_deliveries(req: Request, obj: Option<Object>) -> Result<Vec<TypedRequest<DeliveryKey>>, Error> from {} {
+    let .Some(current) = obj else {
+        return .Ok([TypedRequest { key: DeliveryKey { name: req.name.clone(), shard: -1 } }])
+    }
+    if req.observed_uid != current.metadata.uid { return .Err(Error.terminal("stale projection")) }
+    .Ok([
+        TypedRequest { key: DeliveryKey { name: req.name.clone(), shard: 0 } },
+        TypedRequest { key: DeliveryKey { name: req.name.clone(), shard: 1 }, priority: 17 },
+        TypedRequest { key: DeliveryKey { name: req.name.clone(), shard: 2 }, override_priority: true },
+    ])
+}
+
+test "typed builder project many uses one refreshed cache identity and preserves priority overrides" {
+    let m = Manager.requests()
+    let plan = ControllerBuilder.new(route_source("8001"))
+    assert (try plan.complete_typed<DeliveryKey>(mut m, TypedController {})).is_err()
+    m.share_informers = true
+    let route = plan.complete_typed<DeliveryKey>(mut m, TypedController {})?
+    assert route.name == "pod" && m.entries[0].config.keyed
+    let state = managed_lifecycle(m)
+    let obj = reader_item("local", "2", "null")
+    let feeds = dynamic_fixture(state, obj)?
+    defer close_feeds(move feeds)
+    let cache = CacheReader { feeds, id: 0 }
+    let req = Request { controller: "pod", resource: builder_resource("Pod"), name: "local", observed_uid: "stale", priority: -100 }
+    let input = std.sync.Channel.new<TypedRequest<DeliveryKey>>(3)
+    defer std.sync.Channel.release(move input)
+    let _ = route.project_many(input, req, .Some(cache), project_deliveries)?
+    assert input.try_recv() is .Ok(a) && a.key.shard == 0 && a.priority == -100
+    assert input.try_recv() is .Ok(b) && b.key.shard == 1 && b.priority == 17
+    assert input.try_recv() is .Ok(c) && c.key.shard == 2 && c.priority == 0
+    assert req.observed_uid == "stale"
+    feeds.stores[0].with { mut store => change_reader(mut store, obj, true)? }
+    let _ = route.project_many(input, req, .Some(cache), project_deliveries)?
+    assert input.try_recv() is .Ok(deleted) && deleted.key.shard == -1 && deleted.priority == -100
+    let _ = route.project_many(input, req, .Some(cache)) { _key, _item => Result.Ok([]) }?
+    let failed = try route.project_many(input, req, .Some(cache)) { _key, _item => Result.Err(Error.terminal("bad input")) }
+    assert failed is .Err(err) && err.is_terminal
+    assert (try route.project_many(input, req, .None, project_deliveries)).is_err()
+    req.controller = "other"
+    assert (try route.project_many(input, req, .Some(cache), project_deliveries)).is_err()
+    assert input.len() == 0
+}
+
+priv fn raw_keys(event: ExternalWake) -> Result<Vec<TypedRequest<DeliveryKey>>, Error> from {} {
+    let events = Vec.new<TypedRequest<DeliveryKey>>()
+    for i in 0..event.keys.len() {
+        let key = DeliveryKey { name: event.keys[i].clone(), shard: i.to_i32() }
+        events.push(TypedRequest { key, priority: 12 })
+    }
+    .Ok(move events)
+}
+
+priv fn check_typed_activation(mode: str) needs { std.tasks.Tasks } fails { Error } {
+    let m = Manager.requests()
+    m.share_informers = true
+    let unrelated = request_plan()
+    unrelated.name = "plain"
+    unrelated.complete(mut m, RequestController {})?
+    let plan = request_plan()
+    plan.config.sync_source = true
+    plan.election = if mode == "all" { .Some(.All) } else { .Some(.Warm) }
+    let route = plan.complete_typed<DeliveryKey>(mut m, TypedController {})?
+    m.elect(LeaderElection { identity: "replica", ns: "locks", id: "lease" })?
+    let state = managed_lifecycle(m)
+    let task = m.runnables[0]
+    assert task.entry == 1 && state.typed_activation.len() == 2
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let raw = std.sync.Channel.new<ExternalWake>(3)
+    defer std.sync.Channel.release(move raw)
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    let hub = ChannelFanout.new<ExternalWake>(1, 3)?
+    defer ChannelFanout.release(move hub)
+    // Complete raw input even before the listener starts. EOF on this
+    // external source must not shut down ordinary object projections.
+    assert raw.send(ExternalWake { enabled: false, keys: ["skip"] }).is_ok()
+    assert raw.send(ExternalWake { keys: ["first"] }).is_ok()
+    assert raw.send(ExternalWake { keys: ["external", "external"] }).is_ok()
+    std.sync.Channel.close(raw)
+    hub.run(raw)?
+    let seen = std.sync.Channel.new<DeliveryKey>(3)
+    defer std.sync.Channel.release(move seen)
+    let blocked = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move blocked)
+    let expired = std.sync.Atomic.new(0u64)
+    scope {
+        let token = std.tasks.scope_token()
+        let listener = fork {
+            try hub.listen_typed(0, input, |e| e.enabled) { event =>
+                if event.keys.len() == 2 { let _ = blocked.send(()) }
+                raw_keys(event)
+            }
+        }
+        let worker = fork {
+            if runnable_active(task, state, true, gate) {
+                for _i in 0..3 {
+                    let .Ok(request) = input.recv_timeout(2_000_000_000) else { assert false; break }
+                    assert request.priority == 12 && seen.send(request.key.clone()).is_ok()
+                }
+            }
+        }
+        assert blocked.recv_timeout(2_000_000_000).is_ok()
+        assert input.len() == 1 && seen.len() == 0
+        if mode == "timeout" {
+            // Election is insufficient while source sync is incomplete.
+            assert gate.send(()).is_ok()
+            let deadlines: Vec<CacheDeadline> = [CacheDeadline { id: 1, at: 0 }]
+            monitor_initial_sync(deadlines, state, token, expired)
+        } else {
+            // Warm caches may be fully synced before leadership is granted.
+            first_cache_sync(state, 1)
+            assert !state.typed_activation[1].is_set()
+            if mode == "never-elected" { token.cancel() }
+            else {
+                if mode != "all" { assert gate.send(()).is_ok() }
+                set_ready(state, 1, true)
+                // No wait for the other controller. A subsequent relist does
+                // not turn a once-only startup gate back into a runtime gate.
+                assert !is_ready(state)
+                set_ready(state, 1, false)
+            }
+        }
+        let result = std.tasks.Task.join_ok(move listener)
+        std.tasks.Task.join_ok(move worker)
+        if mode == "timeout" || mode == "never-elected" {
+            assert result.is_err() && seen.len() == 0 && input.len() == 1
+        } else {
+            assert result.is_ok()
+            assert seen.try_recv() is .Ok(a) && a.name == "first"
+            assert seen.try_recv() is .Ok(b) && b.name == "external" && b.shard == 0
+            assert seen.try_recv() is .Ok(c) && c.name == "external" && c.shard == 1
+        }
+    }
+    assert !input.is_closed()
+    assert (expired.load(.Acquire) == 2) == (mode == "timeout")
+}
+
+test "typed builder raw flow waits for its own registration and does not strand producers on cancellation" {
+    provide { std.tasks.PoolTasks } {
+        for mode in ["all", "warm", "never-elected", "timeout"] { check_typed_activation(mode)? }
+    }
+}

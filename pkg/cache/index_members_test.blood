@@ -1,0 +1,45 @@
+namespace mirror.runtime
+
+test "field index membership expands and contracts without stale or duplicate names" {
+    let index = path_index(field_path("spec.node")?)
+    for cycle in 0..3 {
+        for i in 0..32 {
+            let item = reader_item("pod-$i", "$cycle", "null")
+            let _ = index.put(item)
+            assert !index.put(item)
+        }
+        let .Some(bucket) = index.by_key.get_view("west") else { assert false; return }
+        assert bucket is .Large
+        assert member_len(bucket) == 32 && !member_contains(bucket, "pod-x")
+        let prior = index.lookup("west")
+        assert prior.len() == 32 && prior[0] == "pod-0" && prior[2] == "pod-10"
+        for i in 4..32 { index.delete("pod-$i") }
+        let .Some(small) = index.by_key.get_view("west") else { assert false; return }
+        assert small is .Small
+        assert member_len(small) == 4 && member_contains(small, "pod-1") && !member_contains(small, "pod-4")
+        assert prior.len() == 32 && index.lookup("west") == ["pod-0", "pod-1", "pod-2", "pod-3"]
+    }
+    for i in 0..4 { index.delete("pod-$i") }
+    assert index.by_key.is_empty() && index.by_name.is_empty()
+}
+
+test "dynamic membership preserves distinct slots through dense and sparse transitions" {
+    let root = reader_item("pod", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    for i in 0..16 { assert !reader.watch_object_slot(cm, "slot-$i", "settings", root)? }
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 1
+    let before = set_event(feeds, "settings", "1", "null", "west")?
+    assert before.len() == 1 && before[0].slots.len() == 16
+    for i in 1..16 { assert reader.unwatch_slot(cm, "slot-$i", root)? }
+    assert dynamic_valid(feeds, before[0])
+    let after = set_event(feeds, "settings", "2", "null", "west")?
+    assert after.len() == 1 && after[0].slots.len() == 1 && after[0].slots.contains("slot-0")
+    assert reader.watch_object_slot(cm, "slot-0", "new", root)?
+    assert !dynamic_valid(feeds, before[0]) && !dynamic_valid(feeds, after[0])
+    assert set_event(feeds, "settings", "3", "null", "west")?.is_empty()
+    assert set_event(feeds, "new", "4", "null", "west")?.len() == 1
+}

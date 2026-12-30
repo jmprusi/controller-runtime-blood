@@ -1,0 +1,192 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct HotInputs {
+    group: view WatchSources<u64>,
+    release: view std.sync.Channel<()>,
+    run_count: view std.sync.Atomic<u64>,
+}
+
+priv fn count_hot_source(count: std.sync.Atomic<u64>) {
+    let _ = count.fetch_add(1, .SeqCst)
+}
+
+impl Managed for HotInputs {
+    fn predicate(h: HotInputs) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(h: HotInputs, out: RequestEmitter) fails { Error } {
+        h.group.serve(out, h)?
+    }
+}
+
+impl SourceHandler<u64> for HotInputs {
+    fn start(h: HotInputs, id: u64, out: RequestEmitter) fails { Error } {
+        if out.controller() != "jobs" || (try out.mark_synced()).is_ok() {
+            fail Error { message: "invalid controller scope" }
+        }
+        if id > 10 { fail Error { message: "rejected-$id", code: id } }
+        if id == 10 {
+            out.emit("dev", "enter", 1)?
+            let _ = h.release.recv() ?? return
+            fail Error { message: "cancelled start", code: 10 }
+        }
+    }
+
+    fn run(h: HotInputs, id: u64, out: RequestEmitter) fails { Error } {
+        count_hot_source(h.run_count)
+        if id == 8 { fail Error { message: "active source failed", code: 407 } }
+        out.emit("dev", "run-$id", 1)?
+        if id != 9 { let _ = h.release.recv() ?? return }
+    }
+}
+
+priv fn invalid_watch_limit(n: u64) -> bool {
+    let registry = WatchSources.new<u64>(n) ?? return true
+    WatchSources.release(move registry)
+    false
+}
+
+test "late source registration requires a watched request controller and a unique bounded registry" {
+    assert invalid_watch_limit(0) && invalid_watch_limit(33) && !invalid_watch_limit(32)
+    let group = WatchSources.new<u64>(2)?
+    defer WatchSources.release(move group)
+    let config = sync_registration()
+    config.watching = false
+    assert (try group.configure(mut config)).is_err()
+    config.watching = true
+    config.sync_source = false
+    group.configure(mut config)?
+    assert config.sync_source && config.watch_slots == 2
+    assert (try group.configure(mut config)).is_err()
+    let manager = Manager.requests()
+    manager.share_informers = true
+    manager.register_request("first", config.clone())?
+    assert (try manager.register_request("second", config.clone())).is_err()
+    config.sync_source = false
+    assert (try validate_options(config)).is_err()
+    assert (try group.watch(1)).is_err()
+}
+
+priv fn hot_change(updates: std.sync.Channel<InformerUpdate>) -> InformerUpdate from {} fails { Error } {
+    let .Ok(msg) = updates.recv_timeout(2_000_000_000) else { fail Error { message: "late source timed out" } }
+    move msg
+}
+
+test "late source callers receive their own rejections and a failed start consumes no active slot" {
+    let group = WatchSources.new<u64>(4)?
+    defer WatchSources.release(move group)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let updates = std.sync.Channel.new<InformerUpdate>(8)
+    defer std.sync.Channel.release(move updates)
+    let run_count = std.sync.Atomic.new(0u64)
+    let inputs = HotInputs { group, release, run_count }
+    let root = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let out = RequestEmitter { name: "jobs", target: root, updates, sync_source: true, watch_registry: group.id }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(inputs, out, 4) }
+            defer std.tasks.Task.cancel(move producer)
+            assert hot_change(updates)?.change is .SourceSync { finished } && !finished
+            let checks = std.tasks.for_n_bounded(128, 4) { i =>
+                let status = try group.watch(i + 11)
+                status is .Err(err) && err.code == i + 11
+            }
+            for ok in checks { assert ok }
+            for i in 1..5 {
+                group.watch(i)?
+                let msg = hot_change(updates)?
+                assert msg.change is .Request { key, .. } && key == "run-$i"
+            }
+            let attempt = try group.watch(0)
+            assert attempt is .Err(e) && e.message == "controller source limit reached"
+            assert run_count.load(.SeqCst) == 4
+        }
+    }
+    assert (try group.watch(2)).is_err()
+    assert !release.is_closed()
+}
+
+test "late source Run errors go to the controller while Start errors stay local" {
+    let group = WatchSources.new<u64>(1)?
+    defer WatchSources.release(move group)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let run_count = std.sync.Atomic.new(0u64)
+    let inputs = HotInputs { group, release, run_count }
+    let root = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let out = RequestEmitter { name: "jobs", target: root, updates, sync_source: true, watch_registry: group.id }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(inputs, out, 1) }
+            defer std.tasks.Task.cancel(move producer)
+            assert hot_change(updates)?.change is .SourceSync { .. }
+            assert (try group.watch(11)) is .Err(rejected) && rejected.code == 11
+            group.watch(8)?
+            assert hot_change(updates)?.change is .Failed { error } && error.code == 407
+            assert run_count.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "late source shutdown releases an external caller blocked in Start and stops new watches" {
+    let group = WatchSources.new<u64>(1)?
+    defer WatchSources.release(move group)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let run_count = std.sync.Atomic.new(0u64)
+    let inputs = HotInputs { group, release, run_count }
+    let root = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let out = RequestEmitter { name: "jobs", target: root, updates, sync_source: true, watch_registry: group.id }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(inputs, out, 1) }
+            assert (try hot_change(updates)) is .Ok(mark) && mark.change is .SourceSync { .. }
+            let caller = fork { try group.watch(10) }
+            assert (try hot_change(updates)) is .Ok(input) && input.change is .Request { key, .. } && key == "enter"
+            std.tasks.Task.cancel(move producer)
+            let result = std.tasks.Task.join_ok(move caller)
+            assert result is .Err(e) && e.message == "controller source start cancelled"
+        }
+    }
+    assert run_count.load(.SeqCst) == 0
+    assert (try group.watch(1)).is_err()
+}
+
+test "late source cancellation cannot leak a prior answer to the next watch" {
+    let group = WatchSources.new<u64>(2)?
+    defer WatchSources.release(move group)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let run_count = std.sync.Atomic.new(0u64)
+    let inputs = HotInputs { group, release, run_count }
+    let root = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let out = RequestEmitter { name: "jobs", target: root, updates, sync_source: true, watch_registry: group.id }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(inputs, out, 2) }
+            defer std.tasks.Task.cancel(move producer)
+            assert hot_change(updates)?.change is .SourceSync { .. }
+            scope {
+                let caller = fork { try group.watch(10) }
+                defer std.tasks.Task.cancel(move caller)
+                assert hot_change(updates)?.change is .Request { key, .. } && key == "enter"
+            }
+            assert group.slots.with { mut slots => slots.active == 1 && slots.waiting == 0 }
+            assert release.send(()).is_ok()
+            // Startup is serial. Regardless of which slot the next caller
+            // reserves, the abandoned rejection has been sent by its return.
+            assert (try group.watch(55)) is .Err(a) && a.code == 55
+            assert group.slots.with { mut slots => slots.active == 0 && slots.waiting == 0 }
+            assert (try group.watch(66)) is .Err(b) && b.code == 66
+            group.watch(9)?
+            assert hot_change(updates)?.change is .Request { key, .. } && key == "run-9"
+        }
+    }
+    assert run_count.load(.SeqCst) == 1
+}

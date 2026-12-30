@@ -1,0 +1,92 @@
+namespace mirror.runtime
+
+/// One Kubernetes StatusCause, in server order.
+@derive(std.Json)
+pub struct StatusCause {
+    @std.Json(omit_empty) pub reason: str = "",
+    @std.Json(omit_empty) pub message: str = "",
+    @std.Json(omit_empty) pub field: str = "",
+}
+
+@derive(std.Json)
+pub struct StatusDetails {
+    @std.Json(omit_empty) pub name: str = "",
+    @std.Json(omit_empty) pub group: str = "",
+    @std.Json(omit_empty) pub kind: str = "",
+    @std.Json(omit_empty) pub uid: str = "",
+    @std.Json(rename: "retryAfterSeconds", omit_empty) pub retry_after_seconds: Option<u64> = .None,
+    @std.Json(omit_empty) pub causes: Vec<StatusCause> = Vec.new<StatusCause>(),
+}
+
+/// Return the first matching cause. Additional causes remain in details.
+pub fn Error.cause(error: Error, reason: str) -> Option<StatusCause> from {} {
+    let .Some(details) = error.details else { return .None }
+    details.cause(reason)
+}
+
+/// Also usable directly from a catch pattern that binds only details.
+pub fn StatusDetails.cause(details: StatusDetails, reason: str) -> Option<StatusCause> from {} {
+    for cause in details.causes {
+        if cause.reason == reason { return .Some(cause.clone()) }
+    }
+    .None
+}
+
+// Only these decoded fields can reach the structured diagnostic.
+@derive(std.Json)
+priv struct StatusDiagnostic {
+    @std.Json(rename: "apiVersion") version: str = "v1",
+    kind: str,
+    status: str = "Failure",
+    code: u64 = 0,
+    @std.Json(omit_empty) reason: str = "",
+    @std.Json(omit_empty) message: str = "",
+    @std.Json(omit_empty) details: Option<StatusDetails> = .None,
+}
+
+priv fn decode_api_status(body: [u8]) -> StatusDiagnostic from {} fails { Error, std.json.Bad } {
+    let status = std.json.decode_bytes<StatusDiagnostic>(body)?
+    if status.kind != "Status" || status.version != "v1" || status.status != "Failure" || status.code > 2147483647 ||
+        (status.details is .Some(details) && (details.retry_after_seconds ?? 0) > 2147483647) {
+        fail Error { message: "invalid API status" }
+    }
+    unique_patch_keys(std.json.Cursor.new(body))?
+    move status
+}
+
+priv fn response_error(http_code: u64, body: [u8], header_ms: u64) -> Error from {} {
+    let parsed: Option<StatusDiagnostic> = try decode_api_status(body)
+    if move parsed is .Some(status) {
+        let code = if status.code > 0 { status.code } else { http_code }
+        let seconds = if status.details is .Some(info) { info.retry_after_seconds ?? 0 } else { 0 }
+        let delay = if seconds * 1000 > header_ms { seconds * 1000 } else { header_ms }
+        let message = "API error $code ${status.reason}: ${status.message}"
+        return Error { message, code, http_code, reason: status.reason, status_message: .Some(status.message),
+            details: status.details, retry_after_ms: delay }
+    }
+    // Keep legacy code and reason handling for incomplete error envelopes,
+    // without treating the raw body as a validated Status.
+    let cursor = std.json.Cursor.new(body)
+    let effective = cursor.u64_or("code", 0) ?? 0
+    let reason = cursor.str_or("reason", "") ?? ""
+    let message = cursor.str_or("message", "") ?? ""
+    let code = if effective > 0 { effective } else { http_code }
+    Error { message: "API error $code $reason: $message", code, http_code, reason, retry_after_ms: header_ms }
+}
+
+// A handled response must not contribute a delay to another operation in
+// the same attempt. An ordinary root GET or PATCH can bypass checked_body
+// for a retry, so read the hints from that individual response here.
+priv fn root_retry_delay(reply: Response, legacy: bool) -> u64 {
+    if legacy { return reply.retry_after_ms }
+    response_error(reply.http_code, reply.body, reply.retry_after_ms).retry_after_ms
+}
+
+/// Normalize API failures without echoing raw response bodies or headers.
+pub fn Error.status_json(error: Error) -> str from {} {
+    if error.status_message is .Some(message) {
+        return std.json.encode(StatusDiagnostic { kind: "Status", code: error.code,
+            reason: error.reason.clone(), message: message.clone(), details: error.details.clone() })
+    }
+    std.json.encode(StatusDiagnostic { kind: "Status", code: error.http_code, message: "API request failed" })
+}

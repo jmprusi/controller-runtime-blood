@@ -1,0 +1,49 @@
+namespace mirror.envtest
+
+/// Connection information for a single blood-envtest child. There is no
+/// default cluster, kubeconfig lookup, or fallback to anonymous credentials.
+pub struct Environment {
+    priv endpoint: str,
+    priv dir: str,
+}
+
+priv fn fixture_environment(endpoint: str, dir: str) -> Environment from {} fails { mirror.runtime.Error } {
+    let bad = mirror.runtime.Error { message: "expected a private blood-envtest fixture" }
+    let prefix = "https://127.0.0.1:"
+    if !endpoint.starts_with(prefix) { fail bad }
+    let port = std.num.parse_u16(endpoint[prefix.len()..]) ?? 0
+    if port == 0 || endpoint != "$prefix$port" { fail bad }
+    if !dir.starts_with("/") || !dir.ends_with("/client") || dir == "/client" { fail bad }
+    for part in dir[1..].clone().split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail bad }
+    }
+    for i in 0..dir.len() {
+        let c = dir.byte(i)
+        if c < 32 || c == 127 { fail bad }
+    }
+    Environment { endpoint: endpoint.clone(), dir: dir.clone() }
+}
+
+/// Require a physical private directory and regular private credential
+/// files. The supervisor owns them until the trusted test exits.
+pub fn Environment.current() -> Environment from {} needs { std.sys.Env, std.sys.Fs } fails { mirror.runtime.Error } {
+    let env = fixture_environment(std.sys.Env.var("BLOOD_ENVTEST_ENDPOINT") ?? "",
+                                  std.sys.Env.var("BLOOD_ENVTEST_DIR") ?? "")?
+    let bad = mirror.runtime.Error { message: "invalid blood-envtest client directory or credentials" }
+    let dir = env.dir
+    let resolved = std.sys.Fs.resolve(dir) ?? fail bad
+    let info = std.sys.Fs.stat(dir) ?? fail bad
+    if resolved != dir || info.kind != .Dir || info.mode & 0o077 != 0 { fail bad }
+    for path in ["$dir/ca.crt", "$dir/token"] {
+        let input = std.sys.Fs.stat(path) ?? fail bad
+        if input.kind != .File || input.mode & 0o077 != 0 { fail bad }
+    }
+    move env
+}
+
+/// Use the same verified connection for API calls and the manager.
+pub fn Environment.config(env: Environment) -> ctrl.Config from {} fails { mirror.runtime.Error } {
+    let config = ctrl.Config.bearer(env.endpoint, "${env.dir}/ca.crt", "${env.dir}/token")?
+    config.http2 = true
+    move config
+}

@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+test "label selectors distinguish empty values from absent labels and compare numeric values" {
+    let labels = Map.new<str, str>()
+    labels.insert("app", "worker")
+    labels.insert("empty", "")
+    labels.insert("example.org/Team_1", "in")
+    labels.insert("revision", "007")
+    labels.insert("in", "notin")
+    labels.insert("notin", "in")
+    let obj = Object { data: .None }
+    obj.metadata.labels = .Some(move labels)
+    for raw in [
+        "app", "!missing", "empty=", "empty ==", "empty in ()", "empty in (,v)", "empty in (v,,w)",
+        "empty, !missing", "example.org/Team_1 in (in,notin)", "revision > 6,revision < 8",
+        "revision<9223372036854775807", "\tapp == worker , \nempty in ( a, ,c) ,!missing\r",
+        "in in (in,notin),notin==in", "absent!=", "missing notin (a,b,)",
+    ] {
+        let selector = LabelSelector.parse(raw)?
+        assert selector.matches(obj)
+    }
+    for raw in [
+        "!app", "empty!=", "empty notin (v,)", "app!=worker", "example.org/Team_1 notin (in)", "revision<7",
+        "app=worker,app!=worker", "revision>7", "missing=", "missing in ()", "missing>0", "app<5",
+    ] {
+        let selector = LabelSelector.parse(raw)?
+        assert !selector.matches(obj)
+    }
+    obj.metadata.labels = .None
+    assert LabelSelector.parse("!app,empty!=,revision notin (3,7)")?.matches(obj)
+    assert !LabelSelector.parse("empty=")?.matches(obj)
+}
+
+test "label selectors require qualified keys well-formed operators and signed 64-bit bounds" {
+    for raw in [
+        "", " \r\n\t", ",", "x,", ",x", "x,,y", "x in", "x notin x", "x in (a b)", "x in (a))",
+        "x===a", "x!a", "!a=b", "a>=2", "a>-1", "a<+1", "a>1.5", "a>9223372036854775808",
+        "Bad.Example/key", "bad_/x", "a//b", "a=bad!", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        assert (try LabelSelector.parse(raw)).is_err()
+    }
+}
+
+test "label selectors intersect exact labels and indexes in both cache read paths" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let store = new_reader_store(resource, ["spec.groups"])?
+    let missing = reader_item("c", "1", r#""red""#)
+    missing.metadata.labels = .None
+    replace_reader(mut store, [reader_item("a", "1", r#""red""#), reader_item("b", "1", r#""red""#), move missing])?
+    let query = CacheQuery { selector: .Some(LabelSelector.parse("empty!=")?) }
+    let set = WatchSet { names: ["a", "b"] }
+    set.fields.insert("spec.groups", ["red"])
+    assert count_reader(store, set, query)? == 2
+    query.labels.insert("app", "worker")
+    query.fields.insert("spec.groups", "red")
+    let items = list_reader(store, query)?
+    assert items.len() == 1 && items[0].metadata.name == "b"
+    assert count_reader(store, set, query)? == 1
+    query.fields.insert("spec.groups", "green")
+    assert list_reader(store, query)?.is_empty()
+    assert count_reader(store, set, query)? == 0
+}

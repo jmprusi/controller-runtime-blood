@@ -1,0 +1,107 @@
+namespace mirror.workqueue
+
+/// One bounded, non-priority FIFO including ready, in-flight and delayed
+/// work. The dispatcher enforces capacity before offering a distinct key.
+pub fn ObjectQueueDriver.bounded_fifo(capacity: u64) -> ObjectQueueDriver {
+    ObjectQueueDriver {
+        capacity, start: |_data, _name, _scope, _policy| true,
+        offer: fifo_offer, take: fifo_take, complete: fifo_complete,
+        promote: fifo_promote, inspect: fifo_inspect, shutdown: |_data| (),
+    }
+}
+
+priv fn fifo_inspect(d: ObjectQueueStorage) -> ObjectQueueCounts {
+    ObjectQueueCounts {
+        ready: d.ready.len(), running: d.running, delayed: d.timers.len(),
+        next: if d.timers.is_empty() { .None } else { .Some(d.timers[0].deadline) },
+    }
+}
+
+// One indexed timer per delayed key. An early notification interrupts
+// successful verification in logarithmic time, with no stale timer task.
+priv fn fifo_slot(mut d: ObjectQueueStorage, i: u64) {
+    let _ = d.keys.modify(d.timers[i].key) { mut entry => entry.slot = i + 1 }
+}
+
+priv fn fifo_swap(mut d: ObjectQueueStorage, a: u64, b: u64) {
+    d.timers.swap(a, b)
+    fifo_slot(mut d, a)
+    fifo_slot(mut d, b)
+}
+
+priv fn fifo_rise(mut d: ObjectQueueStorage, pos: u64) {
+    let i = pos
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !(d.timers[i] < d.timers[parent]) { break }
+        fifo_swap(mut d, i, parent)
+        i = parent
+    }
+}
+
+priv fn fifo_ready(mut d: ObjectQueueStorage, pos: u64) -> Option<str> from {} {
+    let timer = d.timers.swap_remove(pos) ?? return .None
+    d.keys.insert(timer.key.clone(), ObjectQueueEntry {})
+    d.ready.push_back(timer.key.clone())
+    if pos < d.timers.len() {
+        fifo_slot(mut d, pos)
+        if pos > 0 && d.timers[pos] < d.timers[(pos - 1) / 2] {
+            fifo_rise(mut d, pos)
+        } else {
+            let i = pos
+            loop {
+                let child = i * 2 + 1
+                if child >= d.timers.len() { break }
+                if child + 1 < d.timers.len() && d.timers[child + 1] < d.timers[child] { child += 1 }
+                if !(d.timers[child] < d.timers[i]) { break }
+                fifo_swap(mut d, i, child)
+                i = child
+            }
+        }
+    }
+    .Some(timer.key)
+}
+
+priv fn fifo_offer(mut d: ObjectQueueStorage, key: str) -> bool {
+    if d.keys.lookup(key) is .Some(entry) {
+        if entry.running {
+            let _ = d.keys.modify(key) { mut item => item.dirty = true }
+        } else if entry.interruptible && entry.slot > 0 {
+            return fifo_ready(mut d, entry.slot - 1).is_some()
+        }
+        return true
+    }
+    d.keys.insert(key.clone(), ObjectQueueEntry {})
+    d.ready.push_back(key.clone())
+    true
+}
+
+priv fn fifo_take(mut d: ObjectQueueStorage) -> Option<str> from {} {
+    let key = d.ready.pop_front() ?? return .None
+    let _ = d.keys.modify(key) { mut item => item.running = true }
+    d.running += 1
+    .Some(key)
+}
+
+priv fn fifo_complete(mut d: ObjectQueueStorage, key: str, outcome: ObjectQueueOutcome, floor: u64) -> Option<u64> {
+    let entry = d.keys.lookup(key) ?? return .None
+    if !entry.running { return .None }
+    d.running -= 1
+    if outcome is .Done || (outcome is .After && entry.dirty) {
+        if entry.dirty {
+            d.keys.insert(key.clone(), ObjectQueueEntry {})
+            d.ready.push_back(key.clone())
+        } else { let _ = d.keys.remove(key) }
+        return .Some(0)
+    }
+    let pos = d.timers.len()
+    d.keys.insert(key.clone(), ObjectQueueEntry { interruptible: outcome is .After, slot: pos + 1 })
+    d.timers.push(ObjectQueueTimer { deadline: floor, key: key.clone() })
+    fifo_rise(mut d, pos)
+    .Some(floor)
+}
+
+priv fn fifo_promote(mut d: ObjectQueueStorage, now: u64) -> Option<str> from {} {
+    if d.timers.is_empty() || d.timers[0].deadline > now { return .None }
+    fifo_ready(mut d, 0)
+}

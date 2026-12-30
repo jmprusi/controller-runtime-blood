@@ -1,0 +1,94 @@
+namespace bloodclient
+
+// Application notifications are independent of Kubernetes objects. Only
+// the keys emitted by this adapter enter the controller's work queue.
+priv struct ExternalJob { version: str }
+@derive(Copy)
+priv struct JobFeed {}
+
+priv fn job_selected(event: mirror.runtime.InformerEvent<ExternalJob>) -> bool {
+    match event {
+        .Create { item, .. } => item.version != "hidden",
+        .Update { previous, current } => previous.version != current.version,
+        .Delete { item, .. } => item.version != "protected",
+    }
+}
+
+priv fn route_job(event: mirror.runtime.InformerEvent<ExternalJob>, out: mirror.runtime.RequestEmitter)
+    -> Result<(), mirror.runtime.Error> from {} {
+    try {
+        let ns = out.resource().ns
+        match event {
+            .Create { item, initial } => {
+                let key = if initial { "initial" } else { "add" }
+                out.emit(ns, "$key-${item.version}", 0)?
+            },
+            .Update { previous, current } => {
+                out.emit(ns, "old-${previous.version}", 0)?
+                out.emit(ns, "new-${current.version}", 0)?
+            },
+            .Delete { item, tombstone } => {
+                let key = if tombstone { "lost" } else { "delete" }
+                out.emit(ns, "$key-${item.version}", 0)?
+            },
+        }
+        ()
+    }
+}
+
+impl mirror.runtime.InformerHandler<ExternalJob> for JobFeed {
+    fn accept(h: JobFeed, event: mirror.runtime.InformerEvent<ExternalJob>) -> bool { job_selected(event) }
+    fn handle(h: JobFeed, event: mirror.runtime.InformerEvent<ExternalJob>, out: mirror.runtime.RequestEmitter)
+        fails { mirror.runtime.Error } {
+        route_job(event, out)?
+    }
+}
+
+priv layer PublishJobs(input: mirror.runtime.InformerChannel<ExternalJob>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        if req.controller == "main" && req.name == "activate" {
+            input.publish(.Create { item: ExternalJob { version: "visible" }, initial: false })?
+            input.publish(.Update { previous: ExternalJob { version: "same" }, current: ExternalJob { version: "same" } })?
+            input.publish(.Update { previous: ExternalJob { version: "before" }, current: ExternalJob { version: "after" } })?
+            input.publish(.Delete { item: ExternalJob { version: "present" }, tombstone: false })?
+            input.publish(.Delete { item: ExternalJob { version: "missing" }, tombstone: true })?
+            input.publish(.Delete { item: ExternalJob { version: "protected" }, tombstone: true })?
+        }
+        read_marker(mut api, "${req.controller}-${req.name}")?
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+priv fn serve_external_jobs(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let input = mirror.runtime.InformerChannel.new<ExternalJob>(8)?
+    defer mirror.runtime.InformerChannel.release(move input)
+    defer input.close()
+    input.publish(.Create { item: ExternalJob { version: "hidden" }, initial: true })?
+    input.publish(.Create { item: ExternalJob { version: "seed" }, initial: true })?
+    run_job_feed(input, endpoint, ns)?
+}
+
+priv fn run_job_feed(input: mirror.runtime.InformerChannel<ExternalJob>, endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.new<mirror.runtime.InformerController<ExternalJob, mirror.runtime.InformerChannel<ExternalJob>, JobFeed>>()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    for name in ["main", "peer"] {
+        let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+        config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+        let plan = mirror.runtime.ControllerBuilder.new(move config)
+        plan.name = name.clone()
+        if name == "main" {
+            plan.complete_informer(mut manager, mirror.runtime.InformerBinding { source: input, handler: JobFeed {} })?
+        } else {
+            plan.complete(mut manager, mirror.runtime.InformerController.plain())?
+        }
+    }
+    provide { PublishJobs(input) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

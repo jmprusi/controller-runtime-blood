@@ -1,0 +1,89 @@
+namespace crdgen
+
+priv fn api_doc() -> str {
+    r#"openapi: 3.0.0
+paths:
+  /apis/lab/v1/namespaces/{namespace}/examples:
+    get:
+      x-kubernetes-action: list
+      x-kubernetes-group-version-kind: {group: lab, version: v1, kind: Example}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/com.lab.ExampleList'}
+  /apis/lab/v1/namespaces/{namespace}/examples/{name}:
+    get:
+      x-kubernetes-action: get
+      x-kubernetes-group-version-kind: {group: lab, version: v1, kind: Example}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/com.lab.Example'}
+components:
+  schemas:
+    com.lab.ExampleList:
+      type: object
+      x-kubernetes-group-version-kind: [{group: lab, version: v1, kind: ExampleList}]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/com.lab.Example'}}
+    com.lab.Example:
+      type: object
+      x-kubernetes-group-version-kind: [{group: lab, version: v1, kind: Example}]
+      properties:
+        spec: {allOf: [{$ref: '#/components/schemas/com.lab.ExampleSpec'}]}
+        other: {type: array, items: {$ref: '#/components/schemas/com.lab.ExampleSpec'}}
+        size: {oneOf: [{type: string}, {type: number}]}
+        status: {type: object, properties: {ready: {type: boolean}}}
+    com.lab.ExampleSpec:
+      type: object
+      properties:
+        child: {$ref: '#/components/schemas/com.lab.ExampleSpec'}
+        lower: {type: integer, format: int32}"#
+}
+
+test "crdgen OpenAPI resolves shared components once per graph and preserves recursion as JSON" {
+    let source = api_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Example", apply: true }
+    let code = generate_mode(source, "model", "", "", "", mode)?
+    assert code.contains("pub spec: Option<ExampleV1Spec>") && code.contains("pub child: Option<std.json.Value>")
+    assert code.contains("pub size: Option<std.json.Value>")
+    assert code.contains("pub other: Option<Vec<ExampleV1Spec>>")
+    assert code.contains("pub other: Option<Vec<ExampleV1ApplySpec>> = .None")
+    assert code.contains("pub lower: Option<i32> = .None")
+    assert code.contains("pub fn example_v1(ns: str)") && code.contains("namespaced: true")
+    assert code.contains("pub status: Option<ExampleV1Status>") && !code.contains("impl mirror.runtime.StatusApplyConfiguration")
+    let cluster = source.replace("namespaces/{namespace}/", "")
+    let text = generate_mode(cluster, "model", "", "Core", "", mode)?
+    assert text.contains("pub fn core_example_v1()") && text.contains("namespaced: false")
+}
+
+test "crdgen OpenAPI rejects inconsistent routes unsafe references and ambiguous schema combinations" {
+    let source = api_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Example" }
+    for raw in [
+        source.replace("3.0.0", "2.0.0"),
+        source.replace("action: list", "action: get"),
+        source.replace("kind: ExampleList", "kind: OtherList"),
+        source.replace("examples/{name}", "other/{name}"),
+        source.replace("ExampleList'}", "Example'}"),
+        source.replace("#/components/schemas/com.lab.ExampleSpec", "file:///schema.json"),
+        source.replace("#/components/schemas/com.lab.ExampleSpec", "https://invalid.example/"),
+        source.replace("#/components/schemas/com.lab.ExampleSpec", "#/components/schemas/Missing"),
+        source.replace("#/components/schemas/com.lab.ExampleSpec", "#/components/schemas/../model"),
+        source.replace("allOf: [", "allOf: [{type: object}, "),
+        source.replace("oneOf:", "anyOf:"),
+        source.replace("{type: number}", "{type: array}"),
+        source.replace("child: {", "child: {type: string, "),
+        source.replace("lower: {", "bad$$field: {"),
+        "$source\n---\n$source",
+    ] { assert (try generate_mode(raw, "model", "", "", "", mode)).is_err() }
+    for arg in ["v1,Example", "lab/v2,Example", "lab/v1,example", "/v1,Example", "lab/v1", "lab/v1,Example,Other"] {
+        assert (try generate_mode(source, "model", "", "", "", GenerateMode { openapi: arg.clone() })).is_err()
+    }
+    assert (try generate_mode(source, "model", "v1", "", "", mode)).is_err()
+    assert (try generate_mode(source, "model", "", "", "examples.lab", mode)).is_err()
+    mode.fake = true
+    assert (try generate_mode(source, "model", "", "", "", mode)).is_err()
+}

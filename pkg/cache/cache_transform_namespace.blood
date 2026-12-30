@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+/// Replace the whole transform on a physical cache feed. Retain keeps the
+/// requested representation, including an existing metadata-only projection.
+/// StripStatus and StripBoth require a full-object watch.
+@derive(Copy)
+pub enum NamespaceTransform { Retain, StripManagedFields, StripStatus, StripBoth }
+
+@derive(Copy)
+priv struct CacheProjection { strip: bool = false, transform: CacheTransform = .None }
+
+// A kind transform replaces the manager default. Independent options such
+// as selectors, metadata negotiation and cluster grants do not replace it.
+priv fn effective_strip(options: WatchOptions, default_strip: bool) -> bool {
+    options.strip_managed_fields || (default_strip && !options.retain && !options.bypass && options.transform is .None)
+}
+
+// The residual "*" and individual namespaces never inherit from each
+// other. A selector-only partition still uses the kind's projection.
+priv fn partition_projection<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, b: Binding,
+    ns: str) -> CacheProjection {
+    if !entry.namespace_transforms.is_empty() {
+        let key = namespace_selector_key(b.resource, ns)
+        if entry.namespace_transforms.lookup(key) is .Some(p) { return p }
+    }
+    CacheProjection { strip: b.strip_managed_fields, transform: b.transform }
+}
+
+/// Opt one static kind out of default_strip_managed_fields.
+pub fn Manager.retain_managed_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { retain: true })?
+}
+
+/// Opt future dynamic subscriptions to one kind out of default stripping.
+pub fn Manager.retain_dynamic_managed_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, version: str, kind: str) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { retain: true })?
+}
+
+/// Select one complete transform for a selected or wildcard static source.
+/// On wildcard sources "*" covers only namespaces without a dedicated feed.
+pub fn Manager.set_namespace_transform<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, version: str, kind: str, ns: str, mode: NamespaceTransform) fails { Error } {
+    let p = match mode {
+        .Retain => CacheProjection {},
+        .StripManagedFields => CacheProjection { strip: true },
+        .StripStatus => CacheProjection { transform: .StripStatus },
+        .StripBoth => CacheProjection { strip: true, transform: .StripStatus },
+    }
+    configure_namespace(mut m, name, version, kind, ns, WatchSelectors {}, .Some(p), .None)?
+}
+
+/// Resolve Managed.transform with a concrete ns or "*" for the residual
+/// feed. The callback replaces all inherited transforms, sees full original
+/// objects and retains the identity protections of transform_watch.
+pub fn Manager.transform_namespace_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, version: str, kind: str, ns: str) fails { Error } {
+    configure_namespace(mut m, name, version, kind, ns, WatchSelectors {}, .Some(CacheProjection { transform: .NamespaceCallback }), .None)?
+}

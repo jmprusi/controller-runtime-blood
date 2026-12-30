@@ -1,0 +1,102 @@
+namespace mirror.runtime
+
+// Stream recovery is independent of per-key work queue backoff. The cursor
+// and cache remain owned by this producer during each bounded retry.
+@derive(Copy)
+priv struct WatchRecovery { failures: u64 = 0, idle: u64 = 0 }
+priv enum WatchAttempt { Eof, Rotated, Expired { code: u64 }, Failed { error: Error } }
+
+priv fn watch_retry_code(code: u64) -> bool {
+    code == 429 || (code >= 500 && code < 600)
+}
+
+priv fn watch_api_error(http_code: u64, body: [u8], header_ms: u64) -> Error from {} {
+    let err = api_error(http_code, body)
+    // An HTTP authentication or authorization failure cannot be turned
+    // into a temporary response by a contradictory code in the body.
+    if http_code != 0 && !watch_retry_code(http_code) { err.code = http_code }
+    let status = std.json.Cursor.new(body)
+    let details = status.opt_field("details") ?? Option.None
+    let seconds = if details is .Some(d) { d.u64_or("retryAfterSeconds", 0) ?? 0 } else { 0 }
+    err.retry_after_ms = header_ms
+    if seconds <= 2147483647 && seconds * 1000 > header_ms { err.retry_after_ms = seconds * 1000 }
+    err
+}
+
+priv fn watch_io_failure(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut | .BrokenPipe | .UnexpectedEof => true,
+        .Other { code } => code == std.os.ECONNRESET || code == std.os.ECONNABORTED || code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn watch_delay(mut recovery: WatchRecovery, move attempt: WatchAttempt, legacy: bool) -> u64 fails { Error } {
+    match move attempt {
+        .Rotated => 0,
+        .Eof => {
+            if legacy { return 100 }
+            // Normal API watch timeouts reconnect. Repeated empty replies
+            // use bounded exponential delay without resetting the budget.
+            let delay = 100u64 << recovery.idle
+            if recovery.idle < 5 { recovery.idle += 1 }
+            delay
+        },
+        .Failed { error } => {
+            let transient = watch_retry_code(error.code) || (error.code == 0 && error.reason == "TransportError")
+            if legacy || !transient || error.reason == "Forbidden" || error.reason == "Unauthorized" ||
+                recovery.failures >= 2 { fail error }
+            let delay = 100u64 << recovery.failures
+            recovery.failures += 1
+            if error.retry_after_ms > delay { error.retry_after_ms } else { delay }
+        },
+        .Expired { .. } => fail Error { message: "expired watch requires a relist" },
+    }
+}
+
+// A single producer spans HTTP retries and ordinary reconnects. Only 410
+// returns control to the outer drain + LIST loop. In particular a stalled
+// handshake or Retry-After cannot hide a worker's completion or deadline.
+priv fn recovering_watch<M: Managed + std.Shareable>(managed: M, mut slot: std.sync.IoSlot, results: std.sync.ChanSource<Completion>, binding: Binding,
+    selector: str, initial: str, mut src: Source, pool: Pool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let updates = std.sync.Channel.new<InformerUpdate>(128)
+    defer std.sync.Channel.release(move updates)
+    let rx = updates.with_receiver { r => r.share() }
+    let input = slot.chan(rx)
+    std.sync.Receiver.release(move rx)
+    defer { let _ = slot.remove_chan(move input) }
+    let result = scope {
+        let producer = fork {
+            let stream: Result<(), Error> = try {
+                let transform = cache_transform(managed, binding)?
+                produce_stream(binding, selector, initial, InformerTarget.Direct { updates }, transform)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            if move stream is .Err(error) {
+                let _ = updates.send(InformerUpdate { level: 0, change: .Failed { error } })
+            }
+        }
+        let outcome: Option<Error> = try {
+            loop {
+                wait_for_watch(mut slot, results, input.source(), mut src, pool)?
+                let .Ok(update) = slot.chan_recv(input) else { continue }
+                match move update.change {
+                    .Failed { error } => fail error,
+                    .Expired => break,
+                    .Upsert { obj } => observe(mut src, move obj)?,
+                    .Delete { obj } => src.store.evict(scope_key(src.store.ns, obj.metadata.ns, obj.metadata.name)),
+                    _ => fail Error { message: "unexpected watch update" },
+                }
+            }
+            Option.None
+        } catch {
+            std.sys.IoError { path, kind } => Option.Some(Error { message: "$path: $kind" }),
+            err => Option.Some(err),
+        }
+        std.sync.Channel.close(updates)
+        std.tasks.Task.cancel(move producer)
+        outcome
+    }
+    if move result is .Some(error) { fail error }
+}

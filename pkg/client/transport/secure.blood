@@ -1,0 +1,93 @@
+namespace mirror.runtime
+
+// The TLS package owns certificate checks and record protection. All I/O
+// uses the same nonblocking socket and deadline as the HTTP exchange.
+priv fn handshake(mut client: Client, fd: std.os.Fd, move config: tls.ClientConfig, identity: Option<view tls.ClientIdentity>, deadline: u64, proxy: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if proxy && identity.is_some() { fail tunnel_failure() }
+    let count: u64 = if identity.is_some() { 64 } else { 32 }
+    let random = std.sys.Random.bytes(count) ?? fail Error { message: "random source unavailable" }
+    defer random.zeroize()
+    let seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let signing: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut signing)
+    for i in 0..32 { seed[i] = random[i] }
+    if count == 64 { for i in 0..32 { signing[i] = random[32 + i] } }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall())) {
+        let progress = if identity is .Some(id) {
+            tls.TlsHandshake.step_authenticated(move hs, mut rx, mut tx, id, signing) ??
+                fail Error { message: "TLS client authentication or server verification failed" }
+        } else {
+            tls.TlsHandshake.step(move hs, mut rx, mut tx) ??
+                fail Error { message: "TLS handshake or certificate verification failed" }
+        }
+        match move progress {
+            .Established { session, peer } => {
+                errdefer tls.Session.abort(move session)
+                if !proxy && client.endpoint.http2 && peer.alpn != .Some("h2") {
+                    fail Error { message: "server did not negotiate HTTP/2" }
+                }
+                tunnel_send(mut client.tunnel, mut client.slot, fd, tx, deadline)?
+                if proxy {
+                    client.tunnel.rx = rx
+                    client.tunnel.sessions.push_linear(move session)
+                } else {
+                    client.rx = rx
+                    save_session(mut client, move session)
+                }
+                break
+            },
+            .NeedMore { hs: waiting } => {
+                errdefer { let _ = tls.TlsHandshake.abort(move waiting) }
+                tunnel_send(mut client.tunnel, mut client.slot, fd, tx, deadline)?
+                tx.clear()
+                if tunnel_receive(mut client.tunnel, mut client.slot, fd, mut rx, deadline, deadline)? == 0 {
+                    fail interrupted_exchange("truncated TLS handshake")
+                }
+                continue(move waiting)
+            },
+        }
+    }
+}
+
+priv fn save_session(mut client: Client, move session: tls.Session) {
+    let old = std.mem.replace(mut client.session, Option.Some(move session))
+    if move old is .Some(stale) { tls.Session.abort(move stale) }
+}
+
+priv fn send_secure(mut client: Client, fd: std.os.Fd, move session: tls.Session, wire: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    errdefer tls.Session.abort(move session)
+    let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(wire.len))
+    if session.seal(wire, mut tx).is_err() { fail Error { message: "TLS write failed" } }
+    tunnel_send(mut client.tunnel, mut client.slot, fd, tx, deadline)?
+    save_session(mut client, move session)
+}
+
+// Drain already buffered records before waiting on a socket. A partial record
+// returns None so the watch dispatcher can keep servicing retries and results.
+priv fn open_records(mut client: Client, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let .Some(session) = move client.session.take() else { fail Error { message: "TLS session missing" } }
+    errdefer tls.Session.abort(move session)
+    let tx = std.bytes.Bytes.new()
+    let start = buf.len()
+    let result: Option<u64> = loop {
+        let opened = session.open(mut client.rx, mut buf, mut tx) ?? fail Error { message: "invalid TLS record" }
+        if !tx.is_empty() {
+            tunnel_send(mut client.tunnel, mut client.slot, fd, tx, deadline)?
+            tx.clear()
+        }
+        match opened {
+            .NeedMore => break .None,
+            .Data => { if buf.len() > start { break .Some(buf.len() - start) } },
+            .Handled => {},
+            .PeerClosed => break .Some(0),
+        }
+    }
+    save_session(mut client, move session)
+    result
+}

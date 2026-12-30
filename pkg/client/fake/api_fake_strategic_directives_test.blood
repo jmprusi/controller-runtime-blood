@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+// Assemble all policies on one fake type to check directive isolation. The
+// strategicpatch fixtures use Deployments, Pods and Nodes respectively.
+priv fn fake_directive_schema() -> StrategicSchema from {} fails { Error } {
+    let schema = StrategicSchema.new("v1", "Pod")?
+    schema.retain_keys("spec.strategy")?
+    schema.merge_list("spec.volumes", "name")?
+    schema.retain_keys("spec.volumes")?
+    schema.merge_strings("spec.podCIDRs")?
+    schema.replace_list("spec.args")?
+    schema
+}
+
+priv fn expect_fake_directives(current: str, patch: str, expected: str) fails { Error, std.json.Bad } {
+    let merged = fake_strategic_patch(fake_directive_schema()?, current, patch)?
+    assert child_matches(document(expected)?, document(merged)?, true)?
+    assert !merged.contains(r#"$"#)
+}
+
+test "fake strategic merge retain directives prune map fields and only changed list entries" {
+    expect_fake_directives(
+        r#"{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1}}}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":["type"],"type":"Recreate"}}}"#,
+        r#"{"spec":{"strategy":{"type":"Recreate"}}}"#)?
+    expect_fake_directives(
+        r#"{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":9}}}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":["type"],"type":"Recreate","rollingUpdate":null}}}"#,
+        r#"{"spec":{"strategy":{"type":"Recreate"}}}"#)?
+    expect_fake_directives(
+        r#"{"spec":{"volumes":[{"name":"data","emptyDir":{}},{"name":"other","emptyDir":{}}]}}"#,
+        r#"{"spec":{"$setElementOrder/volumes":[{"name":"data"}],"volumes":[{"$retainKeys":["configMap","name"],"name":"data","configMap":{"name":"settings"},"secret":null}]}}"#,
+        r#"{"spec":{"volumes":[{"name":"data","configMap":{"name":"settings"}},{"name":"other","emptyDir":{}}]}}"#)?
+}
+
+test "fake strategic merge string directives add delete reorder and retain concurrent values" {
+    expect_fake_directives(
+        r#"{"spec":{"podCIDRs":["old","keep","gone","newer"]}}"#,
+        r#"{"spec":{"$setElementOrder/podCIDRs":["first","keep","added"],"$deleteFromPrimitiveList/podCIDRs":["gone","old"],"podCIDRs":["first","added"]}}"#,
+        r#"{"spec":{"podCIDRs":["first","keep","added","newer"]}}"#)?
+    expect_fake_directives(
+        r#"{"spec":{"podCIDRs":["a","b"]}}"#,
+        r#"{"spec":{"$setElementOrder/podCIDRs":["b","a"]}}"#,
+        r#"{"spec":{"podCIDRs":["b","a"]}}"#)?
+    expect_fake_directives(
+        r#"{"spec":{"podCIDRs":["old","new","gone"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["gone","old"]}}"#,
+        r#"{"spec":{"podCIDRs":["new"]}}"#)?
+    expect_fake_directives(
+        r#"{"spec":{"podCIDRs":["","a"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["missing","a"],"podCIDRs":["new"],"$setElementOrder/podCIDRs":["new",""]}}"#,
+        r#"{"spec":{"podCIDRs":["new",""]}}"#)?
+}
+
+test "fake strategic merge invalid retain and primitive directives leave storage and watches untouched" {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "pods", strategic: .Some(fake_directive_schema()?) }])?
+    defer ApiFake.close(move fake)
+    let seed = r#"{"metadata":{"name":"demo"},"spec":{"podCIDRs":["old","keep"],"strategy":{"type":"old","extra":{}}}}"#
+    let created = fake_exchange(fake, "POST", POD_PATH, seed)?
+    assert created.code == 201
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    for patch in [
+        r#"{"spec":{"$retainKeys":["strategy"]}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":["type"],"other":{}}}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":["type","type"]}}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":[true]}}}"#,
+        r#"{"spec":{"strategy":{"$retainKeys":"type"}}}"#,
+        r#"{"spec":{"volumes":[{"name":"data","$retainKeys":["emptyDir"]}]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/volumes":["item"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/args":["one"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["one","one"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["one"],"podCIDRs":["one"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["one"],"$setElementOrder/podCIDRs":["one"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":[null]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":null}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/podCIDRs":["old"],"podCIDRs":null}}"#,
+        r#"{"spec":{"$setElementOrder/podCIDRs":["a","a"]}}"#,
+        r#"{"spec":{"$setElementOrder/podCIDRs":["a","b"],"podCIDRs":["b","a"]}}"#,
+        r#"{"spec":{"$setElementOrder/podCIDRs":[1]}}"#,
+        r#"{"spec":{"podCIDRs":["","\u0000",""]}}"#,
+        r#"{"spec":{"podCIDRs":["a","\u0061"]}}"#,
+        r#"{"spec":{"podCIDRs":[{"name":"bad"}]}}"#] {
+        assert strategic_request(fake, FAKE_POD_DEMO, patch)?.code == 422
+        assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == created.body
+        assert stream.try_next()?.is_none()
+    }
+    let valid = r#"{"spec":{"strategy":{"$retainKeys":["type"],"type":"updated"},"$deleteFromPrimitiveList/podCIDRs":["old"]}}"#
+    let updated = strategic_request(fake, FAKE_POD_DEMO, valid)?
+    assert updated.code == 200
+    assert expect_fake_event(stream, "MODIFIED", "dev", "demo")?.raw == updated.body
+    let expected = r#"{"strategy":{"type":"updated"},"podCIDRs":["keep"]}"#
+    assert child_matches(document(expected)?, document(updated.body)?.field("spec")?, true)?
+    assert stream.try_next()?.is_none()
+}
+
+test "fake strategic merge consumes generated OpenAPI directives against a changed object" {
+    let schema = StrategicSchema.from_openapi_v3("v1", "Pod", OPENAPI_POD.replace("unsupported", "merge")
+        .replace("unknown", "retainKeys"))?
+    let observed = Object.from_json(r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"one","resourceVersion":"1"},"spec":{"flags":["a","b"],"mode":{"field":1}}}"#)?
+    let desired = observed.raw.replace(r#"["a","b"]"#, r#"["b","c"]"#).replace(r#""field":1"#, r#""field":2"#)
+    let patch = schema.patch(observed, desired, false)?
+    let current = r#"{"spec":{"flags":["a","b","external"],"mode":{"field":1,"extra":true}}}"#
+    let updated = fake_strategic_patch(schema, current, patch)?
+    let expected = r#"{"spec":{"flags":["b","c","external"],"mode":{"field":2}}}"#
+    assert child_matches(document(expected)?, document(updated)?, true)?
+    let unsupported = StrategicSchema.from_openapi_v3("v1", "Pod", OPENAPI_POD)?
+    for edit in [r#"{"spec":{"mode":{"field":3}}}"#, r#"{"spec":{"flags":["d"]}}"#] {
+        let rejected: Option<str> = try fake_strategic_patch(unsupported, current, edit)
+        assert rejected.is_none()
+    }
+}

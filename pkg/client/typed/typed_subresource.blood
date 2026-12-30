@@ -1,0 +1,188 @@
+namespace mirror.runtime
+
+/// OpenAPI and Kubernetes discovery may disagree during an API migration.
+/// Pin the parent collection as well as the actual JSON payload type.
+pub struct SubresourceContract {
+    pub collection: str,
+    pub version: str,
+    pub kind: str,
+}
+
+pub struct SubresourceVerbs {
+    pub get: bool = false,
+    pub update: bool = false,
+    pub patch: bool = false,
+    pub apply: bool = false,
+}
+
+/// A named, revision-bearing JSON endpoint under a parent. The payload
+/// can have a separate kind and version, for example autoscaling/v1 Scale.
+pub struct TypedSubresource<T> {
+    priv parent: Resource,
+    priv route: str,
+    priv contract: SubresourceContract,
+    priv verbs: SubresourceVerbs,
+    priv payload: TypedResource<T>,
+}
+
+/// Retain the binding that produced this revision, so two parents with
+/// the same Scale payload cannot be mixed up on a subsequent write.
+pub struct TypedSubresourceObject<T> {
+    priv binding: TypedSubresource<T>,
+    pub observed: Object,
+    pub value: T,
+}
+
+pub fn Resource.typed_subresource<T: std.Json>(parent: Resource, subresource: str, contract: SubresourceContract,
+    namespaced: bool, verbs: SubresourceVerbs) -> TypedSubresource<T> from {} fails { Error } {
+    validate_scope(parent)?
+    if subresource.is_empty() || !resource_name(contract.collection) || multi_scope(parent.ns) ||
+        namespaced == parent.ns.is_empty() || (!verbs.get && !verbs.update && !verbs.patch) || (verbs.apply && !verbs.patch) {
+        fail Error { message: "expected a scoped, named subresource binding" }
+    }
+    validate_subresource(Operation { verb: "get", version: parent.version.clone(),
+        kind: parent.kind.clone(), subresource: subresource.clone() })?
+    let resource = Resource { version: contract.version.clone(), kind: contract.kind.clone(), ns: parent.ns.clone() }
+    if subresource == "status" && (parent.version != resource.version || parent.kind != resource.kind) {
+        fail Error { message: "status must use the parent GVK" }
+    }
+    TypedSubresource { parent: parent.clone(), route: subresource.clone(), contract: contract.clone(),
+        verbs: verbs.clone(), payload: resource.typed<T>()? }
+}
+
+priv fn named_operation<T>(binding: TypedSubresource<T>, name: str, verb: str)
+    -> Operation from {} fails { Error } {
+    let allowed = match verb {
+        "get" => binding.verbs.get,
+        "update" => binding.verbs.update,
+        "patch" => binding.verbs.patch,
+        _ => false,
+    }
+    if !allowed { fail Error { message: "unsupported operation on this subresource" } }
+    let op = Operation { verb: verb.clone(), version: binding.parent.version.clone(),
+        kind: binding.parent.kind.clone(), ns: binding.parent.ns.clone(), name: name.clone(),
+        subresource: binding.route.clone(), subresource_contract: .Some(binding.contract.clone()) }
+    validate_op(op)?
+    move op
+}
+
+/// Use a complete parent observation on a same-kind route. This also
+/// supports PUT-only endpoints, such as a Namespace's finalize subresource.
+pub fn TypedSubresource.observe_parent<T: std.Json>(binding: TypedSubresource<T>, move obj: Object)
+    -> TypedSubresourceObject<T> from {} fails { Error, std.json.Bad } {
+    if binding.parent.kind != binding.contract.kind || binding.parent.version != binding.contract.version {
+        fail Error { message: "subresource requires its own observation" }
+    }
+    let value = binding.payload.decode(obj)?
+    TypedSubresourceObject { binding: binding.clone(), observed: obj, value }
+}
+
+priv fn named_response<T: std.Json>(binding: TypedSubresource<T>, op: Operation, raw: str, uid: str)
+    -> TypedSubresourceObject<T> from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    check_transform_names(doc, false)?
+    check_created_keys(doc.field("metadata")?, ["name", "namespace", "uid", "resourceVersion"])?
+    let body = op.clone()
+    body.version = binding.contract.version.clone()
+    body.kind = binding.contract.kind.clone()
+    if doc.field("apiVersion")?.as_str()? != body.version || doc.field("kind")?.as_str()? != body.kind {
+        fail Error { message: "unexpected subresource response type" }
+    }
+    let observed = applied_object(body, raw, uid)?
+    let value = binding.payload.decode(observed)?
+    TypedSubresourceObject { binding: binding.clone(), observed, value }
+}
+
+/// A missing object is None. Missing discovery or an unsupported verb is
+/// an error. This GET never reads the parent or falls back to another path.
+pub fn ApiClient.get_subresource_typed<T: std.Json>(mut api: ApiClient, binding: TypedSubresource<T>, name: str)
+    -> Option<TypedSubresourceObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = named_operation(binding, name, "get")?
+    let reply = execute_request(mut api, op, "")?
+    if object_not_found(reply) { return .None }
+    let raw = checked_body(move reply)?
+    .Some(named_response(binding, op, raw, "")?)
+}
+
+/// PUT the edited projection over the complete observed JSON. A successful
+/// write returns a new bound revision. An unchanged projection returns None.
+pub fn ApiClient.update_subresource_typed<T: std.Json>(mut api: ApiClient, item: TypedSubresourceObject<T>,
+    desired: T, options: UpdateOptions) -> Option<TypedSubresourceObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    named_write(mut api, item, desired, options, "update")?
+}
+
+/// Send a merge patch containing only edited fields and the expected
+/// revision. Neither this method nor update_subresource_typed retries 409s.
+pub fn ApiClient.merge_subresource_typed<T: std.Json>(mut api: ApiClient, item: TypedSubresourceObject<T>,
+    desired: T, options: UpdateOptions) -> Option<TypedSubresourceObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    named_write(mut api, item, desired, options, "patch")?
+}
+
+priv fn named_write<T: std.Json>(mut api: ApiClient, item: TypedSubresourceObject<T>, desired: T,
+    options: UpdateOptions, verb: str) -> Option<TypedSubresourceObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let binding = item.binding
+    let op = named_operation(binding, item.observed.metadata.name, verb)?
+    op.manager = options.field_manager.clone()
+    op.field_validation = options.field_validation.clone()
+    op.dry_run = options.dry_run || api.defaults.dry_run
+    if !op.manager.is_empty() && !valid_field_manager(op.manager) { fail Error { message: "invalid field manager" } }
+    validate_op(op)?
+    let status_only = named_status_only(binding)
+    let data = if verb == "patch" {
+        let .Some(delta) = typed_merge_patch(binding.payload, item.observed, desired, status_only)? else { return .None }
+        let doc = document(delta)?
+        if !status_only && doc.get_field("metadata")?.is_some() { fail Error { message: "cannot edit subresource metadata" } }
+        let changes = if status_only { "{\"status\":$delta}" } else { delta.clone() }
+        observed_patch(item.observed, changes)?
+    } else {
+        let .Some(full) = typed_update_body(binding.payload, item.observed, desired, status_only)? else { return .None }
+        move full
+    }
+    let raw = api.execute(op, data)?
+    if op.dry_run && raw.is_empty() { return .None }
+    .Some(named_response(binding, op, raw, item.observed.metadata.uid)?)
+}
+
+
+priv fn named_status_only<T>(binding: TypedSubresource<T>) -> bool {
+    binding.route == "status" || (binding.route == "approval" && binding.parent.kind == "CertificateSigningRequest" &&
+        binding.parent.version == "certificates.k8s.io/v1")
+}
+
+/// Generated sparse configurations are specific to their read projection.
+/// A status configuration represents the contents of the status field.
+pub trait SubresourceApplyConfiguration<T> {}
+
+/// Apply one manager's field set under a named route at the observed
+/// revision. Identity, type and revision are never taken from the intent.
+pub fn ApiClient.apply_subresource_typed<T: std.Json, C: std.Json + SubresourceApplyConfiguration<T>>(
+    mut api: ApiClient, item: TypedSubresourceObject<T>, intent: C, options: ApplyOptions)
+    -> TypedSubresourceObject<T> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let binding = item.binding
+    if !binding.verbs.apply { fail Error { message: "subresource does not support apply" } }
+    let _ = binding.payload.decode(item.observed)?
+    let op = named_operation(binding, item.observed.metadata.name, "patch")?
+    op.verb = "apply"
+    configure_apply(mut op, scoped_apply_options(api.defaults, options))?
+    let input = op.clone()
+    input.version = binding.contract.version.clone()
+    input.kind = binding.contract.kind.clone()
+    input.status = named_status_only(binding)
+    let fields = std.json.encode(intent)
+    if !input.status && document(fields)?.get_field("metadata")?.is_some() {
+        fail Error { message: "cannot supply subresource apply metadata" }
+    }
+    let body = apply_body(input, fields, item.observed.metadata.version)?
+    let raw = api.execute(op, body)?
+    named_response(binding, op, raw, item.observed.metadata.uid)?
+}

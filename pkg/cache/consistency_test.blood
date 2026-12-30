@@ -1,0 +1,210 @@
+namespace mirror.runtime
+
+priv fn drop_test_wait(move wait: CacheWait) {
+    let CacheWait { signal, .. } = move wait
+    release_signal(move signal)
+}
+
+priv fn cache_test_write(key: str) -> PendingWrite from {} {
+    PendingWrite { key: key.clone(), uid: "", before: 0 }
+}
+
+priv fn cache_test_feeds(lifecycle: Lifecycle, root: Object) -> SharedFeeds from { lifecycle } fails { Error } {
+    let feeds = scoped_dynamic_fixture(lifecycle, root, "*")?
+    feeds.sources[0].consistent = true
+    feeds.progress.push_linear(std.sync.Mutex.new(CacheProgress { observed: 1 }))
+    move feeds
+}
+
+test "read your writes seals only earlier calls and retains the greatest revision for a key" {
+    let gate = std.sync.Mutex.new(CacheProgress { observed: 1 })
+    defer close_cache_progress(move gate)
+    let first = gate.with { mut state => reserve_cache_write(mut state, cache_test_write("a"))? }
+    let second = gate.with { mut state => reserve_cache_write(mut state, cache_test_write("a"))? }
+    let .Some(wait) = move gate.with { mut state => seal_cache_read(mut state, "a") } else { assert false; return }
+    defer drop_test_wait(move wait)
+    let later = gate.with { mut state => reserve_cache_write(mut state, cache_test_write("a"))? }
+    gate.with { mut state =>
+        complete_cache_write(mut state, later, .Some(WriteAck { key: "a", revision: 12 }))?
+        complete_cache_write(mut state, second, .Some(WriteAck { key: "a", revision: 9 }))?
+        complete_cache_write(mut state, first, .Some(WriteAck { key: "a", revision: 7 }))?
+        observe_cache_event(mut state, "b", reader_item("b", "8", "null").metadata, false, "")
+        assert state.pending.get_cloned("a") == .Some(12)
+    }
+    assert !wait.signal.with { flag => flag.is_set() }
+    gate.with { mut state => observe_cache_event(mut state, "b", reader_item("b", "9", "null").metadata, false, "") }
+    assert wait.signal.with { flag => flag.is_set() }
+    gate.with { mut state =>
+        assert state.pending.len() == 1
+        observe_cache_event(mut state, "a", reader_item("a", "12", "null").metadata, false, "")
+        assert state.pending.is_empty() && state.active.is_empty()
+    }
+}
+
+test "read your writes scopes Get and revisions, waits for List and count, and cleans up timed out readers" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let dev = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let prod = Resource { version: "v1", kind: "Pod", ns: "prod" }
+    feeds.progress[0].with { mut state => state.pending.insert("dev/a", 3) }
+    assert reader.get(prod, "a")?.is_none()
+    assert reader.get(dev, "b")?.is_none()
+    assert reader.revisions(prod, ["a"])?.is_empty()
+    let view_only = reader.without_read_your_writes()
+    assert view_only.get(dev, "a")?.is_some()
+    assert view_only.list(dev, CacheQuery {})?.len() == 1
+    assert view_only.revisions(dev, ["a"])?.len() == 1
+    provide { std.tasks.PoolTasks } { verify_cancelled_waits(reader, dev, prod) }
+    let newer = reader_item("a", "3", "null")
+    publish_cache_event(feeds, 0, [], newer, false)?
+    let .Some(got) = reader.get(dev, "a")? else { assert false; return }
+    assert got.metadata.version == "3"
+}
+
+test "read your writes registers a generated name, handles early delivery and releases a failed call" {
+    let state = CacheProgress {}
+    defer close_cache_progress(std.sync.Mutex.new(move state))
+    let generated = reserve_cache_write(mut state, cache_test_write(""))?
+    let .Some(elsewhere) = move seal_cache_read(mut state, "different") else { assert false; return }
+    defer drop_test_wait(move elsewhere)
+    let .Some(list) = move seal_cache_read(mut state, "") else { assert false; return }
+    defer drop_test_wait(move list)
+    complete_cache_write(mut state, generated, .Some(WriteAck { key: "assigned", revision: 4 }))?
+    assert elsewhere.signal.with { flag => flag.is_set() }
+    assert !list.signal.with { flag => flag.is_set() }
+    let active = reserve_cache_write(mut state, cache_test_write("assigned"))?
+    let failed = reserve_cache_write(mut state, cache_test_write("assigned"))?
+    let .Some(named) = move seal_cache_read(mut state, "assigned") else { assert false; return }
+    defer drop_test_wait(move named)
+    observe_cache_event(mut state, "assigned", reader_item("assigned", "7", "null").metadata, false, "")
+    complete_cache_write(mut state, active, .Some(WriteAck { key: "assigned", revision: 7 }))?
+    assert !named.signal.with { flag => flag.is_set() }
+    complete_cache_write(mut state, failed, .None)?
+    assert named.signal.with { flag => flag.is_set() } && list.signal.with { flag => flag.is_set() }
+    assert state.pending.is_empty() && state.active.is_empty()
+}
+
+test "read your writes tracks deletion before and after the acknowledgement even before the initial add" {
+    for timing in 0..4 {
+        let state = CacheProgress {}
+        defer close_cache_progress(std.sync.Mutex.new(move state))
+        let obj = reader_item("a", "2", "null")
+        let next = reader_item("a", "4", "null")
+        let ticket = reserve_cache_write(mut state, PendingWrite { key: "a", uid: "a-2", before: 2 })?
+        if timing == 0 { observe_cache_event(mut state, "a", obj.metadata, true, "") }
+        complete_cache_write(mut state, ticket, .Some(WriteAck { key: "a", deleted: "a-2" }))?
+        if timing > 0 {
+            assert state.deletes.len() == 1
+            observe_cache_event(mut state, "a", obj.metadata, false, "")
+            assert state.deletes.len() == 1
+            if timing == 1 { observe_cache_event(mut state, "a", obj.metadata, true, "a-2") }
+            if timing == 2 { observe_cache_event(mut state, "a", next.metadata, false, "a-2") }
+            if timing == 3 {
+                let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+                let store = new_reader_store(resource, [])?
+                observe_cache_snapshot(mut state, "5", store, store)
+            }
+        }
+        assert state.deletes.is_empty()
+    }
+}
+
+test "read your writes validates write identity and version without rounding" {
+    let root = reader_item("a", "1", "null")
+    let op = root.operation("delete")
+    op.precondition_uid = "a-1"
+    let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"9007199254740993"}}"#
+    let .Some(ack) = write_ack("*", op, Response { code: 202, body: raw.clone() })? else { assert false; return }
+    assert ack.key == "dev/a" && ack.revision == 9007199254740993 && ack.deleted.is_empty()
+    for value in ["", "a", "+12", "-1", "0", "9223372036854775808", "18446744073709551616"] { assert cache_revision(value) == 0 }
+    assert cache_revision("9223372036854775807") == 9223372036854775807
+    let body = raw.replace(",\"resourceVersion\":\"9007199254740993\"", "")
+    for response in [Response { code: 204, body: "" }, Response { code: 200, body: r#"{"kind":"Status","status":"Success"}"# },
+        Response { code: 200, body }] {
+        let .Some(removed) = write_ack("*", op, response)? else { assert false; return }
+        assert removed.deleted == "a-1" && removed.revision == 0
+    }
+    let bad: Option<Option<WriteAck>> = try write_ack("*", op, Response { code: 200, body: raw.replace("a-1", "other") })
+    assert bad.is_none()
+    assert write_ack("*", op, Response { code: 403, body: "" })?.is_none()
+}
+
+priv fn verify_cancelled_waits(reader: CacheReader, dev: Resource, prod: Resource) needs { std.tasks.Tasks } {
+    for i in 0..4 {
+        let expired = try {
+            with_timeout(std.time.millis(20)) {
+                if i == 0 { let _ = try reader.get(dev, "a") }
+                if i == 1 { let _ = try reader.revisions(dev, ["a"]) }
+                if i == 2 { let _ = try reader.list(prod, CacheQuery {}) }
+                if i == 3 { let _ = try reader.count_matches(dev, WatchSet {}, CacheQuery {}) }
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert expired
+        assert reader.feeds.progress[0].with { mut state => state.waiters.is_empty() }
+    }
+}
+
+test "read your writes covers status, independent opt-outs and cleanup after transport and identity errors" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let path = "/api/v1/namespaces/dev/pods/a/status"
+    let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"14"}}"#
+    let script = ApiScript.new([
+        ApiStep { method: "PATCH", path: path.clone(), reply: raw.clone() },
+        ApiStep { method: "PATCH", path: path.clone(), interrupted: true },
+        ApiStep { method: "PATCH", path: path.clone(), reply: raw.clone() },
+        ApiStep { method: "PATCH", path: path.clone(), reply: raw.replace("\"a\"", "\"b\"") },
+        ApiStep { method: "PATCH", path: "$path?dryRun=All", reply: raw.clone() },
+        ApiStep { method: "PATCH", path: path.clone(), interrupted: true },
+        ApiStep { method: "PATCH", path, reply: raw },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", Discovery { version: "v1", resources: [
+            APIResource { kind: "Pod", name: "pods", namespaced: true },
+            APIResource { kind: "Pod", name: "pods/status", namespaced: true },
+        ] })
+        let op = root.operation("patch")
+        op.status = true
+        let _ = api.without_read_your_writes<str> { mut scoped => scoped.execute(op, "{}")? }?
+        let failure: Option<str> = try api.without_read_your_writes<str> { mut scoped => scoped.execute(op, "{}")? }
+        assert failure.is_none() && !api.bypass_writes
+        op.disable_read_your_writes = true
+        let _ = api.execute(op, "{}")?
+        op.disable_read_your_writes = false
+        let invalid: Option<str> = try api.execute(op, "{}")
+        assert invalid.is_none()
+        op.dry_run = true
+        let _ = api.execute(op, "{}")?
+        op.dry_run = false
+        let interrupted: Option<str> = try api.execute(op, "{}")
+        assert interrupted.is_none()
+        assert feeds.progress[0].with { mut state => state.pending.is_empty() && state.active.is_empty() }
+        let _ = api.execute(op, "{}")?
+        assert feeds.progress[0].with { mut state => state.pending.get_cloned("dev/a") == .Some(14) }
+        assert script.verify()?.len() == 7
+    }
+}
+
+test "read your writes rejects excess work before issuance and reclaims observed entries" {
+    let state = CacheProgress {}
+    defer close_cache_progress(std.sync.Mutex.new(move state))
+    for i in 0..MAX_CACHE_WRITES { state.pending.insert("p-$i", 2) }
+    assert (try reserve_cache_write(mut state, cache_test_write("overflow"))).is_err()
+    assert state.active.is_empty() && state.pending.len() == MAX_CACHE_WRITES
+    observe_cache_event(mut state, "p-1", reader_item("p-1", "2", "null").metadata, false, "")
+    assert state.pending.is_empty()
+    let id = reserve_cache_write(mut state, cache_test_write("available"))?
+    complete_cache_write(mut state, id, .None)?
+    assert state.active.is_empty()
+}

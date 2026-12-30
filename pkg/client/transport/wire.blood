@@ -1,0 +1,237 @@
+namespace mirror.runtime
+
+priv const HEADER_LIMIT: u64 = 64 * 1024
+
+priv struct Headers {
+    code: u64 = 0,
+    close: bool = false,
+    chunked: bool = false,
+    gzip: bool = false,
+    length: Option<u64> = .None,
+    retry_after_ms: u64 = 0,
+    retry_seen: bool = false,
+    read_retry_seconds: Option<u64> = .None,
+    media: str = "",
+}
+
+priv fn Headers.parse(mut h: Headers, line: str) fails { Error } {
+    if h.code == 0 {
+        let parts = line.split(" ")
+        if parts.len() < 2 || (parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0") ||
+           parts[1].len() != 3 { fail Error { message: "invalid HTTP status line" } }
+        h.code = std.num.parse_u64(parts[1]) ?? 0
+        if h.code < 100 || h.code == 101 { fail Error { message: "invalid or upgraded HTTP response" } }
+        h.close = parts[0] == "HTTP/1.0"
+        return
+    }
+    let field = std.text.split_once(line, ":") ?? fail Error { message: "invalid HTTP header" }
+    let value = field.after.trim()
+    match std.text.lower(field.before) {
+        "content-length" => {
+            let n = std.num.parse_u64(value) ?? fail Error { message: "invalid Content-Length" }
+            if value.starts_with("+") || (h.length is .Some(old) && old != n) {
+                fail Error { message: "invalid Content-Length" }
+            }
+            h.length = .Some(n)
+        },
+        "transfer-encoding" => {
+            if h.chunked || std.text.lower(value) != "chunked" { fail Error { message: "unsupported Transfer-Encoding" } }
+            h.chunked = true
+        },
+        "content-encoding" => {
+            let encoding = std.text.lower(value)
+            if encoding != "identity" && encoding != "gzip" { fail Error { message: "unsupported Content-Encoding" } }
+            h.gzip = encoding == "gzip"
+        },
+        "connection" => {
+            for token in std.text.lower(value).split(",") {
+                if token.trim() == "close" { h.close = true }
+            }
+        },
+        "content-type" => { h.media = value.clone() },
+        "retry-after" => read_retry_hint(mut h, value),
+        _ => {},
+    }
+}
+
+priv fn parse_response_field(mut h: Headers, line: str) fails { Error } {
+    h.parse(line)?
+}
+
+priv fn receive_transfer(mut client: Client, fd: std.os.Fd, mut transfer: Transfer, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if client.endpoint.http2 { return h2_receive(mut client, fd, mut transfer, deadline)? }
+    receive(mut client, fd, mut transfer.buf, deadline)?
+}
+
+// These are wire states, independent of JSON framing or compression. A
+// Kubernetes event may cross any number of chunks or TCP reads.
+@derive(Copy)
+priv enum Phase { Length, UntilClose, Size, Data, EndChunk, Trailers, Done }
+
+priv struct Transfer {
+    headers: Headers,
+    phase: Phase,
+    left: u64 = 0,
+    trailers: u64 = 0,
+    buf: std.bytes.Bytes,
+    decoder: Decoder,
+}
+
+priv fn new_transfer(move headers: Headers, move buf: std.bytes.Bytes) -> Transfer fails { Error } {
+    let phase = Phase.UntilClose
+    let left = headers.length ?? 0
+    if headers.code == 204 || headers.code == 304 {
+        phase = .Done
+    } else if headers.chunked {
+        if headers.length.is_some() { fail Error { message: "ambiguous response length" } }
+        phase = .Size
+    } else if headers.length.is_some() {
+        phase = if left == 0 { Phase.Done } else { Phase.Length }
+    } else {
+        headers.close = true
+    }
+    Transfer { headers, phase, left, buf, decoder: new_decoder() }
+}
+
+priv fn line_end(bytes: [u8], from: u64) -> Option<u64> fails { Error } {
+    let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
+    if end - from > HEADER_LIMIT { fail Error { message: "oversized HTTP line" } }
+    if end == bytes.len { return .None }
+    if end == from || bytes[end - 1] != '\r' { fail Error { message: "missing HTTP CRLF" } }
+    .Some(end)
+}
+
+priv fn begin_sized(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, attempt: RESTAttempt) -> Transfer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let transfer = measured_headers(mut client, fd, req, deadline, false, attempt)?
+    if transfer.headers.code < 300 { check_format(transfer.headers.media)? }
+    move transfer
+}
+
+// Raw subresources must validate their own response type before streaming.
+priv fn begin_response(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, follow: bool) -> Transfer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    measured_headers(mut client, fd, req, deadline, follow, RESTAttempt {})?
+}
+
+priv fn measured_headers(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, follow: bool, attempt: RESTAttempt) -> Transfer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    // A watch counts at headers. Later frame, JSON or Status errors don't
+    // alter the HTTP result or double count the attempt.
+    if client.rest.is_none() { return read_response_headers(mut client, fd, req, deadline, follow)? }
+    let method = req.method.to_owned()
+    errdefer rest_headers(client, method, 0, attempt)
+    let transfer = read_response_headers(mut client, fd, req, deadline, follow)?
+    rest_headers(client, method, transfer.headers.code, attempt)
+    move transfer
+}
+
+priv fn read_response_headers(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: u64, follow: bool) -> Transfer from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if client.endpoint.http2 { return h2_start(mut client, fd, req, deadline, follow)? }
+    send_request(mut client, fd, req, deadline)?
+    // A kubelet may defer its response headers until the first log entry.
+    // Only follow relaxes this read deadline. Connection and write stay bounded.
+    let header_deadline = if follow { std.u64.MAX } else { deadline }
+    let buf = std.bytes.Bytes.new()
+    let h = Headers {}
+    let start: u64 = 0
+    loop {
+        let .Some(end) = line_end(buf.view_of(), start)? else {
+            let n = receive_refreshable(mut client, fd, mut buf, header_deadline)?
+            if n == 0 { fail interrupted_exchange("incomplete HTTP headers") }
+            continue
+        }
+        if end > HEADER_LIMIT { fail Error { message: "oversized HTTP headers" } }
+        let line = std.bytes.to_str(buf.view_of()[start..end - 1]) ?? fail Error { message: "invalid HTTP header" }
+        start = end + 1
+        if !line.is_empty() {
+            h.parse(line)?
+        } else if h.code == 0 {
+            fail Error { message: "missing HTTP status" }
+        } else if h.code < 200 {
+            h = Headers {}
+        } else {
+            buf.consume(start)
+            return new_transfer(move h, move buf)?
+        }
+    }
+}
+
+priv fn decode_body(mut t: Transfer, mut out: std.bytes.Bytes, eof: bool) fails { Error } {
+    let compressed = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let bytes = t.buf.view_of()
+    while pos < bytes.len {
+        match t.phase {
+            .Length | .Data | .UntilClose => {
+                let n = if t.phase is .UntilClose { bytes.len - pos } else { std.num.min(t.left, bytes.len - pos) }
+                if t.headers.gzip { compressed.push_bytes(bytes[pos..pos + n]) }
+                else { out.push_bytes(bytes[pos..pos + n]) }
+                pos += n
+                if !(t.phase is .UntilClose) {
+                    t.left -= n
+                    if t.left == 0 {
+                        t.phase = if t.phase is .Data { Phase.EndChunk } else { Phase.Done }
+                    }
+                }
+            },
+            .Size | .EndChunk | .Trailers => {
+                let .Some(end) = line_end(bytes, pos)? else { break }
+                let line = std.bytes.to_str(bytes[pos..end - 1]) ?? fail Error { message: "invalid chunk framing" }
+                pos = end + 1
+                if t.phase is .Size {
+                    let fields = line.split(";")
+                    let number = fields[0]
+                    if number.starts_with("+") || number.len() > 16 { fail Error { message: "invalid HTTP chunk size" } }
+                    t.left = std.num.parse_u64_radix(number, 16) ?? fail Error { message: "invalid HTTP chunk size" }
+                    t.phase = if t.left == 0 { Phase.Trailers } else { Phase.Data }
+                } else if t.phase is .EndChunk {
+                    if !line.is_empty() { fail Error { message: "malformed chunk terminator" } }
+                    t.phase = .Size
+                } else {
+                    t.trailers += line.len() + 2
+                    if t.trailers > HEADER_LIMIT { fail Error { message: "oversized HTTP trailers" } }
+                    if line.is_empty() { t.phase = .Done }
+                }
+            },
+            .Done => fail Error { message: "extra bytes after HTTP response" },
+        }
+    }
+    t.buf.consume(pos)
+    if eof {
+        if t.phase is .UntilClose { t.phase = .Done }
+        if !(t.phase is .Done) { fail interrupted_exchange("truncated HTTP response") }
+    }
+    if t.headers.gzip { decompress(mut t.decoder, mut compressed, mut out, t.phase is .Done)? }
+}
+
+test "HTTP parser accepts split chunk extensions and skips trailers" {
+    let h = Headers {}
+    h.parse("HTTP/1.1 429 Too Many Requests")?
+    h.parse("rETRY-aFTER: 7")?
+    h.parse("Transfer-Encoding: Chunked")?
+    assert h.code == 429 && h.retry_after_ms == 7000
+    let response = new_transfer(move h, std.bytes.Bytes.new())?
+    let out = std.bytes.Bytes.new()
+    for b in b"4;option=1\r\nhelp\r\n2\r\n!!\r\n0\r\nX-Trailer: ok\r\n\r\n" {
+        response.buf.push_byte(b)
+        decode_body(mut response, mut out, false)?
+    }
+    assert response.phase is .Done
+    assert out.to_str()? == "help!!"
+}
+
+test "HTTP parser rejects conflicting lengths and truncated payloads" {
+    let h = Headers { code: 200, length: .Some(4) }
+    assert (try h.parse("Content-Length: 5")).is_err()
+    let both = Headers { chunked: true, ..h }
+    assert (try new_transfer(move both, std.bytes.Bytes.new())).is_err()
+    for header in [Headers { length: .Some(4) }, Headers { chunked: true }] {
+        let response = new_transfer(header.clone(), std.bytes.Bytes.new())?
+        response.buf.push_str("3")
+        let out = std.bytes.Bytes.new()
+        assert (try decode_body(mut response, mut out, true)).is_err()
+    }
+}

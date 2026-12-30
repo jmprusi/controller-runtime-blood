@@ -1,0 +1,33 @@
+namespace mirror.runtime
+
+priv struct OwnerCommand {
+    resource: Resource = Resource { version: "", kind: "" },
+    name: str = "",
+    options: OwnerOptions = OwnerOptions {},
+}
+
+priv fn parse_owner_option(mut cmd: OwnerCommand, verb: str, arg: str, flag: str, value: str) fails { Error } {
+    if flag == "--owner" {
+        let parts = value.split(",")
+        if parts.len() != 4 || parts[2].is_empty() { fail Error { message: "expected --owner=VERSION,KIND,NAMESPACE,NAME" } }
+        let ns = if parts[2] == "-" { "" } else { parts[2].clone() }
+        cmd.resource = Resource { version: parts[0].clone(), kind: parts[1].clone(), ns }
+        cmd.name = parts[3].clone()
+    } else if arg == "--controller" {
+        cmd.options.controller = true
+    } else if verb == "set-owner" && flag == "--block-owner-deletion" && (value == "true" || value == "false") {
+        cmd.options.block_owner_deletion = .Some(value == "true")
+    } else {
+        fail Error { message: "invalid owner reference flag: $flag" }
+    }
+}
+
+priv fn run_owner_command(cmd: OwnerCommand, mut api: ApiClient, resource: Resource, name: str, remove: bool)
+    -> OwnerChange from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let owner = api.get_object(cmd.resource, cmd.name)? ?? fail Error { message: "missing owner" }
+    let _ = owner_metadata(owner, remove)?
+    let child = api.get_object(resource, name)? ?? fail Error { message: "missing dependent" }
+    if remove { return api.remove_owner_reference(owner, child, cmd.options.controller)? }
+    api.set_owner_reference(owner, child, cmd.options)?
+}

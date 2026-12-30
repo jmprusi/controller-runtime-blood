@@ -1,0 +1,234 @@
+namespace crdgen
+
+priv const INPUT: str = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+spec:
+  scope: Namespaced
+  group: lab.example
+  names: {kind: Report}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [aKey]
+              properties:
+                aKey: {type: string}
+                other: {type: integer}
+"#
+
+test "crdgen emits a deterministic binding and preserves optional wire names" {
+    let code = generate(INPUT, "app.model", "", "", "")?
+    assert code == generate(INPUT, "app.model", "v1", "", "")?
+    assert code.contains("pub struct ReportV1Spec {")
+    assert code.contains("@std.Json(rename: \"aKey\")\n    pub a_key: str")
+    assert code.contains("pub other: Option<i64>")
+    assert code.contains("pub fn report_v1(ns: str)")
+    assert code.contains("pub fn report_v1_type() -> mirror.runtime.SchemeType")
+    assert code.contains("list_kind: REPORT_V1_LIST_KIND, namespaced: true")
+    assert code.contains("pub const REPORT_V1_LIST_KIND: str = \"ReportList\"")
+    assert snake("schemaURLValue")? == "schema_url_value"
+    assert snake("type")? == "type_field" && snake("v3.name-URL")? == "v3_name_url"
+    assert snake("2FA")? == "field_2_fa"
+}
+
+test "crdgen rejects ambiguous input, malformed schemas and conflicting identifiers" {
+    for source in [
+        "", "{}", "$INPUT\n---\n$INPUT", INPUT.replace("kind: Report", "kind: Report, kind: Other"),
+        INPUT.replace("Namespaced", "Unknown"), INPUT.replace("lab.example", ".bad"),
+        INPUT.replace("v1\n      served", "v.1\n      served"),
+        INPUT.replace("storage: true", "storage: false"),
+        INPUT.replace("served: true", "served: false"),
+        INPUT.replace("served: true", "served: \"true\""),
+        INPUT.replace("kind: Report", "kind: &k Report"), INPUT.replace("kind: Report", "kind: !!str Report"),
+        INPUT.replace("required: [aKey]", "required: aKey"), INPUT.replace("[aKey]", "[aKey, aKey]"),
+        INPUT.replace("[aKey]", "[notHere]"), INPUT.replace("other:", "a_key:"),
+        INPUT.replace("other:", "a-key:"), INPUT.replace("other:", "aKey:"),
+        INPUT.replace("other:", "'a$$name':"), INPUT.replace("other:", "'bad\"key':"),
+        INPUT.replace("type: integer", "type: blob"), INPUT.replace("type: integer", "type: array"),
+        INPUT.replace("type: integer", "type: string, $$ref: other"),
+        INPUT.replace("type: integer", "type: string, nullable: bad"),
+        INPUT.replace("type: integer", "type: object, additionalProperties: false"),
+    ] {
+        let invalid: Option<str> = try generate(source, "app", "", "", "")
+        assert invalid.is_none()
+    }
+    for pkg in ["", "app.", ".model", "app..model", "app;struct", "app\npub", "0a", "foo-bar", "std"] {
+        let invalid: Option<str> = try generate(INPUT, pkg, "", "", "")
+        assert invalid.is_none()
+    }
+    for prefix in ["app", "Foo<Bar>", "Foo.bar", "Foo\n"] {
+        let invalid: Option<str> = try generate(INPUT, "app", "", prefix, "")
+        assert invalid.is_none()
+    }
+    assert (try generate(INPUT, "app", "v2", "", "")).is_err()
+}
+
+test "crdgen handles JSON documents and raw structural extensions" {
+    let source = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","spec":{"group":"crd.example","names":{"kind":"Demo"},"scope":"Cluster","versions":[{"name":"v2","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{"spec":{"x-kubernetes-preserve-unknown-fields":true},"metadata":{"type":"object"}}}}}]}}"#
+    let code = generate(source, "model", "", "Core", "")?
+    assert code.contains("pub fn core_demo_v2()")
+    assert code.contains("pub spec: Option<std.json.Value>")
+    assert !code.contains("pub metadata:")
+}
+
+priv fn sample_manifest() -> str from {} {
+    INPUT.replace("kind: CustomResourceDefinition", "kind: CustomResourceDefinition\nmetadata: {name: reports.lab.example}")
+        .replace("kind: Report", "kind: Report, plural: reports")
+}
+
+test "crdgen selects an exact definition from mixed streams without scanning arbitrary fields" {
+    let source = sample_manifest()
+    let other = source.replace("reports", "notices").replace("Report", "Notice")
+    let config = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: reports.lab.example}\ndata: {raw: text}"
+    let mixed = "---\n$config\n---\n$source\n---\n$other\n---\n"
+    let plain = generate(INPUT, "app", "", "", "")?
+    assert generate(mixed, "app", "", "", "reports.lab.example")? == plain
+    assert generate(mixed, "app", "", "", "notices.lab.example")? == generate(other, "app", "", "", "")?
+    assert generate("$source\n---\n$config", "app", "", "", "")? == plain
+    assert (try generate(mixed, "app", "", "", "")).is_err()
+    assert (try generate(mixed, "app", "", "", "missing.lab.example")).is_err()
+    assert (try generate("$mixed$source", "app", "", "", "reports.lab.example")).is_err()
+    assert (try generate(config, "app", "", "", "reports.lab.example")).is_err()
+}
+
+test "crdgen accepts a typed CRD list with inherited TypeMeta and explicit JSON List items" {
+    let item = r#"{"metadata":{"name":"samples.lab.example"},"spec":{"group":"lab.example","names":{"kind":"Sample","plural":"samples"},"scope":"Cluster","versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{"spec":{"type":"string"}}}}}]}}"#
+    let typed = "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinitionList\nitems: [$item]"
+    let head = r#""apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition""#
+    let raw = item.replace("{\"metadata\"", "{$head,\"metadata\"")
+    let list = "{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[$raw]}"
+    let plain = generate(raw, "app", "", "", "")?
+    assert generate(typed, "app", "", "", "")? == plain
+    assert generate(list, "app", "v1", "", "samples.lab.example")? == plain
+    assert (try generate(typed.replace("[$item]", "[null]"), "app", "", "", "")).is_err()
+    assert (try generate(typed.replace("[$item]", "[{kind: Secret, apiVersion: v1}]"), "app", "", "", "")).is_err()
+    assert (try generate(typed.replace("[$item]", "{}"), "app", "", "", "")).is_err()
+    assert (try generate(list.replace(raw, item), "app", "", "", "")).is_err()
+    assert (try generate(list.replace(raw, "$raw,$raw"), "app", "", "", "samples.lab.example")).is_err()
+}
+
+test "crdgen rejects invalid identities and duplicate documents even when a selection is present" {
+    let source = sample_manifest()
+    for name in ["reports", "reports.lab", ".lab.example", "Reports.lab.example", "reports..lab.example", "1app.lab.example", "reports.lab.example.", "reports.lab.example/suffix"] {
+        assert !definition_name(name)
+    }
+    for input in [
+        source.replace("reports.lab.example", "reports.wrong.example"),
+        source.replace("plural: reports", "plural: others"),
+        source.replace("plural: reports", "plural: reports.foo"),
+        source.replace("metadata: {name: reports.lab.example}", "metadata: {}"),
+        source.replace("reports", "1reports"),
+        "$source\n---\n$source",
+        "$source\n---\napiVersion: v1\nkind: ConfigMap\nkind: ConfigMap",
+        "$source\n---\napiVersion: v1\nkind: ConfigMap\ndata: {name: &x hello, alias: *x}",
+    ] {
+        assert (try generate(input, "app", "", "", "reports.lab.example")).is_err()
+    }
+}
+
+
+test "crdgen generates sparse intent separately from the required read view" {
+    let mode = GenerateMode { apply: true }
+    let raw = sample_manifest()
+    let program = generate_mode(raw, "model", "", "Beta", "", mode)?
+    assert program.contains("pub a_key: str,") && program.contains("pub a_key: Option<str> = .None,")
+    assert program.contains("pub spec: Option<BetaReportV1ApplySpec> = .None")
+    assert program.contains("impl mirror.runtime.ApplyConfiguration for BetaReportV1Apply")
+    assert !program.contains("StatusApplyConfiguration") && !program.contains("_fake_resource")
+    let normal = generate(raw, "model", "", "Beta", "")?
+    assert !normal.contains("Apply")
+    let collision = raw.replace("spec:\n              type", "apply: {type: string}\n            spec:\n              type")
+    let _ = generate(collision, "model", "", "", "")?
+    // Field names do not collide with a generated struct unless they
+    // themselves introduce a structured type of the same name.
+    let nested = collision.replace("apply: {type: string}", "apply: {type: object, properties: {nested: {type: string}}}")
+    assert (try generate_mode(nested, "model", "", "", "", mode)).is_err()
+}
+
+test "crdgen uses only a declared structured status subresource for status configurations" {
+    let source = sample_manifest().replace("            spec:", "            status: {type: object, properties: {ready: {type: boolean}}}\n            spec:")
+    let mode = GenerateMode { apply: true, fake: true }
+    let no_endpoint = generate_mode(source, "model", "", "", "", mode)?
+    assert !no_endpoint.contains("impl mirror.runtime.StatusApplyConfiguration")
+    assert no_endpoint.contains("pub status: Option<ReportV1Status>")
+    assert no_endpoint.contains("plural: \"reports\", status: false")
+    let with_endpoint = source.replace("      schema:", "      subresources: {status: {}}\n      schema:")
+    let code = generate_mode(with_endpoint, "model", "", "", "", mode)?
+    assert code.contains("impl mirror.runtime.StatusApplyConfiguration for ReportV1ApplyStatus")
+    assert code.contains("pub ready: Option<bool> = .None") && code.contains("plural: \"reports\", status: true")
+    assert !code.contains("pub status: Option<ReportV1ApplyStatus>")
+}
+
+test "crdgen derives nested associative ownership and refuses unrepresentable keys" {
+    let mode = GenerateMode { fake: true }
+    let raw = sample_manifest().replace("other: {type: integer}", r#"tasks:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [id]
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id: {type: integer}
+                      items:
+                        type: array
+                        x-kubernetes-list-type: map
+                        x-kubernetes-list-map-keys: [name]
+                        items:
+                          type: object
+                          required: [name]
+                          properties: {name: {type: string}}"#)
+    let code = generate_mode(raw, "model", "", "", "", mode)?
+    assert code.contains("rules.merge_list(\"spec.tasks\", \"id\")?")
+    assert code.contains("rules.merge_list(\"spec.tasks.items\", \"name\")?")
+    assert !code.contains("ApplyConfiguration")
+    for broken in [
+        raw.replace("keys: [id]", "keys: []"), raw.replace("required: [id]", "required: []"),
+        raw.replace("id: {type: integer}", "id: {type: number}"),
+        raw.replace("tasks:", "task.name:"), raw.replace("list-type: map", "list-type: other"),
+        raw.replace("keys: [id]", "keys: [id, missing]"),
+    ] { assert (try generate_mode(broken, "model", "", "", "", mode)).is_err() }
+}
+
+test "crdgen derives composite keys and scalar sets from structural annotations" {
+    let mode = GenerateMode { fake: true, apply: true }
+    let raw = sample_manifest().replace("other: {type: integer}", r#"ports:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [protocol, port]
+                  items:
+                    type: object
+                    required: [port, protocol]
+                    properties:
+                      port: {type: integer}
+                      protocol: {type: string}
+                      enabled: {type: boolean}
+                regions:
+                  type: array
+                  x-kubernetes-list-type: set
+                  items: {type: string}"#)
+    let code = generate_mode(raw, "model", "", "", "", mode)?
+    assert code.contains(r#"rules.merge_list_keys("spec.ports", ["protocol","port"])?"#)
+    assert code.contains(r#"rules.set_list("spec.regions")?"#)
+    for typ in ["integer", "boolean"] {
+        let collection = raw.replace("items: {type: string}", "items: {type: $typ}")
+        let _ = generate_mode(collection, "model", "", "", "", mode)?
+    }
+    for broken in [
+        raw.replace("keys: [protocol, port]", "keys: [port, port]"),
+        raw.replace("required: [port, protocol]", "required: [protocol]"),
+        raw.replace("port: {type: integer}", "port: {type: integer, nullable: true}"),
+        raw.replace("items: {type: string}", "items: {type: string, nullable: true}"),
+        raw.replace("items: {type: string}", "items: {type: object, properties: {name: {type: string}}}"),
+        raw.replace("list-type: map", "list-type: set"),
+        raw.replace("list-type: set", "list-type: set\n                  x-kubernetes-list-map-keys: [port]"),
+        raw.replace("type: object\n                    required", "type: object\n                    x-kubernetes-map-type: atomic\n                    required"),
+    ] { assert (try generate_mode(broken, "model", "", "", "", mode)).is_err() }
+}

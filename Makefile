@@ -1,0 +1,343 @@
+.DEFAULT_GOAL := build
+# Compiler commands operate on the same workspace database. Serialize the
+# recipes even when a caller enables parallel make.
+.NOTPARALLEL:
+.PHONY: build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference mirror podnode setup-blood
+
+.PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
+.PHONY: stream test-stream test-assignments test-leader-metrics test-typed-create test-typed-queue test-workqueue-metrics test-webhook-metrics test-snapshot test-webhook-client-auth test-requeue test-timeout test-typed-merge test-warmup
+.PHONY: requests test-requests rollout test-rollout test-scope test-scheduling
+.PHONY: upstream-greeting bench-live webhookcert test-webhookcert test-fake test-request-map test-logs test-http2 test-client-cert test-metrics
+.PHONY: test-field-paths test-metadata test-list test-checks test-transform test-mixed test-resync test-runnables test-streaming bench-transform bench-report
+
+# Build the native runtime, example applications and developer tools without Go.
+build: check mirror examples tools
+examples: minimal greeting podnode rollout requests stream
+tools: crdgen webhookcert blood-envtest
+
+check: setup-blood
+	./.tools/blood/blood check
+
+lint: setup-blood
+	./.tools/blood/blood lint
+
+minimal: setup-blood
+	mkdir -p .build
+	cd examples/minimal && ../../.tools/blood/blood build -o ../../.build/minimal
+
+test-minimal: minimal
+	cd examples/minimal && BLOOD_OFFLINE=1 BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "minimal controller" -k "ctrl "
+
+package: setup-blood
+	python3 scripts/release.py
+
+test-package: package
+	./scripts/test-package.sh
+
+# Everything needed by a Blood operator author, including a standalone
+# consumer and a reproducible SDK. No Go command or live cluster is needed.
+verify-blood: build lint test-unit test-minimal standalone test-crdgen test-package
+	python3 scripts/check-docs.py
+
+verify: verify-blood test
+	go -C test mod tidy -diff
+	go -C test mod verify
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest ./...
+
+verify-live: test-envtest test-native-envtest
+
+test: test-go test-unit test-blood test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream
+
+# Filter the compatibility checklist without maintaining a second roadmap.
+gaps:
+	@awk '/^## / { section = $$0 } /^- \[ \] / { if (section) print "\n" section "\n"; section = ""; print }' COMPATIBILITY.md
+
+.PHONY: test-builtins test-typed-update test-consistency test-finalizers test-webhook-tools test-metrics-tls test-sources
+.PHONY: test-shutdown test-sources-live test-proxy-live
+test-shutdown: setup-envtest reference mirror greeting
+	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(ShutdownOrder|GracefulShutdown|GracefulTimeout|WebhookDrain)$$' -v ./integration
+
+test-proxy-live: setup-envtest reference mirror greeting
+	go test -C test -tags=envtest -count=1 -run '^TestKubernetesKubeconfig(Proxy|HTTPSProxy|SOCKS5)$$' -v ./integration
+
+test-sources-live: setup-envtest bloodclient
+	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(InformerSource|LateSource|LateInformer|SyncingSource|ChannelSource)$$' -v ./integration
+
+test-sources: setup-blood
+	go test -C test -tags=offline -count=1 -run '^Test(ChannelSource|SyncingSource|InformerSource|InformerBuilder|LateInformer|TypedControllerBuilder|DynamicListener)$$' -v ./integration
+	go test -C test -count=1 -run '^TestManagerBaseContext$$' ./reference
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "channel fanout"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cache listener" -k "cache informer"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "source sync" -k "late source" -k "late informer" -k "informer source"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed builder" -k "informer builder"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "manager context values"
+
+test-builtins: setup-envtest reference mirror crdgen
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed actions"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed subresources"
+	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(GeneratedBuiltins|GeneratedActions|GeneratedSubresourceActions|GeneratedSubresourceObjects|GeneratedInventory|OpenAPIClient)$$' -v ./integration
+
+test-typed-update: setup-envtest bloodclient
+	go test -C test -tags=offline -count=1 -run '^Test(TypedUpdate|ClientWriteTransform|ClientPatchTransform)$$' -v ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed update" -k "interceptor write" -k "interceptor patch"
+	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(TypedUpdate|PatchTransform)$$' -v ./integration
+
+test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
+test-metrics-tls: test-go test-unit test-blood
+test-webhook-tools: TEST_FLAGS := -run '^TestWebhook(AdmissionContext|Tools|Routes)$$'
+test-webhook-tools: test-go test-unit test-blood
+test-consistency: TEST_FLAGS := -run '^Test(ReadYourWrites|ConsistencyMetrics)'
+test-consistency: test-go test-unit test-blood
+
+test-finalizers: setup-blood
+	go test -C test -tags=offline -count=1 -run '^TestFinalizerRegistry$$' -v ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "finalizer"
+
+test-operator: TEST_FLAGS := -run '^TestOperator'
+test-auth: TEST_FLAGS := -run '^Test(ServiceAccount|Kubeconfig|TokenFile|ClientCertificate)'
+test-assignments: TEST_FLAGS := -run '^TestAssignments'
+test-assignments: test-go test-unit test-blood
+
+.PHONY: test-cache-sync test-watch-filter test-patch-status
+test-cache-sync: TEST_FLAGS := -run '^TestCacheSyncTimeout$$'
+test-cache-sync: test-go test-unit test-blood
+test-watch-filter: TEST_FLAGS := -run '^TestWatchFilter$$'
+test-watch-filter: test-go test-unit test-blood
+test-patch-status: TEST_FLAGS := -run '^TestClientCreateOrPatchStatus$$'
+test-patch-status: test-go test-unit test-blood
+
+
+test-leader-metrics: TEST_FLAGS := -run '^TestLeaderElectionMetrics'
+test-snapshot: TEST_FLAGS := -run '^TestCachedSnapshot'
+test-snapshot: test-go test-unit test-blood
+test-webhook-metrics: TEST_FLAGS := -run '^TestWebhookMetrics'
+test-webhook-client-auth: TEST_FLAGS := -run '^TestWebhookClientAuth'
+test-webhook-client-auth: test-go test-unit test-blood
+test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks|GracefulShutdownTimeout)'
+test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
+test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
+test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
+test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|WatchErrors|WebhookAdmissionLogs)'
+.PHONY: test-kubeconfig test-cluster-links
+test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
+test-kubeconfig: test-go test-unit test-blood
+test-cluster-links: bloodclient setup-envtest
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links"
+	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetesClusterLink$$' ./integration
+
+test-http2: TEST_FLAGS := -run '^TestHTTP2'
+test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
+test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel)'
+test-requeue: TEST_FLAGS := -run '^TestRequeue'
+test-timeout: TEST_FLAGS := -run '^TestReconcileTimeout'
+test-requeue test-timeout: test-go test-unit test-blood
+test-field-paths: TEST_FLAGS := -run '^TestManagerFieldPaths'
+test-metadata: TEST_FLAGS := -run '^Test(ClientMetadataOnly|ManagerMetadata)'
+test-list: TEST_FLAGS := -run '^Test(ListRecovery|ClientAllPages|ClientCollectionOptions|ManagerWatchList)'
+test-streaming: TEST_FLAGS := -run '^Test(ClientCollectionOptions|ManagerWatchList)'
+test-checks: TEST_FLAGS := -run '^Test(ManagerChecks|ProbeCompat|ProbeEndpointNames)'
+test-resync: TEST_FLAGS := -run '^TestControllerResync'
+test-transform: TEST_FLAGS := -run '^TestManagerStrip(ManagedFields|Status)'
+test-mixed: TEST_FLAGS := -run '^TestManagerMixed'
+test-rollout: TEST_FLAGS := -run '^TestRollout'
+test-scope: TEST_FLAGS := -run '^Test(AllNamespaces|SelectedNamespaces|ManagerMapFrom|ManagerNamespaceSelectors|WildcardNamespaceSelectors)'
+test-scheduling: TEST_FLAGS := -run '^Test(QueueScheduling|RetryLimiter|RetryBucket|APIRateLimit)'
+test-operator test-auth test-selectors test-webhook test-requests test-request-map test-rollout test-scope test-scheduling: test-go test-unit test-blood
+test-logs test-http2 test-client-cert: test-go test-unit test-blood
+test-field-paths test-metadata test-list test-checks test-mixed test-transform test-resync test-runnables test-streaming: test-go test-unit test-blood
+
+setup-envtest:
+	./scripts/setup-envtest.sh
+
+test-envtest: setup-envtest reference mirror greeting rollout requests podnode bloodclient webhookcert stream crdgen
+	go test -C test -tags=envtest -count=1 -timeout=25m -v ./integration
+
+test-webhookcert: webhookcert
+	go test -C test -tags=webhookcert -count=1 -v ./integration
+
+test-greeting: reference greeting standalone
+	go test -C test -tags=greeting -count=1 -v ./integration
+
+standalone: setup-blood
+	./scripts/test-standalone.sh
+
+test-podnode: podnode
+	go test -C test -tags=podnode -count=1 -v ./integration
+
+test-parity: reference mirror
+	go test -C test -tags=parity -count=1 -v ./integration
+
+bench: reference mirror
+	go test -C test -tags=resources -run '^TestResources$$' -count=1 -v ./integration
+
+upstream-greeting:
+	mkdir -p .build
+	go build -C test -tags=envtest -ldflags="-s -w" -o ../.build/upstream-greeting ./integration/upstream
+
+bench-live: setup-envtest upstream-greeting greeting
+	go test -C test -tags=envtest,resources -run '^TestLiveOperatorResources$$' -count=1 -v ./integration >.build/benchmark-live.txt || { cat .build/benchmark-live.txt; exit 1; }
+	python3 scripts/benchmark-live.py .build/benchmark-live.txt
+
+bench-report: reference mirror
+	go build -C test -ldflags="-s -w" -o ../.build/reference-stripped ./reference
+	go test -C test -tags=resources -run '^(TestResources|TestTransformResources)$$' -count=1 -v ./integration >.build/benchmark.txt || { cat .build/benchmark.txt; exit 1; }
+	python3 scripts/benchmark-report.py .build/benchmark.txt
+	python3 scripts/benchmark-charts.py
+
+bench-transform: reference mirror
+	go test -C test -tags=resources -run '^TestTransformResources$$' -count=1 -v ./integration
+
+bench-scale: reference mirror
+	go test -C test -tags=resources -run '^TestManagerFanoutScale$$' -count=1 -v ./integration
+
+test-controllers: TEST_FLAGS := -run TestMirror/controllers
+test-controllers: test-go test-unit test-blood
+
+test-dynamic: TEST_FLAGS := -run '^TestManagerDynamic(Informer|Cluster|Collection)'
+test-reader: TEST_FLAGS := -run '^Test(Manager(CacheReader|CallbackIndex)|Request(ReadThrough|ListThrough|StaticBypass))'
+test-informers: TEST_FLAGS := -run '^TestManagerInformer'
+test-results: TEST_FLAGS := -run '^Test(ReconcileResults|RequeueUntilLabel|ReconcileTimeout)'
+test-owns: TEST_FLAGS := -run '^Test(ManagerOwns|ManagerMatchEveryOwner|OwnerVersion|ClientOwner)'
+test-manager: TEST_FLAGS := -run '^TestManager'
+test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)'
+test-warmup: test-go test-unit test-blood
+test-election: TEST_FLAGS := -run '^Test(ManagerElection|LeaderElection|ControllerElection)'
+test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch)|ControllerRuntimeMetrics|WorkqueueMetrics|WebhookMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|WebhookMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-workqueue-metrics: TEST_FLAGS := -run '^TestWorkqueueMetrics'
+test-metrics test-workqueue-metrics test-webhook-metrics test-leader-metrics: test-go test-unit test-blood
+test-manager test-election test-observability test-owns test-results test-informers test-reader test-dynamic: test-go test-unit test-blood
+	go test -C test -tags=parity -count=1 -v $(TEST_FLAGS) ./integration
+
+test-reconcile: TEST_FLAGS := -run '^TestReconcile'
+test-reconcile: test-go test-unit test-blood
+
+test-client: TEST_FLAGS := -run '^Test(Client|APIRate|APIRequestRetries|APIWatchRetries)'
+test-client: test-go test-blood
+
+test-watch: TEST_FLAGS := -run '^TestMirror$$/watch|^TestWatchRecovery$$|^TestAPIWatchRetries$$'
+test-watch: test-go test-blood
+	go test -C test -tags=offline -count=1 -v -run '^TestWatchInterceptor$$' ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "watch interceptor"
+
+test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver'
+test-queue: test-go test-unit test-blood
+
+test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|WatchBookmarks)'
+test-cache: test-go test-unit test-blood
+
+test-typed-queue: bloodclient
+	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver)$$' ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
+	go test -C test -tags=typedqueue -count=1 -v -run '^TestTyped(Controller|Queue)Library$$' ./reference
+
+test-stream: stream
+	go test -C test -tags=stream -count=1 -v ./integration
+
+test-typed-create: bloodclient
+	go test -C test -tags=typedcreate -count=1 -v -run '^TestTypedCreateLibrary$$' ./reference
+
+test-typed-merge: bloodclient
+	go test -C test -tags=typedmerge -count=1 -v -run '^TestTypedMergeLibrary$$' ./reference
+
+test-fake: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "fake" -k "custom tracker"
+	go test -C test -tags=offline -count=1 -v ./integration
+
+test-offline: setup-blood
+	cd examples/greeting && BLOOD_OFFLINE=1 BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "offline"
+
+test-unit: setup-blood
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test
+
+test-race:
+	./scripts/test-race.sh $(TEST_FLAGS)
+
+test-go: reference
+	go test -C test -count=1 -v ./reference
+	CONTROLLER="$(CURDIR)/.build/reference" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
+
+test-blood: mirror
+	CONTROLLER="$(CURDIR)/.build/mirror" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
+
+reference:
+	mkdir -p .build
+	go build -C test -o ../.build/reference ./reference
+
+stream: setup-blood
+	mkdir -p .build
+	cd examples/stream && ../../.tools/blood/blood build -o ../../.build/stream
+
+podnode: setup-blood
+	mkdir -p .build
+	cd examples/podnode && ../../.tools/blood/blood build -o ../../.build/podnode
+
+images: setup-blood
+	./scripts/build-operator-image.sh
+
+test-images: images
+	go test -C test -count=1 -tags=images -v ./integration
+
+bloodclient: setup-blood
+	mkdir -p .build
+	cd test/bloodclient && ../../.tools/blood/blood build -o ../../.build/bloodclient
+
+crdgen: setup-blood
+	mkdir -p .build
+	cd cmd/crdgen && ../../.tools/blood/blood build -o ../../.build/crdgen
+
+.PHONY: blood-envtest nativeclient test-native-envtest
+blood-envtest: setup-blood
+	mkdir -p .build
+	cd cmd/blood-envtest && ../../.tools/blood/blood build -o ../../.build/blood-envtest
+
+nativeclient: setup-blood
+	mkdir -p .build
+	cd test/nativeclient && ../../.tools/blood/blood build -o ../../.build/nativeclient
+
+# A local operator smoke test that uses only Blood and the control-plane assets.
+test-live-blood: setup-envtest blood-envtest nativeclient
+	@set -e; root=$$(pwd -P); \
+		tmp=$$(mktemp -d "$$root/.build/lab.XXXXXX"); \
+		trap 'rmdir "$$tmp"' EXIT; \
+		"$$root/.build/blood-envtest" "$$root/.tools/envtest-1.37.0" \
+			"$$tmp/run" "$$root/.build/nativeclient" --timeout-ms=30000; \
+		test ! -e "$$tmp/run"; \
+		echo "Blood operator and CRD checks passed"
+
+test-native-envtest: setup-envtest blood-envtest nativeclient
+	cd cmd/blood-envtest && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "envtest"
+	cd pkg/envtest && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "native fixture"
+	go test -C test -tags=bloodenvtest -count=1 -timeout=5m -v ./integration
+
+webhookcert: setup-blood
+	mkdir -p .build
+	cd cmd/webhookcert && ../../.tools/blood/blood build -o ../../.build/webhookcert
+
+test-crdgen: crdgen
+	cd cmd/crdgen && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "crdgen"
+	./scripts/test-crdgen.sh
+	cd test/bloodclient && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "generated apply"
+
+greeting: setup-blood
+	mkdir -p .build
+	cd examples/greeting && ../../.tools/blood/blood build -o ../../.build/greeting
+
+rollout: setup-blood
+	mkdir -p .build
+	cd examples/rollout && ../../.tools/blood/blood build -o ../../.build/rollout
+
+requests: setup-blood
+	mkdir -p .build
+	cd examples/requests && ../../.tools/blood/blood build -o ../../.build/requests
+
+mirror: setup-blood
+	mkdir -p .build
+	cd cmd/mirror && ../../.tools/blood/blood build -o ../../.build/mirror
+
+setup-blood:
+	./scripts/setup-blood.sh
+	./scripts/setup-packages.sh
+	./scripts/setup-client-tls.sh

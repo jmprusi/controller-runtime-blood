@@ -1,0 +1,29 @@
+namespace mirror.runtime
+
+/// Validate a known dynamic target while parsing configuration. This
+/// neither registers a source nor performs discovery. A reconciler can
+/// also select a target at runtime and call CacheReader.watch_object directly.
+pub fn Manager.validate_watch_target<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, name: str,
+    resource: Resource) fails { Error } {
+    validate_scope(resource)?
+    for entry in m.entries {
+        if entry.name != name { continue }
+        let root = entry.config.resource
+        let cluster = cluster_granted(entry.sources, resource)
+        if resource.ns.is_empty() != cluster || (!cluster && resource.ns != root.ns) || same_kind(root, resource) {
+            fail Error { message: "controller $name requires a distinct resource in the requested scope" }
+        }
+        for child in entry.children {
+            if same_kind(child, resource) { fail Error { message: "controller $name already owns this resource" } }
+        }
+        for mapping in entry.mappings {
+            if same_kind(mapping.resource, resource) { fail Error { message: "controller $name already maps this resource" } }
+        }
+        return
+    }
+    fail Error { message: "unknown controller $name" }
+}
+
+priv fn same_kind(left: Resource, right: Resource) -> bool {
+    left.version == right.version && left.kind == right.kind
+}

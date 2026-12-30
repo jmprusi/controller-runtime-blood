@@ -1,0 +1,46 @@
+namespace mirror.runtime
+
+// Only recognized representations of the parent share its write barrier.
+// Subresource POSTs such as eviction or token issuance are virtual creates.
+priv fn tracks_parent_resource(op: Operation, target: ResourceTarget) -> bool {
+    if op.subresource.is_empty() || op.subresource == "status" || op.dry_run || op.disable_read_your_writes ||
+        (op.verb != "update" && op.verb != "patch" && op.verb != "apply") { return false }
+    (op.kind == target.kind && op.version == target.version) ||
+        (op.subresource == "scale" && target.kind == "Scale" && target.version == "autoscaling/v1")
+}
+
+priv fn subresource_guard(op: Operation, body: str) -> str from {} fails { Error, std.json.Bad } {
+    if op.patch_type == "json" { return "" }
+    let doc = document(body)?
+    unique_patch_keys(doc)?
+    let .Some(meta) = doc.get_field("metadata")? else { return "" }
+    let .Some(field) = meta.get_field("uid")? else { return "" }
+    let uid = field.as_str()?
+    if uid.is_empty() { fail Error { message: "invalid subresource UID" } }
+    uid
+}
+
+priv fn commit_subresource(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str)
+    -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let parent = op.clone()
+    parent.subresource = ""
+    let .Some(ticket) = begin_cache_write(api.observer, parent, body)? else {
+        return commit_reserved(mut api, op, target, body, .None, op)?
+    }
+    // This private descriptor is never sent. Its GVK belongs to discovery,
+    // its name and namespace to the parent and its UID to the caller's guard.
+    let uid = try { subresource_guard(op, body)? } catch {
+        err => { cancel_cache_write(api.observer, ticket); fail err },
+    }
+    let ack = Operation { version: target.version.clone(), kind: target.kind.clone(), verb: op.verb.clone(),
+        name: op.name.clone(), ns: op.ns.clone(), subresource: op.subresource.clone(), precondition_uid: uid }
+    commit_reserved(mut api, op, target, body, .Some(ticket), ack)?
+}
+
+priv fn subresource_ack(scope: str, ack: Operation, raw: str) -> WriteAck from {} fails { Error, std.json.Bad } {
+    let obj = applied_object(ack, raw, ack.precondition_uid)?
+    let revision = cache_revision(obj.metadata.version)
+    if revision == 0 { fail Error { message: "read-your-writes requires a positive numeric resourceVersion" } }
+    WriteAck { key: scope_key(scope, ack.ns, ack.name), revision }
+}

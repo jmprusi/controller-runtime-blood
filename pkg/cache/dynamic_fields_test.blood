@@ -1,0 +1,81 @@
+namespace mirror.runtime
+
+priv fn dynamic_field_item(rv: str, groups: str) -> Object from {} {
+    let item = dynamic_item("cfg", rv)
+    item.raw = "{\"spec\":{\"groups\":$groups,\"zone\":\"west\"}}"
+    item
+}
+
+test "dynamic field watch routes old and new values once and coexists with name watches" {
+    let a = reader_item("root", "1", "null")
+    let b = reader_item("second", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, a)?
+    defer close_feeds(move feeds)
+    feeds.stores[0].with { mut store => change_reader(mut store, b, false)? }
+    dynamic_observe(feeds, 0, b, true)
+    let reader = CacheReader { feeds, id: 0, root: .Some(a) }
+    let second = CacheReader { feeds, id: 0, root: .Some(b) }
+    let named = CacheReader { feeds, id: 1, root: .Some(a) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !named.watch_object(resource, "cfg", a)?
+    let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_field_item("1", r#""red""#)] })?
+    assert initial.len() == 1 && initial[0].id == 1
+    let values: Vec<str> = ["red", "blue", "", "red"]
+    assert reader.watch_field(resource, "spec.groups", values, a)?
+    assert values == ["red", "blue", "", "red"]
+    values[0] = "changed"
+    assert second.watch_field(resource, "spec.groups", ["green"], b)?
+    reader.index_field(resource, "spec.zone")?
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "red")
+    query.fields.insert("spec.zone", "west")
+    assert reader.list(resource, query)?.len() == 1
+    let moved = dynamic_field_item("2", r#"["green","blue","blue"]"#)
+    let hits = dynamic_publish(feeds, 0, 1, .Upsert { obj: moved.clone() })?
+    assert hits.len() == 3 && hits[0].name == "root" && hits[1].name == "second" && hits[2].id == 1
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: moved })?.is_empty()
+    let green = dynamic_field_item("3", r#""green""#)
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: green.clone() })?.len() == 3
+    let labels = dynamic_field_item("4", r#""green""#)
+    labels.metadata.labels = .None
+    let changed = dynamic_publish(feeds, 0, 1, .Upsert { obj: labels })?
+    assert changed.len() == 2 && changed[0].name == "second" && changed[1].id == 1
+    assert dynamic_publish(feeds, 0, 1, .Delete { obj: green })?.is_empty()
+    let deleted = dynamic_publish(feeds, 0, 1, .Delete { obj: dynamic_field_item("4", r#""red""#) })?
+    assert deleted.len() == 2 && deleted[0].name == "second" && deleted[1].id == 1
+    let other = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_field_item("5", r#""other""#) })?
+    assert other.len() == 1 && other[0].id == 1
+    let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+    let relist = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_field_item("6", r#""red""#)] })?
+    assert relist.len() == 3
+    let items = reader.list(resource, query)?
+    assert items.len() == 1 && items[0].metadata.version == "6"
+    assert dynamic_request(feeds, 1).is_none()
+}
+
+test "dynamic field watch invalidates stale notifications on rebind and evicts on empty keys" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert reader.watch_field(resource, "spec.groups", ["", ""], root)?
+    assert dynamic_request(feeds, 0).is_none()
+    assert (try reader.watch_field(resource, "spec..bad", [], root)).is_err()
+    assert !reader.watch_field(resource, "spec.groups", ["red", "blue"], root)?
+    let wakes = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert wakes.len() == 1
+    assert reader.watch_field(resource, "spec.groups", ["blue", "red", "red", ""], root)?
+    assert dynamic_valid(feeds, wakes[0])
+    assert reader.watch_object(resource, "other", root)?
+    assert reader.watch_field(resource, "spec.groups", ["blue", "red"], root)?
+    assert !dynamic_valid(feeds, wakes[0]) && dynamic_current(feeds, 0, 1)
+    assert (try reader.watch_field(resource, "spec[]", ["blue"], root)).is_err()
+    let hits = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_field_item("1", r#""blue""#) })?
+    assert hits.len() == 1 && dynamic_valid(feeds, hits[0])
+    assert reader.watch_field(resource, "spec.groups", [], root)?
+    assert dynamic_request(feeds, 0).is_none()
+    assert (try reader.list(resource, CacheQuery {})).is_err()
+}

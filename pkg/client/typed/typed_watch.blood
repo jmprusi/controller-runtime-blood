@@ -1,0 +1,80 @@
+namespace mirror.runtime
+
+/// A typed stream always requests full objects. The caller decides how
+/// to reconnect on EOF and how to handle expired versions.
+pub struct WatchQuery {
+    pub label_selector: str = "",
+    pub field_selector: str = "",
+    pub resource_version: str = "",
+    pub timeout_seconds: u64 = 0,
+    pub allow_watch_bookmarks: bool = false,
+    pub send_initial_events: bool = false,
+}
+
+pub enum TypedEvent<T> {
+    Added { item: TypedObject<T> },
+    Modified { item: TypedObject<T> },
+    Deleted { item: TypedObject<T> },
+    Bookmark { resource_version: str, initial_end: bool },
+}
+
+pub linear struct TypedWatch<T> {
+    priv stream: ApiWatch,
+    priv binding: TypedResource<T>,
+}
+
+priv fn typed_watch_request(target: Resource, query: WatchQuery) -> Operation from {} {
+    let ns = if target.ns == "*" { "" } else { target.ns.clone() }
+    Operation {
+        verb: "watch", version: target.version.clone(), kind: target.kind.clone(), ns,
+        version_cursor: query.resource_version.clone(), label_selector: query.label_selector.clone(),
+        field_selector: query.field_selector.clone(), timeout_seconds: query.timeout_seconds,
+        allow_watch_bookmarks: query.allow_watch_bookmarks, send_initial_events: query.send_initial_events,
+    }
+}
+
+/// Open one collection stream. All namespaces use "*" on the typed
+/// resource, while an empty namespace is reserved for cluster resources.
+pub fn ApiClient.watch_typed<T: std.Json>(move api: ApiClient, binding: TypedResource<T>, query: WatchQuery)
+    -> TypedWatch<T> from { api }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let target = binding.target
+    let op = typed_watch_request(target, query)
+    let stream = open_api_watch(move api, op, .Some(target.ns.clone()))?
+    TypedWatch { stream, binding: TypedResource { target: target.clone(), list_kind: binding.list_kind.clone() } }
+}
+
+pub fn TypedWatch.close<T: std.Json>(move watch: TypedWatch<T>) needs { std.sys.Net, std.sys.Poll } {
+    let TypedWatch { stream, .. } = move watch
+    ApiWatch.close(move stream)
+}
+
+pub fn TypedWatch.next<T: std.Json>(mut watch: TypedWatch<T>) -> Option<TypedEvent<T>> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(text) = watch.stream.next()? else { return .None }
+    decode_typed_event(watch.binding, text)?
+}
+
+priv fn decode_typed_event<T: std.Json>(binding: TypedResource<T>, text: str) -> Option<TypedEvent<T>> from {}
+    fails { Error, std.json.Bad } {
+    let doc = document(text)?
+    let action = doc.field("type")?.as_str()?
+    let obj = doc.field("object")?
+    if action == "BOOKMARK" {
+        unique_patch_keys(obj)?
+        match_identity(obj, "apiVersion", binding.target.version)?
+        match_identity(obj, "kind", binding.target.kind)?
+        let meta = metadata(obj)?
+        if meta.version.is_empty() { fail Error { message: "missing bookmark revision" } }
+        let initial_end = lookup(meta.annotations, "k8s.io/initial-events-end") == .Some("true")
+        return .Some(TypedEvent.Bookmark { resource_version: meta.version, initial_end })
+    }
+    let item = binding.observe(resource_object(obj, binding.target, false)?)?
+    match action {
+        "ADDED" => .Some(TypedEvent.Added { item }),
+        "MODIFIED" => .Some(TypedEvent.Modified { item }),
+        "DELETED" => .Some(TypedEvent.Deleted { item }),
+        _ => fail Error { message: "unknown typed watch event" },
+    }
+}

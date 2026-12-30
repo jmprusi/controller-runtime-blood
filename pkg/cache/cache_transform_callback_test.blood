@@ -1,0 +1,80 @@
+namespace mirror.runtime
+
+priv const CACHE_FIXTURE: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x","namespace":"dev","uid":"original","generation":1,"resourceVersion":"23","labels":{"source":"old"},"managedFields":[{"manager":"writer"}],"finalizers":["keep"],"ownerReferences":[{"apiVersion":"v1","kind":"Pod","name":"parent","uid":"pod","blockOwnerDeletion":true}]},"data":{"status":"nested","fraction":1.23000000000000000001,"large":1234567890123456789012345},"status":{"value":"discard"}}"#
+
+priv struct TransformPolicy {}
+impl Reconciler for TransformPolicy {}
+impl Managed for TransformPolicy {
+    fn predicate(p: TransformPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn transform(p: TransformPolicy, resource: Resource) -> Option<fn(Object) -> str> {
+        if resource.version != "v1" { return .None }
+        .Some(relabel_cache)
+    }
+}
+
+priv fn relabel_cache(obj: Object) -> str from {} {
+    if obj.raw.contains("managedFields") { return "" }
+    obj.raw.replace("old", "new")
+}
+
+test "cache callbacks run after stripping and update raw and typed state for each controller" {
+    let m = Manager.new<TransformPolicy>()
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    m.register("labels", Registration.new("8001", resource, ""), TransformPolicy {})?
+    m.transform_watch("labels", "v1", "ConfigMap")?
+    m.strip_managed_fields("labels", "v1", "ConfigMap")?
+    m.transform_dynamic_watch("labels", "v1", "Pod")?
+    assert (try m.watch_dynamic_metadata("labels", "v1", "Pod")).is_err()
+    assert (try m.transform_watch("labels", "v1", "ConfigMap")).is_err()
+    assert (try m.transform_dynamic_watch("labels", "batch/v1", "Job")).is_err()
+    let binding = Binding {
+        resource: resource.clone(), collection: "", legacy: false,
+        endpoint: Endpoint { authority: "", addresses: [], token: "", config: .None },
+    }
+    configure_binding(mut binding, m.entries[0].sources, false)
+    let transform = cache_transform(m.entries[0].reconciler, binding)?
+    assert transform_identity(binding.transform, 1) != transform_identity(binding.transform, 2)
+    assert transform_identity(.StripStatus, 1) == transform_identity(.StripStatus, 2)
+    let item = binding_list_item(binding, document(CACHE_FIXTURE)?, transform)?
+    let .Some(labels) = item.metadata.labels else { assert false; return }
+    assert labels.lookup("source") == .Some("new")
+    assert document(item.raw)?.field("metadata")?.field("labels")?.field("source")?.as_str()? == "new"
+    let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"resourceVersion":"24"}}"#
+    let bookmark = transform_object(document(raw)?, resource, false, true, false, false, .Callback { apply: |_obj| "" }, "")?
+    assert bookmark.metadata.version == "24"
+}
+
+test "invalid callback outputs cannot move objects or replace owner details" {
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let transforms: Vec<LocalTransform> = [
+        .Callback { apply: |_obj| "" },
+        .Callback { apply: |_obj| "[]" },
+        .Callback { apply: |obj| obj.raw.replace("original", "replacement") },
+        .Callback { apply: |obj| obj.raw.replace("dev", "qa") },
+        .Callback { apply: |obj| obj.raw.replace(r#""x""#, r#""moved""#) },
+        .Callback { apply: |obj| obj.raw.replace("ConfigMap", "Pod") },
+        .Callback { apply: |obj| obj.raw.replace("23", "25") },
+        .Callback { apply: |obj| obj.raw.replace("keep", "gone") },
+        .Callback { apply: |obj| obj.raw.replace("true", "false") },
+        .Callback { apply: |obj| obj.raw.replace(r#""generation":1"#, r#""generation":2"#) },
+        .Callback { apply: |obj| obj.raw.replace(r#""generation":1"#, r#""generation":1,"managedFields":null"#) },
+        .Callback { apply: |obj| obj.raw.replace(r#""generation":1"#, r#""generation":1,"deletionTimestamp":"2026-03-01T10:00:00Z""#) },
+        .Callback { apply: |obj| obj.raw.replace(r#""source":"old""#, r#""source":"new","sourc\u0065":"old""#) },
+    ]
+    for transform in transforms {
+        let result: Option<Object> = try transform_object(document(CACHE_FIXTURE)?, resource, true, false, false, true, transform, "")
+        assert result.is_none()
+    }
+}
+
+test "status projection preserves unknown nested numbers and status, rejects ambiguous input" {
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let item = transform_object(document(CACHE_FIXTURE)?, resource, true, false, false, true, .StripStatus, "")?
+    let doc = document(item.raw)?
+    assert doc.get_field("status")?.is_none()
+    assert doc.field("data")?.field("status")?.as_str()? == "nested"
+    assert item.raw.contains("1.23000000000000000001") && item.raw.contains("1234567890123456789012345")
+    let bad = CACHE_FIXTURE.replace(r#""value":"discard""#, r#""value":"keep","val\u0075e":"discard""#)
+    let result: Option<Object> = try transform_object(document(bad)?, resource, true, false, false, true, .StripStatus, "")
+    assert result.is_none()
+}

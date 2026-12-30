@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+test "match every owner is scoped to an existing edge and rejects duplicate or unknown targets" {
+    let manager = Manager.operators()
+    let root = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let cfg = Registration.new("8001", root, "")
+    cfg.watching = true
+    cfg.cached = true
+    manager.register_operator("pods", move cfg)?
+    manager.owns("pods", "apps/v1", "Deployment")?
+    manager.owns("pods", "v1", "ConfigMap")?
+    manager.match_every_owner("pods", "v1", "ConfigMap")?
+    assert manager.entries[0].every_owner == 4
+    for target in ["Pod", "ConfigMap", "Secret"] {
+        assert (try manager.match_every_owner("pods", "v1", target)).is_err()
+    }
+    assert (try manager.match_every_owner("peer", "apps/v1", "Deployment")).is_err()
+    assert manager.entries[0].every_owner == 4
+}
+
+test "match every owner follows a diamond once, preserves strict controller checks and removes old reverse links" {
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, policy: Predicate.operator(|_obj| true),
+    }
+    let root = reader_item("primary", "1", "null")
+    let other = reader_item("other", "1", "null")
+    let _ = src.store.update(root.clone())?
+    let _ = src.store.update(other.clone())?
+    let routes = InformerRoutes { stores: [], parents: [0u64, 1u64], every_owner: 6, maps: empty_mappings() }
+    let parents = IndexedStore.new(Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
+    parents.every_owner = true
+    let a = root.controller_reference()?
+    a.controller = false
+    let b = other.controller_reference()?
+    b.controller = false
+    let left = dynamic_item("left", "1")
+    let right = dynamic_item("right", "1")
+    left.metadata.owners = .Some([a.clone(), b.clone()])
+    right.metadata.owners = .Some([a.clone()])
+    let child = reader_item("leaf", "1", "null")
+    child.kind = "Secret"
+    let x = left.controller_reference()?
+    x.controller = false
+    let y = right.controller_reference()?
+    y.controller = false
+    child.metadata.owners = .Some([x.clone(), y, x])
+    assert !child.controlled_by(left)
+    let _ = parents.put(move left)?
+    let _ = parents.put(move right)?
+    assert parents.by_controller_uid(root.metadata.uid).is_empty()
+    routes.stores.push(move parents)
+    assert has_direct_child(routes, root) && has_direct_child(routes, other)
+    route(mut src, routes, 2, child)
+    assert src.queue.pending() == 2
+    assert src.live.get_cloned("primary") == .Some(root.metadata.uid.clone())
+    assert src.live.get_cloned("other") == .Some(other.metadata.uid.clone())
+    let _ = routes.stores[0].evict("left")
+    assert has_direct_child(routes, root) && !has_direct_child(routes, other)
+    let _ = routes.stores[0].evict("right")
+    assert !has_direct_child(routes, root)
+}

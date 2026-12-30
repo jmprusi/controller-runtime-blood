@@ -1,0 +1,7 @@
+apiVersion: lab.example/v1
+kind: Greeting
+metadata:
+  name: hello
+  namespace: greeting-lab
+spec:
+  message: Hello from Blood

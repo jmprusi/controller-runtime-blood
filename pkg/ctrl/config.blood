@@ -1,0 +1,65 @@
+namespace ctrl
+
+// Keep the credential choice exclusive. No credential lookup happens
+// until the caller opens a client or starts the manager.
+priv enum Source {
+    Kubeconfig { selector: mirror.runtime.Kubeconfig },
+    Token { endpoint: str, ca: str, token: str },
+}
+
+/// Reuse one explicit cluster selection for direct reads, manager
+/// registrations, and controllers. No ambient kubeconfig fallback.
+pub struct Config {
+    priv source: Source,
+    /// When enabled every API connection must negotiate HTTP/2.
+    pub http2: bool = false,
+}
+
+pub fn Config.kubeconfig(selector: mirror.runtime.Kubeconfig) -> Config from {} {
+    Config { source: .Kubeconfig { selector: selector.clone() } }
+}
+
+pub fn Config.bearer(endpoint: str, ca_file: str, token_file: str) -> Config from {} fails { mirror.runtime.Error } {
+    if !endpoint.starts_with("https://") || ca_file.is_empty() || token_file.is_empty() {
+        fail mirror.runtime.Error { message: "expected HTTPS with explicit CA and token files" }
+    }
+    Config { source: .Token { endpoint: endpoint.clone(), ca: ca_file.clone(), token: token_file.clone() } }
+}
+
+/// Use the Kubernetes service address and the projected service account
+/// directory. Reads the environment only on this explicit path.
+pub fn Config.in_cluster() -> Config from {} needs { std.sys.Env } fails { mirror.runtime.Error } {
+    let endpoint = mirror.runtime.in_cluster_endpoint()?
+    let dir = "/var/run/secrets/kubernetes.io/serviceaccount"
+    Config.bearer(endpoint, "$dir/ca.crt", "$dir/token")?
+}
+
+pub fn Config.client(config: Config) -> mirror.runtime.ApiClient from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Clock } fails { mirror.runtime.Error, std.sys.IoError } {
+    match config.source {
+        .Kubeconfig { selector } => {
+            if config.http2 { mirror.runtime.ApiClient.from_kubeconfig_http2(selector)? }
+            else { mirror.runtime.ApiClient.from_kubeconfig(selector)? }
+        },
+        .Token { endpoint, ca, token } => {
+            if config.http2 { mirror.runtime.ApiClient.open_http2(endpoint, ca, token)? }
+            else { mirror.runtime.ApiClient.open(endpoint, ca, token)? }
+        },
+    }
+}
+
+/// A plain registration for advanced users and custom policies.
+pub fn Config.registration(config: Config, resource: mirror.runtime.Resource, selector: str)
+    -> mirror.runtime.Registration from {} {
+    let reg = match config.source {
+        .Kubeconfig { selector: kube } => mirror.runtime.Registration.from_kubeconfig(kube, resource, selector),
+        .Token { endpoint, ca, token } => {
+            let item = mirror.runtime.Registration.new(endpoint, resource, selector)
+            item.ca_file = ca.clone()
+            item.token_file = token.clone()
+            move item
+        },
+    }
+    reg.http2 = config.http2
+    move reg
+}

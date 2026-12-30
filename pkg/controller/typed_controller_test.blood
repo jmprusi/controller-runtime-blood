@@ -1,0 +1,227 @@
+namespace mirror.runtime
+
+priv shareable service TypedSideEffect {
+    fn record(key: str) -> Result<ReconcileResult, Error>;
+}
+
+priv layer TypedTestHandler: TypedSideEffect {
+    fn record(key: str) -> Result<ReconcileResult, Error> {
+        if key == "terminal" { return .Err(Error.terminal("stop")) }
+        if key == "exhaust" { return .Err(Error { message: "retry" }) }
+        .Ok(ReconcileResult {})
+    }
+}
+
+test "typed controller drains delayed retries and successful polls on a closed stream" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(5)
+    defer std.sync.Channel.release(move source)
+    for k in ["later", "poll", "transient", "terminal", "exhaust"] {
+        assert source.send(TypedRequest { key: k.clone() }).is_ok()
+    }
+    std.sync.Channel.close(source)
+    let config = TypedController { retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 } }
+    let later = std.sync.Atomic.new<u64>(0)
+    let poll = std.sync.Atomic.new<u64>(0)
+    let transient = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live, TypedTestHandler } {
+        let report = config.run(source) { key =>
+            if key == "later" && later.fetch_add(1, .SeqCst) == 0 {
+                Result.Ok(ReconcileResult { requeue: true, requeue_after_ms: 1 })
+            } else if key == "poll" && poll.fetch_add(1, .SeqCst) == 0 {
+                Result.Ok(ReconcileResult { requeue: true })
+            } else if key == "transient" && transient.fetch_add(1, .SeqCst) == 0 {
+                Result.Err(Error { message: "busy", retry_after_ms: 5 })
+            } else { TypedSideEffect.record(key) }
+        }?
+        let expected = TypedReport { attempts: 9, successes: 5, errors: 4, retries: 2, terminal: 1, exhausted: 1 }
+        assert report == expected
+        assert later.load(.Acquire) == 2 && poll.load(.Acquire) == 2 && transient.load(.Acquire) == 2
+    }
+}
+
+test "typed controller pauses a full stream and cancellation joins each running callback" {
+    let source = std.sync.Channel.new<TypedRequest<u64>>(2)
+    defer std.sync.Channel.release(move source)
+    let started = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move started)
+    let blocked = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move blocked)
+    let exited = std.sync.Atomic.new<u64>(0)
+    assert source.send(TypedRequest { key: 1u64 }).is_ok()
+    assert source.send(TypedRequest { key: 2u64 }).is_ok()
+    let config = TypedController { workers: 4, max_pending: 1 }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let runner = fork {
+                let _ = try config.run(source) { key =>
+                    let _ = started.send(key)
+                    let _ = blocked.recv() ?? ()
+                    let _ = exited.fetch_add(1, .SeqCst)
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            let first = started.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move runner)
+            assert first == .Ok(1)
+        }
+    }
+    assert exited.load(.Acquire) == 1
+    assert !source.is_closed() && source.try_recv() is .Ok(second) && second.key == 2
+    assert !blocked.is_closed()
+}
+
+@derive(Eq, Hash)
+priv struct ShardJob { tenant: str, partition: u64 }
+
+test "typed controller serializes one composite key while unrelated workers progress" {
+    let source = std.sync.Channel.new<TypedRequest<ShardJob>>(0)
+    defer std.sync.Channel.release(move source)
+    let started = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move started)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let active = std.sync.Atomic.new<u64>(0)
+    let overlap = std.sync.Atomic.new<bool>(false)
+    let config = TypedController { workers: 2 }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let runner = fork {
+                try config.run(source) { key =>
+                    if key.partition == 0 && active.fetch_add(1, .SeqCst) != 0 { overlap.store(true, .SeqCst) }
+                    let _ = started.send(key.partition)
+                    let _ = release.recv() ?? ()
+                    if key.partition == 0 { let _ = active.fetch_sub(1, .SeqCst) }
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            for i in [0u64, 0u64, 0u64, 1u64] {
+                let task = TypedRequest { key: ShardJob { tenant: "dev/a", partition: i } }
+                let _ = source.send(move task)
+            }
+            std.sync.Channel.close(source)
+            let first = started.recv_timeout(2_000_000_000)
+            let second = started.recv_timeout(2_000_000_000)
+            std.sync.Channel.close(release)
+            let result = std.tasks.Task.join_ok(move runner)
+            assert (first == .Ok(0) && second == .Ok(1)) || (first == .Ok(1) && second == .Ok(0))
+            assert !overlap.load(.Acquire) && active.load(.Acquire) == 0
+            let expected = TypedReport { attempts: 3, successes: 3 }
+            assert result is .Ok(report) && report == expected
+        }
+    }
+}
+
+test "typed controller rejects invalid settings and implicit annotation writes" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(1)
+    defer std.sync.Channel.release(move source)
+    assert source.send(TypedRequest { key: "untouched" }).is_ok()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        for config in [TypedController { workers: 0 }, TypedController { workers: 33 },
+            TypedController { max_pending: 0 },
+            TypedController { retry: mirror.workqueue.RetryPolicy { qps: 1 } },
+            TypedController { retry: mirror.workqueue.RetryPolicy { attempts: 33 } }] {
+            let result = try config.run(source) { _key => Result.Ok(ReconcileResult {}) }
+            assert result.is_err()
+        }
+        let config = TypedController {}
+        let failed = try config.run(source) { key =>
+            Result.Ok(ReconcileResult { changes: [Annotation { key: key.clone(), value: .None }] })
+        }
+        assert failed.is_err()
+    }
+    assert !source.is_closed()
+}
+
+test "typed controller promotes due keys before new arrivals while every worker is busy" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(0)
+    defer std.sync.Channel.release(move source)
+    let order = std.sync.Channel.new<str>(5)
+    defer std.sync.Channel.release(move order)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let later = std.sync.Atomic.new<u64>(0)
+    let config = TypedController {}
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Test } {
+        scope {
+            let runner = fork {
+                try config.run(source) { key =>
+                    let _ = order.send(key.clone())
+                    if key == "busy" {
+                        let _ = started.send(())
+                        let _ = release.recv() ?? ()
+                    }
+                    if key == "later" && later.fetch_add(1, .SeqCst) == 0 {
+                        Result.Ok(ReconcileResult { requeue_after_ms: 10 })
+                    } else { Result.Ok(ReconcileResult {}) }
+                }
+            }
+            for key in ["later", "busy", "tail", "barrier"] {
+                if key == "tail" {
+                    assert started.recv_timeout(2_000_000_000).is_ok()
+                    std.sys.Clock.TestControl.advance(std.time.millis(25))
+                }
+                assert source.send(TypedRequest { key: key.clone() }).is_ok()
+            }
+            std.sync.Channel.close(source)
+            std.sync.Channel.close(release)
+            let result = std.tasks.Task.join_ok(move runner)
+            assert result is .Ok(done) && done.successes == 5
+        }
+    }
+    for key in ["later", "busy", "later", "tail", "barrier"] {
+        assert order.try_recv() is .Ok(received) && received == key
+    }
+}
+
+test "typed deadlines keep handled results and measure independent attempts" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(3)
+    defer std.sync.Channel.release(move source)
+    for k in ["handled", "terminal", "retry"] {
+        assert source.send(TypedRequest { key: k.clone() }).is_ok()
+    }
+    std.sync.Channel.close(source)
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let retry = std.sync.Atomic.new<u64>(0)
+    let config = TypedController {
+        reconcile_timeout_ms: 20,
+        retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 1, attempts: 2 },
+    }
+    let meters = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
+    defer close_measures(move meters)
+    let queues = Vec.new_linear<std.sync.Mutex<mirror.workqueue.QueueMetrics>>()
+    defer close_queue_measures(move queues)
+    let lifecycle = new_lifecycle(1)
+    for name in ["source", "source/typed"] {
+        meters.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: 1 }))
+        queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+        lifecycle.controllers.push(controller_metrics(name))
+    }
+    lifecycle.measures = .Some(meters)
+    lifecycle.queues = .Some(queues)
+    lifecycle.typed_stages = 1
+    let observer = Observer { lifecycle, id: 1, name: "source" }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        let report = run_typed(config, source, .Some(observer)) { key =>
+            if key == "retry" && retry.fetch_add(1, .SeqCst) != 0 { Result.Ok(ReconcileResult {}) }
+            else {
+                let _ = gate.recv_timeout(1_000_000_000)
+                if key == "terminal" { Result.Err(Error.terminal("handled")) }
+                else if key == "retry" { Result.Err(Error { message: "retry" }) }
+                else { Result.Ok(ReconcileResult {}) }
+            }
+        }?
+        let expected = TypedReport { attempts: 4, successes: 2, errors: 2, retries: 1, terminal: 1 }
+        assert report == expected
+    }
+    let m = meters[1].with { mut counts => counts.clone() }
+    assert m.timeouts == 3 && m.errors == 2 && m.success == 2 && m.terminal == 1
+    let q = queues[1].with { mut counts => counts.snapshot() }
+    assert q.adds == 4 && q.retries == 1 && q.unfinished == 0
+    assert (queues[0].with { mut counts => counts.snapshot() }).adds == 0
+    let text = metrics_text(lifecycle)
+    assert !text.contains("mirror_active_workers{controller=\"source/typed\"}")
+    assert text.contains("controller_runtime_reconcile_timeouts_total{controller=\"source/typed\"} 3\n")
+}

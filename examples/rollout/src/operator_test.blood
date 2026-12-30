@@ -1,0 +1,38 @@
+namespace rollout
+
+test "the rollout reads only ConfigMap references under a Pod template" {
+    let root = mirror.runtime.Object { data: .None }
+    root.raw = r#"{
+        "metadata":{"annotations":{"reload.lab.example/configmaps":"unrelated"}},
+        "spec":{"template":{
+            "metadata":{"annotations":{"reload.lab.example/configmaps":"observed"}},
+            "spec":{
+                "volumes":[{"configMap":{"name":"direct"}},{"projected":{"sources":[
+                    {"configMap":{"name":"projected"}},{"secret":{"name":"excluded"}},{"configMap":{"name":false}}
+                ]}}],
+                "containers":[{"envFrom":[{"configMapRef":{"name":"env-from"}},{"secretRef":{"name":"excluded"}}],
+                    "env":[{"valueFrom":{"configMapKeyRef":{"name":"env"}}},{"valueFrom":{"secretKeyRef":{"name":"excluded"}}}]}],
+                "initContainers":[{"envFrom":[{"configMapRef":{"name":"init-from"}},{"configMapRef":{"name":"direct"}}],
+                    "env":[{"valueFrom":{"configMapKeyRef":{"name":"init"}}}]}],
+                "ephemeralContainers":[{"envFrom":[{"configMapRef":{"name":"excluded"}}]}]
+            }
+        }}
+    }"#
+    let (names, current) = references(root)
+    assert names == ["direct", "env", "env-from", "init", "init-from", "projected"]
+    assert current == .Some("observed")
+    root.raw = r#"{"metadata":{"annotations":{"reload.lab.example/configmaps":"unrelated"}}}"#
+    let (none, missing) = references(root)
+    assert none.is_empty() && missing.is_none()
+}
+
+test "the rollout encodes missing names, opaque revisions and a one-key merge patch" {
+    let rows = Map.new<str, mirror.runtime.ObjectRevision>()
+    rows.insert("z", mirror.runtime.ObjectRevision { uid: "uid-z", version: "44" })
+    rows.insert("b", mirror.runtime.ObjectRevision { uid: "uid-b", version: "opaque/\"&" })
+    rows.insert("other", mirror.runtime.ObjectRevision { uid: "hidden", version: "45" })
+    let encoded = snapshot(["a", "b", "z"], rows)
+    assert encoded == r#"{"a":null,"b":{"uid":"uid-b","resourceVersion":"opaque/\"&"},"z":{"uid":"uid-z","resourceVersion":"44"}}"#
+    let removed = template_patch(.None)
+    assert removed == r#"{"spec":{"template":{"metadata":{"annotations":{"reload.lab.example/configmaps":null}}}}}"#
+}

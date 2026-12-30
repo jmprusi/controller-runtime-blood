@@ -1,0 +1,100 @@
+namespace greeting
+
+test "generated cluster binding exposes maps, arrays, nullable fields and lossless JSON" {
+    let v1 = inventory_v1()?
+    assert v1.resource().ns == "" && v1.resource().kind == "Inventory"
+    assert INVENTORY_V1_LIST_KIND == "Registry"
+    let raw = r#"{"apiVersion":"lab.example/v1","kind":"Inventory","metadata":{"name":"pool","uid":"p","resourceVersion":"23"},"spec":{"ready":true,"endpoints":{"west":[{"endpointURL":"https://west","node-id":"one"},{"endpointURL":"https://backup"}]},"targetPort":"web","weight":1.2300000000000000000001,"timeoutSecs":30,"order":null,"vendor":{"id":9007199254740993123,"future":[]},"metadata":{"f":"v"},"tags":["api",null],"zero-false":false,"count":0}}"#
+    let item = v1.observe(mirror.runtime.Object.from_json(raw)?)?
+    assert item.observed.raw == raw
+    let spec = item.value.spec
+    assert spec.timeout_secs == 30 && spec.ready && spec.order.is_none()
+    assert spec.weight.text == "1.2300000000000000000001"
+    assert spec.zero_false == .Some(false) && spec.count == .Some(0)
+    assert std.json.encode(spec.target_port) == "\"web\""
+    assert std.json.encode(spec.vendor) == r#"{"id":9007199254740993123,"future":[]}"#
+    let .Some(endpoints) = spec.endpoints.get_view("west") else { assert false; return }
+    assert endpoints[0].endpoint_url == "https://west" && endpoints[0].node_id == .Some("one")
+    assert endpoints[1].node_id.is_none()
+    let .Some(tags) = spec.tags else { assert false; return }
+    assert tags[0] == .Some("api") && tags[1].is_none()
+    let encoded = std.json.encode(item.value)
+    assert encoded.contains("\"count\":0") && encoded.contains("\"zero-false\":false")
+    assert !encoded.contains("\"order\"") && encoded.contains("\"timeoutSecs\":30")
+    let numeric = v1.decode(mirror.runtime.Object.from_json(raw.replace("\"web\"", "8080"))?)?
+    assert std.json.encode(numeric.spec.target_port) == "8080"
+    for bad in [
+        raw.replace("timeoutSecs", "missing"), raw.replace("\"ready\":true", "\"ready\":1"),
+        raw.replace(":30,", ":2147483648,"), raw.replace("v1\"", "v1alpha1\""),
+        raw.replace("\"name\":", "\"namespace\":\"dev\",\"name\":"),
+    ] {
+        let obj = mirror.runtime.Object.from_json(bad)?
+        let invalid: Option<InventoryV1> = try v1.decode(obj)
+        assert invalid.is_none()
+    }
+}
+
+test "generated cluster binding selects a served non-storage version" {
+    let target = legacy_inventory_v1alpha1()?
+    assert target.resource().version == "lab.example/v1alpha1"
+    let raw = r#"{"apiVersion":"lab.example/v1alpha1","kind":"Inventory","metadata":{"name":"x","uid":"uid-1","resourceVersion":"1"},"spec":{"legacyName":"old"}}"#
+    let item = target.decode(mirror.runtime.Object.from_json(raw)?)?
+    assert item.spec.legacy_name == "old"
+}
+
+test "generated cluster binding validates the CRD-specific list kind before I/O" {
+    let v1 = inventory_v1()?
+    let steps: Vec<mirror.runtime.ApiStep> = [
+        mirror.runtime.ApiStep {
+            method: "GET", path: "/apis/lab.example/v1",
+            reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"inventories","kind":"Inventory","namespaced":false}]}"#,
+        },
+        mirror.runtime.ApiStep {
+            method: "GET", path: "/apis/lab.example/v1/inventories",
+            reply: r#"{"apiVersion":"lab.example/v1","kind":"Registry","metadata":{"resourceVersion":"41"},"items":[]}"#,
+        },
+    ]
+    let script = mirror.runtime.ApiScript.new(move steps)?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let bad = mirror.runtime.ListOptions { list_kind: "InventoryList" }
+        let rejected: Option<mirror.runtime.TypedList<InventoryV1>> = try api.list_typed(v1, bad)
+        assert rejected.is_none()
+        let list = api.list_typed(v1, mirror.runtime.ListOptions {})?
+        assert list.kind == "Registry" && list.resource_version == "41" && list.items.is_empty()
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "generated cluster binding registers both descriptors while preserving list kind and scope" {
+    let registry = mirror.runtime.Scheme.new()
+    let current = inventory_v1_type()
+    let legacy = legacy_inventory_v1alpha1_type()
+    assert !current.namespaced && !legacy.namespaced
+    assert current.list_kind == "Registry" && legacy.list_kind == "Registry"
+    registry.register_hub(current, .None)?
+    registry.register_spoke(legacy, .None, |item| .Ok(item.raw.clone()), |item| .Ok(item.raw.clone()))?
+    let .Some(found) = registry.lookup("lab.example/v1alpha1", "Inventory") else { assert false; return }
+    assert found.version == legacy.version && found.list_kind == "Registry"
+    let scoped = registry.typed<InventoryV1>(current.version, current.kind, "")?
+    assert scoped.resource().kind == "Inventory"
+    assert (try registry.typed<InventoryV1>(current.version, current.kind, "dev")).is_err()
+}
+
+test "generated cluster binding apply intent distinguishes omission from empty collections and zero values" {
+    let patch = InventoryV1Apply {}
+    assert std.json.encode(patch) == "{}"
+    let sparse = InventoryV1ApplySpec {
+        ready: .Some(false), count: .Some(0), zero_false: .Some(false), tags: .Some([]),
+    }
+    patch.spec = .Some(move sparse)
+    let raw = std.json.encode(patch)
+    assert raw.contains(r#""ready":false"#) && raw.contains(r#""count":0"#)
+    assert raw.contains(r#""zero-false":false"#) && raw.contains(r#""tags":[]"#)
+    assert !raw.contains("endpoints") && !raw.contains("weight") && !raw.contains("metadata")
+    let registration = inventory_v1_fake_resource()?
+    assert registration.plural == "inventories" && registration.apply && !registration.status
+    assert !registration.descriptor.namespaced && registration.descriptor.list_kind == "Registry"
+}

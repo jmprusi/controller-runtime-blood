@@ -1,0 +1,50 @@
+namespace mirror.runtime
+
+// Extractors belong to the producer task. Only the index data and a reference
+// to the corresponding registration and extractor position enter shared state.
+@derive(Copy)
+priv struct CallbackRef { id: u64, position: u64 }
+priv struct LocalIndex { id: u64, alias: str, extract: fn(Object) -> Vec<str> }
+
+priv fn feed_callbacks<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, source: Feed)
+    -> Vec<LocalIndex> from {} fails { Error } {
+    let callbacks = Vec.new<LocalIndex>()
+    for sub in source.subscribers {
+        let entry = m.entries[sub.id]
+        for field in entry.indexes {
+            if !field.callback || !same_kind(source.resource, field.resource) { continue }
+            let .Some(extract) = entry.reconciler.index_keys(field.resource, field.path) else {
+                fail Error { message: "missing cache index callback ${field.path}" }
+            }
+            callbacks.push(LocalIndex { id: sub.id, alias: field.path.clone(), extract })
+        }
+    }
+    callbacks
+}
+
+priv fn static_reader(source: Feed, items: Vec<Object>, callbacks: Vec<LocalIndex>) -> ReaderStore from {} fails { Error } {
+    let store = new_reader_store(source.resource, source.paths)?
+    for i in 0..callbacks.len() {
+        let index = callbacks[i]
+        store.indexes.push(CacheIndex {
+            path: index.alias.clone(), fields: [], callback: .Some(CallbackRef { id: index.id, position: i }),
+            by_name: Map.new<str, Vec<str>>(), by_key: Map.new<str, IndexMembers<str>>(),
+        })
+    }
+    if source.readable {
+        for item in items { change_static_reader(mut store, item, false, callbacks)? }
+    }
+    store
+}
+
+priv fn change_static_reader(mut store: ReaderStore, obj: Object, deleted: bool, callbacks: Vec<LocalIndex>) fails { Error } {
+    if !change_reader_object(mut store, obj, deleted)? { return }
+    let key = scope_key(store.resource.ns, obj.metadata.ns, obj.metadata.name)
+    for field in mut store.indexes {
+        if !deleted && field.callback is .Some(cb) {
+            let extract = callbacks[cb.position].extract
+            let keys = unique_keys(extract(obj).clone())
+            set_index_keys(mut field, key, move keys)
+        } else { change_index(mut field, key, obj, deleted) }
+    }
+}

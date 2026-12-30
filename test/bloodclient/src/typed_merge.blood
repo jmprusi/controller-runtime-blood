@@ -1,0 +1,68 @@
+namespace bloodclient
+
+// Deliberately model only the fields this consumer knows how to edit.
+// In particular an element of containers may include env, resources and
+// other fields that make replacement of the array unsafe.
+@derive(std.Json)
+priv struct DeploymentEdit {
+    metadata: DeploymentIdentity,
+    spec: DeploymentFields,
+    @std.Json(omit_empty: true)
+    status: Option<DeploymentState>,
+}
+
+@derive(std.Json)
+priv struct DeploymentIdentity { name: str, labels: Map<str, str> }
+
+@derive(std.Json)
+priv struct DeploymentFields {
+    replicas: i64,
+    @std.Json(omit_empty: true)
+    template: Option<DeploymentTemplate>,
+}
+
+@derive(std.Json)
+priv struct DeploymentTemplate { spec: PodFields }
+@derive(std.Json)
+priv struct PodFields { containers: Vec<ContainerFields> }
+@derive(std.Json)
+priv struct ContainerFields { name: str, image: str }
+
+@derive(std.Json)
+priv struct DeploymentState {
+    @std.Json(rename: "readyReplicas", omit_empty: true)
+    ready: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct DeploymentInput { observed: str, desired: str, status: bool }
+
+priv fn edit_deployment(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<DeploymentInput>(body)?
+    let desired = std.json.decode<DeploymentEdit>(input.desired)?
+    let api = if endpoint.starts_with("--kubeconfig=") {
+        mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig { path: endpoint[13..].clone() })?
+    } else {
+        mirror.runtime.ApiClient.open(endpoint, "", "")?
+    }
+    defer mirror.runtime.ApiClient.close(move api)
+    let result = try {
+        let obj = mirror.runtime.Object.from_json(input.observed)?
+        let resource = mirror.runtime.Resource { version: "apps/v1", kind: "Deployment", ns: obj.metadata.ns.clone() }
+        let binding = resource.typed<DeploymentEdit>()?
+        let changed = if input.status {
+            api.merge_status_typed(binding, obj, desired)?
+        } else {
+            api.merge_typed(binding, obj, desired)?
+        }
+        if changed { "written" } else { "unchanged" }
+    } catch {
+        mirror.runtime.Error { http_code: 409, code: 409, .. } => "conflict",
+        mirror.runtime.Error { http_code: 0, code: 0, .. } => "rejected",
+        std.json.Bad { .. } => "rejected",
+        e => fail e,
+    }
+    std.sys.Stdio.write_out(result)?
+}

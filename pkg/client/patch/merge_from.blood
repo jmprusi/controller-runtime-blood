@@ -1,0 +1,129 @@
+namespace mirror.runtime
+
+// LIST rows can omit kind and apiVersion. Their presence must stay
+// unchanged and any explicit value must match the discovered resource.
+priv fn validate_merge_document(obj: Object, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    unique_patch_keys(doc)?
+    match_identity(doc, "apiVersion", obj.version)?
+    match_identity(doc, "kind", obj.kind)?
+    let meta = doc.field("metadata")?
+    if meta.field("name")?.as_str()? != obj.metadata.name ||
+        meta.field("uid")?.as_str()? != obj.metadata.uid ||
+        meta.field("resourceVersion")?.as_str()? != obj.metadata.version {
+        fail Error { message: "merge object identity or revision mismatch" }
+    }
+    if obj.metadata.ns.is_empty() {
+        match_identity(meta, "namespace", "")?
+    } else if meta.field("namespace")?.as_str()? != obj.metadata.ns {
+        fail Error { message: "merge object namespace mismatch" }
+    }
+    for key in ["labels", "annotations"] {
+        let .Some(entries) = meta.get_field(key)? else { continue }
+        if entries.kind()? is .Null { continue }
+        loop {
+            let .Some(entry) = entries.next_field()? else { break }
+            if !(entry.value.kind()? is .Str) { fail Error { message: "expected strings in metadata.$key" } }
+        }
+    }
+}
+
+// JSON null assigns a deletion in merge patch, so null can only be kept
+// from an existing member or written as part of a complete array.
+priv fn merge_change(old: Option<std.json.Cursor>, next: std.json.Cursor) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    if old is .Some(previous) {
+        if previous.kind()? is .Object && next.kind()? is .Object {
+            return merge_delta(previous, next)?
+        }
+        if child_matches(next, previous, true)? { return .None }
+    }
+    match next.kind()? {
+        .Null => fail Error { message: "merge patch cannot assign null to an object member" },
+        .Object => reject_child_deletions(next)?,
+        _ => {},
+    }
+    let value = std.bytes.to_str(next.raw()?) ?? fail Error { message: "invalid merge value" }
+    .Some(move value)
+}
+
+// Index the before-image once per map. A key left over after consuming
+// the desired members is an explicit removal, even when it held null.
+priv fn merge_delta(before: std.json.Cursor, after: std.json.Cursor) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    let members = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let old = before
+    loop {
+        let .Some(field) = old.next_field()? else { break }
+        members.insert(field.key_str()?, values.len())
+        values.push(field.value)
+    }
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let changed = false
+    let desired = after
+    loop {
+        let .Some(field) = desired.next_field()? else { break }
+        let key = field.key_str()?
+        let previous: Option<std.json.Cursor> = if members.remove(key) is .Some(i) { .Some(values[i]) } else { .None }
+        let .Some(value) = merge_change(previous, field.value)? else { continue }
+        if changed { out.push_str(",") }
+        changed = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(value)
+    }
+    for key in move members.keys() {
+        if changed { out.push_str(",") }
+        changed = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":null")
+    }
+    if !changed { return .None }
+    out.push_str("}")
+    .Some(std.text.Builder.finish(move out))
+}
+
+priv fn merge_from_patch(obj: Object, desired_json: str) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    require_revision(obj)?
+    validate_op(obj.operation("patch"))?
+    let before = document(obj.raw)?
+    let after = document(desired_json)?
+    validate_merge_document(obj, before)?
+    validate_merge_document(obj, after)?
+    let .Some(delta) = merge_delta(before, after)? else { return .None }
+    let fields = document(delta)?
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        match std.text.lower(key) {
+            "status" | "apiversion" | "kind" => fail Error { message: "merge cannot modify $key" },
+            "metadata" => {
+                if key != "metadata" { fail Error { message: "invalid metadata key" } }
+                let meta = field.value
+                loop {
+                    let .Some(member) = meta.next_field()? else { break }
+                    let name = member.key_str()?
+                    if name != "labels" && name != "annotations" {
+                        fail Error { message: "merge cannot modify metadata.$name" }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .Some(move delta)
+}
+
+/// Compare a complete modified copy of observed.raw with the original.
+/// Omitted fields are deletions. Arrays are replaced as a unit. Only labels
+/// and annotations may change within metadata, and status is protected.
+/// Returns true only after a successful optimistic write. Conflicts propagate.
+pub fn ApiClient.merge_from(mut api: ApiClient, observed: Object, desired_json: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(delta) = merge_from_patch(observed, desired_json)? else { return false }
+    api.patch_observed(observed, delta)?
+    true
+}

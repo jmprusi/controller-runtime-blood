@@ -1,0 +1,122 @@
+namespace bloodclient
+
+priv fn waiting_condition(name: str) -> GreetingV1ApplyStatusConditionsItem from {} {
+    GreetingV1ApplyStatusConditionsItem {
+        type_field: .Some(name.clone()), status: .Some("False"), observed_generation: .Some(0),
+        reason: .Some("Waiting"), message: .Some(""), last_transition_time: .Some("2026-01-01T00:00:00Z"),
+    }
+}
+
+// Use the same generated input and output types against both kube-apiserver
+// and the generated in-memory resource. No caller supplies an identity body.
+priv fn apply_greeting(mut api: mirror.runtime.ApiClient, ns: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let binding = greeting_v1(ns)?
+    let desired = GreetingV1Apply { spec: .Some(GreetingV1ApplySpec { message: .Some("written") }) }
+    let writer = mirror.runtime.ApplyOptions { field_manager: "writer", dry_run: true }
+    let preview = api.apply_typed(binding, "sample", desired, writer)?
+    if preview.value.spec.message != "written" || !preview.observed.metadata.version.is_empty() {
+        fail mirror.runtime.Error { message: "invalid generated preview" }
+    }
+    writer.dry_run = false
+    let first = api.apply_typed(binding, "sample", desired, writer)?
+    let labels = Map.new<str, str>()
+    labels.insert("team", "blue")
+    let intent = GreetingV1Apply { metadata: .Some(mirror.runtime.ApplyMetadata { labels: .Some(move labels) }) }
+    let labeled = api.apply_typed(binding, "sample", intent, mirror.runtime.ApplyOptions { field_manager: "labeler" })?
+    let status = GreetingV1ApplyStatus {
+        observed_generation: .Some(0), ready: .Some(false), reason: .Some(""), conditions: .Some([waiting_condition("Ready")]),
+    }
+    let observer = mirror.runtime.ApplyOptions { field_manager: "observer", force: true }
+    let stale = try {
+        let _ = api.apply_typed_status(first, status, observer)?
+        false
+    } catch {
+        mirror.runtime.Error { code: 409, .. } => true,
+        err => fail err,
+    }
+    if !stale { fail mirror.runtime.Error { message: "stale status accepted" } }
+    observer.force = false
+    let current = api.apply_typed_status(labeled, status, observer)?
+    let peer = GreetingV1ApplyStatus { conditions: .Some([waiting_condition("Synced")]) }
+    let result = api.apply_typed_status(current, peer, mirror.runtime.ApplyOptions { field_manager: "sync" })?
+    let .Some(snapshot) = result.value.status else { fail mirror.runtime.Error { message: "no returned status" } }
+    if snapshot.ready != .Some(false) || snapshot.observed_generation != .Some(0) ||
+        snapshot.reason != .Some("") || !(snapshot.conditions is .Some(items) && items.len() == 2) ||
+        result.value.spec.message != "written" || result.observed.metadata.uid != first.observed.metadata.uid ||
+        mirror.runtime.lookup(result.observed.metadata.labels, "team") != .Some("blue") {
+        fail mirror.runtime.Error { message: "independent field ownership was lost" }
+    }
+    result.observed.raw.clone()
+}
+
+priv fn generated_apply(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer mirror.runtime.ApiClient.close(move api)
+    let _ = apply_greeting(mut api, ns)?
+}
+
+priv fn fake_greeting(ns: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let fake = mirror.runtime.ApiFake.new([greeting_v1_fake_resource()?])?
+    defer mirror.runtime.ApiFake.close(move fake)
+    let api = fake.client()
+    defer mirror.runtime.ApiClient.close(move api)
+    apply_greeting(mut api, ns)?
+}
+
+test "generated apply configurations exercise independent object and status managers in a fake" {
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let saved = mirror.runtime.Object.from_json(fake_greeting("dev")?)?
+        assert saved.metadata.ns == "dev" && !saved.metadata.uid.is_empty() && !saved.metadata.version.is_empty()
+    }
+}
+
+test "generated apply configurations reject wrong targets before discovery or writes" {
+    let script = mirror.runtime.ApiScript.new([])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let options = mirror.runtime.ApplyOptions { field_manager: "test", force: true }
+    let intent = GreetingV1Apply { spec: .Some(GreetingV1ApplySpec { message: .Some("new") }) }
+    let status = GreetingV1ApplyStatus { ready: .Some(true) }
+    let raw = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"sample","namespace":"test","uid":"original","resourceVersion":"20"},"spec":{"message":"old"}}"#
+    let binding = greeting_v1("test")?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        for target in [
+            mirror.runtime.Resource { version: "lab.example/v2", kind: "Greeting", ns: "test" },
+            mirror.runtime.Resource { version: "lab.example/v1", kind: "Other", ns: "test" },
+            mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "" },
+            mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "*" },
+            mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "prod+test" },
+        ] {
+            let other = target.typed<GreetingV1>()?
+            let attempt: Option<mirror.runtime.TypedObject<GreetingV1>> = try api.apply_typed(other, "sample", intent, options)
+            assert attempt.is_none()
+        }
+        let invalid: Option<mirror.runtime.TypedObject<GreetingV1>> = try api.apply_typed(binding, "a/b", intent, options)
+        assert invalid.is_none()
+        for change in ["kind", "version", "name", "uid", "ns", "revision", "preview", "original"] {
+            let current = binding.observe(mirror.runtime.Object.from_json(raw)?)?
+            match change {
+                "kind" => current.observed.kind = "Other",
+                "version" => current.observed.version = "lab.example/v2",
+                "name" => current.observed.metadata.name = "different",
+                "uid" => current.observed.metadata.uid = "changed",
+                "ns" => current.observed.metadata.ns = "other",
+                "revision" => current.observed.metadata.version = "21",
+                "preview" => current.observed.metadata.version = "",
+                _ => current.observed.raw = raw.replace("Greeting", "Other"),
+            }
+            let wrong: Option<mirror.runtime.TypedObject<GreetingV1>> = try api.apply_typed_status(current, status, options)
+            assert wrong.is_none()
+        }
+    }
+    assert script.verify()?.is_empty()
+}

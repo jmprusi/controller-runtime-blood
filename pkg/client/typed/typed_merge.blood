@@ -1,0 +1,139 @@
+namespace mirror.runtime
+
+// Map-to-map merge only writes the nested changes. Removing a member or
+// replacing any other value (including an array) overwrites the entire old
+// value, so the projection must have represented that value completely.
+priv fn safe_typed_delta(source: std.json.Cursor, projected: std.json.Cursor, delta: std.json.Cursor)
+    fails { Error, std.json.Bad } {
+    // Index both before-images once, borrowing any large skipped subtrees.
+    let actual = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let a = source
+    loop {
+        let .Some(field) = a.next_field()? else { break }
+        actual.insert(field.key_str()?, values.len())
+        values.push(field.value)
+    }
+    let before = Map.new<str, u64>()
+    let b = projected
+    if projected.kind()? is .Object {
+        loop {
+            let .Some(field) = b.next_field()? else { break }
+            before.insert(field.key_str()?, values.len())
+            values.push(field.value)
+        }
+    }
+    let changes = delta
+    loop {
+        let .Some(field) = changes.next_field()? else { break }
+        let key = field.key_str()?
+        let .Some(i) = actual.lookup(key) else { continue }
+        let raw = values[i]
+        let previous = before.lookup(key)
+        if field.value.kind()? is .Object && raw.kind()? is .Object {
+            let old = if previous is .Some(j) { values[j] } else { std.json.Cursor.new(b"{}") }
+            safe_typed_delta(raw, old, field.value)?
+        } else {
+            let .Some(j) = previous else { fail Error { message: "typed merge would replace unseen data" } }
+            if !child_matches(values[j], raw, true)? {
+                fail Error { message: "typed merge would replace incompletely observed data" }
+            }
+        }
+    }
+}
+
+priv fn validate_typed_delta(delta: std.json.Cursor) fails { Error, std.json.Bad } {
+    let fields = delta
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        match std.text.lower(key) {
+            "status" | "apiversion" | "kind" => fail Error { message: "typed merge cannot change $key" },
+            "metadata" => {
+                if key != "metadata" { fail Error { message: "invalid typed metadata change" } }
+                let meta = field.value
+                loop {
+                    let .Some(change) = meta.next_field()? else { break }
+                    let name = change.key_str()?
+                    if name != "labels" && name != "annotations" {
+                        fail Error { message: "typed merge cannot change metadata.$name" }
+                    }
+                    // Null in the delta is a removal by omission. merge_delta
+                    // already rejects explicit null assignments in the input.
+                    let entries = change.value
+                    if entries.kind()? is .Null { continue }
+                    loop {
+                        let .Some(entry) = entries.next_field()? else { break }
+                        if !(entry.value.kind()? is .Str | .Null) {
+                            fail Error { message: "expected strings in metadata.$name" }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// A status patch carries only the changed members inside status. An omitted
+// or null observation has no prior members to protect on the first write.
+priv fn typed_status_delta(source: std.json.Cursor, before: std.json.Cursor, changes: std.json.Cursor)
+    -> str from {} fails { Error, std.json.Bad } {
+    let fields = changes
+    let .Some(status) = fields.next_field()? else { fail Error { message: "expected a status change" } }
+    if status.key_str()? != "status" || !(status.value.kind()? is .Object) || fields.next_field()?.is_some() {
+        fail Error { message: "typed status merge requires only an object-valued status change" }
+    }
+    if source.get_field("status")? is .Some(previous) {
+        match previous.kind()? {
+            .Null => {},
+            .Object => safe_typed_delta(source, before, changes)?,
+            _ => fail Error { message: "expected an observed status object" },
+        }
+    }
+    std.bytes.to_str(status.value.raw()?) ?? fail Error { message: "invalid status change" }
+}
+
+priv fn typed_merge_patch<T: std.Json>(binding: TypedResource<T>, observed: Object, desired: T, status_only: bool)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let original = binding.decode(observed)?
+    validate_op(observed.operation("patch"))?
+    let source = document(observed.raw)?
+    validate_merge_document(observed, source)?
+    let projected = std.json.encode(original)
+    let target = std.json.encode(desired)
+    let before = document(projected)?
+    let after = document(target)?
+    unique_patch_keys(before)?
+    unique_patch_keys(after)?
+    let .Some(delta) = merge_delta(before, after)? else { return .None }
+    let changes = document(delta)?
+    if status_only { return .Some(typed_status_delta(source, before, changes)?) }
+    validate_typed_delta(changes)?
+    safe_typed_delta(source, before, changes)?
+    .Some(move delta)
+}
+
+/// Compare the desired value with the same typed projection of the source
+/// revision. A different Scheme version must first be converted back to the
+/// observed binding. Unknown fields survive nested edits. Any removed or
+/// replaced subtree must have been fully visible to T. Returns false on no
+/// change and propagates conflicts without fetching or replaying.
+pub fn ApiClient.merge_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, observed: Object,
+    desired: T) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(delta) = typed_merge_patch(binding, observed, desired, false)? else { return false }
+    api.patch_observed(observed, delta)?
+    true
+}
+
+/// Compare two whole-object projections and patch only the changed members
+/// of status via /status. Mixed edits and removing status are rejected. Like
+/// merge_typed, this returns false on a no-op and never retries a conflict.
+pub fn ApiClient.merge_status_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, observed: Object,
+    desired: T) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(delta) = typed_merge_patch(binding, observed, desired, true)? else { return false }
+    api.patch_status(observed, delta)?
+    true
+}

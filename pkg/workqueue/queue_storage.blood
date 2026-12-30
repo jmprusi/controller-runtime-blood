@@ -1,0 +1,117 @@
+namespace mirror.workqueue
+
+/// Dispatcher-owned storage for an application's ready queue. Use only
+/// the containers your ordering policy needs. No state is shared between
+/// registrations, even when both controllers share an informer.
+pub struct ReadyStorage {
+    pub rows: Vec<str> = [],
+    pub fifo: std.VecDeque<str> = std.VecDeque.new<str>(),
+    pub priorities: Map<str, i32> = Map.new<str, i32>(),
+    pub positions: Map<str, u64> = Map.new<str, u64>(),
+    pub values: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Storage below the dirty set and rate limiter (client-go Queue[T]).
+/// Hooks are synchronous. Push inserts a distinct ready key, touch updates
+/// the position of an existing key, pop removes one ready key and len
+/// reports ready keys only. Keys are opaque and must be returned unchanged.
+/// The priority argument is the maximum seen while waiting for this turn.
+@derive(Copy)
+pub struct ReadyQueue {
+    pub start: fn(mut ReadyStorage, str, str, RetryPolicy),
+    pub push: fn(mut ReadyStorage, move str, i32),
+    pub touch: fn(mut ReadyStorage, str, i32),
+    pub pop: fn(mut ReadyStorage) -> Option<str>,
+    pub len: fn(ReadyStorage) -> u64,
+}
+
+priv struct ReadyBackend {
+    controller: str,
+    scope: str,
+    data: ReadyStorage,
+    count: u64 = 0,
+}
+
+priv fn length_matches(b: ReadyBackend, hooks: ReadyQueue) -> bool {
+    let count = hooks.len
+    count(b.data) == b.count
+}
+
+/// Install only on a fresh queue. The factory receives controller name,
+/// namespace scope and retry policy. A discarded initial LIST starts over
+/// with new storage. Invalid counts or keys permanently invalidate the queue.
+pub fn Queue.use_ready_queue(mut q: Queue, controller: str, scope: str,
+    hooks: ReadyQueue) -> bool {
+    if q.custom.is_some() || q.has_driver() || !q.keys.is_empty() || q.broken { return false }
+    let create = hooks.start
+    let data = ReadyStorage {}
+    create(mut data, controller, scope, q.policy)
+    let b = ReadyBackend {
+        controller: controller.clone(), scope: scope.clone(),
+        data,
+    }
+    q.custom = .Some(hooks)
+    q.broken = !length_matches(b, hooks)
+    q.storage = .Some(std.Box.new(move b))
+    !q.broken
+}
+
+pub fn Queue.valid(q: Queue) -> bool { !q.broken }
+
+priv fn reset_custom(mut q: Queue) {
+    let .Some(hooks) = q.custom else { return }
+    let .Some(boxed) = q.storage.take() else { return }
+    let b = boxed.take()
+    let fresh = hooks.start
+    let data = ReadyStorage {}
+    fresh(mut data, b.controller, b.scope, q.policy)
+    b.data = move data
+    b.count = 0
+    q.broken = q.broken || !length_matches(b, hooks)
+    boxed.set(move b)
+    q.storage = .Some(move boxed)
+}
+
+priv fn push_custom(mut q: Queue, move key: str, priority: i32) {
+    if q.broken { return }
+    let .Some(hooks) = q.custom else { return }
+    let .Some(boxed) = q.storage.take() else { return }
+    let b = boxed.take()
+    let insert = hooks.push
+    insert(mut b.data, move key, priority)
+    b.count += 1
+    q.broken = !length_matches(b, hooks)
+    boxed.set(move b)
+    q.storage = .Some(move boxed)
+}
+
+priv fn touch_custom(mut q: Queue, key: str, priority: i32) {
+    if q.broken { return }
+    let .Some(hooks) = q.custom else { return }
+    let .Some(boxed) = q.storage.take() else { return }
+    let b = boxed.take()
+    let touch = hooks.touch
+    touch(mut b.data, key, priority)
+    q.broken = !length_matches(b, hooks)
+    boxed.set(move b)
+    q.storage = .Some(move boxed)
+}
+
+priv fn pop_custom(mut q: Queue) -> Option<str> from {} {
+    if q.broken || !q.has_ready() { return .None }
+    let .Some(hooks) = q.custom else { return .None }
+    let .Some(boxed) = q.storage.take() else { return .None }
+    let b = boxed.take()
+    let pop = hooks.pop
+    let result = pop(mut b.data).clone()
+    b.count -= 1
+    q.broken = !length_matches(b, hooks)
+    boxed.set(move b)
+    q.storage = .Some(move boxed)
+    // The dirty set is authoritative. Never dispatch an unknown, delayed
+    // or concurrent key, even if a buggy hook reports a plausible length.
+    if !q.broken && result is .Some(name) && q.keys.lookup(name) is .Some(state) &&
+        !state.running && state.slot == 0 { return .Some(name.clone()) }
+    q.broken = true
+    .None
+}

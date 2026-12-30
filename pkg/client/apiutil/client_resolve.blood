@@ -1,0 +1,129 @@
+namespace mirror.runtime
+
+/// A root resource's concrete GVK, plural REST resource and namespace scope.
+@derive(std.Json)
+pub struct RESTMapping {
+    @std.Json(rename: "apiVersion") pub api_version: str,
+    pub kind: str,
+    pub group: str,
+    pub version: str,
+    pub resource: str,
+    pub namespaced: bool,
+}
+
+@derive(std.Json)
+priv struct ServedVersion {
+    @std.Json(rename: "groupVersion") gv: str = "",
+    version: str = "",
+}
+
+@derive(std.Json)
+priv struct GroupDiscovery {
+    kind: str = "",
+    @std.Json(rename: "apiVersion") api_version: str = "",
+    name: str,
+    versions: Vec<ServedVersion>,
+    @std.Json(rename: "preferredVersion") preferred: Option<ServedVersion> = .None,
+}
+
+priv fn validate_mapping(group: str, kind: str, api_version: str) fails { Error } {
+    if !group.is_empty() && !valid_name(group, true) { fail Error { message: "invalid API group" } }
+    if !resource_name(std.text.lower(kind)) { fail Error { message: "invalid kind" } }
+    if api_version.is_empty() || (group.is_empty() && api_version == "v1") { return }
+    let parts = std.text.split_once(api_version, "/") ?? fail Error { message: "invalid API version" }
+    if group.is_empty() || parts.before != group || !valid_name(parts.after, false) {
+        fail Error { message: "API version does not match group" }
+    }
+}
+
+// Check every advertised pair before following even the first URL.
+priv fn group_versions(group: str, body: str) -> Vec<str> from {} fails { Error, std.json.Bad } {
+    let info = std.json.decode<GroupDiscovery>(body)?
+    if info.name != group || info.versions.is_empty() || (!info.kind.is_empty() && info.kind != "APIGroup") ||
+        (!info.api_version.is_empty() && info.api_version != "v1") {
+        fail Error { message: "invalid group discovery response" }
+    }
+    unique_patch_keys(std.json.Cursor.new(body))?
+    let preferred = info.preferred ?? ServedVersion {}
+    let versions = Vec.new<str>()
+    if !preferred.gv.is_empty() || !preferred.version.is_empty() { versions.push(preferred.gv.clone()) }
+    let seen = Map.new<str, bool>()
+    for entry in info.versions {
+        if !valid_name(entry.version, false) || entry.gv != "$group/${entry.version}" || seen.contains(entry.gv) {
+            fail Error { message: "invalid version in group discovery" }
+        }
+        seen.insert(entry.gv.clone(), true)
+        if entry.gv != preferred.gv || entry.version != preferred.version { versions.push(entry.gv.clone()) }
+    }
+    if versions.len() != info.versions.len() { fail Error { message: "preferred version is not served" } }
+    versions
+}
+
+priv fn served_versions(mut api: ApiClient, group: str) -> Vec<str> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if api.groups.get_view(group) is .Some(versions) { return versions.to_owned() }
+    let path = "/apis/$group"
+    let reply = api_request(mut api, WireRequest { method: "GET", path })?
+    let versions = group_versions(group, checked_body(move reply)?)?
+    api.groups.insert(group.clone(), versions.clone())
+    versions
+}
+
+/// Forget a group's version list and its resource lists, including pinned versions.
+/// The empty group identifies core v1. Existing informer bindings are unchanged.
+pub fn ApiClient.invalidate_group(mut api: ApiClient, group: str) {
+    let _ = api.groups.remove(group)
+    let prefix = "$group/"
+    for version in move api.discovered.keys() {
+        if (group.is_empty() && version == "v1") || version.starts_with(prefix) {
+            api.invalidate_discovery(version)
+        }
+    }
+}
+
+// Only a genuine kind miss can fall through to a lower-priority version.
+priv fn lookup_mapping(list: Discovery, group: str, kind: str) -> Option<RESTMapping> from {} fails { Error } {
+    let parts = std.text.split_once(list.version, "/") ?? std.text.Pair { before: "", after: list.version.clone() }
+    let version = parts.after
+    let root = ""
+    let namespaced = false
+    for item in list.resources {
+        if item.kind != kind || item.name.contains("/") { continue }
+        if !root.is_empty() || !resource_name(item.name) ||
+            (!item.group.is_empty() && item.group != group) || (!item.version.is_empty() && item.version != version) {
+            fail Error { message: "invalid or ambiguous resource for $kind" }
+        }
+        root = item.name.clone()
+        namespaced = item.namespaced
+    }
+    if root.is_empty() { return .None }
+    for item in list.resources {
+        if item.name == root && item.kind != kind { fail Error { message: "ambiguous resource for $kind" } }
+    }
+    .Some(RESTMapping { api_version: list.version.clone(), kind: kind.clone(), group: group.clone(), version,
+        resource: root, namespaced })
+}
+
+/// Pass an empty group for core, and an empty api_version for preferred-first
+/// resolution. An explicit full version such as "apps/v1" bypasses group discovery.
+pub fn ApiClient.resolve_kind(mut api: ApiClient, group: str, kind: str, api_version: str) -> RESTMapping from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    validate_mapping(group, kind, api_version)?
+    begin_discovery(mut api)
+    let versions: Vec<str> = if group.is_empty() { ["v1"] }
+        else if !api_version.is_empty() { [api_version.clone()] }
+        else { served_versions(mut api, group)? }
+    for gv in versions {
+        if api.discovered.get_view(gv) is .Some(snapshot) {
+            if lookup_mapping(snapshot, group, kind)? is .Some(found) { return move found }
+            if !api.refresh_on_miss { continue }
+        }
+        let prefix = if group.is_empty() { "/api/v1" } else { "/apis/$gv" }
+        fetch_resources(mut api, prefix, gv, false)?
+        let .Some(fresh) = api.discovered.get_view(gv) else { fail Error { message: "missing discovery entry" } }
+        if lookup_mapping(fresh, group, kind)? is .Some(found) { return move found }
+    }
+    fail Error { message: "kind $kind not found in served versions" }
+}

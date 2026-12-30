@@ -1,0 +1,18 @@
+namespace mirror.runtime
+
+// Read just the UID. Never copy a root payload or issue a network read to
+// deliver a key. The subscription checks this identity again under lock.
+priv fn request_identity(reader: CacheReader, req: Request) -> Option<Object> from {} {
+    let .Some(slot) = reader_slot(reader, req.resource) else { return .None }
+    let key = scope_key(reader.feeds.sources[slot].resource.ns, req.resource.ns, req.name)
+    let uid = reader.feeds.stores[slot].with { mut store =>
+        let .Some(obj) = store.objects.get_view(key) else { return "" }
+        obj.metadata.uid.clone()
+    }
+    if uid.is_empty() { return .None }
+    let identity = Object { version: req.resource.version.clone(), kind: req.resource.kind.clone(), data: .None }
+    identity.metadata.uid = move uid
+    identity.metadata.name = req.name.clone()
+    identity.metadata.ns = req.resource.ns.clone()
+    .Some(move identity)
+}

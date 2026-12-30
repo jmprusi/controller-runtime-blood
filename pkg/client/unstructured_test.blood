@@ -1,0 +1,123 @@
+namespace mirror.runtime
+
+priv const NESTED_SAMPLE: str = r#"{"metadata":{"labels":{"app.kubernetes.io/name":"controller"}},"spec":{"id":9007199254740993,"ratio":1.0,"active":false,"empty":"","absent":null,"array":[{"name":"first"}]}}"#
+
+test "unstructured fields typed values and literal qualified keys do not coerce types" {
+    let doc = Unstructured.new(NESTED_SAMPLE)?
+    assert doc.nested_string(["metadata", "labels", "app.kubernetes.io/name"])? == .Some("controller")
+    assert doc.nested_string(["spec", "empty"])? == .Some("")
+    assert doc.nested_i64(["spec", "id"])? == .Some(9007199254740993)
+    assert doc.nested_bool(["spec", "active"])? == .Some(false)
+    for field in ["ratio", "empty", "active", "absent", "array"] {
+        let invalid: Option<Option<i64>> = try doc.nested_i64(["spec", field.clone()])
+        assert invalid.is_none()
+    }
+    let invalid_bool: Option<Option<bool>> = try doc.nested_bool(["spec", "id"])
+    let invalid_text: Option<Option<str>> = try doc.nested_string(["spec", "active"])
+    assert invalid_bool.is_none() && invalid_text.is_none()
+}
+
+test "unstructured fields distinguish absent fields and explicit nulls from invalid traversal" {
+    let doc = Unstructured.new(NESTED_SAMPLE)?
+    assert doc.nested_json([])? == .Some(NESTED_SAMPLE)
+    assert doc.nested_json(["spec", "absent"])? == .Some("null")
+    let wrong: Option<Option<str>> = try doc.nested_string(["spec", "absent"])
+    assert wrong.is_none()
+    for parent in ["absent", "missing"] {
+        assert doc.nested_string(["spec", parent.clone(), "child"])?.is_none()
+    }
+    for parent in ["array", "active", "id", "empty"] {
+        let read: Option<Option<str>> = try doc.nested_json(["spec", parent.clone(), "0"])
+        let removed: Option<bool> = try doc.remove_nested(["spec", parent.clone(), "0"])
+        assert read.is_none() && removed.is_none()
+    }
+    for parent in ["absent", "array", "active", "id", "empty"] {
+        let changed: Option<()> = try doc.set_nested_json(["spec", parent.clone(), "0"], "1")
+        assert changed.is_none() && doc.raw() == NESTED_SAMPLE
+    }
+    assert !doc.remove_nested(["spec", "absent", "child"])?
+}
+
+test "unstructured fields copy isolated values and create and remove literal members" {
+    let original = Unstructured.new(NESTED_SAMPLE)?
+    let doc = original.clone()
+    let path: Vec<str> = ["metadata", "annotations", "domain.example/a.b"]
+    doc.set_nested_json(path, std.json.encode("v"))?
+    assert doc.nested_string(path)? == .Some("v")
+    let copied = doc.raw()
+    doc.set_nested_json(path, "null")?
+    assert doc.nested_json(path)? == .Some("null")
+    assert doc.remove_nested(path)?
+    assert !doc.remove_nested(path)?
+    assert doc.nested_json(["metadata", "annotations"])? == .Some("{}")
+    assert doc.nested_i64(["spec", "id"])? == .Some(9007199254740993)
+    assert doc.nested_json(["spec", "ratio"])? == .Some("1.0")
+    assert original.raw() == NESTED_SAMPLE
+    assert Unstructured.new(copied)?.nested_string(path)? == .Some("v")
+    doc.set_nested_json(["", "a.b", "[]", "q\"\\", "0"], r#"{"nested":["original"]}"#)?
+    let .Some(snapshot) = doc.nested_json(["", "a.b", "[]", "q\"\\", "0"])? else { assert false; return }
+    let nested = Unstructured.new(snapshot)?
+    nested.set_nested_json(["nested"], "[]")?
+    assert doc.nested_json(["", "a.b", "[]", "q\"\\", "0", "nested"])? == .Some(r#"["original"]"#)
+}
+
+test "unstructured fields preserve numeric tokens and check exact signed bounds" {
+    let doc = Unstructured.new(r#"{"lo":-9223372036854775808,"hi":9223372036854775807,"large":9223372036854775808,"float":1.000000000000000000000001,"n":1e4,"number":"42"}"#)?
+    doc.set_nested_json(["nested", "n"], "123456789012345678901234567890")?
+    let low = doc.nested_i64(["lo"])? ?? 0
+    assert "$low" == "-9223372036854775808"
+    assert doc.nested_i64(["hi"])? == .Some(9223372036854775807)
+    assert doc.nested_json(["float"])? == .Some("1.000000000000000000000001")
+    assert doc.nested_json(["nested", "n"])? == .Some("123456789012345678901234567890")
+    for key in ["large", "float", "n", "number"] {
+        let invalid: Option<Option<i64>> = try doc.nested_i64([key.clone()])
+        assert invalid.is_none()
+    }
+}
+
+test "unstructured fields reject duplicate decoded names malformed input and overdeep edits atomically" {
+    for raw in ["", "[]", "null", "true", "{", "{} {}", r#"{"k":{"x":1,"\u0078":2}}"#, r#"{"k":[{"x":1,"x":2}]}"#] {
+        let invalid: Option<Unstructured> = try Unstructured.new(raw)
+        assert invalid.is_none()
+    }
+    let doc = Unstructured.new(NESTED_SAMPLE)?
+    for value in ["", "{} {}", "0.5x", "{", r#"{"k":[{"a":1,"\u0061":2}]}"#] {
+        let invalid: Option<()> = try doc.set_nested_json(["metadata", "x"], value)
+        assert invalid.is_none()
+    }
+    let remove: Option<bool> = try doc.remove_nested([])
+    let set: Option<()> = try doc.set_nested_json([], "{}")
+    assert remove.is_none() && set.is_none()
+    let path = Vec.new<str>()
+    for i in 0..std.json.MAX_DEPTH { path.push("x") }
+    let over: Option<()> = try doc.set_nested_json(path, r#"{"too":"deep"}"#)
+    path.push("y")
+    let deeper: Option<()> = try doc.set_nested_json(path, "1")
+    assert over.is_none() && deeper.is_none() && doc.raw() == NESTED_SAMPLE
+}
+
+test "unstructured fields drive a captured create or patch callback without extra reads" {
+    let updated = EDIT_STORED.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4","labels":{"app.kubernetes.io/name":"operator"}"#)
+        .replace(r#","remove":true"#, "")
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: updated },
+    ])?
+    defer ApiScript.close(move script)
+    let app = "operator"
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result = api.create_or_patch_edit(edit_resource(), "x") { obj =>
+            let doc = Unstructured.new(obj.raw)?
+            doc.set_nested_json(["metadata", "labels", "app.kubernetes.io/name"], std.json.encode(app))?
+            assert doc.remove_nested(["spec", "remove"])?
+            doc.raw()
+        }?
+        assert result.operation == .Updated && result.object.metadata.version == "4"
+    }
+    let calls = script.verify()?
+    let want = r#"{"metadata":{"resourceVersion":"3","labels":{"app.kubernetes.io/name":"operator"}},"spec":{"remove":null}}"#
+    assert child_matches(document(want)?, document(calls[2].body)?, true)?
+}

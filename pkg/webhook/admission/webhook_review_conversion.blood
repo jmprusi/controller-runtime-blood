@@ -1,0 +1,152 @@
+namespace mirror.runtime
+
+/// A conversion callback receives the original JSON and versions. Return an
+/// object with any transformed fields. The framework updates apiVersion and
+/// verifies that kind and metadata have not been replaced.
+pub struct ConversionItem {
+    pub raw: str,
+    pub source: str,
+    pub target: str,
+}
+
+/// Replace or rename one field without re-encoding sibling values. The new
+/// value must be one JSON document. Never overwrite another field on rename.
+pub fn replace_review_field(raw: str, key: str, replacement: str, value: str) -> str from {}
+    fails { Error, std.json.Bad } {
+    write_review_field(raw, key, replacement, value, false)?
+}
+
+/// Set a single JSON field, including when not already present.
+pub fn set_review_field(raw: str, key: str, value: str) -> str from {} fails { Error, std.json.Bad } {
+    write_review_field(raw, key, key, value, true)?
+}
+
+priv fn write_review_field(raw: str, key: str, replacement: str, value: str, insert: bool) -> str from {}
+    fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    review_fields(doc)?
+    let _ = document(value)?
+    if key != replacement && doc.get_field(replacement)?.is_some() {
+        fail Error { message: "conversion field collision" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let found = false
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let name = field.key_str()?
+        if out.len() > 1 { out.push_str(",") }
+        if name == key {
+            found = true
+            out.push_str(std.json.encode(replacement))
+            out.push_str(":")
+            out.push_str(value)
+        } else {
+            out.push_str(std.json.encode(name))
+            out.push_str(":")
+            out.push_str(review_raw(field.value)?)
+        }
+    }
+    if !found {
+        if !insert { fail Error { message: "missing conversion field" } }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str(std.json.encode(replacement))
+        out.push_str(":")
+        out.push_str(value)
+    }
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) ?? fail Error { message: "invalid conversion JSON" }
+}
+
+priv fn review_version(versions: Vec<str>, requested: str) -> bool {
+    for version in versions {
+        if version == requested { return true }
+    }
+    false
+}
+
+priv enum ReviewConversion {
+    Callback { transform: fn(ConversionItem) -> Result<str, Error> },
+    Registered { scheme: view Scheme },
+}
+
+priv fn convert_item(item: std.json.Cursor, kind: str, versions: Vec<str>, target: str, conversion: ReviewConversion) -> str from {} fails { Error, std.json.Bad } {
+    review_fields(item)?
+    let source = item.field("apiVersion")?.as_str()?
+    if item.field("kind")?.as_str()? != kind || !review_version(versions, source) {
+        fail Error { message: "unsupported conversion source" }
+    }
+    let meta = item.field("metadata")?
+    review_fields(meta)?
+    if meta.field("name")?.as_str()?.is_empty() { fail Error { message: "missing object name" } }
+    let _ = meta.opt_str("namespace")?
+    let _ = meta.opt_str("uid")?
+    let input = ConversionItem { raw: review_raw(item)?, source, target: target.clone() }
+    let .Callback { transform } = conversion else {
+        let .Registered { scheme } = conversion else { fail Error { message: "no conversion registered" } }
+        return scheme.convert(input.raw, target)?
+    }
+    let result = transform(input)
+    let converted = match move result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail err.clone(),
+    }
+    let next = document(converted)?
+    review_fields(next)?
+    if next.field("kind")?.as_str()? != kind || review_raw(next.field("metadata")?)? != review_raw(meta)? {
+        fail Error { message: "conversion changed object identity" }
+    }
+    if input.source == target { return input.raw }
+    replace_review_field(converted, "apiVersion", "apiVersion", std.json.encode(target))?
+}
+
+priv fn conversion_reply(uid: str, objects: str, failure: str) -> WebhookResponse from {} {
+    let result = if failure.is_empty() { r#"{"status":"Success"}"# }
+        else { "{\"status\":\"Failure\",\"message\":${std.json.encode(failure)}}" }
+    let answer = "{\"uid\":${std.json.encode(uid)},\"convertedObjects\":$objects,\"result\":$result}"
+    let body = "{\"apiVersion\":\"apiextensions.k8s.io/v1\",\"kind\":\"ConversionReview\",\"response\":$answer}"
+    WebhookResponse { code: 200, body }
+}
+
+/// Convert the entire ordered batch or return a failure review without
+/// partial results. A zero-valued response sent by kube-apiserver is ignored.
+pub fn conversion_review(body: str, kind: str, versions: Vec<str>, convert: fn(ConversionItem) -> Result<str, Error>)
+    -> WebhookResponse from {} fails { Error, std.json.Bad } {
+    convert_review(body, kind, versions, .Callback { transform: convert })?
+}
+
+/// Serve a ConversionReview with all the versions registered for this hub.
+pub fn Scheme.conversion_review(scheme: Scheme, body: str, hub: str, kind: str) -> WebhookResponse from {}
+    fails { Error, std.json.Bad } {
+    let versions = Vec.new<str>()
+    for entry in scheme.entries {
+        if entry.hub == hub && entry.descriptor.kind == kind { versions.push(entry.descriptor.version.clone()) }
+    }
+    convert_review(body, kind, versions, .Registered { scheme })?
+}
+
+priv fn convert_review(body: str, kind: str, versions: Vec<str>, conversion: ReviewConversion)
+    -> WebhookResponse from {} fails { Error, std.json.Bad } {
+    let req = review_request(body, "apiextensions.k8s.io/v1", "ConversionReview")?
+    let uid = req.field("uid")?.as_str()?
+    let target = req.field("desiredAPIVersion")?.as_str()?
+    let items = req.field("objects")?
+    if target.is_empty() || !(items.kind()? is .Array) { fail Error { message: "invalid conversion request" } }
+    if !review_version(versions, target) { return conversion_reply(uid, "[]", "unsupported target API version") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let index: u64 = 0
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let converted = try { convert_item(item, kind, versions, target, conversion)? } catch {
+            Error { message, .. } => return conversion_reply(uid, "[]", "object $index: $message"),
+            std.json.Bad { .. } => return conversion_reply(uid, "[]", "object $index: malformed object"),
+        }
+        if index != 0 { out.push_str(",") }
+        out.push_str(converted)
+        index += 1
+    }
+    out.push_str("]")
+    let objects = std.bytes.Bytes.into_str(move out) ?? fail Error { message: "invalid conversion result" }
+    conversion_reply(uid, objects, "")
+}

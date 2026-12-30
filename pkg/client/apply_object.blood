@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+/// Identify the field owner. Taking ownership from another manager requires
+/// explicit force. Field validation can be Ignore, Warn, Strict or omitted.
+pub struct ApplyOptions {
+    /// Omit only when the client has a scoped default field owner.
+    pub field_manager: str = "",
+    pub force: bool = false,
+    pub dry_run: bool = false,
+    pub field_validation: str = "",
+}
+
+priv fn configure_apply(mut op: Operation, options: ApplyOptions) fails { Error } {
+    let manager = options.field_manager
+    if !valid_field_manager(manager) { fail Error { message: "invalid apply field manager" } }
+    op.manager = manager.clone()
+    op.force = options.force
+    op.dry_run = options.dry_run
+    op.field_validation = options.field_validation.clone()
+    validate_op(op)?
+}
+
+priv fn apply_body(op: Operation, raw: str, revision: str) -> str from {} fails { Error, std.json.Bad } {
+    let fields = document(raw)?
+    if !(fields.kind()? is .Object) { fail Error { message: "expected an apply object" } }
+    unique_patch_keys(fields)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":")
+    out.push_str(std.json.encode(op.version))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(op.kind))
+    out.push_str(",\"metadata\":{\"name\":")
+    out.push_str(std.json.encode(op.name))
+    if !op.ns.is_empty() {
+        out.push_str(",\"namespace\":")
+        out.push_str(std.json.encode(op.ns))
+    }
+    if op.status || !revision.is_empty() {
+        out.push_str(",\"resourceVersion\":")
+        out.push_str(std.json.encode(revision))
+    }
+    if op.status {
+        out.push_str("},\"status\":")
+        out.push_str(raw)
+    } else {
+        let cursor = fields
+        loop {
+            let .Some(field) = cursor.next_field()? else { break }
+            let key = field.key_str()?
+            match std.text.lower(key) {
+                "kind" | "apiversion" | "status" => fail Error { message: "cannot supply $key in apply fields" },
+                "metadata" => {
+                    if key != "metadata" { fail Error { message: "expected a metadata object" } }
+                    child_metadata(field.value)?
+                    append_patch_fields(mut out, field.value, true)?
+                },
+                _ => {},
+            }
+        }
+        out.push_str("}")
+        append_patch_fields(mut out, fields, false)?
+    }
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+priv fn applied_object(op: Operation, raw: str, observed_uid: str) -> Object from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let target = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    let obj = resource_object(doc, target, false)?
+    let meta = doc.field("metadata")?
+    match_identity(meta, "namespace", op.ns)?
+    match_identity(meta, "resourceVersion", obj.metadata.version)?
+    if obj.metadata.name != op.name || obj.metadata.ns != op.ns || obj.metadata.uid.is_empty() ||
+        ((op.status || !observed_uid.is_empty()) && obj.metadata.uid != observed_uid) {
+        fail Error { message: "unexpected apply response identity" }
+    }
+    // A dry-run create has no persisted version. Never invent one.
+    if obj.metadata.version.is_empty() && (!op.dry_run || op.status) {
+        fail Error { message: "missing apply response revision" }
+    }
+    obj
+}
+
+/// Apply a manager's complete field set to a named resource. Metadata may
+/// supply labels and annotations. Identity comes from the resource and name.
+/// A conflict is returned directly to the caller, without a forced retry.
+pub fn ApiClient.apply_object(mut api: ApiClient, resource: Resource, name: str, fields_json: str, options: ApplyOptions)
+    -> Object from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = Operation { verb: "apply", version: resource.version.clone(), kind: resource.kind.clone(),
+        name: name.clone(), ns: resource.ns.clone() }
+    configure_apply(mut op, scoped_apply_options(api.defaults, options))?
+    let body = apply_body(op, fields_json, "")?
+    let raw = api.execute(op, body)?
+    apply_response_defaults(api, mut op)?
+    applied_object(op, raw, "")?
+}
+
+/// Apply the status value alone through /status, conditional on the observed
+/// resourceVersion. Even force cannot override the revision guard.
+pub fn ApiClient.apply_status(mut api: ApiClient, obj: Object, status_json: str, options: ApplyOptions)
+    -> Object from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    require_revision(obj)?
+    let op = obj.operation("apply")
+    op.status = true
+    configure_apply(mut op, scoped_apply_options(api.defaults, options))?
+    let body = apply_body(op, status_json, obj.metadata.version)?
+    let raw = api.execute(op, body)?
+    applied_object(op, raw, obj.metadata.uid)?
+}

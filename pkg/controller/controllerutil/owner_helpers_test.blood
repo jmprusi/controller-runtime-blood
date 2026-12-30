@@ -1,0 +1,155 @@
+namespace mirror.runtime
+
+priv const OWNER_DRAFT: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"child","namespace":"dev"}}"#
+
+priv fn draft_owner(version: str, uid: str) -> Object from {} {
+    let meta = Metadata { ns: "dev", name: "parent", uid: uid.clone(), labels: .None, annotations: .None, deleting: .None }
+    Object { version: version.clone(), kind: "Work", metadata: meta, data: .None }
+}
+
+@derive(std.Json)
+priv struct ExpectedLink {
+    uid: str,
+    @std.Json(rename: "apiVersion") version: str,
+    controller: Option<bool>,
+    @std.Json(rename: "blockOwnerDeletion") block: Option<bool>,
+}
+
+priv fn check_detached(refs: OwnerReferences, expected: Vec<ExpectedLink>) fails { Error, std.json.Bad } {
+    let obj = refs.materialize()?
+    let .Some(owners) = obj.metadata.owners else { assert false; return }
+    let raw = document(obj.raw)?.field("metadata")?.field("ownerReferences")?
+    let links = std.json.decode_bytes<Vec<ExpectedLink>>(raw.raw()?)?
+    assert links.len() == expected.len() && owners.len() == expected.len()
+    for i in 0..expected.len() {
+        let want = expected[i]
+        assert owners[i].uid == want.uid && owners[i].version == want.version
+        assert owners[i].controller == (want.controller ?? false)
+        assert links[i].uid == want.uid && links[i].version == want.version
+        assert links[i].controller == want.controller && links[i].block == want.block
+        let .Some(item) = raw.next_elem()? else { assert false; return }
+        assert item.field("kind")?.as_str()? == owners[i].kind && item.field("name")?.as_str()? == owners[i].name
+        assert item.get_field("controller")?.is_some() == want.controller.is_some()
+        assert item.get_field("blockOwnerDeletion")?.is_some() == want.block.is_some()
+    }
+}
+
+test "owner helpers upsert by group kind and name and demote a controller" {
+    let owner = draft_owner("example.org/v1", "one")
+    let next = draft_owner("example.org/v2", "two")
+    let other = draft_owner("other.org/v1", "other")
+    let refs = OwnerReferences.from_json(OWNER_DRAFT)?
+    refs.set_owner_reference(other, .Some(true))?
+    refs.set_controller_reference(owner, .None)?
+    let original = ExpectedLink { version: "other.org/v1", uid: "other", controller: .None, block: .Some(true) }
+    check_detached(refs, [original.clone(), ExpectedLink { version: "example.org/v1", uid: "one", controller: .Some(true), block: .Some(true) }])?
+    assert refs.has_owner_reference(next)? && refs.has_controller_reference()
+    refs.set_controller_reference(next, .Some(false))?
+    check_detached(refs, [original.clone(), ExpectedLink { version: "example.org/v2", uid: "two", controller: .Some(true), block: .Some(false) }])?
+    refs.set_owner_reference(owner, .None)?
+    check_detached(refs, [original.clone(), ExpectedLink { version: "example.org/v1", uid: "one", controller: .None, block: .None }])?
+    assert !refs.has_controller_reference() && (try refs.remove_controller_reference(owner)).is_err()
+    refs.remove_owner_reference(next)?
+    assert (try refs.remove_owner_reference(owner)).is_err()
+    check_detached(refs, [original])?
+    refs.remove_owner_reference(other)?
+    assert (try refs.remove_owner_reference(other)).is_err()
+    check_detached(refs, [])?
+}
+
+test "owner helpers preserve controller conflicts and remove the first matching reference" {
+    let owner = draft_owner("example.org/v1", "one")
+    let next = draft_owner("example.org/v2", "two")
+    let other = draft_owner("other.org/v1", "other")
+    let refs = OwnerReferences.from_json(OWNER_DRAFT)?
+    refs.set_controller_reference(owner, .None)?
+    refs.set_owner_reference(other, .Some(false))?
+    try {
+        refs.set_controller_reference(other, .None)?
+        assert false
+    } catch {
+        Error { reason, .. } => assert reason == "AlreadyOwned",
+        err => fail err,
+    }
+    let .Some(current) = refs.controller_reference() else { assert false; return }
+    assert current.uid == "one" && (try refs.remove_controller_reference(other)).is_err()
+    let ordinary = ExpectedLink { version: "other.org/v1", uid: "other", controller: .None, block: .Some(false) }
+    check_detached(refs, [ExpectedLink { version: "example.org/v1", uid: "one", controller: .Some(true), block: .Some(true) }, ordinary.clone()])?
+    refs.remove_controller_reference(next)?
+    check_detached(refs, [ordinary])?
+    let duplicates = OwnerReferences.from_json(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"child","namespace":"dev","ownerReferences":[{"apiVersion":"example.org/v1","kind":"Work","name":"parent","uid":"one","controller":false},{"apiVersion":"example.org/v2","kind":"Work","name":"parent","uid":"two","controller":true,"blockOwnerDeletion":false}]}}"#)?
+    assert (try duplicates.remove_controller_reference(next)).is_err()
+    duplicates.remove_owner_reference(owner)?
+    check_detached(duplicates, [ExpectedLink { version: "example.org/v2", uid: "two", controller: .Some(true), block: .Some(false) }])?
+    duplicates.remove_owner_reference(owner)?
+    check_detached(duplicates, [])?
+}
+
+test "owner helpers enforce scope on set only and support cluster and UID-less drafts" {
+    let refs = OwnerReferences.from_json(OWNER_DRAFT)?
+    let owner = draft_owner("example.org/v1", "one")
+    let foreign = draft_owner("example.org/v1", "changed")
+    foreign.metadata.ns = "prod"
+    let cluster = OwnerReferences.from_json(r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node","uid":"node-uid"}}"#)?
+    let node = cluster.materialize()?
+    for raw in [OWNER_DRAFT, node.raw.clone()] {
+        let subject = OwnerReferences.from_json(raw)?
+        let a: Option<()> = try subject.set_owner_reference(foreign, .None)
+        let b: Option<()> = try subject.set_controller_reference(foreign, .None)
+        assert a.is_none() && b.is_none() && subject.materialize()?.raw == raw
+    }
+    refs.set_owner_reference(node, .None)?
+    refs.set_controller_reference(owner, .None)?
+    let changed = owner.clone()
+    changed.kind = "Other"
+    assert !refs.has_owner_reference(changed)?
+    changed.kind = "Work"
+    changed.metadata.name = "another"
+    assert !refs.has_owner_reference(changed)? && !refs.has_owner_reference(draft_owner("other.org/v1", "other"))?
+    refs.remove_controller_reference(foreign)?
+    let link = ExpectedLink { version: "v1", uid: "node-uid", controller: .None, block: .None }
+    check_detached(refs, [link.clone()])?
+    cluster.set_controller_reference(node, .None)?
+    check_detached(cluster, [ExpectedLink { version: "v1", uid: "node-uid", controller: .Some(true), block: .Some(true) }])?
+    let child = refs.materialize()?
+    refs.set_owner_reference(child, .None)?
+    check_detached(refs, [link, ExpectedLink { version: "v1", uid: "", controller: .None, block: .None }])?
+    for version in ["v1", ""] {
+        let invalid = draft_owner(version, "one")
+        if version == "v1" { invalid.kind = "" }
+        let result: Option<()> = try refs.set_owner_reference(invalid, .None)
+        assert result.is_none() && (try refs.has_owner_reference(invalid)).is_err()
+    }
+}
+
+test "owner helpers materialize one detached revision preserving unrelated fields and large numbers" {
+    let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"child","namespace":"dev","uid":"child-uid","resourceVersion":"23","labels":{"tenant":"a"},"ownerReferences":[{"apiVersion":"other.org/v1","kind":"Work","name":"other","uid":"other","controller":false,"extra":9007199254740993123}]},"spec":{"n":10000000000000001,"fraction":1.0012300e+15}}"#
+    let observed = Object.from_json(raw)?
+    let refs = OwnerReferences.from_object(observed)?
+    assert refs.materialize()?.raw == raw
+    refs.set_controller_reference(draft_owner("example.org/v1", "one"), .None)?
+    let changed = refs.materialize()?
+    assert observed.raw == raw && observed.metadata.owners is .Some(before) && before.len() == 1
+    assert changed.metadata.owners is .Some(after) && after.len() == 2 && after[1].controller
+    assert lookup(changed.metadata.labels, "tenant") == .Some("a") && changed.metadata.version == "23"
+    assert changed.raw.contains(r#""controller":false,"extra":9007199254740993123"#)
+    assert changed.raw.contains(r#""spec":{"n":10000000000000001,"fraction":1.0012300e+15}"#)
+    observed.metadata.owners = .None
+    let divergent: Option<OwnerReferences> = try OwnerReferences.from_object(observed)
+    assert divergent.is_none()
+    let ambiguous: Option<OwnerReferences> = try OwnerReferences.from_json(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"ownerReferences":[],"ownerReferences":[]}}"#)
+    assert ambiguous.is_none()
+}
+
+test "owner helpers keep the inferred GVK of a LIST row without adding it to the wire image" {
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let raw = r#"{"metadata":{"namespace":"dev","name":"child","uid":"uid","resourceVersion":"23","ownerReferences":null}}"#
+    let row = resource_object(document(raw)?, target, true)?
+    let refs = OwnerReferences.from_object(row)?
+    refs.set_controller_reference(draft_owner("example.org/v1", "one"), .None)?
+    let edited = refs.materialize()?
+    assert edited.kind == "ConfigMap" && edited.version == "v1"
+    assert edited.metadata.owners is .Some(owners) && owners.len() == 1 && owners[0].controller
+    assert document(edited.raw)?.get_field("kind")?.is_none() && document(edited.raw)?.get_field("apiVersion")?.is_none()
+    assert row.metadata.owners.is_none() && row.raw == raw
+}

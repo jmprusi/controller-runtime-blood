@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+/// New keys from the first LIST are Initial. A later addition is Added.
+/// Lost identifies an object missing from a complete replacement LIST.
+@derive(Copy)
+pub enum ObjectEventKind { Initial, Added, Updated, Deleted, Lost }
+
+/// A pure predicate borrows both snapshots during an update. New keys
+/// carry current only. Old is the tombstone or the last object before loss.
+@derive(Copy)
+pub struct ObjectEvent {
+    pub kind: ObjectEventKind,
+    /// True only for omission from a complete replacement snapshot.
+    pub delete_state_unknown: bool = false,
+    pub old: Option<view Object> = .None,
+    pub current: Option<view Object> = .None,
+}
+
+priv fn lifecycle_change(event: ObjectEvent) -> bool {
+    if !(event.kind is .Updated) { return true }
+    let .Some(old) = event.old else { return true }
+    let .Some(item) = event.current else { return true }
+    old.metadata.uid != item.metadata.uid || (old.metadata.deleting.is_none() && item.metadata.deleting.is_some())
+}
+
+// Kubernetes treats an absent metadata map and an empty one identically.
+priv fn same_event_fields(a: Option<Map<str, str>>, b: Option<Map<str, str>>) -> bool {
+    let .Some(left) = a else { return b.is_none() || (b is .Some(m) && m.is_empty()) }
+    let .Some(right) = b else { return left.is_empty() }
+    if left.len() != right.len() { return false }
+    for key in move left.keys() {
+        let .Some(value) = left.get_view(key) else { return false }
+        let .Some(other) = right.get_view(key) else { return false }
+        if value != other { return false }
+    }
+    true
+}
+
+pub fn ObjectEvent.generation_changed(event: ObjectEvent) -> bool {
+    lifecycle_change(event) || (event.old is .Some(old) && event.current is .Some(item) &&
+        old.metadata.generation != item.metadata.generation)
+}
+
+pub fn ObjectEvent.labels_changed(event: ObjectEvent) -> bool {
+    lifecycle_change(event) || (event.old is .Some(old) && event.current is .Some(item) &&
+        !same_event_fields(old.metadata.labels, item.metadata.labels))
+}
+
+pub fn ObjectEvent.annotations_changed(event: ObjectEvent) -> bool {
+    lifecycle_change(event) || (event.old is .Some(old) && event.current is .Some(item) &&
+        !same_event_fields(old.metadata.annotations, item.metadata.annotations))
+}
+
+pub fn ObjectEvent.resource_version_changed(event: ObjectEvent) -> bool {
+    lifecycle_change(event) || (event.old is .Some(old) && event.current is .Some(item) &&
+        old.metadata.version != item.metadata.version)
+}
+
+/// Selected built-ins are ORed. An empty set allows every root event.
+@derive(Copy)
+pub struct EventFilters {
+    pub generation: bool = false,
+    pub labels: bool = false,
+    pub annotations: bool = false,
+    pub resource_version: bool = false,
+}
+
+/// Enable one of generation, labels, annotations or resource-version.
+/// Multiple filters are alternatives. Duplicate and unknown names fail.
+pub fn EventFilters.add(mut filters: EventFilters, name: str) fails { Error } {
+    if name == "generation" && !filters.generation { filters.generation = true }
+    else if name == "labels" && !filters.labels { filters.labels = true }
+    else if name == "annotations" && !filters.annotations { filters.annotations = true }
+    else if name == "resource-version" && !filters.resource_version { filters.resource_version = true }
+    else { fail Error { message: "unknown or duplicate event filter" } }
+}
+
+priv fn active_filters(filters: EventFilters) -> bool {
+    filters.generation || filters.labels || filters.annotations || filters.resource_version
+}
+
+pub fn EventFilters.matches(filters: EventFilters, event: ObjectEvent) -> bool {
+    !active_filters(filters) || (filters.generation && event.generation_changed()) ||
+        (filters.labels && event.labels_changed()) || (filters.annotations && event.annotations_changed()) ||
+        (filters.resource_version && event.resource_version_changed())
+}
+
+priv fn filters_events(src: Source) -> bool { active_filters(src.event_filters) || src.policy.filter.is_some() }
+
+priv fn permit_event(src: Source, event: ObjectEvent) -> bool {
+    if !src.event_filters.matches(event) { return false }
+    if src.policy.filter is .Some(check) { return check(event) }
+    true
+}

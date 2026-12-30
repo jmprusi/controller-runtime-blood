@@ -1,0 +1,19 @@
+namespace mirror.runtime
+
+test "leader election metrics follow acquisition and loss with the Lease ID label alone" {
+    let manager = Manager.operators()
+    let disabled = metrics_text(managed_lifecycle(manager))
+    assert disabled.contains("mirror_manager_leader 1\n")
+    assert !disabled.contains("leader_election_")
+    manager.elect(LeaderElection { ns: "internal", id: "mirror.example", identity: "replica-one" })?
+    let state = managed_lifecycle(manager)
+    assert metrics_text(state).contains("leader_election_master_status{name=\"mirror.example\"} 0\n")
+    for value in [1u64, 0u64] {
+        set_leader(state, value != 0)
+        let text = metrics_text(state)
+        assert text.contains("mirror_manager_leader $value\n")
+        assert text.contains("# TYPE leader_election_master_status gauge\n")
+        assert text.contains("leader_election_master_status{name=\"mirror.example\"} $value\n")
+        assert !text.contains("leader_election_slowpath") && !text.contains("replica-one") && !text.contains("internal/")
+    }
+}

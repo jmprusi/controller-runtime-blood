@@ -1,0 +1,133 @@
+namespace crdgen
+
+// Keep the encoded value as data through both escaping layers. In
+// particular a CRD string can contain "$", quotes or newlines.
+priv struct DefaultRules {
+    rows: Vec<str> = [],
+    bytes: u64 = 0,
+    source_bytes: u64 = 0,
+}
+
+priv fn default_scalar(doc: yaml.Doc, node: yaml.NodeId) -> str from {} fails { Problem } {
+    if doc.is_null(node) { return "null" }
+    if doc.as_bool(node) is .Some(value) { return if value { "true" } else { "false" } }
+    if doc.as_i64(node) is .Some(value) { return std.json.encode(value) }
+    if doc.as_u64(node) is .Some(value) { return std.json.encode(value) }
+    let raw = doc.as_str(node) ?? fail bad("missing default value")
+    if doc.as_f64(node).is_some() {
+        // Preserve the decimal token without round-tripping it through f64.
+        let _ = std.json.decode<std.json.Number>(raw) ?? fail bad("expected a finite JSON number")
+        return raw
+    }
+    if doc.scalar_style(node) == .Plain {
+        match std.text.lower(raw) {
+            "y" | "yes" | "on" | "n" | "no" | "off" | ".nan" | ".inf" | "-.inf" | "+.inf" =>
+                fail bad("quote ambiguous strings in CRD defaults"),
+            _ => {},
+        }
+    }
+    std.json.encode(raw)
+}
+
+priv fn emit_default(doc: yaml.Doc, node: yaml.NodeId, mut out: std.text.Builder) fails { Problem } {
+    let kind = doc.kind(node)
+    if kind == .Scalar { out.push_str(default_scalar(doc, node)?) }
+    else if kind == .Map || kind == .Seq {
+        let map = kind == .Map
+        out.push_str(if map { "{" } else { "[" })
+        let next = doc.first_child(node)
+        let comma = false
+        while next is .Some(id) {
+            if comma { out.push_str(",") }
+            comma = true
+            let value = if map {
+                out.push_str(std.json.encode(text(doc, id)?))
+                out.push_str(":")
+                doc.next_child(node, id) ?? fail bad("missing default object field")
+            } else { id }
+            emit_default(doc, value, mut out)?
+            next = doc.next_child(node, value)
+        }
+        out.push_str(if map { "}" } else { "]" })
+    } else { fail bad("expected a default JSON value") }
+    if out.len() > 65536 { fail bad("fake default exceeds 64 KiB") }
+}
+
+priv fn check_default_type(doc: yaml.Doc, node: yaml.NodeId, value: yaml.NodeId, raw: str)
+    fails { Problem } {
+    if raw == "null" { fail bad("null schema defaults are unsupported") }
+    let string = raw.starts_with("\"")
+    let integer = doc.as_i64(value).is_some()
+    if flag(doc, node, "x-kubernetes-int-or-string")? {
+        if string || integer { return }
+        fail bad("expected an integer or string default")
+    }
+    let typ = read(doc, node, "type")?
+    let ok = match typ {
+        "object" => doc.kind(value) == .Map,
+        "array" => doc.kind(value) == .Seq,
+        "string" => string,
+        "boolean" => doc.as_bool(value).is_some(),
+        "integer" => integer,
+        "number" => integer || doc.as_u64(value).is_some() || doc.as_f64(value).is_some(),
+        _ => false,
+    }
+    if !ok { fail bad("default does not match schema type $typ") }
+    if typ == "integer" && doc.get(node, "format") is .Some(id) && text(doc, id)? == "int32" {
+        let _ = std.json.decode<i32>(raw) ?? fail bad("default outside int32 range")
+    }
+}
+
+priv fn add_default(doc: yaml.Doc, node: yaml.NodeId, value: yaml.NodeId, path: Vec<str>,
+    mut rules: DefaultRules) fails { Problem } {
+    if path.is_empty() || path[0] != "spec" || path.len() > 32 || (path.len() > 1 && path[1] == "[]") {
+        fail bad("fake defaults require a spec path with at most 32 segments")
+    }
+    for key in path {
+        if key.is_empty() || key.len() > 256 { fail bad("invalid fake default path component") }
+    }
+    let out = std.text.Builder.new()
+    emit_default(doc, value, mut out)?
+    let raw = std.text.Builder.finish(move out)
+    check_default_type(doc, node, value, raw)?
+    if path.len() == 1 && doc.kind(value) != .Map { fail bad("expected an object default for spec") }
+    let call = if flag(doc, node, "nullable")? { "set_nullable" } else { "set" }
+    let literal = std.json.encode(raw).replace("$$", "$$$$")
+    let fields = std.json.encode(path).replace("$$", "$$$$")
+    let row = "    defaults.$call($fields, $literal)?\n"
+    rules.bytes += raw.len()
+    rules.source_bytes += row.len()
+    if rules.rows.len() >= 1024 || rules.bytes > 1048576 || rules.source_bytes > 8388608 {
+        fail bad("too many fake defaults")
+    }
+    rules.rows.push(move row)
+}
+
+// Visit only structural schema edges. A field named "default" inside
+// properties or an object literal inside a value is never a rule itself.
+priv fn collect_defaults(doc: yaml.Doc, node: yaml.NodeId, path: Vec<str>, supported: bool,
+    mut rules: DefaultRules) fails { Problem } {
+    if doc.get(node, "default") is .Some(value) {
+        if !supported { fail bad("unsupported fake default path") }
+        add_default(doc, node, value, path, mut rules)?
+    }
+    if doc.get(node, "items") is .Some(items) {
+        let nested = path.clone()
+        nested.push("[]")
+        collect_defaults(doc, items, nested, supported, mut rules)?
+    }
+    if doc.get(node, "additionalProperties") is .Some(extra) && doc.kind(extra) == .Map {
+        collect_defaults(doc, extra, path, false, mut rules)?
+    }
+    let .Some(props) = doc.get(node, "properties") else { return }
+    let next = doc.first_child(props)
+    while next is .Some(id) {
+        let name = text(doc, id)?
+        let child = doc.next_child(props, id) ?? fail bad("expected a property schema")
+        next = doc.next_child(props, child)
+        let nested = path.clone()
+        let literal = name != "[]"
+        nested.push(move name)
+        collect_defaults(doc, child, nested, supported && literal, mut rules)?
+    }
+}

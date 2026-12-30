@@ -1,0 +1,95 @@
+namespace mirror.runtime
+
+/// A typed notification from an application-owned informer. A tombstone
+/// carries the last known image when an actual delete was missed.
+pub enum InformerEvent<T> {
+    Create { item: T, initial: bool },
+    Update { previous: T, current: T },
+    Delete { item: T, tombstone: bool },
+}
+
+/// Implement over a third-party event source. add_handler registers an
+/// independent subscriber and returns its token. next_event delivers one
+/// owned notification in order, or None at EOF. Use cancellable waits and
+/// release any locks before returning. remove_handler is called once per
+/// successful add, including on cancellation, and must not block.
+///
+/// With Registration.sync_source, report whether the initial prefix ended
+/// at registration or after the last returned event. Empty prefixes must
+/// report true immediately. Normal and late sources never query this flag.
+pub trait Informer<T> {
+    fn add_handler(h: Self) -> u64 fails { Error };
+    fn next_event(h: Self, id: u64) -> Option<InformerEvent<T>> from {} fails { Error };
+    fn remove_handler(h: Self, id: u64);
+    fn handler_synced(h: Self, id: u64) -> bool { true }
+}
+
+/// Run inside Managed.source, or SourceHandler.run for late WatchSources.
+/// The predicate runs before the handler, which may emit zero or more
+/// concrete keys. No extra tasks or buffering. WatchSources.watch waits
+/// for Start only. WatchSources.watch_informer also waits for add_handler.
+pub fn RequestEmitter.listen_informer<T, I: ?Discard + Informer<T>>(out: RequestEmitter, source: I,
+    accept: InformerEvent<T> -> bool, handle: (InformerEvent<T>, RequestEmitter) -> Result<(), Error> from {})
+    fails { Error } {
+    if std.tasks.scope_cancelled() { return }
+    let id = source.add_handler()?
+    defer source.remove_handler(id)
+    if std.tasks.scope_cancelled() { return }
+    if out.attachment is .Some(receipt) { confirm_attachment(receipt) }
+    if out.paired.is_some() && !out.sync_source { publish_source_sync(out)? }
+    let pending = out.sync_source
+    while !std.tasks.scope_cancelled() {
+        if pending && source.handler_synced(id) {
+            out.mark_synced()?
+            pending = false
+        }
+        let .Some(event) = source.next_event(id)? else {
+            if pending && !std.tasks.scope_cancelled() { fail Error { message: "informer ended before initial sync" } }
+            return
+        }
+        if std.tasks.scope_cancelled() { return }
+        if accept(event) { handle(event, out)? }
+    }
+}
+
+/// Single-use, bounded adapter for a producer with push callbacks. Events
+/// may arrive before attachment. A full buffer backpressures the publisher.
+/// The owner must close or cancel any producers if startup fails before
+/// attachment, then release after all participants have joined.
+pub struct InformerChannel<T> {
+    priv events: std.sync.Channel<InformerEvent<T>>,
+    priv claimed: std.sync.Atomic<bool>,
+}
+
+pub fn InformerChannel.new<T: std.Portable>(capacity: u64) -> InformerChannel<T> from {} fails { Error } {
+    if capacity == 0 || capacity > 65536 { fail Error { message: "expected 1 to 65536 buffered informer events" } }
+    InformerChannel { events: std.sync.Channel.new<InformerEvent<T>>(capacity), claimed: std.sync.Atomic.new(false) }
+}
+
+pub fn InformerChannel.publish<T: std.Portable>(feed: InformerChannel<T>, move event: InformerEvent<T>) fails { Error } {
+    if feed.events.send(move event).is_err() { fail Error { message: "informer publication stopped" } }
+}
+
+/// Seal the channel. The consumer sees all queued events before EOF.
+pub fn InformerChannel.close<T: std.Portable>(feed: InformerChannel<T>) {
+    std.sync.Channel.close(feed.events)
+}
+
+pub fn InformerChannel.release<T: std.Portable>(move feed: InformerChannel<T>) {
+    std.sync.Channel.release(move feed.events)
+}
+
+impl<T: std.Portable> Informer<T> for InformerChannel<T> {
+    fn add_handler(h: InformerChannel<T>) -> u64 fails { Error } {
+        if h.claimed.swap(true, .SeqCst) { fail Error { message: "informer channel already used" } }
+        1
+    }
+    fn next_event(h: InformerChannel<T>, id: u64) -> Option<InformerEvent<T>> fails { Error } {
+        let event = h.events.recv() ?? return .None
+        .Some(move event)
+    }
+    fn remove_handler(h: InformerChannel<T>, id: u64) {
+        h.close()
+        while h.events.try_recv().is_ok() {}
+    }
+}

@@ -1,0 +1,70 @@
+namespace greeting
+
+/// Keep example-only flags and routes outside the HTTPS listener.
+pub fn webhook_options(flags: Vec<str>, mut remaining: Vec<str>) -> Option<mirror.runtime.WebhookServer> from {}
+    fails { mirror.runtime.Error } {
+    let args = Vec.new<str>()
+    let enabled = false
+    for flag in flags {
+        if flag == "--webhook-tools" {
+            if enabled { fail mirror.runtime.Error { message: "duplicate --webhook-tools" } }
+            enabled = true
+        } else { args.push(flag.clone()) }
+    }
+    let .Some(cfg) = move mirror.runtime.WebhookServer.options(args, mut remaining)? else {
+        if enabled { fail mirror.runtime.Error { message: "--webhook-tools requires webhook TLS options" } }
+        return .None
+    }
+    if enabled {
+        for path in webhook_paths() { cfg.mux.register("POST", path, "review")? }
+        cfg.mux.register("GET", "/webhook/started", "started")?
+        cfg.mux.register("POST", "/webhook/check-message", "check-message")?
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            cfg.mux.register(method, "/webhook/items/{name}", "item")?
+        }
+        cfg.mux.register("GET", "/webhook/items/current", "current")?
+    } else { cfg.metric_paths = webhook_paths() }
+    .Some(move cfg)
+}
+
+// Wrap the application handler. This gate follows the listener rather than
+// the controller cache or election, so standby replicas can still serve.
+pub layer GreetingStarted: mirror.runtime.WebhookHTTP
+    needs { mirror.runtime.WebhookHTTP } {
+    fn review(request: mirror.runtime.WebhookRequest, body: str) -> mirror.runtime.WebhookResponse
+        fails { mirror.runtime.Error, std.json.Bad } {
+        if !request.route.is_empty() && !request.started {
+            return mirror.runtime.WebhookResponse { code: 503, body: "" }
+        }
+        mirror.runtime.WebhookHTTP.review(request, body)?
+    }
+}
+
+priv fn valid_tool_message(body: str) -> bool
+    fails { mirror.runtime.Error, std.json.Bad } {
+    let doc = mirror.runtime.webhook_json_object(body)?
+    let valid = false
+    if doc.opt_field("message")? is .Some(field) && field.kind()? is .Str {
+        let text = field.as_str()?
+        valid = !text.trim().is_empty() && std.text.char_count(text) <= 80
+    }
+    valid
+}
+
+priv fn check_message(body: str) -> mirror.runtime.WebhookResponse from {}
+    fails { mirror.runtime.Error, std.json.Bad } {
+    let valid = valid_tool_message(body)?
+    mirror.runtime.WebhookResponse { code: 200, body: if valid { r#"{"valid":true}"# } else { r#"{"valid":false}"# } }
+}
+
+
+// Only segments accepted by the mux and the registered methods appear in
+// the response. Ignore similarly named query and JSON fields.
+priv fn item_response(request: mirror.runtime.WebhookRequest, body: str) -> mirror.runtime.WebhookResponse from {}
+    fails { mirror.runtime.Error, std.json.Bad } {
+    let name = request.path_value("name")
+    let method = if request.method == "HEAD" { "GET" } else { request.method.clone() }
+    let valid = if method == "GET" || method == "DELETE" { "" }
+        else if valid_tool_message(body)? { r#","valid":true"# } else { r#","valid":false"# }
+    mirror.runtime.WebhookResponse { code: 200, body: "{\"name\":\"$name\",\"method\":\"$method\"$valid}" }
+}

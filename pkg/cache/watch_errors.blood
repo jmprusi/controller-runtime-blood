@@ -1,0 +1,47 @@
+namespace mirror.runtime
+
+/// A physical watch attempt and its recovery decision. No opaque cursor,
+/// selector, URL, upstream diagnostic or object data is included. Code zero
+/// represents transport, decoding or incomplete initialization errors.
+@derive(std.Json)
+pub struct WatchError {
+    pub event: str = "watch-error",
+    @std.Json(rename: "apiVersion") pub version: str,
+    pub kind: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub code: u64,
+    /// "retry" resumes the cursor, "relist" replaces the snapshot, "stop" is fatal.
+    pub action: str,
+}
+
+@derive(Copy)
+priv enum WatchSink {
+    Direct { sink: view std.sync.Channel<WatchError> },
+    Combined { sink: view std.sync.Channel<ManagerLog> },
+}
+
+priv fn watch_error_code(error: Error) -> u64 {
+    let code = if error.http_code >= 400 { error.http_code } else { error.code }
+    if code >= 400 && code <= 599 { code } else { 0 }
+}
+
+priv fn report_watch_error(binding: Binding, code: u64, action: str) needs { std.tasks.Tasks } {
+    let .Some(target) = binding.watch_errors else { return }
+    // Cancellation can close a socket or release a blocked channel send.
+    // Neither shutdown nor retiring a dynamic source is a failed watch.
+    scope {
+        if std.tasks.scope_token().is_cancelled() { return }
+        let r = binding.resource
+        let record = WatchError { version: r.version.clone(), kind: r.kind.clone(), ns: r.ns.clone(), code, action: action.clone() }
+        match target {
+            .Direct { sink } => { let _ = sink.try_send(move record) },
+            .Combined { sink } => { let _ = sink.try_send(ManagerLog.Watch { record }) },
+        }
+    }
+}
+
+priv fn watch_sink<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> Option<WatchSink> from { m } {
+    if m.watch_errors is .Some(sink) { return .Some(.Direct { sink }) }
+    if m.cli_logs is .Some(logs) && logs.watches { return .Some(.Combined { sink: logs.sink }) }
+    .None
+}

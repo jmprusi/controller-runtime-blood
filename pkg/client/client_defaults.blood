@@ -1,0 +1,143 @@
+namespace mirror.runtime
+
+/// Defaults for a borrowed client. Empty strings inherit the enclosing scope.
+/// An operation's explicit field manager takes precedence. Dry run is sticky.
+pub struct ClientDefaults {
+    pub ns: str = "",
+    pub field_owner: str = "",
+    pub dry_run: bool = false,
+}
+
+priv fn scoped_defaults(policy: ClientDefaults) -> bool {
+    !policy.ns.is_empty() || !policy.field_owner.is_empty() || policy.dry_run
+}
+
+priv fn valid_field_manager(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Run a callback under the requested defaults. On a namespaced resource
+/// the bound namespace overrides LIST and delete-collection options. Named
+/// operations reject foreign namespaces. Cluster-wide kinds remain unbound.
+pub fn ApiClient.with_defaults<T>(mut api: ApiClient, policy: ClientDefaults,
+    work: (mut ApiClient) -> T from {} fails E) -> T from {} fails { Error, E } {
+    let next = api.defaults.clone()
+    if !policy.ns.is_empty() {
+        if !valid_name(policy.ns, false) || (!next.ns.is_empty() && next.ns != policy.ns) {
+            fail Error { message: "invalid or conflicting client namespace" }
+        }
+        next.ns = policy.ns.clone()
+    }
+    if !policy.field_owner.is_empty() {
+        if !valid_field_manager(policy.field_owner) {
+            fail Error { message: "invalid default field manager" }
+        }
+        next.field_owner = policy.field_owner.clone()
+    }
+    next.dry_run = next.dry_run || policy.dry_run
+    let before = std.mem.replace(mut api.defaults, move next)
+    defer { api.defaults = move before }
+    work(mut api)?
+}
+
+// Apply request options before validation. Only the discovered parent decides
+// namespace scope; an alternate subresource GVK cannot change that decision.
+priv fn default_write_options(policy: ClientDefaults, mut op: Operation) {
+    if has_body(op) && op.manager.is_empty() { op.manager = policy.field_owner.clone() }
+    if policy.dry_run && (has_body(op) || op.verb == "delete" || op.verb == "delete-collection") { op.dry_run = true }
+}
+
+priv fn bound_namespace(list: Discovery, ns: str, op: Operation) -> str from {} fails { Error } {
+    for entry in list.resources {
+        if entry.kind != op.kind || entry.name.contains("/") || !entry.namespaced { continue }
+        if (!op.create_only_collection.is_empty() || op.subresource_contract.is_some()) && op.ns.is_empty() {
+            fail Error { message: "expected a cluster-scoped binding" }
+        }
+        if op.verb != "list" && op.verb != "delete-collection" && !op.ns.is_empty() && op.ns != ns {
+            fail Error { message: "target outside client namespace" }
+        }
+        return ns.clone()
+    }
+    op.ns.clone()
+}
+
+// Recompute scope if a cached miss triggers one discovery refresh. Never
+// replay the object request, or turn a fresh miss into a second discovery.
+priv fn resolve_bound(mut api: ApiClient, requested: Operation) -> (Operation, ResourceTarget) from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = requested.clone()
+    default_write_options(api.defaults, mut op)
+    validate_op(op)?
+    if api.defaults.ns.is_empty() {
+        let target = resolve_target(mut api, op)?
+        return (move op, move target)
+    }
+    let prefix = if op.version == "v1" { "/api/v1" } else { "/apis/${op.version}" }
+    begin_discovery(mut api)
+    if api.discovered.get_view(op.version) is .Some(snapshot) {
+        op.ns = bound_namespace(snapshot, api.defaults.ns, requested)?
+        if cached_resource(api.discovered, prefix, op, api.refresh_on_miss)? is .Some(target) {
+            return (move op, move target)
+        }
+    }
+    fetch_resources(mut api, prefix, op.version, op.metadata_only)?
+    let .Some(snapshot) = api.discovered.get_view(op.version) else { fail Error { message: "missing discovery entry" } }
+    op.ns = bound_namespace(snapshot, api.defaults.ns, requested)?
+    let target = resolve_resource(snapshot, prefix, op)?
+    (move op, move target)
+}
+
+// Response identity checks and dry-run acknowledgements must use the exact
+// scope and persistence policy of the completed operation.
+priv fn apply_response_defaults(api: ApiClient, mut op: Operation) fails { Error } {
+    default_write_options(api.defaults, mut op)
+    if api.defaults.ns.is_empty() { return }
+    let .Some(snapshot) = api.discovered.get_view(op.version) else { fail Error { message: "missing discovery entry" } }
+    op.ns = bound_namespace(snapshot, api.defaults.ns, op)?
+}
+
+priv fn scoped_apply_options(policy: ClientDefaults, options: ApplyOptions) -> ApplyOptions from {} {
+    let effective = options.clone()
+    if effective.field_manager.is_empty() { effective.field_manager = policy.field_owner.clone() }
+    effective.dry_run = effective.dry_run || policy.dry_run
+    move effective
+}
+
+// Raw patches are not objects. Do not inject a field into a merge patch or
+// alter JSON Patch semantics. Non-status subresource bodies may be another
+// type entirely, so bind the parent URL and validate their supplied identity.
+priv fn scoped_body(op: Operation, raw: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let meta = if doc.get_field("metadata")? is .Some(value) { review_raw(value)? } else { "{}" }
+    let supplied = document(meta)?.str_or("namespace", "")?
+    if !supplied.is_empty() {
+        if supplied != op.ns { fail Error { message: "body outside client namespace" } }
+        return raw.clone()
+    }
+    let updated = set_review_field(meta, "namespace", std.json.encode(op.ns))?
+    set_review_field(raw, "metadata", updated)?
+}
+
+priv fn scoped_exchange(mut api: ApiClient, requested: Operation, body: str) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let (op, target) = resolve_bound(mut api, requested)?
+    let typed = !op.subresource.is_empty() && op.subresource != "status"
+    if !typed && !api.defaults.ns.is_empty() && !op.ns.is_empty() && has_body(op) && op.verb != "patch" {
+        let supplied = scoped_body(op, body)?
+        validate_body(op, supplied)?
+        return commit_operation(mut api, op, target, supplied)?
+    }
+    if has_body(op) {
+        if typed { validate_typed_body(op, body, target.kind, target.version)? }
+        else { validate_body(op, body)? }
+    }
+    commit_operation(mut api, op, target, body)?
+}

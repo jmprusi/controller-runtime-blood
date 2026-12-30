@@ -1,0 +1,236 @@
+namespace mirror.runtime
+
+/// A store for one resource and scope. Only LIST and watch events write it.
+/// Readers borrow the latest object or clone it to transfer to a worker.
+/// Lookups and evictions use ns/name for multi-namespace scopes, otherwise name.
+pub struct ObjectStore {
+    priv ns: str,
+    priv legacy: bool,
+    priv entries: Map<str, Object>,
+}
+
+pub fn ObjectStore.new(ns: str, legacy: bool) -> ObjectStore {
+    ObjectStore { ns: ns.clone(), legacy, entries: Map.new<str, Object>() }
+}
+
+priv fn check_store_key(store: ObjectStore, meta: Metadata) fails { Error } {
+    check_key(meta, store.ns, store.legacy)?
+    if meta.version.is_empty() { fail Error { message: "missing Object resourceVersion" } }
+}
+
+pub fn ObjectStore.update(mut store: ObjectStore, move cm: Object) -> Option<Object> fails { Error } {
+    check_store_key(store, cm.metadata)?
+    let name = scope_key(store.ns, cm.metadata.ns, cm.metadata.name)
+    let old = store.entries.remove(name)
+    store.entries.insert(name, move cm)
+    old
+}
+
+pub fn ObjectStore.get_view(store: ObjectStore, name: str) -> Option<view Object> {
+    store.entries.get_view(name)
+}
+
+pub fn ObjectStore.evict(mut store: ObjectStore, name: str) {
+    let _ = store.entries.remove(name)
+}
+
+priv struct Source {
+    queue: mirror.workqueue.Queue,
+    live: Map<str, str>,
+    isolate: bool = false,
+    priority_annotation: str = "",
+    gate: DispatchGate = DispatchGate {},
+    attempts: u64 = 3,
+    cached: bool,
+    keyed: bool = false,
+    watching: bool = false,
+    initial: bool = false,
+    event_filters: EventFilters = EventFilters {},
+    store: ObjectStore,
+    policy: Predicate,
+}
+
+// A policy error belongs to an object, not to the watch transport. In
+// isolation mode let the worker record and retire the failed attempt.
+priv fn relevant(src: Source, old: Option<Object>, cm: Object) -> bool fails { Error } {
+    try { src.policy.changed(old, cm)? } catch {
+        err => {
+            if src.isolate || err.is_terminal { return true }
+            fail err
+        },
+    }
+}
+
+priv fn enqueue(mut src: Source, name: str) {
+    let priority = if src.initial { initial_priority(src) } else { 0 }
+    enqueue_at(mut src, name, priority)
+}
+
+priv fn enqueue_at(mut src: Source, name: str, priority: i32) {
+    if src.queue.waiting_requeue(name) { let _ = src.live.remove(name) }
+    src.queue.add_priority(name, priority)
+}
+
+// Update before filtering. A metadata-only event can carry the version a
+// previously queued key must use when a worker becomes available.
+priv fn observe(mut src: Source, move cm: Object) fails { Error } {
+    let _ = observe_event(mut src, move cm)?
+}
+
+priv fn can_compact_seed(src: Source) -> bool {
+    src.cached && !src.watching && !src.keyed && src.policy.compact_seed &&
+        !reads_cache(src.policy) && !filters_events(src) && !src.policy.registry.is_empty()
+}
+
+// Workers start only after the last page. For an unseen row with no work,
+// a later drift must differ from its previous converged pair (want == have)
+// or replace an ineligible input. Keep only the RV to detect duplicates.
+priv fn compact_observe(mut src: Source, mut versions: Map<str, str>, move cm: Object) fails { Error } {
+    let name = scope_key(src.store.ns, cm.metadata.ns, cm.metadata.name)
+    if src.store.entries.contains(name) {
+        observe(mut src, move cm)?
+        return
+    }
+    check_store_key(src.store, cm.metadata)?
+    if versions.remove(name) is .Some(rv) && rv == cm.metadata.version {
+        // A silent same-version replacement may itself contain drift.
+        // Keep the entire row for future comparisons, even while idle.
+        src.store.entries.insert(move name, move cm)
+        return
+    }
+    let changed = relevant(src, .None, cm)?
+    if !changed && src.queue.priority(name).is_none() {
+        versions.insert(move name, cm.metadata.version)
+        return
+    }
+    if changed {
+        let priority = source_priority(src, cm)
+        enqueue_at(mut src, name, priority)
+    } else {
+        let eligible = src.policy.eligible
+        if eligible(cm) {
+            let priority = source_priority(src, cm)
+            src.queue.raise_priority(name, priority)
+        }
+    }
+    src.store.entries.insert(move name, move cm)
+}
+
+// A dropped root notification still updates all object and mapping indexes.
+// Report admission so callers do not synthesize work from an old child.
+priv fn observe_event(mut src: Source, move cm: Object) -> bool fails { Error } {
+    if !src.cached && !filters_events(src) {
+        check_key(cm.metadata, src.store.ns, src.store.legacy)?
+        let eligible = src.policy.eligible
+        if src.policy.with_client && !eligible(cm) { return false }
+        let key = scope_key(src.store.ns, cm.metadata.ns, cm.metadata.name)
+        let priority = source_priority(src, cm)
+        enqueue_at(mut src, key, priority)
+        return true
+    }
+    let name = scope_key(src.store.ns, cm.metadata.ns, cm.metadata.name)
+    let old = src.store.update(move cm)?
+    let .Some(latest) = src.store.get_view(name) else { fail Error { message: "missing cache entry" } }
+    if old is .Some(previous) && previous.metadata.version == latest.metadata.version { return false }
+    if filters_events(src) {
+        let accepted = if old is .Some(previous) {
+            permit_event(src, ObjectEvent { kind: .Updated, old: .Some(previous), current: .Some(latest) })
+        } else {
+            let kind = if src.initial { ObjectEventKind.Initial } else { ObjectEventKind.Added }
+            permit_event(src, ObjectEvent { kind, current: .Some(latest) })
+        }
+        if !accepted { return false }
+    }
+    let eligible = src.policy.eligible
+    // A previous rejected input can leave drift even if the latest event
+    // changed only the selected metadata.
+    let changed = if filters_events(src) { relevant(src, .None, latest)? } else { relevant(src, old, latest)? }
+    if changed {
+        let priority = source_priority(src, latest)
+        enqueue_at(mut src, name, priority)
+    } else if src.queue.priority(name).is_some() && eligible(latest) {
+        let priority = source_priority(src, latest)
+        src.queue.raise_priority(name, priority)
+    }
+    true
+}
+
+priv struct Job { name: str, snapshot: Option<Object>, uid: str = "", priority: i32 = 0 }
+
+// Never put a stale snapshot on the retry path. A retry rereads the API,
+// unless a later event has made this key ineligible or removed it entirely.
+priv fn prepare(mut src: Source, move name: str) -> Option<Job> fails { Error } {
+    let expected = src.live.remove(name)
+    // An evicted or replaced object still has a valid request key.
+    if src.keyed {
+        let priority = src.queue.priority(name) ?? 0
+        return .Some(Job { name, snapshot: .None, priority })
+    }
+    if !src.cached { return .Some(Job { name, snapshot: .None, uid: move expected ?? "" }) }
+    let .Some(cm) = src.store.get_view(name) else { return .None }
+    let eligible = src.policy.eligible
+    if !eligible(cm) { return .None }
+    if move expected is .Some(uid) {
+        if uid == cm.metadata.uid { return .Some(Job { name, snapshot: .None, uid }) }
+        // A replacement may have coalesced with work for an old UID.
+        // Only the replacement's own drift can authorize a repair.
+        if !relevant(src, .None, cm)? { return .None }
+        if src.queue.needs_live(name) {
+            return .Some(Job { name, snapshot: .None, uid: cm.metadata.uid.clone() })
+        }
+    }
+    if !src.queue.needs_live(name) { return .Some(Job { name, snapshot: .Some(cm.to_owned()) }) }
+    .Some(Job { name, snapshot: .None })
+}
+
+test "store replaces only validated objects and preserves dispatched snapshots" {
+    let store = ObjectStore.new("sample", false)
+    let cm = std.json.decode<Object>(r#"{"metadata":{"namespace":"sample","name":"a","resourceVersion":"1"}}"#)?
+    assert store.update(cm.clone())?.is_none()
+    let .Some(snapshot) = store.get_view("a") else { assert false; return }
+    let copy = snapshot.to_owned()
+    cm.metadata.version = "2"
+    let .Some(old) = store.update(cm.clone())? else { assert false; return }
+    assert old.metadata.version == "1"
+    cm.metadata.ns = "other"
+    assert (try store.update(cm.clone())).is_err()
+    cm.metadata.ns = "sample"
+    cm.metadata.version = ""
+    assert (try store.update(move cm)).is_err()
+    let .Some(current) = store.get_view("a") else { assert false; return }
+    assert current.metadata.version == "2"
+    store.evict("a")
+    assert store.get_view("a").is_none()
+    assert copy.metadata.version == "1"
+}
+
+test "a pending child read cannot suppress a replacement root's independent drift" {
+    let registry = Registry.new()
+    registry.register(Controller { name: "field", annotation: "test" })?
+    let policy = Predicate {
+        registry,
+        eligible: |item| !item.metadata.uid.is_empty(),
+        desired: |c, item| Result.Ok(lookup(item.data, c.name)),
+    }
+    let src = Source { queue: mirror.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
+        live: Map.new<str, str>(), policy }
+    let obj = Object { metadata: Metadata {
+        name: "alex", ns: "dev", uid: "new", version: "2", annotations: .None, labels: .None, deleting: .None,
+    }, data: .None }
+    let _ = src.store.update(obj.clone())?
+    src.live.insert("alex", "old")
+    assert prepare(mut src, "alex")?.is_none()
+    let fields = Map.new<str, str>()
+    fields.insert("field", "repair")
+    obj.data = .Some(fields)
+    let _ = src.store.update(move obj)?
+    src.live.insert("alex", "old")
+    let .Some(job) = prepare(mut src, "alex")? else { assert false; return }
+    assert job.snapshot.is_some() && job.uid.is_empty()
+    src.queue.add("alex")
+    assert src.queue.take(0).is_some()
+    assert src.queue.retry("alex", 0, 0)
+    src.live.insert("alex", "old")
+    let .Some(retry) = prepare(mut src, "alex")? else { assert false; return }
+    assert retry.snapshot.is_none() && retry.uid == "new"
+}

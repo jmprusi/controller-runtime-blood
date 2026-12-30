@@ -1,0 +1,159 @@
+namespace mirror.runtime
+
+// Same Pod, list keys and expected deltas as TestStrategicMergeFrom. The Go
+// fixture applies the unlocked body to a concurrently modified Pod as well.
+priv const STRATEGIC_POD: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"pod-uid","resourceVersion":"7","labels":{"app":"demo","old":"drop"}},"spec":{"containers":[{"name":"app","image":"v1","args":["old","args"],"env":[{"name":"Z","value":"drop"},{"name":"A","value":"first"},{"name":"C","value":"keep"},{"name":"B","value":"drop"}],"ports":[{"name":"web","containerPort":8080},{"name":"debug","containerPort":9000}]},{"name":"side","image":"helper"},{"name":"gone","image":"gone"}]}}"#
+priv const STRATEGIC_ENV: str = r#""env":[{"name":"Z","value":"drop"},{"name":"A","value":"first"},{"name":"C","value":"keep"},{"name":"B","value":"drop"}]"#
+priv const STRATEGIC_SIDES: str = r#"{"name":"side","image":"helper"},{"name":"gone","image":"gone"}"#
+
+priv fn strategic_pod_schema() -> StrategicSchema from {} fails { Error } {
+    let schema = StrategicSchema.new("v1", "Pod")?
+    schema.merge_list("spec.containers", "name")?
+    schema.merge_list("spec.containers.env", "name")?
+    schema.merge_list("spec.containers.ports", "containerPort")?
+    schema.replace_list("spec.containers.args")?
+    schema
+}
+
+test "strategic merge nested keyed additions edits deletes order and optimistic revision" {
+    let schema = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    let desired = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"pod-uid","resourceVersion":"7","labels":{"app":"demo","team":"blue"}},"spec":{"containers":[{"name":"side","image":"helper"},{"name":"app","image":"v2","args":["old","args"],"env":[{"name":"C","value":"keep"},{"name":"NEW","value":"added"},{"name":"A","value":"updated"}],"ports":[{"name":"web","containerPort":8080},{"name":"debug","containerPort":9000}]},{"name":"init","image":"new","resources":{}}]}}"#
+    let want = r#"{"metadata":{"resourceVersion":"7","labels":{"old":null,"team":"blue"}},"spec":{"$setElementOrder/containers":[{"name":"side"},{"name":"app"},{"name":"init"}],"containers":[{"name":"app","image":"v2","$setElementOrder/env":[{"name":"C"},{"name":"NEW"},{"name":"A"}],"env":[{"name":"NEW","value":"added"},{"name":"A","value":"updated"},{"$patch":"delete","name":"B"},{"$patch":"delete","name":"Z"}]},{"name":"init","image":"new","resources":{}},{"$patch":"delete","name":"gone"}]}}"#
+    let patch = schema.patch(old, desired, true)?
+    assert child_matches(document(want)?, document(patch)?, true)?
+    assert schema.patch(old, old.raw, false)? == "{}"
+    assert schema.patch(old, old.raw, true)? == r#"{"metadata":{"resourceVersion":"7"}}"#
+}
+
+test "strategic merge order only and first and last list member" {
+    let schema = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    let reordered = old.raw.replace(STRATEGIC_SIDES, r#"{"name":"gone","image":"gone"},{"name":"side","image":"helper"}"#)
+    let patch = schema.patch(old, reordered, false)?
+    assert patch == r#"{"spec":{"$setElementOrder/containers":[{"name":"app"},{"name":"gone"},{"name":"side"}]}}"#
+    let changed = old.raw.replace("$STRATEGIC_ENV,", "").replace(r#""image":"helper""#, r#""image":"helper","env":[{"name":"A","value":"first"}]"#)
+    let want = r#"{"spec":{"$setElementOrder/containers":[{"name":"app"},{"name":"side"},{"name":"gone"}],"containers":[{"name":"app","env":null},{"name":"side","env":[{"name":"A","value":"first"}]}]}}"#
+    let body = schema.patch(old, changed, false)?
+    assert child_matches(document(want)?, document(body)?, true)?
+}
+
+test "strategic merge integer keys and explicit whole list replacement" {
+    let schema = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    let desired = old.raw.replace(r#"["old","args"]"#, r#"["changed"]"#)
+        .replace(r#"[{"name":"web","containerPort":8080},{"name":"debug","containerPort":9000}]"#, r#"[{"name":"metrics","containerPort":9090},{"name":"public","containerPort":8080}]"#)
+    let want = r#"{"spec":{"$setElementOrder/containers":[{"name":"app"},{"name":"side"},{"name":"gone"}],"containers":[{"name":"app","args":["changed"],"$setElementOrder/ports":[{"containerPort":9090},{"containerPort":8080}],"ports":[{"containerPort":9090,"name":"metrics"},{"containerPort":8080,"name":"public"},{"$patch":"delete","containerPort":9000}]}]}}"#
+    let patch = schema.patch(old, desired, false)?
+    assert child_matches(document(want)?, document(patch)?, true)?
+    let exact = desired.replace("9090", "9007199254740993")
+    assert schema.patch(old, exact, false)?.contains(r#""containerPort":9007199254740993"#)
+}
+
+test "strategic merge sends only the changed nested member to preserve concurrent edits and surfaces conflicts" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["patch"]}]}"# },
+        ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/demo", reply: "{}" },
+        ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/demo", status: 409, reply: r#"{"kind":"Status","reason":"Conflict","code":409}"# },
+    ])?
+    defer ApiScript.close(move script)
+    let old = Object.from_json(STRATEGIC_POD)?
+    let schema = strategic_pod_schema()?
+    let desired = old.raw.replace("first", "changed")
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        assert !api.strategic_merge_from(old, old.raw, schema, true)?
+        assert api.strategic_merge_from(old, desired, schema, false)?
+        let conflict = try {
+            let _ = api.strategic_merge_from(old, desired, schema, true)?
+            false
+        } catch {
+            Error { code, .. } => code == 409,
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert conflict
+    }
+    let calls = script.verify()?
+    assert calls.len() == 3
+    let want = r#"{"spec":{"$setElementOrder/containers":[{"name":"app"},{"name":"side"},{"name":"gone"}],"containers":[{"name":"app","$setElementOrder/env":[{"name":"Z"},{"name":"A"},{"name":"C"},{"name":"B"}],"env":[{"name":"A","value":"changed"}]}]}}"#
+    assert calls[1].media == "application/strategic-merge-patch+json"
+    assert child_matches(document(want)?, document(calls[1].body)?, true)?
+    assert child_matches(document(observed_patch(old, want)?)?, document(calls[2].body)?, true)?
+}
+
+test "strategic merge validates schema and requires explicit rules for changed existing lists" {
+    let old = Object.from_json(STRATEGIC_POD)?
+    let schema = StrategicSchema.new("v1", "Pod")?
+    for path in ["", ".spec", "spec.", "spec..items", "metadata.labels", "status.conditions",
+        "spec.containers[*].env", "spec.0", "spec.items/name", r#"spec.$patch"#] {
+        let invalid: Option<()> = try schema.merge_list(path, "name")
+        assert invalid.is_none()
+    }
+    for key in ["", "nested.key", "0", "items[]"] {
+        let invalid: Option<()> = try schema.merge_list("spec.containers", key)
+        assert invalid.is_none()
+    }
+    let missing: Option<str> = try schema.patch(old, old.raw.replace("first", "changed"), true)
+    assert missing.is_none()
+    schema.merge_list("spec.containers", "name")?
+    let dup: Option<()> = try schema.replace_list("spec.containers")
+    assert dup.is_none()
+    let nested: Option<str> = try schema.patch(old, old.raw.replace("first", "changed"), true)
+    assert nested.is_none()
+    let removal: Option<str> = try schema.patch(old, old.raw.replace("$STRATEGIC_ENV,", ""), true)
+    assert removal.is_none()
+    schema.replace_list("spec.containers.args")?
+    let deeper: Option<()> = try schema.merge_list("spec.containers.args.inner", "key")
+    assert deeper.is_none()
+    let outer: Option<()> = try schema.replace_list("spec")
+    assert outer.is_none()
+    let other = StrategicSchema.new("apps/v1", "Deployment")?
+    let wrong: Option<str> = try other.patch(old, old.raw, false)
+    assert wrong.is_none()
+}
+
+test "strategic merge rejects ambiguous keys even under newly inserted or omitted lists" {
+    let schema = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    for name in [r#""A""#, r#""\u0041""#, r#""""#, "null", "false", "2", "{}", "[]"] {
+        let bad = old.raw.replace(r#""B""#, name)
+        let invalid: Option<str> = try schema.patch(old, bad, true)
+        assert invalid.is_none()
+    }
+    for num in ["8080", "9000.0", "1e2", "9223372036854775808", "false", "null", r#""9000""#] {
+        let invalid: Option<str> = try schema.patch(old, old.raw.replace("9000", num), false)
+        assert invalid.is_none()
+    }
+    let duplicate = Object.from_json(old.raw.replace(r#""B""#, r#""A""#))?
+    let ambiguous: Option<str> = try schema.patch(duplicate, old.raw.replace("$STRATEGIC_ENV,", ""), true)
+    assert ambiguous.is_none()
+    for insert in [r#"{"name":"new","env":[{},{}]}"#, r#"{"name":"new","env":[{"name":"A"},{"name":"A"}]}"#,
+        r#"{"name":"new","env":[{"name":1}]}"#, r#"{"name":"new","env":"wrong"}"#, "null", "[]"] {
+        let invalid: Option<str> = try schema.patch(old, old.raw.replace(STRATEGIC_SIDES, insert), false)
+        assert invalid.is_none()
+    }
+}
+
+test "strategic merge rejects directive injection and protects root identity status and system metadata" {
+    let schema = strategic_pod_schema()?
+    let old = Object.from_json(STRATEGIC_POD)?
+    for raw in [
+        old.raw.replace("pod-uid", "other"), old.raw.replace("demo", "other"), old.raw.replace("dev", "qa"),
+        old.raw.replace("Pod", "Secret"), old.raw.replace("v1", "apps/v1"), old.raw.replace("7", "8"),
+        old.raw.replace(r#""labels":"#, r#""finalizers":["new"],"labels":"#),
+        old.raw.replace(r#""spec":"#, r#""status":{"phase":"Running"},"spec":"#),
+        old.raw.replace(r#""image":"helper""#, r#""image":null"#),
+        old.raw.replace(r#""image":"helper""#, r#""image":"helper","\u0069mage":"other""#),
+        old.raw.replace(STRATEGIC_SIDES, r#"{"name":"new","$patch":"replace"}"#),
+        old.raw.replace(STRATEGIC_SIDES, r#"{"name":"new","\u0024patch":"delete"}"#),
+        old.raw.replace(r#""spec":{"#, r#""spec":{"$setElementOrder/containers":[],"#),
+        old.raw.replace(STRATEGIC_SIDES, r#"{"name":"new","$retainKeys":["x"]}"#)] {
+        let invalid: Option<str> = try schema.patch(old, raw, false)
+        assert invalid.is_none()
+    }
+    old.metadata.version = ""
+    let missing: Option<str> = try schema.patch(old, old.raw, true)
+    assert missing.is_none()
+}

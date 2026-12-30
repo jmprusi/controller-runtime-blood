@@ -1,0 +1,42 @@
+# ctrl
+
+Use `ctrl` to choose a cluster and register one or more reconcilers with
+a manager. Applications normally depend on `ctrl` and `mirror` with the
+`.Fs` capability. The [manifest](package.blood) declares the dependency
+on the [runtime](../).
+
+## Choose a cluster
+
+| Constructor | Inputs |
+| --- | --- |
+| `ctrl.Config.kubeconfig(selector)` | Explicit `mirror.runtime.Kubeconfig` with a file path or a list of paths and an optional context |
+| `ctrl.Config.bearer(endpoint, ca_file, token_file)?` | HTTPS URL and paths to the CA and bearer token |
+| `ctrl.Config.in_cluster()?` | Kubernetes service environment and the Pod's mounted service account |
+
+The [configuration](config.blood) is reusable. For direct reads and writes,
+call `cluster.client()?` and close the returned client when finished.
+Set `cluster.http2 = true` before constructing the client or registering
+controllers to require HTTP/2.
+
+## Register a controller
+
+This excerpt configures a manager for an operator layer called `Notes`.
+Use disposable credentials when testing.
+
+```blood
+let cluster = ctrl.Config.kubeconfig(mirror.runtime.Kubeconfig { path: "lab.kubeconfig" })
+let manager = ctrl.new_manager(ctrl.Options { cache_sync_timeout_ms: 10000 })?
+let notes = mirror.runtime.Resource { version: "lab.example/v1", kind: "Note", ns: "dev" }
+let controller = cluster.controller(manager, notes, ctrl.ControllerOptions {
+    name: "notes", labels: "managed=true", workers: 4, reconcile_timeout_ms: 3000,
+})
+controller.owns(mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" })
+controller.complete(mut manager, mirror.runtime.OperatorController {})?
+provide { Notes } { mirror.runtime.Manager.serve_operators(move manager, "0")? }
+```
+
+[Manager options](manager.blood) default to `.Watch` with shared informers.
+Set `mode: .Once` to list, reconcile and exit. Watch-specific settings and
+leader election are rejected in that mode. Each builder can be completed
+only once. The [tests](config_test.blood) show both modes and their
+validation rules.

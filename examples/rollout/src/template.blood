@@ -1,0 +1,73 @@
+namespace rollout
+
+priv const ANNOTATION: str = "reload.lab.example/configmaps"
+
+priv fn reference(mut names: Vec<str>, entry: std.json.Cursor, field: str) {
+    let source = entry.field(field) ?? return
+    let value = source.field("name") ?? return
+    let name = value.as_str() ?? return
+    if !name.is_empty() { names.push(name.clone()) }
+}
+
+priv fn volume_sources(mut names: Vec<str>, spec: std.json.Cursor) {
+    let volumes = spec.field("volumes") ?? return
+    loop {
+        let entry = volumes.next_elem() ?? break
+        let .Some(volume) = entry else { break }
+        reference(mut names, volume, "configMap")
+        let projection = volume.field("projected") ?? continue
+        let sources = projection.field("sources") ?? continue
+        loop {
+            let row = sources.next_elem() ?? break
+            let .Some(source) = row else { break }
+            reference(mut names, source, "configMap")
+        }
+    }
+}
+
+priv fn container_sources(mut names: Vec<str>, spec: std.json.Cursor, kind: str) {
+    let containers = spec.field(kind) ?? return
+    loop {
+        let entry = containers.next_elem() ?? break
+        let .Some(container) = entry else { break }
+        if (container.opt_field("envFrom") ?? .None) is .Some(sources) {
+            let rows = sources
+            loop {
+                let row = rows.next_elem() ?? break
+                let .Some(source) = row else { break }
+                reference(mut names, source, "configMapRef")
+            }
+        }
+        let env = container.field("env") ?? continue
+        loop {
+            let row = env.next_elem() ?? break
+            let .Some(variable) = row else { break }
+            let source = variable.field("valueFrom") ?? continue
+            reference(mut names, source, "configMapKeyRef")
+        }
+    }
+}
+
+priv fn previous(template: std.json.Cursor) -> Option<str> from {} {
+    let meta = template.field("metadata") ?? return .None
+    let annotations = meta.field("annotations") ?? return .None
+    let value = annotations.field(ANNOTATION) ?? return .None
+    let current = value.as_str() ?? return .None
+    .Some(current.clone())
+}
+
+// The Pod template has the same location in all supported workload kinds.
+// Follow only ConfigMap reference fields and ignore lookalikes elsewhere.
+priv fn references(root: mirror.runtime.Object) -> (Vec<str>, Option<str>) from {} {
+    let names = Vec.new<str>()
+    let spec = std.json.Cursor.new(root.raw).field("spec") ?? return (names, .None)
+    let template = spec.field("template") ?? return (names, .None)
+    let current = previous(template)
+    let pod = template.field("spec") ?? return (names, current)
+    volume_sources(mut names, pod)
+    container_sources(mut names, pod, "containers")
+    container_sources(mut names, pod, "initContainers")
+    names.sort()
+    names.dedup()
+    (names, current)
+}

@@ -1,0 +1,147 @@
+namespace mirror.workqueue
+
+@derive(Eq)
+priv struct TenantKey { tenant: str, path: str, shard: u64 }
+
+// Exercise equality on every lookup, including different slash boundaries.
+impl std.Hash for TenantKey {
+    fn hash(k: TenantKey) -> u64 { 7 }
+}
+
+priv fn typed_empty<K>(q: TypedQueue<K>) needs { std.test.Asserts } {
+    assert q.pending() == 0 && q.running() == 0 && q.next_deadline().is_none()
+    assert q.ids.is_empty() && q.keys.is_empty() && q.receipts.is_empty()
+    assert !q.queue.has_ready()
+}
+
+test "typed queue coalesces composite keys by equality and dispatches dirty work at its own priority" {
+    let q = TypedQueue.new<TenantKey>()
+    let a = TenantKey { tenant: "dev/a", path: "b", shard: 7 }
+    let b = TenantKey { tenant: "dev", path: "a/b", shard: 7 }
+    let c = TenantKey { tenant: "dev", path: "a/b", shard: 8 }
+    let empty = TenantKey { tenant: "", path: "", shard: 0 }
+    for k in [a.clone(), b.clone(), a.clone(), empty.clone(), b.clone(), c.clone()] { q.add(k) }
+    assert q.pending() == 4
+    q.add_priority(c, 9)
+    q.add_priority(b, 9)
+    q.add_priority(c, 2)
+    let .Some(one) = q.take(0) else { assert false; return }
+    assert one.key == b
+    q.add_priority(b, 12)
+    q.add(b)
+    let .Some(two) = q.take(0) else { assert false; return }
+    assert two.key == c
+    assert q.running() == 2 && q.finish_after(one, 0, 3_600_000) && q.finish(two)
+    assert q.next_deadline().is_none()
+    for k in [b, a, empty] {
+        let .Some(item) = q.take(0) else { assert false; return }
+        assert item.key == k && q.finish(item)
+    }
+    typed_empty(q)
+}
+
+test "typed queue receipts reject stale, changed and foreign completions" {
+    let q = TypedQueue.new<str>()
+    let other = TypedQueue.new<str>()
+    q.add("a/b")
+    q.add("/b")
+    other.add("a/b")
+    let .Some(old) = q.take(0) else { assert false; return }
+    let .Some(b) = q.take(0) else { assert false; return }
+    let .Some(foreign) = other.take(0) else { assert false; return }
+    let changed = old.clone()
+    changed.key = b.key.clone()
+    assert !q.finish(changed) && !q.finish(foreign) && q.running() == 2
+    q.add(old.key)
+    q.add(old.key)
+    assert q.take(0).is_none()
+    assert q.finish(old) && q.finish(b)
+    let .Some(current) = q.take(0) else { assert false; return }
+    assert current.key == old.key
+    assert !q.finish(old) && !q.finish_after(old, 0, 1_000) && !q.retry(old, 0, 0) && !q.poll(old, 0)
+    assert q.finish(current)
+    typed_empty(q)
+    q.add(old.key)
+    let .Some(again) = q.take(0) else { assert false; return }
+    assert !q.finish(current) && q.finish(again)
+    assert other.finish(foreign)
+    typed_empty(q)
+    typed_empty(other)
+}
+
+test "typed queue retries and polling preserve independent deadlines, floors and attempt budgets" {
+    let q = TypedQueue.with_policy<str>(RetryPolicy { base_ms: 10, max_ms: 20, attempts: 2 })
+    for k in ["", "/", "//", ""] { q.add(k) }
+    let .Some(first) = q.take(0) else { assert false; return }
+    assert first.key == "" && q.retry(first, 0, 40) && q.num_requeues("") == 1
+    q.add_priority("", 99)
+    let .Some(second) = q.take(0) else { assert false; return }
+    assert second.key == "/" && q.poll(second, 0) && q.num_requeues("/") == 1
+    let .Some(third) = q.take(0) else { assert false; return }
+    assert third.key == "//" && q.finish_after(third, 0, 3_600_000)
+    q.add("//")
+    let .Some(event) = q.take(0) else { assert false; return }
+    assert event.key == "//" && q.finish(event)
+    assert q.next_deadline() == .Some(10_000_000) && q.take(9_999_999).is_none()
+    let .Some(polled) = q.take(10_000_000) else { assert false; return }
+    assert polled.key == "/" && q.retry(polled, 10_000_000, 0) && q.num_requeues("/") == 2
+    let .Some(repeated) = q.take(30_000_000) else { assert false; return }
+    assert repeated.key == "/" && !q.retry(repeated, 30_000_000, 0) && q.num_requeues("/") == 0
+    assert q.take(39_999_999).is_none()
+    let .Some(last) = q.take(40_000_000) else { assert false; return }
+    q.add("")
+    assert last.key == "" && !q.retry(last, 40_000_000, 0) && q.num_requeues("") == 0
+    let .Some(next) = q.take(40_000_000) else { assert false; return }
+    assert next.key == "" && q.retry(next, 40_000_000, 0)
+    let .Some(fresh) = q.take(50_000_000) else { assert false; return }
+    assert q.finish_after(fresh, 50_000_000, 5) && q.num_requeues("") == 0
+    let .Some(final_item) = q.take(55_000_000) else { assert false; return }
+    assert q.finish(final_item)
+    typed_empty(q)
+}
+
+test "typed queue retires both key maps and receipts on success or exhaustion" {
+    let q = TypedQueue.with_policy<u64>(RetryPolicy { attempts: 1 })
+    for i in 0..4_096 {
+        q.add(i)
+        let .Some(item) = q.take(0) else { assert false; return }
+        assert item.key == i
+        if i % 2 == 0 { assert q.finish(item) }
+        else { assert !q.retry(item, 0, 0) }
+    }
+    typed_empty(q)
+    let unlimited = TypedQueue.with_policy<u64>(RetryPolicy { base_ms: 1, max_ms: 1, attempts: 0 })
+    unlimited.add(0)
+    for i in 0..10 {
+        let .Some(item) = unlimited.take(i * 1_000_000) else { assert false; return }
+        assert unlimited.retry(item, i * 1_000_000, 0)
+    }
+    let .Some(last) = unlimited.take(10_000_000) else { assert false; return }
+    assert unlimited.finish(last)
+    typed_empty(unlimited)
+}
+
+test "typed queue items cross worker channels independently of the scheduler" {
+    let q = TypedQueue.new<TenantKey>()
+    let key = TenantKey { tenant: "acme", path: "folder/item", shard: 7 }
+    q.add(key)
+    let .Some(job) = q.take(0) else { assert false; return }
+    let inbox = std.sync.Channel.new<TypedItem<TenantKey>>(1)
+    defer std.sync.Channel.release(move inbox)
+    let completed = std.sync.Channel.new<TypedItem<TenantKey>>(1)
+    defer std.sync.Channel.release(move completed)
+    assert inbox.send(move job).is_ok()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                if inbox.try_recv() is .Ok(item) {
+                    let _ = completed.send(move item)
+                }
+            }
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    let .Ok(done) = completed.try_recv() else { assert false; return }
+    assert done.key == key && q.finish(done)
+    typed_empty(q)
+}

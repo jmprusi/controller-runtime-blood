@@ -1,0 +1,207 @@
+namespace mirror.runtime
+
+priv fn reject_call(_op: Operation, _body: str) -> ClientDecision from {} {
+    .Reject { error: Error { code: 429, message: "pause", retry_after_ms: 75, is_terminal: true } }
+}
+
+priv fn check_rejection(mut api: ApiClient, op: Operation, body: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = api.execute(op, body)?
+        false
+    } catch {
+        Error { code, retry_after_ms, is_terminal, .. } => code == 429 && retry_after_ms == 75 && is_terminal,
+        std.sys.IoError { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "client interceptor blocks all object methods before any write with preserved typed errors" {
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut bounded =>
+            let passed = bounded.with_interceptor<bool>(reject_call) { mut scoped =>
+                for verb in ["get", "list", "create", "update", "delete", "delete-collection", "patch", "apply"] {
+                    let op = defaults_op(verb)
+                    let payload = if has_body(op) { DEFAULTS_PATCH } else { "" }
+                    if !check_rejection(mut scoped, op, payload) { return false }
+                }
+                for verb in ["update", "patch", "apply"] {
+                    let op = defaults_op(verb)
+                    op.status = true
+                    if !check_rejection(mut scoped, op, r#"{"status":{"ready":true}}"#) { return false }
+                }
+                let op = defaults_op("get")
+                op.subresource = "scale"
+                if !check_rejection(mut scoped, op, "") { return false }
+                op.subresource = "eviction"
+                op.verb = "create"
+                if !check_rejection(mut scoped, op, r#"{"apiVersion":"policy/v1","kind":"Eviction"}"#) { return false }
+                let meta: Option<Option<Object>> = try scoped.get_metadata(defaults_resource(), "x")
+                meta.is_none()
+            }?
+            assert passed
+        }?
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "client interceptor checks effective options, opaque merge payload and each LIST page" {
+    let first = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"5","continue":"more"},"items":[]}"#
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=controller", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?labelSelector=color%3Dblue&limit=1", reply: first },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let visited = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visited) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut bounded =>
+            let passed = bounded.with_interceptor<bool>({ op, body =>
+                let index = visited.fetch_add(1, .SeqCst)
+                let expected = op.ns == "dev" && op.version == "lab.example/v1" && op.kind == "Greeting"
+                let patch = op.verb == "patch" && body == DEFAULTS_PATCH && op.dry_run && op.manager == "controller"
+                let page = op.verb == "list" && body.is_empty() && op.label_selector == "color=blue" && op.limit == 1
+                // A wrong second page would proceed and fail script verification.
+                if index == 2 && expected && page && op.continuation == "more" { return reject_call(op, body) }
+                if index == 0 && (!expected || !patch) { return reject_call(op, body) }
+                if index == 1 && (!expected || !page || !op.continuation.is_empty()) { return reject_call(op, body) }
+                ClientDecision.Proceed
+            }) { mut scoped =>
+                let patch: Option<str> = try scoped.execute(defaults_op("patch"), DEFAULTS_PATCH)
+                let target = defaults_resource()
+                target.ns = "other"
+                let options = ListOptions { limit: 1, label_selector: "color=blue" }
+                let list: Option<ObjectList> = try scoped.list_objects(target, options)
+                patch.is_some() && list.is_none()
+            }?
+            assert passed && visited.load(.Acquire) == 3
+            assert bounded.get_object(defaults_resource(), "x")?.is_some()
+        }?
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "client interceptor nested rejection stops before outer policy and repeated scopes restore" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let visited = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visited) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let target = defaults_resource()
+        target.ns = "dev"
+        for round in 0..20 {
+            let stop = round % 2 == 0
+            let passed = api.with_interceptor<bool>({ request, body =>
+                let _ = visited.fetch_add(1, .SeqCst)
+                reject_call(request, body)
+            }) { mut outer =>
+                let ok = try outer.with_interceptor<bool>({ request, body =>
+                    if stop { return reject_call(request, body) }
+                    ClientDecision.Proceed
+                }) { mut inner =>
+                    let op = defaults_op("get")
+                    op.ns = "dev"
+                    check_rejection(mut inner, op, "")
+                }
+                ok is .Ok(done) && done
+            }?
+            assert passed && api.interceptors.is_empty()
+        }
+        assert visited.load(.Acquire) == 10
+        assert api.get_object(target, "x")?.is_some()
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "client interceptor typed fake reads preserve the stored object when a write fails" {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "greetings", status: true }])?
+    defer ApiFake.close(move fake)
+    let checks = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move checks) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let target = defaults_resource()
+        target.ns = "dev"
+        let binding = target.typed<ScopedView>()?
+        let desired = ScopedView { spec: ScopedSpec { answer: 42 } }
+        let created = api.create_typed(binding, "x", desired, CreateOptions {})?
+        let passed = api.with_interceptor<bool>({ op, body =>
+            let _ = checks.fetch_add(1, .SeqCst)
+            if op.verb == "get" || op.verb == "list" { return ClientDecision.Proceed }
+            reject_call(op, body)
+        }) { mut scoped =>
+            let ok: Option<()> = try check_typed_access(mut scoped, binding, desired, created)
+            ok.is_some()
+        }?
+        assert passed && checks.load(.Acquire) == 4
+    }
+}
+
+priv fn check_typed_access(mut scoped: ApiClient, binding: TypedResource<ScopedView>, desired: ScopedView, created: TypedObject<ScopedView>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(item) = scoped.get_typed(binding, "x")? else { fail Error { message: "missing example" } }
+    let changed = ScopedView { spec: ScopedSpec { answer: 99 } }
+    let denied: Option<bool> = try scoped.merge_typed(binding, item.observed, changed)
+    if denied.is_some() { fail Error { message: "merge not blocked" } }
+    let denied_post: Option<TypedObject<ScopedView>> = try scoped.create_typed(binding, "y", desired, CreateOptions {})
+    if denied_post.is_some() { fail Error { message: "create not blocked" } }
+    let list = scoped.list_typed(binding, ListOptions {})?
+    if list.items.len() != 1 || list.items[0].value.spec.answer != 42 { fail Error { message: "wrong stored value" } }
+    if list.items[0].observed.metadata.version != created.observed.metadata.version { fail Error { message: "wrong stored revision" } }
+}
+
+test "client interceptor cancellation joins the paused check and releases its policy" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let waiting = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move waiting)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let active = started.recv_timeout(2_000_000_000).is_ok()
+                token.cancel()
+                active
+            }
+            let blocked = try api.with_interceptor<bool>({ _op, _body =>
+                let _ = started.try_send(())
+                let _ = waiting.recv_timeout(2_000_000_000)
+                ClientDecision.Proceed
+            }) { mut scoped =>
+                let target = defaults_resource()
+                target.ns = "dev"
+                let reply: Option<Option<Object>> = try scoped.get_object(target, "x")
+                reply.is_none()
+            }
+            let active = std.tasks.Task.join_ok(move cancel)
+            active && blocked is .Ok(ok) && ok
+        }
+        assert result && api.interceptors.is_empty()
+        let resource = defaults_resource()
+        resource.ns = "dev"
+        assert api.get_object(resource, "x")?.is_some()
+    }
+    assert script.verify()?.len() == 2
+}

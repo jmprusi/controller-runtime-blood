@@ -1,0 +1,22 @@
+namespace mirror.runtime
+
+test "relisting a selected namespace retires only its own keys" {
+    let policy = Predicate.operator(|_obj| true)
+    policy.filter = .Some(only_added_or_lost)
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev+dev-blue", false), cached: true, keyed: true, initial: true, policy,
+    }
+    let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
+    let first = reader_item("same", "1", "null")
+    let next = reader_item("same", "2", "null")
+    next.metadata.ns = "dev-blue"
+    replace_level(mut src, mut routes, .None, 0, [first.clone(), next.clone()])?
+    src.initial = false
+    assert (try replace_namespace(mut src, mut routes, .None, 0, "dev", "", [next.clone()])).is_err()
+    replace_namespace(mut src, mut routes, .None, 0, "dev", "", [])?
+    assert src.queue.take(0) == .Some("dev/same")
+    assert src.queue.finish("dev/same")
+    assert src.store.get_view("dev-blue/same").is_some() && src.store.get_view("dev/same").is_none()
+    assert src.queue.pending() == 0
+}

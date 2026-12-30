@@ -1,0 +1,86 @@
+namespace mirror.runtime
+
+// As in TestStrategicPrimitive, these private fixture fields exercise
+// strategic patch policies. They are not fields on a real Pod.
+priv fn primitive_schema() -> StrategicSchema from {} fails { Error } {
+    let schema = StrategicSchema.new("v1", "Pod")?
+    schema.merge_integers("spec.ids")?
+    schema.merge_booleans("spec.flags")?
+    schema.replace_list("spec.atomic")?
+    schema
+}
+
+priv const PRIMITIVE_SOURCE: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"n","namespace":"dev","uid":"one","resourceVersion":"1"},"spec":{"ids":[1],"flags":[true]}}"#
+
+test "strategic primitive numeric order and deletion are based on canonical text" {
+    let schema = primitive_schema()?
+    compare_directives(schema, r#"{"ids":[2,10,-7,4]}"#, r#"{"ids":[9,4,1]}"#,
+        r#"{"$deleteFromPrimitiveList/ids":[-7,10,2],"$setElementOrder/ids":[9,4,1],"ids":[9,1]}"#)?
+    compare_directives(schema, r#"{"ids":[1,2,3]}"#, r#"{"ids":[3,1,2]}"#,
+        r#"{"$setElementOrder/ids":[3,1,2]}"#)?
+    // Upstream sorts the input in place before checking order, losing a
+    // reorder into lexical order. Preserve the requested order here.
+    compare_directives(schema, r#"{"ids":[3,1,2]}"#, r#"{"ids":[1,2,3]}"#,
+        r#"{"$setElementOrder/ids":[1,2,3]}"#)?
+    compare_directives(schema, r#"{"ids":[2,10,-1]}"#, r#"{"ids":[]}"#,
+        r#"{"$deleteFromPrimitiveList/ids":[-1,10,2]}"#)?
+    compare_directives(schema, r#"{"ids":[]}"#, r#"{"ids":[7,3]}"#, r#"{"ids":[7,3]}"#)?
+    compare_directives(schema, r#"{"ids":[3]}"#, "{}", r#"{"ids":null}"#)?
+    compare_directives(schema, r#"{"atomic":[1,2]}"#, r#"{"atomic":[3,2]}"#, r#"{"atomic":[3,2]}"#)?
+}
+
+test "strategic primitive signed extrema and booleans retain their wire types" {
+    let schema = primitive_schema()?
+    compare_directives(schema,
+        r#"{"ids":[-9223372036854775808,9007199254740992,9007199254740993]}"#,
+        r#"{"ids":[9223372036854775807,9007199254740993]}"#,
+        r#"{"$deleteFromPrimitiveList/ids":[-9223372036854775808,9007199254740992],"$setElementOrder/ids":[9223372036854775807,9007199254740993],"ids":[9223372036854775807]}"#)?
+    compare_directives(schema, r#"{"flags":[false]}"#,r#"{"flags":[true]}"#,
+        r#"{"flags":[true],"$deleteFromPrimitiveList/flags":[false],"$setElementOrder/flags":[true]}"#)?
+    compare_directives(schema, r#"{"flags":[false,true]}"#,r#"{"flags":[true,false]}"#,
+        r#"{"$setElementOrder/flags":[true,false]}"#)?
+}
+
+test "strategic primitive lists reject mixed duplicate or inexact inputs on both sides" {
+    let schema = primitive_schema()?
+    let old = Object.from_json(PRIMITIVE_SOURCE)?
+    for invalid in [
+        "[1,1]", "[false]", "[1,true]", r#"["1"]"#, "[[1]]", "[{}]", "[null]",
+        "[-0]", "[1e0]", "[1.0]", "[9223372036854775808]", "[-9223372036854775809]",
+    ] {
+        let desired = old.raw.replace("[1]", invalid)
+        let patch: Option<str> = try schema.patch(old, desired, false)
+        assert patch.is_none()
+        let invalid_old = Object.from_json(desired)?
+        let unchanged: Option<str> = try schema.patch(invalid_old, desired, false)
+        assert unchanged.is_none()
+    }
+    for invalid in ["[false,false]", "[true,1]", "[0]", r#"["true"]"#, "[null]"] {
+        let patch: Option<str> = try schema.patch(old, old.raw.replace("[true]", invalid), false)
+        assert patch.is_none()
+    }
+    assert (try schema.merge_booleans("spec.ids")).is_err()
+    assert (try schema.merge_list("spec.flags.items", "name")).is_err()
+    assert (try schema.retain_keys("spec.ids")).is_err()
+}
+
+test "strategic primitive OpenAPI integer and boolean lists require an explicit merge extension" {
+    let wire = r#"{"openapi":"3.0.0","components":{"schemas":{
+        "io.k8s.api.core.v1.Pod":{"x-kubernetes-group-version-kind":[{"group":"","version":"v1","kind":"Pod"}],"properties":{
+            "spec":{"type":"object","properties":{
+                "ids":{"type":"array","x-kubernetes-patch-strategy":"merge","items":{"$ref":"\u0023/components/schemas/ID"}},
+                "flags":{"type":"array","x-kubernetes-patch-strategy":"merge","items":{"type":"boolean"}},
+                "atomic":{"type":"array","x-kubernetes-list-type":"set","items":{"type":"integer"}}
+            }}
+        }},
+        "ID":{"type":"integer","format":"int64"}
+    }}}"#
+    let schema = StrategicSchema.from_openapi_v3("v1", "Pod", wire)?
+    compare_directives(schema, r#"{"ids":[1],"flags":[true],"atomic":[1]}"#,
+        r#"{"ids":[2,1],"flags":[false],"atomic":[2]}"#,
+        r#"{"ids":[2],"$setElementOrder/ids":[2,1],"flags":[false],"$setElementOrder/flags":[false],"$deleteFromPrimitiveList/flags":[true],"atomic":[2]}"#)?
+    let unsafe = StrategicSchema.from_openapi_v3("v1", "Pod", wire.replace("integer", "number"))?
+    let old = Object.from_json(PRIMITIVE_SOURCE)?
+    let patch: Option<str> = try unsafe.patch(old, old.raw.replace("[1]", "[2]"), false)
+    assert patch.is_none()
+}

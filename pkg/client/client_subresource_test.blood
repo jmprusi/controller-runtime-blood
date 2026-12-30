@@ -1,0 +1,72 @@
+namespace mirror.runtime
+
+test "client resolves cross-group subresource body type independently of the parent path" {
+    let op = Operation {
+        verb: "apply", version: "apps/v1", kind: "Deployment", ns: "dev",
+        name: "demo", subresource: "scale", manager: "writer",
+    }
+    validate_op(op)?
+    let scale = APIResource {
+        name: "deployments/scale", namespaced: true, kind: "Scale",
+        group: "autoscaling", version: "v1", verbs: .Some(["patch"]),
+    }
+    let list = Discovery { version: op.version.clone(), resources: [
+        scale.clone(), APIResource { name: "deployments", namespaced: true, kind: "Deployment" },
+    ] }
+    let prefix = "/apis/apps/v1"
+    let target = resolve_resource(list, prefix, op)?
+    assert target.kind == "Scale" && target.version == "autoscaling/v1"
+    assert target.path == "/apis/apps/v1/namespaces/dev/deployments/demo/scale?fieldManager=writer"
+    list.resources[0].version = ""
+    assert resolve_resource(list, prefix, op)?.version == "autoscaling/v1"
+    list.resources[0].group = ""
+    assert resolve_resource(list, prefix, op)?.version == "apps/v1"
+    list.resources[0].version = "v2"
+    assert resolve_resource(list, prefix, op)?.version == "apps/v2"
+    list.resources[0].version = "bad/version"
+    assert (try resolve_resource(list, prefix, op)).is_err()
+    list.resources[0] = scale.clone()
+    list.resources[0].verbs = .None
+    assert (try resolve_resource(list, prefix, op)).is_err()
+    list.resources[0] = scale.clone()
+    list.resources.push(scale.clone())
+    assert (try resolve_resource(list, prefix, op)).is_err()
+}
+
+test "named subresource creates validate body identity and preserve status options" {
+    let op = Operation {
+        verb: "create", version: "v1", kind: "Pod", ns: "dev", name: "demo", subresource: "eviction",
+    }
+    validate_op(op)?
+    let body = r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"demo","namespace":"dev"}}"#
+    validate_typed_body(op, body, "Eviction", "policy/v1")?
+    for bad in [r#"{"kind":"Pod"}"#, r#"{"apiVersion":"v1"}"#, r#"{"metadata":{"name":"other"}}"#] {
+        let valid: Option<()> = try validate_typed_body(op, bad, "Eviction", "policy/v1")
+        assert valid.is_none()
+    }
+    op.status = true
+    op.verb = "patch"
+    assert (try validate_op(op)).is_err()
+    op.subresource = ""
+    validate_op(op)?
+    op.status = false
+    op.subresource = "status"
+    validate_op(op)?
+}
+
+test "client invalidation removes only the named cached group/version" {
+    let entries = Map.new<str, Discovery>()
+    let op = Operation { version: "v1", kind: "Pod", verb: "get", name: "demo", ns: "dev" }
+    let stale = Discovery { version: "v1", resources: [APIResource { name: "oldpods", kind: "Pod", namespaced: true }] }
+    entries.insert("v1", stale.clone())
+    entries.insert("apps/v1", Discovery { version: "apps/v1", resources: [] })
+    invalidate_version(mut entries, "v1")
+    invalidate_version(mut entries, "v1")
+    assert !entries.contains("v1")
+    assert entries.contains("apps/v1")
+    let fresh = Discovery { version: "v1", resources: [APIResource { name: "pods", kind: "Pod", namespaced: true }] }
+    entries.insert("v1", move fresh)
+    let .Some(active) = entries.get_view("v1") else { assert false; return }
+    assert resource_path(active, "/api/v1", op)? == "/api/v1/namespaces/dev/pods/demo"
+    assert resource_path(stale, "/api/v1", op)? == "/api/v1/namespaces/dev/oldpods/demo"
+}

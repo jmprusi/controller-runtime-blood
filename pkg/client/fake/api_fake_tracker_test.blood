@@ -1,0 +1,182 @@
+namespace mirror.runtime
+
+priv fn tracker_create(t: ApiFakeTracker, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let session = t.session()
+    defer ApiFake.close(move session)
+    let api = session.client()
+    defer ApiClient.close(move api)
+    let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+    let body = WATCH_POD.replace(r#""name":"a""#, r#""name":"b""#)
+    let created: Option<str> = try api.execute(create, if name == "a" { WATCH_POD } else { body })
+    created.is_some()
+}
+
+test "fake tracker shares independent clients across worker tasks" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let tracker = fake.tracker()
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let watch = tracker.watch(resource)?
+    defer FakeWatch.close(move watch)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        scope {
+            let a = fork { tracker_create(tracker, "a") }
+            let b = fork { tracker_create(tracker, "b") }
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            assert first && second
+        }
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let rows = api.list_objects(resource, ListOptions {})?
+        assert rows.items.len() == 2
+    }
+    let .Some(a) = watch.try_next()? else { assert false; return }
+    let .Some(b) = watch.try_next()? else { assert false; return }
+    assert a.event_type == "ADDED" && b.event_type == "ADDED"
+    assert a.object.metadata.name != b.object.metadata.name
+    assert watch.try_next()?.is_none()
+}
+
+priv fn tracker_update(mut api: ApiClient, body: str) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let update = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "update", name: "a" }
+    try {
+        let _ = api.execute(update, body)?
+        200u64
+    } catch {
+        Error { code, .. } => code,
+        std.sys.IoError { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+    }
+}
+
+test "fake tracker shares commits but scopes defaults and interceptors to one client" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        check_tracker_scopes(fake.tracker())?
+    }
+}
+
+priv fn check_tracker_scopes(tracker: ApiFakeTracker)
+    needs { std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let all = tracker.watch(Resource { version: "v1", kind: "Pod" })?
+    defer FakeWatch.close(move all)
+    let first = tracker.session()
+    defer ApiFake.close(move first)
+    let dev = first.watch(resource)?
+    defer FakeWatch.close(move dev)
+    let nested = first.tracker()
+    let second = nested.session()
+    defer ApiFake.close(move second)
+    let restricted = first.client()
+    defer ApiClient.close(move restricted)
+    let create = Operation { version: "v1", kind: "Pod", verb: "create" }
+    restricted.with_defaults<()>(ClientDefaults { ns: "dev", dry_run: true }) { mut preview =>
+        let _ = preview.execute(create, WATCH_POD)?
+        assert preview.get_object(resource, "a")?.is_none()
+        assert tracker_create(tracker, "a")
+    }?
+    let added = expect_fake_event(all, "ADDED", "dev", "a")?
+    let same = expect_fake_event(dev, "ADDED", "dev", "a")?
+    let .Some(stale) = restricted.get_object(resource, "a")? else { assert false; return }
+    assert stale.raw == added.raw && added.raw == same.raw && !stale.metadata.version.is_empty()
+    let edit = set_review_field(added.raw, "spec", r#"{"nodeName":"worker-b"}"#)?
+    let (written, denied) = restricted.with_interceptor<(u64, u64)>({ _op, _body =>
+        ClientDecision.Reject { error: Error { message: "deny", code: 403 } }
+    }) { mut blocked =>
+        let written = tracker_write_revision(tracker, edit)
+        (written, tracker_update(mut blocked, stale.raw))
+    }?
+    assert written == 200 && denied == 403
+    assert tracker_update(mut restricted, stale.raw) == 409
+    let changed = expect_fake_event(dev, "MODIFIED", "dev", "a")?
+    assert changed.metadata.uid == stale.metadata.uid && changed.metadata.version != stale.metadata.version
+    assert changed.raw.contains("worker-b") && dev.try_next()?.is_none()
+    assert expect_fake_event(all, "MODIFIED", "dev", "a")?.raw == changed.raw && all.try_next()?.is_none()
+    dev.stop()
+    restricted.delete_observed(changed)?
+    assert dev.try_next()?.is_none()
+    assert expect_fake_event(all, "DELETED", "dev", "a")?.raw == changed.raw
+    let writer = second.client()
+    defer ApiClient.close(move writer)
+    assert writer.get_object(resource, "a")?.is_none()
+}
+
+priv fn tracker_write_revision(t: ApiFakeTracker, body: str) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let session = t.session()
+    defer ApiFake.close(move session)
+    let api = session.client()
+    defer ApiClient.close(move api)
+    tracker_update(mut api, body)
+}
+
+test "fake tracker serializes concurrent revision checks across sessions and isolates other owners" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let tracker = fake.tracker()
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let watch = tracker.watch(resource)?
+    defer FakeWatch.close(move watch)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        assert tracker_create(tracker, "a")
+        let added = expect_fake_event(watch, "ADDED", "dev", "a")?
+        let left = set_review_field(added.raw, "spec", r#"{"nodeName":"first"}"#)?
+        let right = set_review_field(added.raw, "spec", r#"{"nodeName":"second"}"#)?
+        scope {
+            let a = fork { tracker_write_revision(tracker, left) }
+            let b = fork { tracker_write_revision(tracker, right) }
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            assert (first == 200 && second == 409) || (first == 409 && second == 200)
+        }
+        let update = expect_fake_event(watch, "MODIFIED", "dev", "a")?
+        assert watch.try_next()?.is_none()
+        let fresh = tracker.session()
+        defer ApiFake.close(move fresh)
+        let api = fresh.client()
+        defer ApiClient.close(move api)
+        assert api.get_object(resource, "a")? is .Some(row) && row.raw == update.raw
+        let isolated = watch_store()?
+        defer ApiFake.close(move isolated)
+        let other = isolated.client()
+        defer ApiClient.close(move other)
+        assert other.get_object(resource, "a")?.is_none()
+    }
+}
+
+priv fn tracker_wait(t: ApiFakeTracker, ready: std.sync.Channel<()>) fails { Error } {
+    let session = t.session()
+    defer ApiFake.close(move session)
+    let watch = pod_stream(session, "dev")?
+    defer FakeWatch.close(move watch)
+    let _ = ready.send(())
+    let _ = try watch.next()
+}
+
+test "fake tracker cancellation releases only the departing session's watch" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let tracker = fake.tracker()
+    let owner = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move owner)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let runner = fork { try tracker_wait(tracker, ready) }
+            let started = ready.recv_timeout(2_000_000_000)
+            let count = subscribers(fake)
+            std.tasks.Task.cancel(move runner)
+            assert started.is_ok() && count == 2
+        }
+    }
+    assert subscribers(fake) == 1
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    let _ = expect_fake_event(owner, "ADDED", "dev", "a")?
+}

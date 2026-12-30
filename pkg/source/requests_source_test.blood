@@ -1,0 +1,83 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct ChannelSource { inbox: view std.sync.Channel<str> }
+impl Managed for ChannelSource {
+    fn predicate(r: ChannelSource) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: ChannelSource, emitter: RequestEmitter) fails { Error } {
+        loop {
+            let item = r.inbox.recv() ?? break
+            emitter.emit("dev", item, 17)?
+        }
+    }
+}
+
+test "an application channel forwards concrete keys and blocked source tasks stop on cancellation" {
+    let inbox = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move inbox)
+    let updates = std.sync.Channel.new<InformerUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    let target = Resource { ns: "*", version: "v1", kind: "ConfigMap" }
+    let emitter = RequestEmitter { name: "nightly", target, updates }
+    let source = ChannelSource { inbox }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_request_source(source, emitter) }
+            assert inbox.send("unseen").is_ok()
+            let .Ok(msg) = updates.recv_timeout(1_000_000_000) else { assert false; std.tasks.Task.cancel(move producer); return }
+            assert msg.change is .Request { key, priority } && key == "dev/unseen" && priority == 17
+            // Without cancellation the source would now wait forever for
+            // another value. Do not close the application-owned channel.
+            std.tasks.Task.cancel(move producer)
+        }
+        assert !inbox.is_closed()
+        scope {
+            let producer = fork { run_request_source(source, emitter) }
+            assert inbox.send("first").is_ok()
+            assert inbox.send("blocked").is_ok()
+            assert inbox.send("third").is_ok()
+            // The second item now faces a full update channel. Cancellation
+            // must also wake a blocked producer rather than wait for a read.
+            std.tasks.Task.cancel(move producer)
+        }
+    }
+    assert updates.try_recv() is .Ok(next) && next.change is .Request { key, .. } && key == "dev/first"
+}
+
+test "request sources reject scope escapes and forward producer errors" {
+    let inbox = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move inbox)
+    let updates = std.sync.Channel.new<InformerUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    let emitter = RequestEmitter { name: "nightly", target, updates }
+    assert emitter.controller() == "nightly" && emitter.resource().ns == "dev"
+    assert (try emitter.emit("prod", "bad", 1)).is_err()
+    assert updates.try_recv().is_err()
+    assert inbox.send("../unsafe").is_ok()
+    run_request_source(ChannelSource { inbox }, emitter)
+    assert updates.try_recv() is .Ok(failed) && failed.change is .Failed { .. }
+}
+
+test "request sources borrow synced static feeds without taking a worker identity" {
+    let seed = reader_item("seed", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, seed, "dev")?
+    defer close_feeds(move feeds)
+    let updates = std.sync.Channel.new<InformerUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    let target = root_resource(feeds, 0)
+    let plain = RequestEmitter { name: "plain", target, updates }
+    assert plain.cache_reader().is_none()
+    let source = RequestEmitter { name: "local", target, updates, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let .Some(reader) = source.cache_reader() else { assert false; return }
+    let all = reader.list(target, CacheQuery {})?
+    assert all.len() == 1 && all[0].metadata.name == "seed"
+    all[0].metadata.name = "changed"
+    let .Some(found) = reader.get(target, "seed")? else { assert false; return }
+    assert found.metadata.name == "seed"
+    let other = Resource { ns: "other", version: "v1", kind: "Pod" }
+    assert (try reader.get(other, "seed")).is_err()
+    let child = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    assert (try reader.watch_object(child, "child", seed)).is_err()
+}

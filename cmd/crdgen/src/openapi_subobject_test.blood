@@ -1,0 +1,71 @@
+namespace crdgen
+
+priv fn object_doc() -> str {
+    let endpoint = r#"  /apis/lab/v1/namespaces/{namespace}/examples/{name}/status:
+    put:
+      x-kubernetes-action: put
+      x-kubernetes-group-version-kind: {group: lab, version: v1, kind: Example}
+      requestBody:
+        required: true
+        content:
+          "*/*":
+            schema: {$ref: '#/components/schemas/com.lab.Example'}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/com.lab.Example'}
+    patch:
+      x-kubernetes-action: patch
+      x-kubernetes-group-version-kind: {group: lab, version: v1, kind: Example}
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json: {}
+          application/apply-patch+yaml: {}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/com.lab.Example'}
+components:"#
+    api_doc().replace("components:", endpoint)
+}
+
+test "crdgen OpenAPI subresource bindings follow declared verbs and use sparse status apply" {
+    let source = object_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Example,status", apply: true }
+    let code = generate_mode(source, "model", "", "", "", mode)?
+    assert code.contains("pub fn example_status_v1(ns: str) -> mirror.runtime.TypedSubresource<ExampleStatusV1>")
+    assert code.contains("get: false, update: true, patch: true, apply: true")
+    assert code.contains(r#"collection: "examples", version: "lab/v1", kind: "Example""#)
+    assert code.contains("impl mirror.runtime.SubresourceApplyConfiguration<ExampleStatusV1> for ExampleStatusV1Apply")
+    assert code.contains("pub ready: Option<bool> = .None")
+    assert !code.contains("ApplyMetadata") && !code.contains("ExampleStatusV1ApplySpec") && !code.contains("_LIST_KIND")
+    let readonly = source.replace("application/apply-patch+yaml", "application/no-apply")
+    assert (try generate_mode(readonly, "model", "", "", "", mode)).is_err()
+    mode.apply = false
+    let read = generate_mode(readonly, "model", "", "", "", mode)?
+    assert read.contains("patch: true, apply: false") && !read.contains("SubresourceApplyConfiguration")
+}
+
+test "crdgen OpenAPI rejects inconsistent subresource contracts and non-JSON routes" {
+    let source = object_doc()
+    let mode = GenerateMode { openapi: "lab/v1,Example,status" }
+    for raw in [
+        source.replace("    put:", "    delete: {}\n    put:"),
+        source.replace("    put:", "    get: {}\n    put:"),
+        source.replace("x-kubernetes-action: put", "x-kubernetes-action: create"),
+        source.replace("x-kubernetes-action: patch", "x-kubernetes-action: connect"),
+        source.replace("application/merge-patch+json", "application/other"),
+        source.replace("required: true", "required: false"),
+        source.replace(r#""*/*":"#, "text/plain:"),
+        source.replace(r#"schema: {$ref: '#/components/schemas/com.lab.Example'}"#,
+            r#"schema: {$ref: '#/components/schemas/com.lab.ExampleSpec'}"#),
+        source.replace("        status:", "        otherStatus:"),
+    ] { assert (try generate_mode(raw, "model", "", "", "", mode)).is_err() }
+    for route in ["exec", "log", "attach", "portforward", "proxy"] {
+        let config = GenerateMode { openapi: "lab/v1,Example,$route" }
+        assert (try generate_mode(source.replace("/{name}/status", "/{name}/$route"), "model", "", "", "", config)).is_err()
+    }
+}

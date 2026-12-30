@@ -1,0 +1,198 @@
+namespace mirror.runtime
+
+priv const LIVE_GROUP: str = r#"{"name":"apps.example.org","versions":[{"version":"v1beta1","groupVersion":"apps.example.org/v1beta1"},{"version":"v1","groupVersion":"apps.example.org/v1"}],"preferredVersion":{"version":"v1","groupVersion":"apps.example.org/v1"}}"#
+priv const LIVE_REPLACEMENT: str = r#"{"groupVersion":"apps.example.org/v1","resources":[{"name":"members","kind":"Member","singularName":"member","namespaced":false}]}"#
+
+priv fn live_index_step(reply: str) -> ApiStep from {} {
+    ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1", reply: reply.clone() }
+}
+
+priv fn live_query(resource: str) -> RESTResource from {} {
+    RESTResource { group: MAPPER_GROUP, version: "v1", resource: resource.clone() }
+}
+
+test "live REST mapper exact lookups share discovery and refresh stale aliases only on a complete miss" {
+    let script = ApiScript.new([live_index_step(MAPPER_STABLE), live_index_step(LIVE_REPLACEMENT), live_index_step(LIVE_REPLACEMENT)])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let first = api.kind_for(live_query("person"))?
+        assert first.kind == "Member" && first.resource == "people" && first.namespaced
+        assert api.resource_for(live_query("PEOPLE"))?.kind == "Member"
+        assert api.resource_singularizer(live_query("people"))? == "person"
+        assert api.rest_mapping(MAPPER_GROUP, "MemberList", ["v1"])?.resource == "memberlists"
+        assert api.rest_mapping(MAPPER_GROUP, "member", ["v1"])?.kind == "member"
+        let stale: Option<RESTMapping> = try api.kind_for(live_query("members"))
+        assert stale.is_none()
+        let old = RESTMapper.new()
+        old.add_cached(api, "$MAPPER_GROUP/v1", true)?
+        api.set_refresh_on_miss(true)
+        assert api.rest_mapping(MAPPER_GROUP, "Member", ["v1"])?.resource == "people"
+        let replacement = api.kind_for(live_query("members"))?
+        assert replacement.kind == "Member" && !replacement.namespaced
+        assert api.resource_singularizer(live_query("members"))? == "member"
+        assert api.resolve_kind(MAPPER_GROUP, "Member", "$MAPPER_GROUP/v1")?.resource == "members"
+        let gone: Option<RESTMapping> = try api.kind_for(live_query("person"))
+        assert gone.is_none()
+        assert old.kind_for(live_query("person"))?.resource == "people"
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "live REST mapper preferred candidates, pinned order, fallback and group invalidation" {
+    let prefer_beta = LIVE_GROUP.replace(r#""preferredVersion":{"version":"v1","groupVersion":"apps.example.org/v1"}"#,
+                                         r#""preferredVersion":{"version":"v1beta1","groupVersion":"apps.example.org/v1beta1"}"#)
+    let beta = ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1beta1", reply: MAPPER_BETA }
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP", reply: LIVE_GROUP },
+        live_index_step(MAPPER_STABLE), beta.clone(),
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP", reply: prefer_beta },
+        beta, live_index_step(MAPPER_STABLE),
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let query = RESTResource { group: MAPPER_GROUP, resource: "person" }
+        for preferred in ["v1", "v1beta1"] {
+            let entries = api.rest_mappings(MAPPER_GROUP, "Member", [])?
+            assert entries.len() == 2 && entries[0].version == preferred && entries[1].version != preferred
+            assert api.kind_for(query)?.version == preferred
+            assert api.resource_for(query)?.version == preferred
+            let kinds = api.kinds_for(query)?
+            let resources = api.resources_for(query)?
+            assert kinds.len() == 2 && kinds[0].version == preferred && resources.len() == 2 && resources[0].version == preferred
+            assert api.rest_mapping(MAPPER_GROUP, "Member", ["v1beta1", "v1"])?.version == "v1beta1"
+            let fallback = api.rest_mapping(MAPPER_GROUP, "Policy", [])?
+            assert fallback.version == "v1beta1" && fallback.resource == "policies"
+            assert api.rest_mapping(MAPPER_GROUP, "Member", [])?.version == preferred
+            api.invalidate_group(MAPPER_GROUP)
+        }
+    }
+    assert script.verify()?.len() == 6
+}
+
+test "live REST mapper version 404 evicts aliases while forbidden, ambiguous and malformed refreshes preserve known mappings" {
+    let duplicate = r#"{"groupVersion":"apps.example.org/v1","resources":[{"name":"people","kind":"Member","singularName":"person","namespaced":true},{"name":"citizens","kind":"Citizen","singularName":"person","namespaced":true}]}"#
+    let item = live_index_step(MAPPER_STABLE)
+    let denied = live_index_step(r#"{"kind":"Status","reason":"Forbidden","code":403}"#)
+    denied.status = 403
+    let gone = live_index_step(r#"{"kind":"Status","reason":"NotFound","code":404}"#)
+    gone.status = 404
+    let script = ApiScript.new([item, denied, live_index_step(duplicate), live_index_step("{"),
+                                live_index_step(MAPPER_OTHER), gone, live_index_step(LIVE_REPLACEMENT)])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.set_refresh_on_miss(true)
+        let miss = try {
+            let _ = api.rest_mapping(MAPPER_GROUP, "Scale", ["v1"])?
+            false
+        } catch { Error { reason, .. } => reason == "NoKindMatch", err => fail err }
+        assert miss
+        for failure in ["Forbidden", "duplicate", "malformed", "wrong-version"] {
+            let rejected = try {
+                let _ = api.kind_for(live_query("missing"))?
+                false
+            } catch {
+                Error { reason, http_code, .. } => {
+                    if failure == "Forbidden" { http_code == 403 && reason == failure }
+                    else { reason != "NoResourceMatch" && failure != "malformed" }
+                },
+                std.json.Bad { .. } => failure == "malformed",
+                err => fail err,
+            }
+            assert rejected
+            assert api.kind_for(live_query("person"))?.resource == "people"
+        }
+        let removed = try {
+            let _ = api.kind_for(live_query("missing"))?
+            false
+        } catch { Error { reason, .. } => reason == "NoResourceMatch", err => fail err }
+        assert removed
+        assert api.rest_mapping(MAPPER_GROUP, "Member", ["v1"])?.resource == "members"
+    }
+    assert script.verify()?.len() == 7
+}
+
+test "live REST mapper exact core and group isolation, invalid paths and version invalidation" {
+    let core = ApiStep { method: "GET", path: "/api/v1", reply: MAPPER_CORE }
+    let script = ApiScript.new([core, live_index_step(MAPPER_STABLE), live_index_step(LIVE_REPLACEMENT)])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for group in ["..", "/", "apps+other", "APPS", "apps.example/org"] {
+            let invalid: Option<RESTMapping> = try api.rest_mapping(group, "Member", ["v1"])
+            assert invalid.is_none()
+        }
+        for version in ["", "../secrets", "__internal", "apps/v1"] {
+            let invalid: Option<RESTMapping> = try api.rest_mapping(MAPPER_GROUP, "Member", ["v1", version.clone()])
+            assert invalid.is_none()
+        }
+        let unsafe: Option<RESTMapping> = try api.kind_for(live_query("people/status"))
+        assert unsafe.is_none()
+        let people = RESTResource { resource: "people" }
+        assert api.kind_for(people)?.kind == "Human"
+        assert api.resource_singularizer(RESTResource { resource: "endpoints" })? == "endpoints"
+        assert api.rest_mappings(MAPPER_GROUP, "Member", ["v1", "v1"])?.len() == 1
+        api.invalidate_discovery("$MAPPER_GROUP/v1")
+        assert api.kind_for(people)?.kind == "Human"
+        assert api.rest_mapping(MAPPER_GROUP, "Member", ["v1"])?.resource == "members"
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "live REST mapper follows discovery populated and replaced by ordinary client operations" {
+    let extra = r#"{"groupVersion":"apps.example.org/v1","resources":[{"name":"badges","kind":"Badge","namespaced":false}]}"#
+    let script = ApiScript.new([
+        live_index_step(MAPPER_STABLE),
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1/namespaces/dev/people/a", status: 404 },
+        live_index_step(extra),
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1/badges/a", status: 404 },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let member = Resource { version: "$MAPPER_GROUP/v1", kind: "Member", ns: "dev" }
+        assert api.get_object(member, "a")?.is_none()
+        assert api.kind_for(live_query("person"))?.kind == "Member"
+        api.set_refresh_on_miss(true)
+        let badge = Resource { version: "$MAPPER_GROUP/v1", kind: "Badge" }
+        assert api.get_object(badge, "a")?.is_none()
+        api.set_refresh_on_miss(false)
+        assert api.resource_for(live_query("badge"))?.resource == "badges"
+        let stale: Option<RESTMapping> = try api.kind_for(live_query("person"))
+        assert stale.is_none()
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "live REST mapper only refreshes cached versions on a total miss and forgets missing versions" {
+    let missing = live_index_step("")
+    missing.status = 404
+    let beta_only = r#"{"name":"apps.example.org","versions":[{"version":"v1beta1","groupVersion":"apps.example.org/v1beta1"}]}"#
+    let script = ApiScript.new([
+        live_index_step(MAPPER_STABLE),
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP", reply: LIVE_GROUP },
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1beta1", reply: MAPPER_BETA },
+        missing,
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP", reply: beta_only },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.set_refresh_on_miss(true)
+        assert api.resource_for(live_query("person"))?.version == "v1"
+        // A lower-priority match does not require refreshing v1.
+        assert api.rest_mapping(MAPPER_GROUP, "Policy", [])?.version == "v1beta1"
+        let gone: Option<RESTMapping> = try api.rest_mapping(MAPPER_GROUP, "Missing", ["v1"])
+        assert gone.is_none()
+        assert api.rest_mapping(MAPPER_GROUP, "Member", [])?.version == "v1beta1"
+    }
+    assert script.verify()?.len() == 5
+}

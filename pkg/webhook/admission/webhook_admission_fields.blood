@@ -1,0 +1,99 @@
+namespace mirror.runtime
+
+/// Kubernetes admission distinguishes the object type from its REST resource.
+@derive(std.Eq)
+pub struct AdmissionKind {
+    pub group: str = "",
+    pub version: str = "",
+    pub kind: str = "",
+}
+
+@derive(std.Eq)
+pub struct AdmissionResource {
+    pub group: str = "",
+    pub version: str = "",
+    pub resource: str = "",
+}
+
+/// Identity asserted by the apiserver. Only trust it over an authenticated
+/// webhook connection. Avoid copying these fields into responses or logs.
+pub struct AdmissionUserInfo {
+    pub username: str = "",
+    pub uid: str = "",
+    pub groups: Vec<str> = [],
+    pub extra: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+priv fn admission_kind(doc: std.json.Cursor) -> AdmissionKind from {} fails { Error, std.json.Bad } {
+    review_fields(doc)?
+    AdmissionKind { group: doc.str_or("group", "")?, version: doc.str_or("version", "")?,
+                    kind: doc.str_or("kind", "")? }
+}
+
+priv fn admission_resource(doc: std.json.Cursor) -> AdmissionResource from {} fails { Error, std.json.Bad } {
+    review_fields(doc)?
+    AdmissionResource { group: doc.str_or("group", "")?, version: doc.str_or("version", "")?,
+                        resource: doc.str_or("resource", "")? }
+}
+
+priv fn admission_strings(doc: std.json.Cursor) -> Vec<str> from {} fails { Error, std.json.Bad } {
+    let values = Vec.new<str>()
+    if doc.kind()? is .Null { return values }
+    if !(doc.kind()? is .Array) { fail Error { message: "expected admission string array" } }
+    let stream = doc
+    loop {
+        let .Some(item) = stream.next_elem()? else { break }
+        values.push(if item.kind()? is .Null { "" } else { item.as_str()? })
+    }
+    values
+}
+
+priv fn admission_user(req: std.json.Cursor) -> AdmissionUserInfo from {} fails { Error, std.json.Bad } {
+    let .Some(doc) = req.opt_field("userInfo")? else { return AdmissionUserInfo {} }
+    review_fields(doc)?
+    let user = AdmissionUserInfo { username: doc.str_or("username", "")?, uid: doc.str_or("uid", "")? }
+    if doc.opt_field("groups")? is .Some(groups) { user.groups = admission_strings(groups)? }
+    if doc.opt_field("extra")? is .Some(extra) {
+        review_fields(extra)?
+        let stream = extra
+        loop {
+            let .Some(field) = stream.next_field()? else { break }
+            user.extra.insert(field.key_str()?, admission_strings(field.value)?)
+        }
+    }
+    user
+}
+
+pub fn AdmissionDecision.allow(message: str) -> AdmissionDecision from {} {
+    AdmissionDecision { allowed: true, status: .Some(AdmissionStatus {
+        code: 200, status: "", reason: "", message: message.clone(),
+    }) }
+}
+
+pub fn AdmissionDecision.deny(message: str) -> AdmissionDecision from {} {
+    AdmissionDecision { allowed: false, status: .Some(AdmissionStatus {
+        code: 403, status: "", reason: "Forbidden", message: message.clone(),
+    }) }
+}
+
+/// Report a policy error inside the review. The HTTPS response still carries
+/// the request UID and uses HTTP 200.
+pub fn AdmissionDecision.errored(code: u64, message: str) -> AdmissionDecision from {} {
+    AdmissionDecision { allowed: false, status: .Some(AdmissionStatus {
+        code, status: "", reason: "", message: message.clone(),
+    }) }
+}
+
+pub fn AdmissionDecision.patched(message: str, patch: str) -> AdmissionDecision from {} {
+    let decision = AdmissionDecision.allow(message)
+    decision.patch = patch.clone()
+    decision
+}
+
+pub fn AdmissionDecision.warn(mut decision: AdmissionDecision, warning: str) {
+    decision.warnings.push(warning.clone())
+}
+
+pub fn AdmissionDecision.annotate(mut decision: AdmissionDecision, key: str, value: str) {
+    decision.audit_annotations.insert(key.clone(), value.clone())
+}

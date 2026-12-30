@@ -1,0 +1,174 @@
+namespace mirror.runtime
+
+/// Use the same lock on every replica. Custom requires an ElectionLocks
+/// layer and a manager entry point ending in _with_lock.
+@derive(Copy)
+pub enum ElectionLock { Lease, ConfigMap, Custom }
+
+/// One committed revision of the election record. Wall timestamps are UTC
+/// RFC3339 strings. Managers decide expiration with their local monotonic clock.
+pub struct ElectionRecord {
+    pub version: str,
+    pub holder: str,
+    pub duration: u64,
+    pub transitions: u64,
+    pub acquired: str,
+    pub renewed: str,
+}
+
+/// The application owns this connection and its credentials. Return None
+/// only on confirmed absence. An empty version requires exclusive creation.
+/// Otherwise atomically compare and swap the supplied version. Return the
+/// committed record with a fresh version, or fail with code 409 on conflict.
+/// Calls are serialized and must cooperate with cancellation. A voluntary
+/// release may call this layer after all manager tasks have joined.
+pub shareable service ElectionLocks {
+    fn read(ns: str, name: str) -> Option<ElectionRecord> fails { Error };
+    fn write(ns: str, name: str, record: ElectionRecord, labels: Map<str, str>) -> ElectionRecord fails { Error };
+}
+
+priv fn missing_election_layer() -> Error {
+    Error { message: "custom election requires a manager entry point with an ElectionLocks layer" }
+}
+
+priv fn require_builtin_lock(election: Option<LeaderElection>) fails { Error } {
+    if election is .Some(e) && e.lock is .Custom { fail missing_election_layer() }
+}
+
+priv layer NoElectionLocks: ElectionLocks {
+    fn read(ns: str, name: str) -> Option<ElectionRecord> fails { Error } { fail missing_election_layer() }
+    fn write(ns: str, name: str, record: ElectionRecord, labels: Map<str, str>) -> ElectionRecord fails { Error } {
+        fail missing_election_layer()
+    }
+}
+
+priv fn validate_lock_record(record: ElectionRecord) fails { Error } {
+    if record.version.is_empty() { fail invalid_lease("missing lock version") }
+    validate_record_fields(record)?
+}
+
+priv fn validate_record_fields(record: ElectionRecord) fails { Error } {
+    if record.duration == 0 || record.duration > LEASE_INT_MAX ||
+        record.transitions > LEASE_INT_MAX || record.acquired.is_empty() || record.renewed.is_empty() ||
+        !valid_lease_time(record.acquired) || !valid_lease_time(record.renewed) {
+        fail invalid_lease("invalid election record")
+    }
+}
+
+priv fn custom_lock_read(e: LeaderElection) -> Option<ElectionRecord> from {}
+    needs { ElectionLocks } fails { Error } {
+    let current = ElectionLocks.read(e.ns, e.id)?
+    if current is .Some(record) { validate_lock_record(record)? }
+    current
+}
+
+priv fn custom_lock_write(e: LeaderElection, write: LeaseWrite)
+    needs { ElectionLocks } fails { Error } {
+    let spec = write.spec
+    let record = ElectionRecord {
+        version: write.metadata.version.clone(), holder: spec.holder.clone(), duration: spec.duration,
+        transitions: spec.transitions, acquired: spec.acquired.clone(), renewed: spec.renewed.clone(),
+    }
+    let confirmed = ElectionLocks.write(e.ns, e.id, record, e.labels)?
+    confirm_lease(write, confirmed)?
+}
+
+priv fn release_custom_lock(e: LeaderElection)
+    needs { ElectionLocks, std.sys.Clock } fails { Error } {
+    for _ in 0..2 {
+        let .Some(current) = custom_lock_read(e)? else { return }
+        if current.holder != e.identity || e.identity.is_empty() || std.tasks.scope_cancelled() { return }
+        let write = release_write(current, e, micro_time(std.sys.Clock.wall()))
+        try {
+            custom_lock_write(e, write)?
+            return
+        } catch {
+            Error { code, reason, .. } => {
+                if code != 409 || (!reason.is_empty() && reason != "Conflict") { return }
+            },
+        }
+    }
+}
+
+/// Supply an application lock alongside all manager services, including
+/// request-aware webhooks. A registered manager handle can stop this run.
+pub fn Manager.run_services_with_lock<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables, ElectionLocks }
+    fails { Error } {
+    require_custom_lock(m.election)?
+    run_local_services(m, try probe_port(address), webhook)?
+}
+
+/// Signal-aware version of run_services_with_lock.
+pub fn Manager.serve_services_with_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, WebhookHTTP, Runnables, ElectionLocks }
+    fails { Error, std.sys.IoError } {
+    require_custom_lock(m.election)?
+    serve_http_group(m, address, webhook)?
+}
+
+priv fn require_custom_lock(election: Option<LeaderElection>) fails { Error } {
+    if election is .Some(e) && e.lock is .Custom { return }
+    fail Error { message: "expected a custom election lock" }
+}
+
+/// Run annotation controllers under an application-provided lock.
+pub fn Manager.run_with_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ElectionLocks }
+    fails { Error } {
+    require_annotations(m)?
+    provide { NoRequests } { run_basic_lock(m)? }
+}
+
+/// Signal-aware annotation controllers under an application-provided lock.
+pub fn Manager.serve_with_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, ElectionLocks }
+    fails { Error, std.sys.IoError } {
+    require_annotations(m)?
+    provide { NoRequests } { serve_basic_lock(move m, address)? }
+}
+
+/// Supply both a keyed request handler and an application-owned election lock.
+pub fn Manager.run_requests_with_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Requests, ElectionLocks }
+    fails { Error } {
+    require_requests(m)?
+    run_basic_lock(m)?
+}
+
+priv fn run_basic_lock<R: Reconciler + Managed + std.Shareable>(m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Requests, ElectionLocks }
+    fails { Error } {
+    require_builtin_checks(m.checks)?
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoOperator, NoRunnables, NoWebhooks, ForwardWebhooks, BuiltinChecks } {
+        m.run_services_with_lock("0", .None)?
+    }
+}
+
+/// Signal-aware version of run_requests_with_lock.
+pub fn Manager.serve_requests_with_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Requests, ElectionLocks }
+    fails { Error, std.sys.IoError } {
+    require_requests(m)?
+    serve_basic_lock(move m, address)?
+}
+
+priv fn serve_basic_lock<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Requests, ElectionLocks }
+    fails { Error, std.sys.IoError } {
+    require_builtin_checks(m.checks)?
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoOperator, NoRunnables, NoWebhooks, ForwardWebhooks, BuiltinChecks } {
+        Manager.serve_services_with_lock(move m, address, .None)?
+    }
+}

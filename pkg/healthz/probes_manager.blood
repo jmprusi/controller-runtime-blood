@@ -1,0 +1,36 @@
+namespace mirror.runtime
+
+// Standard serve methods have no application-supplied check layer. Reject
+// an unbound custom check before opening a listener or discovering a kind.
+priv fn require_builtin_checks(checks: ProbeChecks) fails { Error } {
+    for c in checks.ready {
+        if c.check is .Custom { fail Error { message: "custom readiness requires HealthChecks" } }
+    }
+    for c in checks.health {
+        if c.check is .Custom { fail Error { message: "custom liveness requires HealthChecks" } }
+    }
+}
+
+/// Serve annotation controllers with application-defined probes.
+pub fn Manager.serve_with_checks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, HealthChecks }
+    fails { Error, std.sys.IoError } {
+    require_annotations(m)?
+    provide { NoOperator, NoRequests } { serve_checked_controllers(m, address)? }
+}
+
+/// Serve object callbacks with application-defined probes.
+pub fn Manager.serve_operators_with_checks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Operator, HealthChecks }
+    fails { Error, std.sys.IoError } {
+    require_object_controllers(m)?
+    provide { NoRequests } { serve_checked_controllers(m, address)? }
+}
+
+/// Serve keyed request callbacks with application-defined probes.
+pub fn Manager.serve_requests_with_checks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Requests, HealthChecks }
+    fails { Error, std.sys.IoError } {
+    require_requests(m)?
+    provide { NoOperator } { serve_checked_controllers(m, address)? }
+}

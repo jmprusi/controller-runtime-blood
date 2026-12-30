@@ -1,0 +1,32 @@
+namespace mirror.runtime
+
+/// Consume a dedicated cache listener as a typed informer. The adapter
+/// stops the listener on exit. The caller still owns CacheListener.close.
+/// Do not share its reader with other consumers. A syncing registration
+/// waits for even a filtered initial prefix to be delivered.
+impl Informer<Object> for CacheListener {
+    fn add_handler(h: CacheListener) -> u64 fails { Error } { h.id }
+    fn handler_synced(h: CacheListener, id: u64) -> bool { h.has_synced() }
+    fn next_event(h: CacheListener, id: u64) -> Option<InformerEvent<Object>> fails { Error } {
+        let .Some(notice) = h.next()? else { return .None }
+        let CacheNotice { event_type, initial, tombstone, previous, current } = move notice
+        let bad = Error { message: "inconsistent cache notice" }
+        match event_type {
+            "ADDED" => {
+                let item = move current ?? fail bad
+                .Some(.Create { item, initial })
+            },
+            "MODIFIED" => {
+                let old = move previous ?? fail bad
+                let new = move current ?? fail bad
+                .Some(.Update { previous: old, current: new })
+            },
+            "DELETED" => {
+                let item = move previous ?? fail bad
+                .Some(.Delete { item, tombstone })
+            },
+            _ => fail bad,
+        }
+    }
+    fn remove_handler(h: CacheListener, id: u64) { h.stop() }
+}

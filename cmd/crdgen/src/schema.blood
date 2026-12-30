@@ -1,0 +1,104 @@
+namespace crdgen
+
+priv fn text(doc: yaml.Doc, id: yaml.NodeId) -> str from {} fails { Problem } {
+    if doc.kind(id) != .Scalar || doc.is_null(id) || doc.as_bool(id).is_some() ||
+        doc.as_f64(id).is_some() || doc.as_i64(id).is_some() || doc.as_u64(id).is_some() {
+        fail bad("expected a schema string")
+    }
+    doc.as_str(id) ?? fail bad("invalid schema string")
+}
+
+priv fn field(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> yaml.NodeId fails { Problem } {
+    doc.get(parent, key) ?? fail bad("missing CRD field $key")
+}
+
+priv fn read(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> str from {} fails { Problem } {
+    text(doc, field(doc, parent, key)?)?
+}
+
+priv fn flag(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> bool fails { Problem } {
+    let .Some(id) = doc.get(parent, key) else { return false }
+    doc.as_bool(id) ?? fail bad("expected a boolean for $key")
+}
+
+priv fn parse(raw: [u8]) -> yaml.Doc from {} fails { Problem } {
+    let options = yaml.Options {
+        max_depth: 128, max_nodes: 524288, max_input_bytes: 8388608, max_decoded_bytes: 8388608,
+        allow_duplicate_keys: false, max_alias_expansions: 0,
+    }
+    let doc = yaml.Doc.parse_all_bytes_with(raw, options) ?? fail bad("invalid YAML or JSON, duplicate key or size limit exceeded")
+    for i in 0..doc.node_count() {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if doc.kind(id) == .Alias || doc.tag(id).is_some() || doc.anchor(id).is_some() { fail bad("YAML aliases, tags and anchors are unsupported") }
+        if doc.kind(id) == .Map {
+            let next = doc.first_child(id)
+            while next is .Some(key) {
+                if text(doc, key)? == "<<" { fail bad("YAML merge keys are unsupported") }
+                let value = doc.next_child(id, key) ?? fail bad("expected map value")
+                next = doc.next_child(id, value)
+            }
+        }
+    }
+    doc
+}
+
+priv struct Schema {
+    group: str,
+    version: str,
+    kind: str,
+    list_kind: str,
+    namespaced: bool,
+    root: yaml.NodeId,
+    entry: yaml.NodeId,
+    models: Option<yaml.NodeId> = .None,
+    status: bool = false,
+    action_collection: str = "",
+    plural: str = "",
+    subresource: str = "",
+    input_version: str = "",
+    input_kind: str = "",
+    sub_get: bool = false,
+    sub_update: bool = false,
+    sub_patch: bool = false,
+    sub_apply: bool = false,
+}
+
+// Use the served storage version by default. Never silently substitute
+// another version if the caller explicitly selected one.
+priv fn schema(doc: yaml.Doc, root: yaml.NodeId, version: str) -> Schema from {} fails { Problem } {
+    let spec = field(doc, root, "spec")?
+    let group = read(doc, spec, "group")?
+    if !dns(group, true) || !group.contains(".") { fail bad("invalid CRD group") }
+    let names = field(doc, spec, "names")?
+    let kind = read(doc, names, "kind")?
+    check_kind(kind)?
+    let list_kind = if doc.get(names, "listKind") is .Some(id) { text(doc, id)? } else { "${kind}List" }
+    check_kind(list_kind)?
+    if list_kind == kind { fail bad("kind and listKind must differ") }
+    let namespaced = match read(doc, spec, "scope")? {
+        "Namespaced" => true,
+        "Cluster" => false,
+        _ => fail bad("expected Namespaced or Cluster scope"),
+    }
+    let versions = field(doc, spec, "versions")?
+    if doc.kind(versions) != .Seq { fail bad("expected a version list") }
+    let next = doc.first_child(versions)
+    let storage_count = 0u64
+    let seen = Map.new<str, bool>()
+    let selected: Option<Schema> = .None
+    while next is .Some(item) {
+        next = doc.next_child(versions, item)
+        let name = read(doc, item, "name")?
+        if !dns(name, false) || !lower(name.byte(0)) || seen.contains(name) { fail bad("invalid or duplicate version") }
+        seen.insert(name.clone(), true)
+        let storage = flag(doc, item, "storage")?
+        if storage { storage_count += 1 }
+        if version.is_empty() && !storage || !version.is_empty() && version != name { continue }
+        if !flag(doc, item, "served")? { fail bad("selected version is not served") }
+        let shape = field(doc, field(doc, item, "schema")?, "openAPIV3Schema")?
+        if read(doc, shape, "type")? != "object" { fail bad("the root schema must be an object") }
+        selected = .Some(Schema { group: group.clone(), version: name, kind: kind.clone(), list_kind: list_kind.clone(), namespaced, root: shape, entry: item })
+    }
+    if storage_count != 1 { fail bad("expected exactly one storage version") }
+    move selected ?? fail bad("version not found")
+}

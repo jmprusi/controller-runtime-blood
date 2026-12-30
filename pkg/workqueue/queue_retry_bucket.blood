@@ -1,0 +1,20 @@
+namespace mirror.workqueue
+
+// Each dispatcher starts with a full bucket. Debt measures tokens already
+// spent or reserved in billionths of a token. Each nanosecond repays qps
+// units. Round only the final delay, not every refill period.
+priv struct RetryBucket {
+    last: u64 = 0,
+    debt: u64 = 0,
+}
+
+priv fn reserve_retry(mut bucket: RetryBucket, now: u64, policy: RetryPolicy) -> u64 {
+    if policy.qps == 0 { return 0 }
+    let elapsed = now.saturating_sub(bucket.last)
+    bucket.last = now
+    let token = 1_000_000_000u64
+    bucket.debt = bucket.debt.saturating_sub(elapsed.saturating_mul(policy.qps)).saturating_add(token)
+    let excess = bucket.debt.saturating_sub(policy.burst.saturating_mul(token))
+    if excess == 0 { return 0 }
+    (excess - 1) / policy.qps + 1
+}

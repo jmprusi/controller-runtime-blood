@@ -1,0 +1,143 @@
+namespace mirror.runtime
+
+/// A validated admission request. Options and both object versions remain
+/// raw JSON so policies can project arbitrary Kubernetes types without loss.
+pub struct AdmissionRequest {
+    pub uid: str,
+    pub operation: str,
+    pub dry_run: bool,
+    pub raw: str,
+    pub object: Option<str>,
+    pub old_object: Option<str>,
+    pub kind: AdmissionKind = AdmissionKind {},
+    pub resource: AdmissionResource = AdmissionResource {},
+    pub sub_resource: str = "",
+    pub request_kind: Option<AdmissionKind> = .None,
+    pub request_resource: Option<AdmissionResource> = .None,
+    pub request_sub_resource: str = "",
+    pub ns: str = "",
+    pub name: str = "",
+    pub user_info: AdmissionUserInfo = AdmissionUserInfo {},
+    pub dry_run_set: bool = false,
+    pub options: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct AdmissionStatus {
+    pub code: u64,
+    @std.Json(omit_empty) pub reason: str,
+    @std.Json(omit_empty) pub message: str,
+    @std.Json(omit_empty) pub status: str = "Failure",
+}
+
+/// Supply patch as a JSON Patch array. The wire response adds patchType
+/// and encodes the array with standard padded base64.
+pub struct AdmissionDecision {
+    pub allowed: bool,
+    pub status: Option<AdmissionStatus> = .None,
+    pub warnings: Vec<str> = Vec.new<str>(),
+    pub patch: str = "",
+    pub audit_annotations: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn review_raw(value: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    std.bytes.to_str(value.raw()?) ?? fail Error { message: "invalid UTF-8 review" }
+}
+
+priv fn review_fields(doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    if !(doc.kind()? is .Object) { fail Error { message: "expected JSON object" } }
+    let stream = doc
+    let seen = Map.new<str, bool>()
+    loop {
+        let .Some(field) = stream.next_field()? else { break }
+        let key = field.key_str()?
+        if seen.contains(key) { fail Error { message: "duplicate review field" } }
+        seen.insert(move key, true)
+    }
+}
+
+priv fn review_request(body: str, version: str, kind: str) -> std.json.Cursor from body fails { Error, std.json.Bad } {
+    let envelope = document(body)?
+    review_fields(envelope)?
+    if envelope.field("apiVersion")?.as_str()? != version || envelope.field("kind")?.as_str()? != kind {
+        fail Error { message: "unexpected review type" }
+    }
+    if kind == "AdmissionReview" && envelope.opt_field("response")?.is_some() {
+        fail Error { message: "unexpected admission response" }
+    }
+    let req = envelope.field("request")?
+    review_fields(req)?
+    if req.field("uid")?.as_str()?.is_empty() { fail Error { message: "missing review UID" } }
+    req
+}
+
+priv fn admission_object(req: std.json.Cursor, field: str, version: str, kind: str) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    let .Some(obj) = req.opt_field(field)? else { return .None }
+    review_fields(obj)?
+    if obj.field("kind")?.as_str()? != kind || obj.field("apiVersion")?.as_str()? != version {
+        fail Error { message: "unexpected admission object type" }
+    }
+    .Some(review_raw(obj)?)
+}
+
+/// Decode an admission.k8s.io/v1 review and check the requested GVK and
+/// resource before invoking policy. The version is e.g. "v1" or "apps/v1".
+pub fn admission_request(body: str, version: str, kind: str, plural: str) -> AdmissionRequest from {}
+    fails { Error, std.json.Bad } {
+    let req = review_request(body, "admission.k8s.io/v1", "AdmissionReview")?
+    let parts = std.text.split_once(version, "/") ?? std.text.Pair { before: "", after: version.clone() }
+    let gvk = admission_kind(req.field("kind")?)?
+    if gvk.group != parts.before || gvk.version != parts.after || gvk.kind != kind {
+        fail Error { message: "unexpected admission kind" }
+    }
+    let resource = if req.opt_field("resource")? is .Some(doc) { admission_resource(doc)? } else { AdmissionResource {} }
+    if resource != (AdmissionResource {}) &&
+        (resource.group != parts.before || resource.version != parts.after || resource.resource != plural) {
+        fail Error { message: "unexpected admission resource" }
+    }
+    let operation = req.field("operation")?.as_str()?
+    let object = admission_object(req, "object", version, kind)?
+    let old_object = admission_object(req, "oldObject", version, kind)?
+    if operation != "DELETE" && ((operation != "CREATE" && operation != "UPDATE") || object.is_none()) {
+        fail Error { message: "invalid admission operation or missing object" }
+    }
+    let result = AdmissionRequest {
+        kind: gvk, resource, ns: req.str_or("namespace", "")?, name: req.str_or("name", "")?,
+        sub_resource: req.str_or("subResource", "")?, request_sub_resource: req.str_or("requestSubResource", "")?,
+        user_info: admission_user(req)?, dry_run_set: req.opt_field("dryRun")?.is_some(),
+        uid: req.field("uid")?.as_str()?, operation, object, old_object,
+        dry_run: req.bool_or("dryRun", false)?, raw: review_raw(req)?,
+    }
+    if req.opt_field("requestKind")? is .Some(doc) { result.request_kind = .Some(admission_kind(doc)?) }
+    if req.opt_field("requestResource")? is .Some(doc) { result.request_resource = .Some(admission_resource(doc)?) }
+    if req.opt_field("options")? is .Some(doc) { result.options = .Some(review_raw(doc)?) }
+    result
+}
+
+priv fn review_base64(data: str) -> str from {} fails { Error } {
+    let out = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(data.len(), .Standard))
+    let _ = std.enc.base64_encode_into(data, .Standard, mut out)
+    std.bytes.Bytes.into_str(move out) ?? fail Error { message: "invalid patch encoding" }
+}
+
+pub fn AdmissionRequest.respond(req: AdmissionRequest, decision: AdmissionDecision) -> WebhookResponse from {}
+    fails { Error, std.json.Bad } {
+    let uid = std.json.encode(req.uid)
+    let allowed = if decision.allowed { "true" } else { "false" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"response\":{\"uid\":$uid,\"allowed\":$allowed")
+    if decision.status is .Some(status) { out.push_str(",\"status\":${std.json.encode(status)}") }
+    if !decision.warnings.is_empty() { out.push_str(",\"warnings\":${std.json.encode(decision.warnings)}") }
+    if !decision.audit_annotations.is_empty() {
+        out.push_str(",\"auditAnnotations\":${std.json.encode(decision.audit_annotations)}")
+    }
+    if !decision.patch.is_empty() {
+        if !decision.allowed { fail Error { message: "denied admissions cannot carry patches" } }
+        validate_json_patch(decision.patch)?
+        let encoded = review_base64(decision.patch)?
+        out.push_str(",\"patchType\":\"JSONPatch\",\"patch\":\"$encoded\"")
+    }
+    out.push_str("}}")
+    WebhookResponse { code: 200, body: std.bytes.Bytes.into_str(move out) ?? fail Error { message: "invalid admission reply" } }
+}

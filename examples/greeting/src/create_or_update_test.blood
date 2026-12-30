@@ -1,0 +1,70 @@
+namespace greeting
+
+priv fn greeting_changes(obj: mirror.runtime.Object) -> Result<str, mirror.runtime.Error> {
+    if obj.metadata.uid.is_empty() {
+        let scaffold = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev"}}"#
+        if !obj.metadata.version.is_empty() || obj.raw != scaffold || obj.metadata.name != "hello" || obj.metadata.ns != "dev" {
+            return .Err(mirror.runtime.Error { message: "unexpected scaffold" })
+        }
+        return .Ok(r#"{"spec":{"message":"Hello from Blood"}}"#)
+    }
+    if obj.metadata.uid != "owner" || obj.metadata.version != "12" || obj.raw != INPUT_ROOT {
+        return .Err(mirror.runtime.Error { message: "unexpected observation" })
+    }
+    .Ok(r#"{"spec":{"message":"new"}}"#)
+}
+
+test "offline Greeting create or update derives intent from a scaffold or current object and preserves the PUT revision" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings"
+    let get = mirror.runtime.ApiStep { method: "GET", path: "$path/hello", reply: INPUT_ROOT }
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$path/hello", status: 404 },
+        mirror.runtime.ApiStep { method: "POST", path: path.clone(), status: 201, reply: INPUT_ROOT },
+        get.clone(), get,
+        mirror.runtime.ApiStep { method: "PUT", path: "$path/hello", reply: INPUT_ROOT.replace("Hello from Blood", "new").replace("12", "13") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let created = api.create_or_update_with(target, "hello", greeting_changes)?
+        assert created.operation == .Created && created.object.raw == INPUT_ROOT
+        let steady = api.create_or_update(target, "hello", r#"{"spec":{"message":"Hello from Blood"}}"#)?
+        assert steady.operation == .Unchanged && steady.object.metadata.uid == "owner"
+        let updated = api.create_or_update_with(target, "hello", greeting_changes)?
+        assert updated.operation == .Updated && updated.object.metadata.version == "13"
+    }
+    let calls = script.verify()?
+    assert calls[2].body == r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev"},"spec":{"message":"Hello from Blood"}}"#
+    assert calls[5].body == INPUT_ROOT.replace("Hello from Blood", "new")
+}
+
+test "offline Greeting create or update stops on callback failure and ignores terminating objects" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings/hello"
+    let get = mirror.runtime.ApiStep { method: "GET", path: path.clone(), reply: INPUT_ROOT }
+    let deleted = INPUT_ROOT.replace(r#""uid":"owner""#, r#""deletionTimestamp":"2025-01-01T00:00:00Z","uid":"owner""#)
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        get.clone(), get, mirror.runtime.ApiStep { method: "GET", path: path.clone(), reply: deleted },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let target = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        try {
+            let _ = api.create_or_update_with(target, "hello", |_obj| .Err(mirror.runtime.Error { message: "policy error" }))?
+            assert false
+        } catch {
+            mirror.runtime.Error { message, .. } => { assert message == "policy error" },
+            err => fail err,
+        }
+        let invalid: Option<mirror.runtime.CreateOrPatchResult> = try api.create_or_update_with(target, "hello", |_obj| .Ok(r#"{"metadata":{"uid":"other"}}"#))
+        assert invalid.is_none()
+        let result = api.create_or_update_with(target, "hello", |_obj| .Err(mirror.runtime.Error { message: "must not run" }))?
+        assert result.operation == .Terminating
+    }
+    let _ = script.verify()?
+}

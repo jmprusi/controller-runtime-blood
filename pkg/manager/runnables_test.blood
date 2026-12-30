@@ -1,0 +1,29 @@
+namespace mirror.runtime
+
+test "runnable registrations have unique, bounded names and require a layer" {
+    let m = Manager.operators()
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    assert (try m.add_runnable("bad/name", false)).is_err()
+    assert (try m.add_runnable("", true)).is_err()
+    for i in 0..32 {
+        m.add_runnable("task-$i", i % 2 == 0)?
+        assert m.runnables[i].needs_leader == (i % 2 == 0)
+        assert (try m.add_runnable("task-0", false)).is_err()
+    }
+    assert (try m.add_runnable("extra", false)).is_err()
+    assert (try require_no_runnables(m.runnables, handle_limit(m.handle))).is_err()
+}
+
+test "runnable targets are concrete and diagnostic reasons do not echo server payloads" {
+    let target = Resource { version: "rbac.authorization.k8s.io/v1", kind: "ClusterRole" }
+    target.validate_key("system:controller:job-controller")?
+    assert (try target.validate_key("a/b")).is_err()
+    target.ns = "*"
+    assert (try target.validate_key("name")).is_err()
+    target.ns = "dev"
+    target.validate_key("name")?
+    let err = Error { code: 403, message: "do not log", reason: "secret copied here" }
+    assert err.safe_reason().is_empty()
+    err.reason = "Forbidden"
+    assert err.safe_reason() == "Forbidden"
+}

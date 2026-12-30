@@ -1,0 +1,63 @@
+namespace mirror.runtime
+
+test "discovery only refreshes cached kind and subresource misses when enabled" {
+    let cache = Map.new<str, Discovery>()
+    let op = Operation { version: "apps/v1", kind: "Deployment", verb: "get", name: "demo", ns: "dev" }
+    let prefix = "/apis/apps/v1"
+    assert cached_resource(cache, prefix, op, false)?.is_none()
+    let snapshot = Discovery { version: op.version.clone(), resources: [] }
+    cache.insert(op.version.clone(), snapshot.clone())
+    assert (try cached_resource(cache, prefix, op, false)).is_err()
+    assert cached_resource(cache, prefix, op, true)?.is_none()
+    let root = APIResource { kind: op.kind.clone(), name: "deployments", namespaced: true }
+    snapshot.resources.push(move root)
+    cache.insert(op.version.clone(), snapshot.clone())
+    let .Some(target) = cached_resource(cache, prefix, op, true)? else { assert false; return }
+    assert target.path == "/apis/apps/v1/namespaces/dev/deployments/demo"
+    op.subresource = "scale"
+    assert (try cached_resource(cache, prefix, op, false)).is_err()
+    assert cached_resource(cache, prefix, op, true)?.is_none()
+    snapshot.resources.push(APIResource {
+        kind: "Scale", name: "deployments/scale", namespaced: true, group: "autoscaling", version: "v1", verbs: .Some(["get"]),
+    })
+    cache.insert(op.version.clone(), snapshot.clone())
+    let .Some(scale) = cached_resource(cache, prefix, op, true)? else { assert false; return }
+    assert scale.path == "/apis/apps/v1/namespaces/dev/deployments/demo/scale"
+    assert scale.kind == "Scale" && scale.version == "autoscaling/v1"
+    op.verb = "patch"
+    assert (try cached_resource(cache, prefix, op, true)).is_err()
+    op.subresource = ""
+    op.status = true
+    assert cached_resource(cache, prefix, op, true)?.is_none()
+    snapshot.resources.push(APIResource {
+        kind: "Deployment", name: "deployments/status", namespaced: true, verbs: .Some(["get"]),
+    })
+    cache.insert(op.version.clone(), snapshot.clone())
+    assert (try cached_resource(cache, prefix, op, true)).is_err()
+    assert (try cached_resource(cache, prefix, op, false)).is_err()
+    snapshot.resources[2].verbs = .Some(["patch"])
+    cache.insert(op.version.clone(), move snapshot)
+    assert cached_resource(cache, prefix, op, true)?.is_some()
+}
+
+test "discovery refresh never masks invalid or ambiguous targets" {
+    let cache = Map.new<str, Discovery>()
+    let op = Operation { version: "v1", kind: "Pod", verb: "list" }
+    let prefix = "/api/v1"
+    let root = APIResource { kind: "Pod", name: "pods", namespaced: true }
+    let snapshot = Discovery { version: "v1", resources: [root.clone()] }
+    cache.insert(op.version.clone(), snapshot.clone())
+    let .Some(target) = cached_resource(cache, prefix, op, true)? else { assert false; return }
+    assert target.path == "/api/v1/pods"
+    op.verb = "get"
+    op.name = "demo"
+    assert (try cached_resource(cache, prefix, op, true)).is_err()
+    op.ns = "dev"
+    snapshot.resources[0].name = ".."
+    cache.insert(op.version.clone(), snapshot.clone())
+    assert (try cached_resource(cache, prefix, op, true)).is_err()
+    snapshot.resources[0].name = "pods"
+    snapshot.resources.push(move root)
+    cache.insert(op.version.clone(), move snapshot)
+    assert (try cached_resource(cache, prefix, op, true)).is_err()
+}

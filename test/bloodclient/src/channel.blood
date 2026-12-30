@@ -1,0 +1,81 @@
+namespace bloodclient
+
+// One application channel feeds two independently named controllers. They
+// keep handling their normal Kubernetes watches after the publisher exits.
+priv struct Wake { enabled: bool = true, keys: Vec<str> }
+
+@derive(Copy)
+priv struct Subscription { hub: view mirror.runtime.ChannelFanout<Wake>, slot: u64 }
+
+priv fn project_wake(event: Wake, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+    let ns = emitter.context_value("namespace") ?? fail mirror.runtime.Error { message: "missing source context" }
+    for key in event.keys { emitter.emit(ns, key, 0)? }
+}
+
+impl mirror.runtime.Reconciler for Subscription {}
+impl mirror.runtime.Managed for Subscription {
+    fn predicate(r: Subscription) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
+
+    fn source(r: Subscription, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        r.hub.listen(r.slot, emitter, |e| e.enabled) { event, out => try project_wake(event, out) }?
+    }
+}
+
+priv fn read_marker(mut api: mirror.runtime.ApiClient, name: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let ns = api.context_value("namespace") ?? fail mirror.runtime.Error { message: "missing callback context" }
+    let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns }
+    let _ = api.get_object(resource, name)?
+}
+
+priv layer ChannelHandlers: mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        let prefix = req.controller
+        let key = req.name
+        read_marker(mut api, "$prefix-$key")?
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+priv layer ChannelTasks: mirror.runtime.Runnables
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn run(name: str, mut api: mirror.runtime.ApiClient) fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        read_marker(mut api, name)?
+    }
+}
+
+priv fn serve_channel(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let input = std.sync.Channel.new<Wake>(4)
+    defer std.sync.Channel.release(move input)
+    let hub = mirror.runtime.ChannelFanout.new<Wake>(2, 1)?
+    defer mirror.runtime.ChannelFanout.release(move hub)
+    let manager = mirror.runtime.Manager.new<Subscription>()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    manager.add_runnable("replica", false)?
+    manager.add_runnable("leader", true)?
+    let names = ["left", "right"]
+    for i in 0..names.len() {
+        let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+        config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+        manager.register(names[i], move config, Subscription { hub, slot: i })?
+    }
+    let _ = input.send(Wake { enabled: false, keys: ["ignored"] })
+    let _ = input.send(Wake { keys: ["alpha", "beta"] })
+    let _ = input.send(Wake { keys: [] })
+    let _ = input.send(Wake { keys: ["last"] })
+    std.sync.Channel.close(input)
+    provide { ChannelHandlers, ChannelTasks } {
+        scope {
+            let runner = fork { try hub.run(input) }
+            defer std.tasks.Task.cancel(move runner)
+            mirror.runtime.Manager.serve_requests_with_runnables(move manager, "0")?
+        }
+    }
+}

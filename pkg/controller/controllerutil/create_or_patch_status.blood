@@ -1,0 +1,172 @@
+namespace mirror.runtime
+
+/// Derive desired fields, including optional status, from one live snapshot
+/// or a creation scaffold. A terminating object skips the callback.
+pub fn ApiClient.create_or_patch_with(mut api: ApiClient, resource: Resource, name: str,
+    mutate: fn(Object) -> Result<str, Error>)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    resource.validate_key(name)?
+    let live = observed_named(mut api, resource, name)?
+    if live is .Some(obj) && obj.metadata.deleting.is_some() {
+        return CreateOrPatchResult { operation: .Terminating, object: obj.clone() }
+    }
+    let body = named_mutation_input(api, resource, name, live, mutate)?
+    let intent = status_intent(body)?
+    persist_with_status(mut api, resource, name, move live, intent)?
+}
+
+/// As create_or_patch, with an optional status object. Within status,
+/// null explicitly removes a field. status:null removes the entire status.
+/// A create omits status and requires object fields. The two optimistic
+/// patches are separate writes. An error on the second never replays the first.
+pub fn ApiClient.create_or_patch_with_status(mut api: ApiClient, resource: Resource, name: str, desired_json: str)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    resource.validate_key(name)?
+    let intent = status_intent(desired_json)?
+    let live = observed_named(mut api, resource, name)?
+    persist_with_status(mut api, resource, name, move live, intent)?
+}
+
+priv struct StatusIntent { fields: str, has_fields: bool, status: Option<str> }
+
+priv fn status_values(fields: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let cursor = fields
+    loop {
+        let .Some(field) = cursor.next_field()? else { return false }
+        if !(field.value.kind()? is .Object) || status_values(field.value)? { return true }
+    }
+}
+
+// Decode keys before splitting the two subdocuments, so escapes cannot hide
+// duplicate fields. Copy values from the original JSON to preserve precision.
+priv fn status_intent(body: str) -> StatusIntent from {} fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    unique_patch_keys(doc)?
+    let status = Option.None<str>
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let comma = false
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let key = field.key_str()?
+        let value = std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid desired JSON" }
+        if key == "status" {
+            match field.value.kind()? {
+                .Object => { if status_values(field.value)? { status = .Some(move value) } },
+                .Null => { status = .Some(move value) },
+                _ => fail Error { message: "expected status object or null" },
+            }
+            continue
+        }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(value)
+    }
+    out.push_str("}")
+    let fields = std.text.Builder.finish(move out)
+    let has_fields = validate_desired_fields(document(fields)?)?
+    if !has_fields && status.is_none() { fail Error { message: "expected non-empty desired fields" } }
+    StatusIntent { fields, has_fields, status }
+}
+
+// Arrays are atomic. An absent key already satisfies a removal, even when
+// the removal appears inside a branch that does not exist on the server.
+priv fn status_value_delta(want: std.json.Cursor, have: Option<std.json.Cursor>) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    if want.kind()? is .Object { return status_changes(want, have)? }
+    if want.kind()? is .Null { return if have.is_some() { .Some("null") } else { .None } }
+    if have is .Some(old) && child_matches(want, old, true)? { return .None }
+    let value = std.bytes.to_str(want.raw()?) ?? fail Error { message: "invalid status JSON" }
+    .Some(move value)
+}
+
+priv fn status_changes(want: std.json.Cursor, have: Option<std.json.Cursor>) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    let members = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let current = have ?? want
+    if have.is_some() && current.kind()? is .Object {
+        loop {
+            let .Some(field) = current.next_field()? else { break }
+            members.insert(field.key_str()?, values.len())
+            values.push(field.value)
+        }
+    }
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let changed = false
+    let fields = want
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        let previous: Option<std.json.Cursor> = if members.remove(key) is .Some(i) { .Some(values[i]) } else { .None }
+        let .Some(delta) = status_value_delta(field.value, previous)? else { continue }
+        if changed { out.push_str(",") }
+        changed = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        out.push_str(delta)
+    }
+    if !changed { return .None }
+    out.push_str("}")
+    .Some(std.text.Builder.finish(move out))
+}
+
+priv fn status_delta(desired: str, observed: std.json.Cursor) -> Option<str> from {} fails { Error, std.json.Bad } {
+    let want = document(desired)?
+    let current = observed.get_field("status")?
+    if current is .Some(old) && !(old.kind()? is .Null) && !(old.kind()? is .Object) {
+        fail Error { message: "expected observed status object or null" }
+    }
+    if want.kind()? is .Null {
+        if current is .Some(old) && old.kind()? is .Object { return .Some("null") }
+        return .None
+    }
+    status_changes(want, current)?
+}
+
+priv fn persist_with_status(mut api: ApiClient, resource: Resource, name: str, move observed: Option<Object>, intent: StatusIntent)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let fields = document(intent.fields)?
+    let .Some(status) = intent.status else {
+        return persist_named(mut api, resource, name, move observed, fields, false)?
+    }
+    let .Some(live) = move observed else {
+        if !intent.has_fields { fail Error { message: "cannot create an object from status alone" } }
+        return persist_named(mut api, resource, name, .None, fields, false)?
+    }
+    if live.metadata.deleting.is_some() { return CreateOrPatchResult { operation: .Terminating, object: live } }
+    let delta = status_delta(status, document(live.raw)?)?
+    let outcome = PatchOperation.Unchanged
+    if intent.has_fields && !child_matches(fields, document(live.raw)?, false)? {
+        // Avoid a partial write for a known unsupported status operation.
+        if delta.is_some() { api.require_status(live)? }
+        let result = persist_named(mut api, resource, name, .Some(move live), fields, false)?
+        live = move result.object
+        validate_merge_document(live, document(live.raw)?)?
+        if live.metadata.deleting.is_some() { return CreateOrPatchResult { operation: .Terminating, object: live } }
+        // Admission can change the status or revision during the first write.
+        delta = status_delta(status, document(live.raw)?)?
+        outcome = .Updated
+    }
+    write_named_status(mut api, move live, outcome, move delta)?
+}
+
+priv fn write_named_status(mut api: ApiClient, move live: Object, outcome: PatchOperation, move delta: Option<str>)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(changes) = move delta else { return CreateOrPatchResult { operation: outcome, object: live } }
+    let op = live.operation("patch")
+    op.status = true
+    let version = std.json.encode(live.metadata.version)
+    let body = "{\"metadata\":{\"resourceVersion\":$version},\"status\":$changes}"
+    let reply = api.execute(op, body)?
+    let object = applied_object(op, reply, live.metadata.uid)?
+    let operation = if outcome == .Updated { PatchOperation.UpdatedStatus } else { PatchOperation.UpdatedStatusOnly }
+    CreateOrPatchResult { operation, object }
+}

@@ -1,0 +1,65 @@
+namespace mirror.runtime
+
+priv fn validate_webhook_service(cfg: WebhookServer) fails { Error } {
+    if cfg.service_name.is_empty() && cfg.ca_file.is_empty() { return }
+    let parts = cfg.service_name.split(".")
+    if cfg.ca_file.is_empty() || parts.len() != 3 || parts[2] != "svc" || !valid_name(parts[0], false) ||
+        parts[0].byte(0) < 'a' || parts[0].byte(0) > 'z' || !valid_name(parts[1], false) {
+        fail Error { message: "expected --webhook-service-name=NAME.NAMESPACE.svc and --webhook-ca-file=PATH together" }
+    }
+}
+
+// Default webhooks stay on the original loopback path. A Service-facing
+// listener must specify a single canonical IPv4 address, never a DNS name.
+priv fn webhook_address(cfg: WebhookServer) -> std.sys.SocketAddr fails { Error } {
+    validate_webhook_service(cfg)?
+    if cfg.service_name.is_empty() {
+        let port = probe_port(cfg.address)?
+        if port == 0 { fail Error { message: "expected 127.0.0.1:PORT for webhook" } }
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let addr = std.sys.SocketAddr.parse(cfg.address) ?? fail Error { message: "invalid webhook address" }
+    let .V4 { ip, port } = addr else { fail Error { message: "expected IPv4 for webhook" } }
+    let bytes = ip.octets()
+    if bytes[0] == 0 || bytes[0] >= 224 || port == 0 || cfg.address != "${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}:$port" {
+        fail Error { message: "expected a canonical unicast IPv4 address and nonzero port for webhook" }
+    }
+    addr
+}
+
+priv fn listen_webhook(address: std.sys.SocketAddr) -> std.os.Fd from {} needs { std.sys.Net } fails { Error } {
+    try {
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        move listener
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "webhook listener: $kind" },
+    }
+}
+
+// Load CA anchors only. A serving leaf must not be trusted as its own root.
+// The bounded PEM reader and the TLS verifier own all certificate parsing,
+// DNS and chain validation, including the caller-provided wall clock.
+priv fn verify_webhook_service(cert: [u8], bundle: [u8], name: str, now: std.time.Timestamp)
+    fails { Error } {
+    let roots = tls.TrustStore.new()
+    let anchors = tls.cfg_chain_pem(bundle) ?? fail Error { message: "invalid webhook CA bundle" }
+    for der in anchors {
+        let ca = tls.Cert.parse_anchor(der.view_of()) ?? fail Error { message: "invalid webhook CA certificate" }
+        if !ca.ca || (ca.key_usage is .Some(usage) && !usage.key_cert_sign) {
+            fail Error { message: "invalid webhook CA" }
+        }
+        roots.insert_der(der.view_of()) ?? fail Error { message: "invalid webhook trust anchor" }
+    }
+    let dns = tls.ServerName.parse(name) ?? fail Error { message: "invalid webhook DNS name" }
+    let ders = tls.cfg_chain_pem(cert) ?? fail Error { message: "invalid webhook certificate chain" }
+    let src = std.bytes.Bytes.new()
+    let certs = Vec.new<std.bytes.Span>()
+    for der in ders {
+        certs.push(std.bytes.Span { off: src.len().to_u32(), len: der.len().to_u32() })
+        src.push_bytes(der.view_of())
+    }
+    let _ = tls.verify_server_chain(roots, src.view_of(), certs, dns, now)
+        ?? fail Error { message: "webhook certificate verification failed" }
+}

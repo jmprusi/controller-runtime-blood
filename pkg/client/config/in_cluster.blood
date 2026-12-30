@@ -1,0 +1,58 @@
+namespace mirror.runtime
+
+/// Expand an explicit `in-cluster` endpoint into HTTPS with the pod's CA and
+/// rotating service account token. Pass the index of the endpoint argument.
+/// Other endpoints do not consult the process environment.
+pub fn cluster_args(args: Vec<str>, endpoint_pos: u64) -> Vec<str> from {}
+    needs { std.sys.Env } fails { Error } {
+    if args.len() <= endpoint_pos || args[endpoint_pos] != "in-cluster" { return args.clone() }
+    let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
+    let port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? ""
+    account_args(args, endpoint_pos, host, port)?
+}
+
+/// Resolve the service address without consulting any kubeconfig.
+pub fn in_cluster_endpoint() -> str from {} needs { std.sys.Env } fails { Error } {
+    service_url(std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? "", std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "")?
+}
+
+priv fn service_url(host: str, port: str) -> str from {} fails { Error } {
+    let bad_host = Error { message: "invalid or missing KUBERNETES_SERVICE_HOST" }
+    if host.contains("_") || host.ends_with(".") || host.contains("%") { fail bad_host }
+    let name = tls.ServerName.parse(host) ?? fail bad_host
+    let number = std.num.parse_u16(port) ?? 0
+    if number == 0 || port.starts_with("+") {
+        fail Error { message: "invalid or missing KUBERNETES_SERVICE_PORT" }
+    }
+    if name is .Ip6 { .. } && !host.starts_with("[") { return "https://[$host]:$number" }
+    "https://$host:$number"
+}
+
+priv fn account_args(args: Vec<str>, pos: u64, host: str, port: str) -> Vec<str> from {} fails { Error } {
+    let out = Vec.new<str>()
+    for i in 0..pos { out.push(args[i].clone()) }
+    out.push(service_url(host, port)?)
+    let dir = ""
+    for i in (pos + 1)..args.len() {
+        let arg = args[i]
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        match pair.before {
+            "--ca-file" | "--token-file" | "--client-cert-file" | "--client-key-file" | "--reload-client-certificate" | "--client-certificate-refresh-ms" => fail Error { message: "conflicting in-cluster credentials" },
+            "--service-account-dir" => {
+                let path = pair.after
+                if !dir.is_empty() || path.is_empty() || path.contains("\r") || path.contains("\n") || path.contains("\0") {
+                    fail Error { message: "expected a single nonempty --service-account-dir=DIR" }
+                }
+                dir = path.clone()
+            },
+            _ => out.push(arg.clone()),
+        }
+    }
+    if dir.is_empty() { dir = "/var/run/secrets/kubernetes.io/serviceaccount" }
+    let end = dir.len()
+    while end > 0 && dir.byte(end - 1) == '/' { end -= 1 }
+    let base = dir[0..end]
+    out.push("--ca-file=$base/ca.crt")
+    out.push("--token-file=$base/token")
+    out
+}

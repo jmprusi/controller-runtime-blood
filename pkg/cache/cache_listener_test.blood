@@ -1,0 +1,273 @@
+namespace mirror.runtime
+
+priv fn listener_row(name: str, rv: str) -> Object from {} {
+    let obj = reader_item(name, rv, "null")
+    obj.metadata.uid = "uid-$name"
+    obj
+}
+
+priv fn listener_pods(ns: str) -> Resource from {} {
+    Resource { version: "v1", kind: "Pod", ns: ns.clone() }
+}
+
+priv fn listener_snapshot(feeds: SharedFeeds, version: str, rows: Vec<Object>) fails { Error } {
+    let next = new_reader_store(feeds.sources[0].resource, [])?
+    for row in rows { change_reader(mut next, row, false)? }
+    publish_cache_snapshot(feeds, 0, version, move next)
+}
+
+priv fn notice(stream: CacheListener, kind: str, name: str, before: str, after: str) -> CacheNotice from {} fails { Error } {
+    let .Some(event) = stream.try_next()? else { fail Error { message: "expected a cache notification" } }
+    assert event.event_type == kind
+    if event.previous is .Some(old) {
+        assert old.metadata.version == before && old.metadata.name == name
+    } else { assert before == "" }
+    if event.current is .Some(new) {
+        assert new.metadata.version == after && new.metadata.name == name
+    } else { assert after == "" }
+    event.clone()
+}
+
+priv fn listener_count(feeds: SharedFeeds) -> u64 {
+    feeds.listeners.with { mut hub => hub.subscriptions.len() }
+}
+
+priv fn listen_fails(reader: CacheReader, resource: Resource, capacity: u64) -> bool {
+    let stream = reader.listen(resource, capacity) ?? return true
+    CacheListener.close(move stream)
+    false
+}
+
+test "cache listener late snapshot precedes changes and subscribers are independent" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pods = listener_pods("dev")
+    let first = reader.listen(pods, 4)?
+    defer CacheListener.close(move first)
+    let second = reader.listen(pods, 4)?
+    defer CacheListener.close(move second)
+    let copy = notice(second, "ADDED", "a", "", "1")?
+    assert copy.initial && second.has_synced() && !first.has_synced()
+    copy.current = .None
+    assert reader.get(pods, "a")? is .Some(obj) && obj.metadata.version == "1"
+    publish_cache_event(feeds, 0, [], listener_row("a", "2"), false)?
+    publish_cache_event(feeds, 0, [], listener_row("b", "3"), false)?
+    assert !first.has_synced() && listener_count(feeds) == 2
+    assert notice(first, "ADDED", "a", "", "1")?.initial && first.has_synced()
+    assert !notice(first, "MODIFIED", "a", "1", "2")?.initial
+    assert !notice(first, "ADDED", "b", "", "3")?.initial
+    let _ = notice(second, "MODIFIED", "a", "1", "2")?
+    second.stop()
+    second.stop()
+    let _ = notice(second, "ADDED", "b", "", "3")?
+    assert listener_count(feeds) == 1
+    let stale = listener_row("b", "4")
+    stale.metadata.uid = "stale"
+    publish_cache_event(feeds, 0, [], stale, true)?
+    publish_cache_event(feeds, 0, [], listener_row("a", "2"), false)?
+    assert first.try_next()?.is_none()
+    publish_cache_event(feeds, 0, [], listener_row("b", "4"), true)?
+    assert !notice(first, "DELETED", "b", "4", "")?.tombstone
+    assert second.next()?.is_none() && first.try_next()?.is_none()
+    first.stop()
+    assert listener_count(feeds) == 0
+}
+
+test "cache listener relist delivers tombstones, retained rows and new rows atomically" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = cache_test_feeds(lifecycle, listener_row("c", "3"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    listener_snapshot(feeds, "3", [listener_row("c", "3"), listener_row("b", "2"), listener_row("a", "1")])?
+    let stream = reader.listen(listener_pods("dev"), 8)?
+    defer CacheListener.close(move stream)
+    assert notice(stream, "ADDED", "a", "", "1")?.initial
+    assert notice(stream, "ADDED", "b", "", "2")?.initial && !stream.has_synced()
+    assert notice(stream, "ADDED", "c", "", "3")?.initial && stream.has_synced()
+    listener_snapshot(feeds, "8", [listener_row("d", "7"), listener_row("a", "5"), listener_row("c", "3")])?
+    assert notice(stream, "DELETED", "b", "2", "")?.tombstone
+    let _ = notice(stream, "MODIFIED", "a", "1", "5")?
+    let _ = notice(stream, "MODIFIED", "c", "3", "3")?
+    assert !notice(stream, "ADDED", "d", "", "7")?.initial
+    publish_cache_event(feeds, 0, [], listener_row("d", "9"), false)?
+    let _ = notice(stream, "MODIFIED", "d", "7", "9")?
+    assert stream.try_next()?.is_none()
+    assert feeds.progress[0].with { mut progress => progress.observed == 9 }
+}
+
+test "cache listener overflow disconnects only the lagging subscriber and preserves prior notices" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pods = listener_pods("dev")
+    let slow = reader.listen(pods, 1)?
+    defer CacheListener.close(move slow)
+    let fast = reader.listen(pods, 2)?
+    defer CacheListener.close(move fast)
+    let _ = notice(fast, "ADDED", "a", "", "1")?
+    listener_snapshot(feeds, "2", [listener_row("a", "1"), listener_row("b", "2")])?
+    assert listener_count(feeds) == 1
+    let _ = notice(fast, "MODIFIED", "a", "1", "1")?
+    let _ = notice(fast, "ADDED", "b", "", "2")?
+    slow.stop()
+    let _ = notice(slow, "ADDED", "a", "", "1")?
+    try {
+        let _ = slow.try_next()?
+        assert false
+    } catch { Error { reason, .. } => assert reason == "ListenerOverflow" }
+    assert listen_fails(reader, pods, 1) && listen_fails(reader, pods, 0) && listen_fails(reader, pods, 16385)
+    assert listener_count(feeds) == 1
+    publish_cache_event(feeds, 0, [], listener_row("b", "3"), false)?
+    let _ = notice(fast, "MODIFIED", "b", "2", "3")?
+    fast.stop()
+    assert feeds.stores[0].with { mut store => store.listener_count == 0 }
+}
+
+test "cache listener enforces wildcard, registration and selected namespace boundaries" {
+    let lifecycle = new_lifecycle(0)
+    let dev = listener_row("same", "1")
+    let prod = listener_row("same", "2")
+    prod.metadata.ns = "prod"
+    let feeds = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let all = reader.listen(listener_pods("*"), 4)?
+    defer CacheListener.close(move all)
+    let only_prod = reader.listen(listener_pods("prod"), 4)?
+    defer CacheListener.close(move only_prod)
+    assert only_prod.has_synced() && only_prod.try_next()?.is_none()
+    publish_cache_event(feeds, 0, [], prod, false)?
+    let _ = notice(all, "ADDED", "same", "", "1")?
+    let _ = notice(all, "ADDED", "same", "", "2")?
+    assert !notice(only_prod, "ADDED", "same", "", "2")?.initial
+    assert listen_fails(reader, Resource { version: "v1", kind: "ConfigMap", ns: "dev" }, 1)
+    let selected = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move selected)
+    let scoped = CacheReader { feeds: selected, id: 0 }
+    assert listen_fails(scoped, listener_pods("*"), 4)
+    assert listen_fails(scoped, listener_pods("dev+prod"), 4)
+    assert listen_fails(scoped, listener_pods("outside"), 4)
+    let stream = scoped.listen(listener_pods("dev"), 1)?
+    defer CacheListener.close(move stream)
+    let _ = notice(stream, "ADDED", "same", "", "1")?
+    publish_cache_event(selected, 0, [], prod, true)?
+    assert stream.try_next()?.is_none()
+}
+
+test "cache listener registration racing a writer cannot miss or duplicate an update" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "0"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    provide { std.tasks.PoolTasks } {
+        for i in 1..33 {
+            let previous = std.text.show(i - 1)
+            let current = "$i"
+            scope {
+                let writer = fork {
+                    (try publish_cache_event(reader.feeds, 0, [], listener_row("a", current), false)).is_ok()
+                }
+                let stream = reader.listen(listener_pods("dev"), 2) ?? {
+                    std.tasks.Task.cancel(move writer)
+                    assert false
+                    return
+                }
+                defer CacheListener.close(move stream)
+                assert std.tasks.Task.join_ok(move writer)
+                let .Some(snapshot) = stream.try_next()? else { assert false; return }
+                assert snapshot.initial && snapshot.event_type == "ADDED" && stream.has_synced()
+                let .Some(image) = snapshot.current else { assert false; return }
+                if image.metadata.version == previous {
+                    let _ = notice(stream, "MODIFIED", "a", previous, current)?
+                } else { assert image.metadata.version == current }
+                assert stream.try_next()?.is_none()
+            }
+        }
+    }
+    assert listener_count(feeds) == 0
+}
+
+test "cache listener wakes blocked tasks on stop and cancellation leaves the subscription usable" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    listener_snapshot(feeds, "2", [])?
+    let stream = reader.listen(listener_pods("dev"), 1)?
+    defer CacheListener.close(move stream)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    let cancelled = std.sync.Atomic.new<u64>(0)
+    let events = stream.reader()
+    assert events.has_synced()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let waiting = fork {
+                let _ = started.send(())
+                if (try events.next()).is_err() { cancelled.store(1, .Release) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move waiting)
+        }
+        assert cancelled.load(.Acquire) == 1 && listener_count(feeds) == 1
+        publish_cache_event(feeds, 0, [], listener_row("b", "3"), false)?
+        assert stream.next()? is .Some(added) && added.event_type == "ADDED"
+        scope {
+            let waiting = fork {
+                let _ = started.send(())
+                let _ = done.send((try events.next()) is .Ok(.None))
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            stream.stop()
+            let ended = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move waiting)
+            assert ended == .Ok(true)
+        }
+    }
+    assert listener_count(feeds) == 0
+}
+
+test "cache listener accepts only readable slots of its own registration" {
+    let lifecycle = new_lifecycle(0)
+    let dev = listener_row("a", "1")
+    let prod = listener_row("a", "2")
+    prod.metadata.ns = "prod"
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    feeds.slots.push([0u64, 2u64])
+    feeds.sources[2].readable = false
+    let scoped = CacheReader { feeds, id: 1 }
+    assert listen_fails(scoped, listener_pods("dev"), 2)
+    assert listen_fails(scoped, listener_pods("dev-preview"), 2)
+    let stream = scoped.listen(listener_pods("prod"), 1)?
+    defer CacheListener.close(move stream)
+    let _ = notice(stream, "ADDED", "a", "", "2")?
+    publish_cache_event(feeds, 1, [], dev, true)?
+    assert stream.try_next()?.is_none()
+}
+
+priv fn fill_listener_slots(reader: CacheReader, resource: Resource) fails { Error } {
+    let subscriptions = Vec.new_linear<CacheListener>()
+    defer std.Vec.drain_with(move subscriptions) { move sub => CacheListener.close(move sub) }
+    for i in 0..64 {
+        let sub = reader.listen(resource, 1)?
+        subscriptions.push_linear(move sub)
+    }
+    assert listener_count(reader.feeds) == 64 && listen_fails(reader, resource, 1)
+}
+
+test "cache listener limit is shared and all slots are reusable after closing unread streams" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    fill_listener_slots(reader, listener_pods("dev"))?
+    assert listener_count(feeds) == 0
+    fill_listener_slots(reader, listener_pods("dev"))?
+    assert feeds.stores[0].with { mut store => store.listener_count == 0 }
+}

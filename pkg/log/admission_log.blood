@@ -1,0 +1,80 @@
+namespace mirror.runtime
+
+/// One successfully encoded AdmissionReview decision. The listener assigns
+/// an ID for each call. Opaque UIDs other than canonical UUIDs become empty.
+/// Free-form response text, HTTP metadata and object identities stay private.
+@derive(std.Json)
+pub struct AdmissionLog {
+    pub event: str = "admission",
+    @std.Json(rename: "admissionID") pub admission_id: str,
+    pub uid: str,
+    pub operation: str,
+    @std.Json(rename: "apiVersion") pub version: str,
+    pub kind: str,
+    pub allowed: bool,
+    pub patched: bool,
+}
+
+@derive(Copy)
+priv enum AdmissionSink {
+    Direct { sink: view std.sync.Channel<AdmissionLog> },
+    Combined { sink: view std.sync.Channel<ManagerLog> },
+}
+
+@derive(Copy)
+priv struct AdmissionLogger {
+    next: view std.sync.Atomic<u64>,
+    sink: AdmissionSink,
+}
+
+priv fn admission_logger(cfg: WebhookServer, next: std.sync.Atomic<u64>) -> Option<AdmissionLogger> from { cfg, next } {
+    if cfg.admission_logs is .Some(sink) {
+        return .Some(AdmissionLogger { next, sink: .Direct { sink } })
+    }
+    if cfg.cli_logs is .Some(logs) && logs.admissions {
+        return .Some(AdmissionLogger { next, sink: .Combined { sink: logs.sink } })
+    }
+    .None
+}
+
+priv fn admission_uuid(uid: str) -> str from {} {
+    if uid.len() != 36 { return "" }
+    for i in 0..uid.len() {
+        let c = uid.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return "" }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return ""
+        }
+    }
+    uid.clone()
+}
+
+priv fn next_admission(sequence: std.sync.Atomic<u64>) -> u64 { sequence.fetch_add(1, .Relaxed) + 1 }
+
+priv fn record_admission(logger: AdmissionLogger, req: AdmissionRequest, decision: AdmissionDecision) {
+    if req.operation != "CREATE" && req.operation != "UPDATE" && req.operation != "DELETE" { return }
+    let gvk = req.kind
+    if gvk.group.len() > 253 || gvk.version.len() > 63 || gvk.kind.len() > 63 { return }
+    let version = if gvk.group.is_empty() { gvk.version.clone() } else { "${gvk.group}/${gvk.version}" }
+    let resource = Resource { version, kind: gvk.kind.clone(), ns: "" }
+    if (try resource.validate_collection()).is_err() { return }
+    let n: u64 = next_admission(logger.next)
+    let record = AdmissionLog {
+        admission_id: "a-$n", uid: admission_uuid(req.uid), operation: req.operation.clone(),
+        version: resource.version, kind: resource.kind, allowed: decision.allowed, patched: !decision.patch.is_empty(),
+    }
+    match logger.sink {
+        .Direct { sink } => { let _ = sink.try_send(move record) },
+        .Combined { sink } => { let _ = sink.try_send(ManagerLog.Admission { record }) },
+    }
+}
+
+/// Respond using the validated admission_request and the current WebhookHTTP
+/// context. Emit only after encoding succeeds, before sending the HTTP reply.
+pub fn AdmissionRequest.respond_with_context(req: AdmissionRequest, decision: AdmissionDecision, request: WebhookRequest)
+    -> WebhookResponse from {} fails { Error, std.json.Bad } {
+    let reply = req.respond(decision)?
+    if request.admissions is .Some(logger) { record_admission(logger, req, decision) }
+    reply
+}

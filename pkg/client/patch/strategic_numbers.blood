@@ -1,0 +1,47 @@
+namespace mirror.runtime
+
+priv fn fractional_token(raw: str) -> bool {
+    raw.contains(".") || raw.contains("e") || raw.contains("E")
+}
+
+// Format only the shortest representation of a validated, nonzero,
+// fractional binary64. Its exponent is bounded, independent of the input
+// token. Go's fmt.Sprint orders removals by the first spelling, while
+// encoding/json emits the second with different cutoffs and padding.
+priv fn strategic_fraction(shortest: str, wire: bool) -> str from {} {
+    let parts = decimal_parts(shortest)
+    let power = std.num.parse_i64(parts.power) ?? 0
+    let exp = parts.digits.len().to_i64() - 1 + parts.shift + parts.sign * power
+    let sign = if parts.negative { "-" } else { "" }
+    let digits = parts.digits
+    let scientific = if wire { exp < -6 || exp >= 21 } else { exp < -4 || exp >= 6 }
+    if scientific {
+        let marker = if exp < 0 { "-" } else { "+" }
+        let magnitude = exp.unsigned_abs()
+        let pad = if !wire && magnitude < 10 { "0" } else { "" }
+        let rest = if digits.len() > 1 { ".${digits[1..]}" } else { "" }
+        return "$sign${digits[..1]}${rest}e$marker$pad$magnitude"
+    }
+    if exp < 0 {
+        let zeros = "00000"
+        return "${sign}0.${zeros[..exp.unsigned_abs()-1]}$digits"
+    }
+    // A nonintegral value always has digits to the right of the point.
+    let point = exp.unsigned_abs() + 1
+    "$sign${digits[..point]}.${digits[point..]}"
+}
+
+priv fn strategic_number_id(value: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    let raw = review_raw(value)?
+    if !fractional_token(raw) { return strategic_id(value)? }
+    let number = value.as_f64()?
+    if std.f64.trunc(number) == number {
+        fail Error { message: "whole-valued strategic numbers require a canonical signed integer" }
+    }
+    let shortest = ""
+    std.text.push_f64_shortest_compact(mut shortest, number)
+    if shortest != raw && !equal_child_number(raw, shortest) {
+        fail Error { message: "strategic number cannot round-trip without changing its decimal value" }
+    }
+    strategic_fraction(shortest, false)
+}

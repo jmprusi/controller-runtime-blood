@@ -1,0 +1,146 @@
+namespace mirror.runtime
+
+/// A watched request registration and a leader-only controller share a
+/// bounded handoff. The route belongs to one manager run. Provide its
+/// project and run methods through Requests and Runnables respectively.
+pub struct TypedRoute<K> {
+    priv name: str,
+    priv config: TypedController,
+}
+
+/// Register an application key against a shared root cache. Keep projection
+/// retries independent from worker retries. Registration is atomic even
+/// when a runnable or controller name has already been taken.
+pub fn Manager.register_typed<K: Eq + std.Hash + std.Clone + std.Portable>(mut m: Manager<RequestController>,
+    name: str, move source: Registration, controller: TypedController) -> TypedRoute<K> from {} fails { Error } {
+    m.register_typed_with(name, move source, RequestController {}, controller)?
+}
+
+/// Variant for managers that use a custom Managed or mixed policy type.
+/// The supplied policy must support keyed requests.
+pub fn Manager.register_typed_with<R: Reconciler + Managed + std.Shareable, K: Eq + std.Hash + std.Clone + std.Portable>(
+    mut m: Manager<R>, name: str, move source: Registration, move policy: R, controller: TypedController)
+    -> TypedRoute<K> from {} fails { Error } {
+    if !m.share_informers || !source.watching || !source.cached {
+        fail Error { message: "typed registration requires shared watched caches" }
+    }
+    let workers = typed_workers(controller)?
+    check_runnable(m.runnables, name)?
+    let entry = m.entries.len()
+    source.by_key()
+    m.register(name, move source, move policy)?
+    m.runnables.push(Runnable { name: name.clone(), needs_leader: true, entry, typed_workers: workers })
+    TypedRoute { name: name.clone(), config: controller }
+}
+
+/// Create a fresh handoff channel for a single manager run. Bind the
+/// same channel into both layers and release it after the manager returns.
+/// One additional in-transit key can wait while every queue slot is busy.
+pub fn TypedRoute.input<K: std.Portable>(route: TypedRoute<K>) -> std.sync.Channel<TypedRequest<K>> from {} {
+    std.sync.Channel.new<TypedRequest<K>>(1)
+}
+
+priv fn projection_snapshot(name: str, req: Request, reader: Option<CacheReader>) -> (Request, Option<Object>)
+    from {} fails { Error } {
+    if req.controller != name { fail Error.terminal("wrong typed request controller") }
+    let .Some(cache) = reader else { fail Error.terminal("typed projection requires a cache reader") }
+    let obj = cache.get(req.resource, req.name)?
+    let current = req.clone()
+    current.observed_uid = if obj is .Some(root) { root.metadata.uid.clone() } else { "" }
+    (move current, move obj)
+}
+
+priv fn send_projection<K: std.Portable>(input: std.sync.Channel<TypedRequest<K>>, priority: i32,
+    move event: TypedRequest<K>) fails { Error } {
+    if event.priority == 0 && !event.override_priority { event.priority = priority }
+    if input.send(move event).is_err() { fail Error { message: "typed handoff cancelled" } }
+}
+
+/// Take one owned cache snapshot. The root can have disappeared or changed
+/// identity since request dispatch. Never carry the reader into the queue.
+pub fn TypedRoute.project<K: std.Portable>(route: TypedRoute<K>, input: std.sync.Channel<TypedRequest<K>>,
+    req: Request, reader: Option<CacheReader>,
+    project: (Request, Option<Object>) -> Result<Option<TypedRequest<K>>, Error> from {})
+    -> ReconcileResult from {} fails { Error } {
+    let (current, obj) = projection_snapshot(route.name, req, reader)?
+    if move project(current, obj)? is .Some(event) { send_projection(input, req.priority, move event)? }
+    ReconcileResult {}
+}
+
+/// Project zero or more keys from one snapshot. No keys are sent on a
+/// projection error. As with individual sends, cancellation may interrupt
+/// a batch after a prefix was delivered. Reconciliation must be idempotent.
+pub fn TypedRoute.project_many<K: std.Portable>(route: TypedRoute<K>, input: std.sync.Channel<TypedRequest<K>>,
+    req: Request, reader: Option<CacheReader>,
+    project: (Request, Option<Object>) -> Result<Vec<TypedRequest<K>>, Error> from {})
+    -> ReconcileResult from {} fails { Error } {
+    let (current, obj) = projection_snapshot(route.name, req, reader)?
+    let events = project(current, obj)?
+    for event in move events { send_projection(input, req.priority, move event)? }
+    ReconcileResult {}
+}
+
+/// Build the optional worker pool from the registration's runnable
+/// client. Use pool.borrow() in the callback and close the pool after run.
+pub fn TypedRoute.pool<K: std.Portable>(route: TypedRoute<K>, api: ApiClient) -> ApiClientPool from {} fails { Error } {
+    api.pool(typed_workers(route.config)?)?
+}
+
+/// Run one typed queue under the manager's leadership and cancellation
+/// scope. The manager joins all workers before releasing the Lease.
+/// Use run_managed to record metrics and attempt logs on the manager.
+pub fn TypedRoute.run<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
+    input: std.sync.Channel<TypedRequest<K>>, name: str,
+    callback: K -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_route(route, input, name, .None, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+}
+
+/// Like run, with the manager's dedicated <registration>/typed metrics and logs.
+/// Pass the client supplied by Runnables.run for this registration.
+pub fn TypedRoute.run_managed<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
+    api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
+    callback: K -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_route(route, input, name, api.typed_observer, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+}
+
+/// Pass the managed worker a per-attempt logging handle. It can obtain a
+/// correlation ID and emit application events without serializing the key.
+pub fn TypedRoute.run_managed_with_context<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
+    api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
+    callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_route(route, input, name, api.typed_observer, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
+}
+
+priv fn run_route<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
+    input: std.sync.Channel<TypedRequest<K>>, name: str, observer: Option<view Observer>,
+    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if name != route.name { fail Error { message: "wrong typed runnable" } }
+    if observer is .Some(o) && o.name != name { fail Error { message: "wrong typed runnable client" } }
+    scope {
+        let token = std.tasks.scope_token()
+        let result = try run_typed_workers(route.config, input, observer, contextual, callback, with_context)
+        if !token.is_cancelled() {
+            let _ = result?
+            fail Error { message: "typed input closed while manager running" }
+        }
+    }
+}
+
+pub fn Manager.run_requests_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Requests, Runnables } fails { Error } {
+    require_requests(m)?
+    provide { NoOperator } { Manager.run_mixed_with_runnables(move m)? }
+}
+
+pub fn Manager.serve_requests_with_runnables<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Requests, Runnables } fails { Error, std.sys.IoError } {
+    require_requests(m)?
+    provide { NoOperator } { Manager.serve_mixed_with_runnables(move m, address)? }
+}

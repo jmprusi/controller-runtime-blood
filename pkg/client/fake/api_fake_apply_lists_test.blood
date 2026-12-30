@@ -1,0 +1,214 @@
+namespace mirror.runtime
+
+priv fn keyed_fake() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    let rules = FakeApplyLists {}
+    rules.merge_list("spec.containers", "name")?
+    rules.merge_list("spec.containers.env", "name")?
+    rules.merge_list("spec.ports", "port")?
+    rules.merge_list("status.conditions", "type")?
+    ApiFake.new([FakeResource {
+        descriptor, plural: "widgets", status: true, apply: true, apply_lists: rules, return_managed_fields: true,
+    }])?
+}
+
+priv fn container_owner(name: str, rows: str) -> str from {} {
+    managed_entry(name, "{\"f:spec\":{\".\":{},\"f:containers\":$rows}}", false, false)
+}
+
+test "fake apply lists distinguish nested ownership, shared rows, force, dry run and omissions" {
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let watch = fake.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let web = r#"{"spec":{"containers":[{"name":"web","image":"one","env":[{"name":"A","value":"1"}]}]}}"#
+    let side = r#"{"spec":{"containers":[{"name":"side","image":"two"}]}}"#
+    let combined = r#"{"spec":{"containers":[{"name":"web","env":[{"name":"B","value":"2"}]},{"name":"side","image":"two"}]}}"#
+    let changed = r#"{"spec":{"containers":[{"name":"web","image":"three","env":[{"name":"B","value":"2"}]}]}}"#
+    let together = r#"{"spec":{"containers":[{"name":"web","image":"one","env":[{"name":"A","value":"1"},{"name":"B","value":"2"}]},{"name":"side","image":"two"}]}}"#
+    let switched = r#"{"spec":{"containers":[{"name":"web","image":"three","env":[{"name":"A","value":"1"},{"name":"B","value":"2"}]}]}}"#
+    let a = container_owner("alpha", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:image":{},"f:env":{"k:{\"name\":\"A\"}":{".":{},"f:name":{},"f:value":{}}}}}"#)
+    let b = container_owner("beta", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:env":{"k:{\"name\":\"B\"}":{".":{},"f:name":{},"f:value":{}}}},"k:{\"name\":\"side\"}":{".":{},"f:image":{},"f:name":{}}}"#)
+    let left = container_owner("alpha", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:env":{"k:{\"name\":\"A\"}":{".":{},"f:name":{},"f:value":{}}}}}"#)
+    let right = container_owner("beta", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:image":{},"f:env":{"k:{\"name\":\"B\"}":{".":{},"f:name":{},"f:value":{}}}}}"#)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let added = api.apply_object(apply_widget(), "sample", web, alpha)?
+        assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == added.raw
+        expected_owners(added.raw, [a.clone()])?
+        let _ = api.apply_object(apply_widget(), "sample", side, beta)?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        let merged = api.apply_object(apply_widget(), "sample", combined, beta)?
+        applied_fields(merged, together)?
+        expected_owners(merged.raw, [a, b])?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == merged.raw
+        assert widget_conflict(mut api, changed, beta)
+        assert widget_conflict(mut api, r#"{"spec":{"containers":[{"name":"web","env":[{"name":"A","value":"new"}]}]}}"#, beta)
+        beta.force = true
+        beta.dry_run = true
+        let simulated = api.apply_object(apply_widget(), "sample", changed, beta)?
+        applied_fields(simulated, switched)?
+        expected_owners(simulated.raw, [left.clone(), right.clone()])?
+        assert api.get_object(apply_widget(), "sample")? is .Some(saved) && saved.raw == merged.raw
+        assert watch.try_next()?.is_none()
+        beta.dry_run = false
+        let forced = api.apply_object(apply_widget(), "sample", changed, beta)?
+        applied_fields(forced, switched)?
+        expected_owners(forced.raw, [left, right.clone()])?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == forced.raw
+        let removed = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(removed, changed)?
+        expected_owners(removed.raw, [right])?
+    }
+}
+
+test "fake apply lists release rows only after the last owner and preserve atomic unconfigured lists" {
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let owner = ApplyOptions { field_manager: "first" }
+    let second = ApplyOptions { field_manager: "second" }
+    let row = r#"{"spec":{"containers":[{"name":"web","args":["one","two"]}]}}"#
+    let key = r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:args":{}}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let _ = api.apply_object(apply_widget(), "sample", row, owner)?
+        let shared = api.apply_object(apply_widget(), "sample", row, second)?
+        expected_owners(shared.raw, [container_owner("first", key), container_owner("second", key)])?
+        assert widget_conflict(mut api, r#"{"spec":{"containers":[{"name":"web","args":["one"]}]}}"#, second)
+        let retained = api.apply_object(apply_widget(), "sample", "{}", owner)?
+        applied_fields(retained, row)?
+        expected_owners(retained.raw, [container_owner("second", key)])?
+        let omitted = api.apply_object(apply_widget(), "sample", r#"{"spec":{"containers":[]}}"#, second)?
+        applied_fields(omitted, r#"{"spec":{}}"#)?
+        expected_owners(omitted.raw, [managed_entry("second", r#"{"f:spec":{}}"#, false, false)])?
+        let empty = api.apply_object(apply_widget(), "sample", "{}", second)?
+        applied_fields(empty, "{}")?
+        expected_owners(empty.raw, [])?
+    }
+}
+
+test "fake apply lists validate policies, missing keys, mismatched types and duplicates atomically" {
+    let rules = FakeApplyLists {}
+    for path in ["", "metadata.labels", "apiVersion", "kind", "status", "spec.items[*].env", "spec..links"] {
+        assert (try rules.merge_list(path, "name")).is_err()
+    }
+    assert (try rules.merge_list("spec.items", "key.with.dots")).is_err()
+    rules.merge_list("spec.items.env", "name")?
+    assert (try rules.merge_list("spec.items", "env")).is_err()
+    rules.merge_list("spec.items", "name")?
+    assert (try rules.merge_list("spec.items", "key")).is_err()
+    assert (try rules.merge_list("spec.items.name.value", "key")).is_err()
+    let descriptor = SchemeType { version: "v1", kind: "Widget", namespaced: true }
+    assert invalid_fake([FakeResource { descriptor, plural: "widgets", apply_lists: rules }])
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let owner = ApplyOptions { field_manager: "alpha", force: true }
+    let row = r#"{"spec":{"containers":[{"name":"a","env":[{"name":"x"}]}]}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(apply_widget(), "sample", row, owner)?
+        let watch = fake.watch(apply_widget())?
+        defer FakeWatch.close(move watch)
+        for fields in [
+            r#"{"spec":{"containers":[{"name":"a"},{"name":"a"}]}}"#,
+            r#"{"spec":{"containers":[{"name":"a","env":[{"name":"dup"},{"name":"dup"}]}]}}"#,
+            r#"{"spec":{"containers":[{"image":"missing"}]}}"#,
+            r#"{"spec":{"containers":[{"name":""}]}}"#,
+            r#"{"spec":{"containers":[{"name":true}]}}"#,
+            r#"{"spec":{"containers":[{"name":1}]}}"#,
+            r#"{"spec":{"containers":[{"name":"a"},{"name":2}]}}"#,
+            r#"{"spec":{"containers":"invalid"}}"#,
+            r#"{"spec":{"containers":null}}"#,
+            r#"{"spec":{"containers":{}}}"#,
+            r#"{"spec":[{"containers":[]}]}"#,
+        ] {
+            let rejected: Option<Object> = try api.apply_object(apply_widget(), "sample", fields, owner)
+            assert rejected.is_none()
+        }
+        let patch = made.operation("patch")
+        let rejected: Option<str> = try api.execute(patch, r#"{"spec":{"containers":[{"name":"a"},{"name":"a"}]}}"#)
+        assert rejected.is_none()
+        assert api.get_object(apply_widget(), "sample")? is .Some(current) && current.raw == made.raw
+        assert watch.try_next()?.is_none()
+    }
+}
+
+test "fake apply lists keep independent status owners across parent edits and condition conflicts" {
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let spec = r#"{"spec":{"containers":[{"name":"web","image":"one"}]}}"#
+    let ready = r#"{"conditions":[{"type":"Ready","status":"True"}]}"#
+    let other = r#"{"conditions":[{"type":"Open","status":"False"}]}"#
+    let conflict = r#"{"conditions":[{"type":"Ready","status":"False"}]}"#
+    let main = container_owner("alpha", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:image":{}}}"#)
+    let ready_owner = managed_entry("alpha", r#"{"f:status":{".":{},"f:conditions":{"k:{\"type\":\"Ready\"}":{".":{},"f:type":{},"f:status":{}}}}}"#, true, false)
+    let open_owner = managed_entry("beta", r#"{"f:status":{".":{},"f:conditions":{"k:{\"type\":\"Open\"}":{".":{},"f:type":{},"f:status":{}}}}}"#, true, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let created = api.apply_object(apply_widget(), "sample", spec, alpha)?
+        let initial = api.apply_status(created, ready, alpha)?
+        let both = api.apply_status(initial, other, beta)?
+        expected_owners(both.raw, [main.clone(), ready_owner.clone(), open_owner.clone()])?
+        assert status_conflict(mut api, both, conflict, beta)
+        let changed = api.apply_object(apply_widget(), "sample", spec.replace("one", "two"), alpha)?
+        expected_owners(changed.raw, [main, ready_owner, open_owner])?
+        applied_fields(changed, r#"{"spec":{"containers":[{"name":"web","image":"two"}]},"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"Open","status":"False"}]}}"#)?
+        beta.force = true
+        assert status_conflict(mut api, both, conflict, beta)
+        let transferred = api.apply_status(changed, conflict, beta)?
+        applied_fields(transferred, r#"{"spec":{"containers":[{"name":"web","image":"two"}]},"status":{"conditions":[{"type":"Ready","status":"False"}]}}"#)?
+    }
+}
+
+test "fake apply lists encode integer keys and escaped selectors without collisions or lossy conversion" {
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let first = r#"{"spec":{"ports":[{"port":9007199254740993,"flag":true}],"containers":[{"name":"a/b~1\"","env":[{"name":"a/b~1\"","value":"1"}]}],"~k{}":true}}"#
+    let second = r#"{"spec":{"ports":[{"port":9007199254740992,"flag":false}]}}"#
+    let a = managed_entry("alpha", r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":9007199254740993}":{".":{},"f:port":{},"f:flag":{}}},"f:containers":{"k:{\"name\":\"a/b~1\\\"\"}":{".":{},"f:name":{},"f:env":{"k:{\"name\":\"a/b~1\\\"\"}":{".":{},"f:name":{},"f:value":{}}}}},"f:~k{}":{}}}"#, false, false)
+    let b = managed_entry("beta", r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":9007199254740992}":{".":{},"f:port":{},"f:flag":{}}}}}"#, false, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let initial = api.apply_object(apply_widget(), "sample", first, alpha)?
+        expected_owners(initial.raw, [a.clone()])?
+        let both = api.apply_object(apply_widget(), "sample", second, beta)?
+        expected_owners(both.raw, [a, b])?
+        assert widget_conflict(mut api, second.replace("9007199254740992", "9007199254740993"), beta)
+        let after = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(after, second)?
+    }
+}
+
+test "fake apply lists ordinary named updates transfer only edited leaves and retain row identity" {
+    let fake = keyed_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let original = r#"{"spec":{"containers":[{"name":"web","image":"one"},{"name":"side","image":"two"}]}}"#
+    let updated = r#"{"spec":{"containers":[{"name":"side","image":"two"},{"name":"web","image":"changed"}]}}"#
+    let changed = managed_entry("editor", r#"{"f:spec":{"f:containers":{"k:{\"name\":\"web\"}":{"f:image":{}}}}}"#, false, true)
+    let left = container_owner("alpha", r#"{"k:{\"name\":\"web\"}":{".":{},"f:name":{}},"k:{\"name\":\"side\"}":{".":{},"f:name":{},"f:image":{}}}"#)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(apply_widget(), "sample", original, alpha)?
+        let patch = made.operation("patch")
+        patch.manager = "editor"
+        let modified = api.execute(patch, updated)?
+        expected_owners(modified, [left, changed.clone()])?
+        assert widget_conflict(mut api, original, alpha)
+        let removed = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(removed, r#"{"spec":{"containers":[{"name":"web","image":"changed"}]}}"#)?
+        expected_owners(removed.raw, [changed])?
+    }
+}

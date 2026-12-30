@@ -1,0 +1,79 @@
+namespace greeting
+
+priv const MAPPING_GROUP: str = r#"{"apiVersion":"v1","kind":"APIGroup","name":"lab.example","versions":[{"version":"v1","groupVersion":"lab.example/v1"},{"version":"v2","groupVersion":"lab.example/v2"}],"preferredVersion":{"version":"v2","groupVersion":"lab.example/v2"}}"#
+priv const MAPPING_V2: str = r#"{"groupVersion":"lab.example/v2","resources":[{"name":"people/status","kind":"Person","namespaced":true},{"name":"policies","kind":"Policy","namespaced":false}]}"#
+priv const MAPPING_V1: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"people","kind":"Person","namespaced":true}]}"#
+
+test "offline Greeting resolve kind shares per-client version discovery with object reads and supports scoped invalidation" {
+    let group = mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example", reply: MAPPING_GROUP }
+    let preferred = mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v2", reply: MAPPING_V2 }
+    let next = mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: MAPPING_V1 }
+    let script = mirror.runtime.ApiScript.new([
+        group.clone(), preferred.clone(), next.clone(),
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1/namespaces/dev/people/alex",
+            reply: r#"{"apiVersion":"lab.example/v1","kind":"Person","metadata":{"name":"alex","namespace":"dev","uid":"one","resourceVersion":"42"}}"# },
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true}]}"# },
+        next.clone(), group, preferred, next,
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let policy = api.resolve_kind("lab.example", "Policy", "")?
+        assert policy.api_version == "lab.example/v2" && policy.version == "v2" && !policy.namespaced && policy.resource == "policies"
+        let person = api.resolve_kind("lab.example", "Person", "")?
+        assert person.group == "lab.example" && person.api_version == "lab.example/v1" && person.namespaced && person.resource == "people"
+        let resource = mirror.runtime.Resource { ns: "dev", version: person.api_version, kind: person.kind }
+        let .Some(obj) = api.get_object(resource, "alex")? else { assert false; return }
+        assert obj.metadata.version == "42"
+        assert api.resolve_kind("", "Pod", "")?.resource == "pods"
+        api.invalidate_discovery("lab.example/v1")
+        assert api.resolve_kind("lab.example", "Person", "")?.version == "v1"
+        api.invalidate_group("lab.example")
+        assert api.resolve_kind("lab.example", "Person", "")?.version == "v1"
+        assert api.resolve_kind("", "Pod", "v1")?.resource == "pods"
+    }
+    assert script.verify()?.len() == 9
+}
+
+test "offline Greeting resolve kind separates client identities and does not cache discovery failures" {
+    let group = mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example", reply: MAPPING_GROUP }
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example", status: 403, reply: r#"{"kind":"Status","reason":"Forbidden","code":403}"# },
+        group.clone(), mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v2", reply: MAPPING_V2 },
+        group, mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v2", reply: MAPPING_V2.replace("policies", "other") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let first = script.client()
+        defer mirror.runtime.ApiClient.close(move first)
+        let second = script.client()
+        defer mirror.runtime.ApiClient.close(move second)
+        let denied: Option<mirror.runtime.RESTMapping> = try first.resolve_kind("lab.example", "Policy", "")
+        assert denied.is_none()
+        assert first.resolve_kind("lab.example", "Policy", "")?.resource == "policies"
+        assert second.resolve_kind("lab.example", "Policy", "")?.resource == "other"
+        assert first.resolve_kind("lab.example", "Policy", "lab.example/v2")?.resource == "policies"
+    }
+    assert script.verify()?.len() == 5
+}
+
+test "offline Greeting resolve kind rejects conflicting resource identity and nested duplicate fields" {
+    for row in [
+        r#"{"name":"pods","kind":"Pod","namespaced":true,"group":"other.example"}"#,
+        r#"{"name":"pods","kind":"Pod","namespaced":false,"version":"v2"}"#,
+        r#"{"name":"pods","kind":"Pod","namespaced":false,"namespaced":true}"#,
+        r#"{"name":"pods","kind":"Pod","namespaced":null}"#,
+        r#"{"name":"pods","kind":"Pod","namespaced":true},{"name":"pods","kind":"Other","namespaced":true}"#,
+    ] {
+        let script = mirror.runtime.ApiScript.new([mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: "{\"groupVersion\":\"v1\",\"resources\":[$row]}" }])?
+        defer mirror.runtime.ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer mirror.runtime.ApiClient.close(move api)
+            let result: Option<mirror.runtime.RESTMapping> = try api.resolve_kind("", "Pod", "")
+            assert result.is_none()
+        }
+        assert script.verify()?.len() == 1
+    }
+}

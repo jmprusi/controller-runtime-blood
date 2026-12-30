@@ -1,0 +1,158 @@
+namespace mirror.workqueue
+
+/// Done includes forgotten, terminal, exhausted and skipped items. Only
+/// After is preemptible. A retry or rate-limited poll consumes prior dirt.
+@derive(Copy)
+pub enum ObjectQueueOutcome { Done, Retry, Poll, After }
+
+@derive(Copy)
+pub struct ObjectQueueCounts {
+    pub ready: u64,
+    pub running: u64,
+    pub delayed: u64,
+    pub next: Option<u64>,
+}
+
+@derive(Copy)
+pub struct ObjectQueueEntry {
+    pub running: bool = false,
+    pub dirty: bool = false,
+    pub interruptible: bool = false,
+    pub slot: u64 = 0,
+}
+
+@derive(Ord)
+pub struct ObjectQueueTimer { pub deadline: u64, pub key: str }
+
+/// Private to one registration, even when two controllers share a watch.
+/// Custom policies can reuse or replace the example's state in these maps.
+pub struct ObjectQueueStorage {
+    pub keys: Map<str, ObjectQueueEntry> = Map.new<str, ObjectQueueEntry>(),
+    pub ready: std.VecDeque<str> = std.VecDeque.new<str>(),
+    pub timers: Vec<ObjectQueueTimer> = [],
+    pub running: u64 = 0,
+    pub counts: Map<str, u64> = Map.new<str, u64>(),
+    pub values: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Synchronous, non-priority scheduling on one dispatcher. Start receives
+/// controller, namespace scope and retry policy. Offer sees every enqueue
+/// (including duplicates) and must preserve dirty running keys. Keys are
+/// opaque. Take moves a ready key to running. Complete returns the actual
+/// monotonic deadline in ns, at least the supplied floor, or zero when
+/// the floor is zero (forget or immediate dirty follow-up). Promote moves
+/// one earliest due key to ready. Inspect reports the resulting counts and
+/// next deadline after each transition. False, None or inconsistent state
+/// aborts dispatch. Shutdown runs once after managed workers join.
+@derive(Copy)
+pub struct ObjectQueueDriver {
+    pub capacity: u64,
+    pub start: fn(mut ObjectQueueStorage, str, str, RetryPolicy) -> bool,
+    pub offer: fn(mut ObjectQueueStorage, str) -> bool,
+    pub take: fn(mut ObjectQueueStorage) -> Option<str>,
+    pub complete: fn(mut ObjectQueueStorage, str, ObjectQueueOutcome, u64) -> Option<u64>,
+    pub promote: fn(mut ObjectQueueStorage, u64) -> Option<str>,
+    pub inspect: fn(ObjectQueueStorage) -> ObjectQueueCounts,
+    pub shutdown: fn(mut ObjectQueueStorage),
+}
+
+pub fn Queue.has_driver(q: Queue) -> bool { q.driver.is_some() }
+
+/// The host keeps an independent receipt per key for attempts, UID pins,
+/// metrics and timer floors. It never keeps another copy of a ready FIFO.
+priv fn check_driver(mut q: Queue) {
+    if q.broken { return }
+    let .Some(boxed) = q.driver else { return }
+    let .Some(hooks) = q.driver_hooks else { return }
+    let inspect = hooks.inspect
+    let counts = inspect(boxed.view())
+    q.broken = counts.running != q.active || counts.delayed != q.delayed.len() ||
+        counts.ready != q.keys.len() - q.active - q.delayed.len() || counts.next != q.next_deadline()
+}
+
+pub fn Queue.use_driver(mut q: Queue, controller: str, scope: str, hooks: ObjectQueueDriver) -> bool {
+    if q.broken || !q.keys.is_empty() || q.has_driver() || q.custom.is_some() || q.timer_hooks.is_some() ||
+        hooks.capacity == 0 || hooks.capacity > 100_000 { return false }
+    let data = ObjectQueueStorage {}
+    let start = hooks.start
+    q.broken = !start(mut data, controller, scope, q.policy)
+    q.driver_hooks = .Some(hooks)
+    q.driver = .Some(std.Box.new(move data))
+    check_driver(mut q)
+    if q.broken { close_queue_driver(.Some(hooks), q.detach_driver()) }
+    !q.broken
+}
+
+/// Transfer shutdown to the worker group's join point. A detached queue
+/// cannot be reused or silently fall back to the default implementation.
+pub fn Queue.detach_driver(mut q: Queue) -> Option<Box<ObjectQueueStorage>> from {} {
+    if q.has_driver() { q.broken = true }
+    q.driver.take()
+}
+
+pub fn close_queue_driver(driver: Option<ObjectQueueDriver>, move parked: Option<Box<ObjectQueueStorage>>) {
+    let .Some(hooks) = driver else { return }
+    let .Some(boxed) = move parked else { return }
+    let b = boxed.take()
+    let shutdown = hooks.shutdown
+    shutdown(mut b)
+}
+
+priv fn driver_offer(mut q: Queue, key: str) {
+    if q.broken { return }
+    let .Some(hooks) = q.driver_hooks else { return }
+    let .Some(boxed) = q.driver.take() else { return }
+    let b = boxed.take()
+    let offer = hooks.offer
+    q.broken = (q.keys.len() >= hooks.capacity && !q.keys.contains(key)) || !offer(mut b, key)
+    boxed.set(move b)
+    q.driver = .Some(move boxed)
+}
+
+priv fn driver_finish(mut q: Queue, key: str, outcome: ObjectQueueOutcome, floor: u64) -> u64 {
+    if q.broken { return floor }
+    let .Some(hooks) = q.driver_hooks else { return floor }
+    let .Some(boxed) = q.driver.take() else { return floor }
+    let b = boxed.take()
+    let complete = hooks.complete
+    let result = complete(mut b, key, outcome, floor)
+    boxed.set(move b)
+    q.driver = .Some(move boxed)
+    if result is .Some(actual) && actual >= floor && (actual == 0) == (floor == 0) { return actual }
+    q.broken = true
+    floor
+}
+
+priv fn driver_take(mut q: Queue) -> Option<str> from {} {
+    if !q.has_ready() { return .None }
+    let .Some(hooks) = q.driver_hooks else { return .None }
+    let .Some(boxed) = q.driver.take() else { return .None }
+    let b = boxed.take()
+    let take = hooks.take
+    let result = take(mut b).clone()
+    boxed.set(move b)
+    q.driver = .Some(move boxed)
+    if result is .Some(key) && q.keys.lookup(key) is .Some(entry) && !entry.running && entry.slot == 0 {
+        return .Some(key.clone())
+    }
+    q.broken = true
+    .None
+}
+
+priv fn driver_promote(mut q: Queue, now: u64) -> Option<str> from {} {
+    if q.broken { return .None }
+    let .Some(hooks) = q.driver_hooks else { return .None }
+    let .Some(boxed) = q.driver.take() else { return .None }
+    let b = boxed.take()
+    let promote = hooks.promote
+    let result = promote(mut b, now).clone()
+    boxed.set(move b)
+    q.driver = .Some(move boxed)
+    if result is .Some(key) && q.keys.lookup(key) is .Some(entry) && entry.slot > 0 &&
+        q.delayed[entry.slot - 1].deadline == q.delayed[0].deadline {
+        remove_delay(mut q, entry.slot - 1)
+        return .Some(key.clone())
+    }
+    q.broken = true
+    .None
+}

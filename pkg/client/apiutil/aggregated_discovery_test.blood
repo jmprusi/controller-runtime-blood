@@ -1,0 +1,83 @@
+namespace mirror.runtime
+
+priv const BATCH_CORE: str = r#"{"apiVersion":"apidiscovery.k8s.io/v2","kind":"APIGroupDiscoveryList","items":[{"metadata":{},"versions":[{"version":"v1","freshness":"Current","resources":[{"resource":"configmaps","scope":"Namespaced","responseKind":{"kind":"ConfigMap","group":"","version":"v1"},"verbs":["list"]}]}]}]}"#
+priv const BATCH_GROUPS: str = r#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","items":[{"metadata":{"name":"lab.example"},"versions":[{"version":"v2","freshness":"Stale","resources":[{"resource":"gone","responseKind":{"kind":"Gone"},"scope":"Cluster"}]},{"version":"v1","freshness":"Current","resources":[{"resource":"people","singularResource":"person","responseKind":{"group":"lab.example","version":"v1","kind":"Person"},"scope":"Namespaced","verbs":["get","list"],"subresources":[{"subresource":"status","responseKind":{"group":"lab.example","version":"v1","kind":"Person"},"verbs":["get","patch"]},{"subresource":"scale","responseKind":{"group":"autoscaling","version":"v1","kind":"Scale"},"verbs":["get","update"]},{"subresource":"empty","responseKind":{},"verbs":["get"]}]},{"resource":"virtual","scope":"Cluster","subresources":[{"subresource":"report","responseKind":{"group":"lab.example","version":"v1","kind":"Report"},"verbs":["create"]}]}]},{"version":"v1beta1","freshness":"Current","resources":[{"resource":"people","singularResource":"person","responseKind":{"group":"lab.example","version":"v1beta1","kind":"Person"},"scope":"Cluster","verbs":["list"]}]}]}]}"#
+
+priv fn aggregate_step(core: bool, raw: str) -> ApiStep from {} {
+    ApiStep { method: "GET", path: if core { "/api" } else { "/apis" }, reply: raw.clone() }
+}
+
+test "aggregated discovery tracks scopes, aliases, stale versions and subresources" {
+    let script = ApiScript.new([aggregate_step(true, BATCH_CORE), aggregate_step(false, BATCH_GROUPS)])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let report = api.refresh_aggregated_discovery()?
+        assert report.current.len() == 3 && report.current[0] == "v1" && report.current[1] == "lab.example/v1"
+        assert report.stale.len() == 1 && report.stale[0] == "lab.example/v2"
+        assert !api.discovered.contains("lab.example/v2")
+        let core = api.kind_for(RESTResource { resource: "configmap" })?
+        assert core.kind == "ConfigMap" && core.namespaced
+        let people = api.resources_for(RESTResource { group: "lab.example", resource: "person" })?
+        assert people.len() == 2 && people[0].resource == "people" && people[0].namespaced && !people[1].namespaced
+        assert api.resolve_kind("lab.example", "Person", "")?.version == "v1"
+        let .Some(list) = api.discovered.get_view("lab.example/v1") else { fail Error { message: "no aggregated entry" } }
+        assert list.resources.len() == 4 && list.resources[1].name == "people/status"
+        assert list.resources[3].name == "virtual/report" && !list.resources[3].namespaced
+        let op = Operation { version: "lab.example/v1", kind: "Person", name: "kai", ns: "dev", verb: "get", subresource: "scale" }
+        let target = resolve_target(mut api, op)?
+        assert target.path == "/apis/lab.example/v1/namespaces/dev/people/kai/scale"
+        assert target.kind == "Scale" && target.version == "autoscaling/v1"
+        op.verb = "patch"
+        let denied: Option<ResourceTarget> = try resolve_target(mut api, op)
+        assert denied.is_none()
+        let calls = script.verify()?
+        assert calls.len() == 2 && calls[0].accept == AGGREGATED_ACCEPT && calls[1].accept == AGGREGATED_ACCEPT
+    }
+}
+
+test "aggregated discovery refresh atomically replaces versions, resources and reverse mappings" {
+    let changed = BATCH_CORE.replace("configmaps", "settings")
+    let fresh = BATCH_GROUPS.replace("people", "members").replace("person", "member")
+    let denied = aggregate_step(false, r#"{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}"#)
+    denied.status = 403
+    let script = ApiScript.new([
+        aggregate_step(true, BATCH_CORE), aggregate_step(false, BATCH_GROUPS),
+        aggregate_step(true, changed), denied,
+        aggregate_step(true, changed), aggregate_step(false, BATCH_GROUPS.replace("Stale", "Unknown")),
+        aggregate_step(true, changed), aggregate_step(false, fresh),
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let _ = api.refresh_aggregated_discovery()?
+        for _ in 0..2 {
+            let bad: Option<DiscoveryRefresh> = try api.refresh_aggregated_discovery()
+            assert bad.is_none()
+            assert api.kind_for(RESTResource { resource: "configmaps" })?.kind == "ConfigMap"
+            assert api.resolve_kind("lab.example", "Person", "")?.resource == "people"
+        }
+        let _ = api.refresh_aggregated_discovery()?
+        assert api.kind_for(RESTResource { resource: "settings" })?.kind == "ConfigMap"
+        assert api.resolve_kind("lab.example", "Person", "")?.resource == "members"
+        let old: Option<RESTMapping> = try api.kind_for(RESTResource { group: "lab.example", resource: "person" })
+        assert old.is_none()
+        let _ = script.verify()?
+    }
+}
+
+test "aggregated discovery rejects malformed records and crossing core and named endpoints" {
+    for invalid in [BATCH_CORE, BATCH_GROUPS.replace("lab.example", "../other"), BATCH_GROUPS.replace("people", "people/status"),
+        BATCH_GROUPS.replace("Namespaced", "Invalid"), BATCH_GROUPS.replace("v1beta1", "v1"),
+        BATCH_GROUPS.replace("apidiscovery.k8s.io/v2", "v1"), BATCH_GROUPS.replace("status", "scale"),
+        r#"{"apiVersion":"apidiscovery.k8s.io/v2","kind":"APIGroupDiscoveryList","items":[],"items":[]}"#] {
+        let batch = DiscoveryBatch {}
+        let bad: Option<()> = try aggregate_list(mut batch, invalid, false)
+        assert bad.is_none()
+    }
+    let batch = DiscoveryBatch {}
+    let wrong: Option<()> = try aggregate_list(mut batch, BATCH_GROUPS, true)
+    assert wrong.is_none()
+}

@@ -1,0 +1,42 @@
+namespace mirror.runtime
+
+test "probe compatibility keeps exclusions request-local and cannot bypass cache synchronization" {
+    let manager = Manager.operators()
+    manager.probe_compat = true
+    manager.register_operator("work", Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""))?
+    manager.add_readyz_check("z", .Ping)?
+    manager.add_readyz_check("cache-sync", .Reconciled { name: "work" })?
+    let state = managed_lifecycle(manager)
+    provide { BuiltinChecks } {
+        assert probe_result("/readyz?exclude=cache-sync", state) ==
+            ("500 Internal Server Error", "[-]cache-sync failed: reason withheld\n[+]cache-sync excluded: ok\n[+]z ok\nhealthz check failed\n")
+        set_ready(state, 0, true)
+        assert probe_result("/readyz?exclude=cache-sync", state) == ("200 OK", "ok")
+        assert probe_result("/readyz/cache-sync/?exclude=cache-sync", state) ==
+            ("500 Internal Server Error", "internal server error: check failed\n")
+        assert probe_result("/readyz", state) ==
+            ("500 Internal Server Error", "[-]cache-sync failed: reason withheld\n[+]z ok\nhealthz check failed\n")
+        worker_started(state, 0)
+        worker_finished(state, 0, true)
+        assert probe_result("/readyz?%76erbose=0", state) ==
+            ("200 OK", "[+]cache-sync ok\n[+]z ok\nhealthz check passed\n")
+        assert probe_result("/readyz/ping", state) == ("404 Not Found", "404 page not found\n")
+    }
+}
+
+test "probe compatibility fallback and safely quoted exclusions follow the healthz text format" {
+    let state = new_lifecycle(0)
+    state.probe_compat = true
+    provide { BuiltinChecks } {
+        assert probe_result("/healthz/ping", state) == ("200 OK", "ok")
+        assert probe_result("/healthz/?exclude=ping&verbose", state) ==
+            ("200 OK", "[+]ping ok\nwarn: some health checks cannot be excluded: no matches for \"ping\"\nhealthz check passed\n")
+        assert probe_result("/healthz?verbose&exclude=a%22b&exclude=%0A&exclude=bad%zz&exclude=%ff&exclude=z&exclude=z", state) ==
+            ("200 OK", "[+]ping ok\nwarn: some health checks cannot be excluded: no matches for \"a\\\"b\",\"z\"\nhealthz check passed\n")
+        let response = probe_reply("GET /healthz HTTP/1.1", state, Routes { probes: true, metrics: false })
+        assert response.contains("X-Content-Type-Options: nosniff\r\n")
+        assert response.ends_with("\r\n\r\nok")
+        let named = probe_reply("GET /healthz/ping HTTP/1.1", state, Routes { probes: true, metrics: false })
+        assert !named.contains("X-Content-Type-Options") && named.ends_with("\r\n\r\nok")
+    }
+}

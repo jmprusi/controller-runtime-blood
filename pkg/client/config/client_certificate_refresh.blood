@@ -1,0 +1,64 @@
+namespace mirror.runtime
+
+priv fn check_client_refresh(ms: u64, reload: bool) fails { Error } {
+    if ms != 0 && (!reload || ms < 50 || ms > 3600000) {
+        fail Error { message: "expected a client certificate refresh interval from 50 to 3600000 ms with reload enabled" }
+    }
+}
+
+priv fn parse_client_refresh(value: str) -> u64 fails { Error } {
+    let ms = std.num.parse_u64(value) ?? 0
+    if value.starts_with("+") || ms == 0 { fail identity_error() }
+    check_client_refresh(ms, true)?
+    ms
+}
+
+// Keep the live TLS session when either file is temporarily absent, invalid
+// or belongs to a different subject. A new dial still checks both files.
+priv fn certificate_changed(mut client: Client) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    if client.refresh_at == 0 || std.sync.wait_clock_ns() < client.refresh_at { return false }
+    let fresh = dial_identity(client) ?? Option.None<tls.ClientIdentity>
+    client.refresh_at = std.sync.wait_clock_ns() + client.endpoint.client_files.refresh_ms * 1000000
+    let .Some(identity) = move fresh else { return false }
+    defer tls.ClientIdentity.wipe(move identity)
+    identity.fingerprint() != client.sent_identity
+}
+
+@derive(Copy)
+priv enum WatchRefresh { Off, Active, Retired }
+
+// Only a managed watch can safely discard an incomplete frame and resume
+// at its last committed cursor. Check both before and after the headers.
+// Keep the original deadline for the request, TLS control writes and the
+// initial-events marker. The shorter poll only limits a raw socket read.
+priv fn receive_refreshable(mut client: Client, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if client.refresh_watch is .Off { return receive(mut client, fd, mut buf, deadline)? }
+    loop {
+        if certificate_changed(mut client) {
+            client.refresh_watch = .Retired
+            fail Error { message: "client certificate changed" }
+        }
+        if open_records(mut client, fd, mut buf, deadline)? is .Some(n) { return n }
+        let until = std.num.min<u64>(deadline, client.refresh_at)
+        let n = try { tunnel_receive(mut client.tunnel, mut client.slot, fd, mut client.rx, until, deadline)? } catch {
+            Error { .. } => {
+                if until < deadline && std.sync.wait_clock_ns() >= until { continue }
+                fail interrupted_exchange("HTTP response timeout")
+            },
+            err => fail err,
+        }
+        if n == 0 { fail interrupted_exchange("truncated TLS response") }
+    }
+}
+
+priv fn receive_informer(mut client: Client, fd: std.os.Fd, mut t: Transfer, deadline: u64) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if client.refresh_watch is .Off { return receive_transfer(mut client, fd, mut t, deadline)? }
+    if !client.endpoint.http2 { return receive_refreshable(mut client, fd, mut t.buf, deadline)? }
+    loop {
+        if h2_buffered(mut client, fd, mut t, deadline)? is .Some(n) { return n }
+        h2_fill_refreshable(mut client, fd, deadline)?
+    }
+}

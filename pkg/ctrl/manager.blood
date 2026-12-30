@@ -1,0 +1,62 @@
+namespace ctrl
+
+/// A manager and its controllers share a run mode. The normal mode watches
+/// through shared informers. Once lists, reconciles and exits.
+@derive(Copy, std.Eq)
+pub enum Mode { Watch, Once }
+
+pub struct Options {
+    pub mode: Mode = .Watch,
+    pub watch_list: bool = false,
+    pub strip_managed_fields: bool = false,
+    pub watch_bookmarks: Option<bool> = .None,
+    pub read_your_writes: bool = false,
+    pub cache_sync_timeout_ms: u64 = 0,
+    pub graceful_shutdown_timeout_ms: u64 = 0,
+    pub leader_election: Option<mirror.runtime.LeaderElection> = .None,
+}
+
+/// Construct a manager for the Operator layer. Return the native manager
+/// so callers can install checks, handlers, sources and all other policies.
+pub fn new_manager(move options: Options) -> mirror.runtime.Manager<mirror.runtime.OperatorController> from {}
+    fails { mirror.runtime.Error } {
+    let manager = mirror.runtime.Manager.operators()
+    manager.share_informers = options.mode == .Watch
+    if options.mode == .Once && (options.watch_list || options.strip_managed_fields ||
+       options.watch_bookmarks.is_some() || options.read_your_writes || options.cache_sync_timeout_ms != 0 ||
+       options.graceful_shutdown_timeout_ms != 0 || options.leader_election.is_some()) {
+        fail mirror.runtime.Error { message: "one-shot manager cannot use watch or election options" }
+    }
+    manager.watch_list = options.watch_list
+    manager.default_strip_managed_fields = options.strip_managed_fields
+    manager.default_enable_watch_bookmarks = options.watch_bookmarks
+    manager.read_your_writes = options.read_your_writes
+    manager.cache_sync_timeout_ms = options.cache_sync_timeout_ms
+    manager.graceful_shutdown_timeout_ms = options.graceful_shutdown_timeout_ms
+    if move options.leader_election is .Some(election) { manager.elect(move election)? }
+    move manager
+}
+
+pub struct ControllerOptions {
+    /// An empty name defaults to the lower-case primary kind.
+    pub name: str = "",
+    pub labels: str = "",
+    pub workers: u64 = 1,
+    pub reconcile_timeout_ms: u64 = 0,
+    pub list_page_size: u64 = 0,
+}
+
+/// Configure the ordinary ControllerBuilder. Watch mode follows the
+/// manager, and additional routes can be declared before complete.
+pub fn Config.controller(config: Config, manager: mirror.runtime.Manager<mirror.runtime.OperatorController>,
+    resource: mirror.runtime.Resource, options: ControllerOptions) -> mirror.runtime.ControllerBuilder from {} {
+    let registration = config.registration(resource, options.labels)
+    registration.watching = manager.share_informers
+    registration.cached = true
+    registration.workers = options.workers
+    registration.reconcile_timeout_ms = options.reconcile_timeout_ms
+    registration.list_page_size = options.list_page_size
+    let builder = mirror.runtime.ControllerBuilder.new(move registration)
+    builder.name = options.name.clone()
+    move builder
+}

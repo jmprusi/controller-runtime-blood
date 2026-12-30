@@ -1,0 +1,29 @@
+namespace mirror.runtime
+
+test "watch retries honor the greater status and header floors and survive idle EOF" {
+    let state = WatchRecovery {}
+    let status = r#"{"code":429,"reason":"TooManyRequests","details":{"retryAfterSeconds":2}}"#
+    let first = watch_api_error(429, status, 1000)
+    assert watch_delay(mut state, .Failed { error: first }, false)? == 2000
+    assert watch_api_error(429, status, 3000).retry_after_ms == 3000
+    for delay in [100u64, 200, 400, 800, 1600, 3200, 3200] {
+        assert watch_delay(mut state, .Eof, false)? == delay
+    }
+    let lost = interrupted_exchange("reset")
+    assert watch_delay(mut state, .Failed { error: lost }, false)? == 200
+    let third = watch_api_error(503, "", 0)
+    assert (try watch_delay(mut state, .Failed { error: third }, false)).is_err()
+}
+
+test "watch recovery rejects permanent statuses, invalid data and legacy retries" {
+    let state = WatchRecovery {}
+    let forbidden = watch_api_error(403, r#"{"code":503}"#, 0)
+    assert (try watch_delay(mut state, .Failed { error: forbidden }, false)).is_err()
+    let unauthorized = watch_api_error(503, r#"{"reason":"Unauthorized"}"#, 0)
+    assert (try watch_delay(mut state, .Failed { error: unauthorized }, false)).is_err()
+    let invalid = Error { message: "invalid object" }
+    assert (try watch_delay(mut state, .Failed { error: invalid }, false)).is_err()
+    let legacy = watch_api_error(503, "", 0)
+    assert (try watch_delay(mut state, .Failed { error: legacy }, true)).is_err()
+    assert state.failures == 0
+}

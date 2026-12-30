@@ -1,0 +1,124 @@
+namespace mirror.runtime
+
+priv const MAPPER_GROUP: str = "apps.example.org"
+priv const MAPPER_BETA: str = r#"{"groupVersion":"apps.example.org/v1beta1","resources":[{"name":"people","kind":"Member","singularName":"person","shortNames":["pe"],"namespaced":true},{"name":"policies","kind":"Policy","namespaced":true}]}"#
+priv const MAPPER_STABLE: str = r#"{"apiVersion":"v1","kind":"APIResourceList","groupVersion":"apps.example.org/v1","resources":[{"name":"people","kind":"Member","singularName":"person","shortNames":["pe"],"namespaced":true},{"name":"people/status","kind":"Member","namespaced":true},{"name":"people/scale","group":"autoscaling","version":"v1","kind":"Scale","namespaced":true}]}"#
+priv const MAPPER_OTHER: str = r#"{"groupVersion":"apps.other.org/v1","resources":[{"name":"people","singularName":"otherperson","kind":"Citizen","namespaced":false}]}"#
+priv const MAPPER_CORE: str = r#"{"groupVersion":"v1","resources":[{"name":"people","kind":"Human","namespaced":false},{"name":"endpoints","kind":"Endpoints","namespaced":true}]}"#
+
+priv fn mapper_fixture() -> RESTMapper fails { Error, std.json.Bad } {
+    let mapper = RESTMapper.new()
+    mapper.add_discovery(MAPPER_BETA, false)?
+    mapper.add_discovery(MAPPER_STABLE, true)?
+    mapper.add_discovery(MAPPER_OTHER, true)?
+    mapper.add_discovery(MAPPER_CORE, true)?
+    move mapper
+}
+
+test "REST mapper keeps discovery order and gives explicit versions precedence over preferences" {
+    let mapper = mapper_fixture()?
+    let all = mapper.rest_mappings(MAPPER_GROUP, "Member", ["v1", "v1beta1"])?
+    assert all.len() == 2 && all[0].version == "v1beta1" && all[1].version == "v1"
+    let primary = mapper.rest_mapping(MAPPER_GROUP, "Member", [])?
+    assert primary.api_version == "apps.example.org/v1" && primary.resource == "people" && primary.namespaced
+    let alias = mapper.rest_mapping(MAPPER_GROUP, "member", ["v1beta1", "v1"])?
+    assert alias.kind == "member" && alias.version == "v1beta1" && alias.resource == "people"
+    assert mapper.rest_mapping(MAPPER_GROUP, "Member", ["v3", "v1"])?.version == "v1"
+    assert mapper.rest_mapping(MAPPER_GROUP, "Policy", [])?.version == "v1beta1"
+    let members = mapper.rest_mapping(MAPPER_GROUP, "MemberList", [])?
+    assert members.version == "v1" && members.resource == "memberlists" && members.namespaced
+    let generic = mapper.rest_mapping(MAPPER_GROUP, "List", [])?
+    assert generic.version == "v1" && generic.resource == "lists" && !generic.namespaced
+    let other = mapper.rest_mapping("apps.other.org", "Citizen", [])?
+    assert other.resource == "people" && !other.namespaced
+    assert (try mapper.rest_mappings(MAPPER_GROUP, "Member", ["v7"])).is_err()
+    for kind in ["MEMBER", "Scale", "memberlist", "Missing"] {
+        assert (try mapper.rest_mapping(MAPPER_GROUP, kind, [])).is_err()
+    }
+}
+
+priv fn check_reverse_mapper(mapper: RESTMapper, query: RESTResource, version: str, kind: str, plural: str) fails { Error } {
+    let gvk = mapper.kind_for(query)?
+    let gvr = mapper.resource_for(query)?
+    assert gvk.api_version == version && gvk.kind == kind
+    assert gvr.api_version == version && gvr.resource == plural
+}
+
+test "REST mapper reverse lookup distinguishes sorted candidates from core and preferred priorities" {
+    let mapper = mapper_fixture()?
+    let people = RESTResource { resource: "PEOPLE" }
+    let kinds = mapper.kinds_for(people)?
+    let resources = mapper.resources_for(people)?
+    let versions = ["apps.example.org/v1beta1", "apps.example.org/v1", "apps.other.org/v1", "v1"]
+    let names = ["Member", "Member", "Citizen", "Human"]
+    assert kinds.len() == 4 && resources.len() == 4
+    for i in 0..versions.len() {
+        assert kinds[i].api_version == versions[i] && kinds[i].kind == names[i]
+        assert resources[i].api_version == versions[i] && resources[i].resource == "people"
+    }
+    check_reverse_mapper(mapper, people, "v1", "Human", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "people", version: "v1" }, "v1", "Human", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "people", group: "apps" }, "apps.example.org/v1", "Member", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "PERSON", group: MAPPER_GROUP }, "apps.example.org/v1", "Member", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "person", group: MAPPER_GROUP, version: "v1beta1" }, "apps.example.org/v1beta1", "Member", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "otherperson", version: "v1" }, "apps.other.org/v1", "Citizen", "people")?
+    check_reverse_mapper(mapper, RESTResource { resource: "policy" }, "apps.example.org/v1beta1", "Policy", "policies")?
+    check_reverse_mapper(mapper, RESTResource { resource: "endpoints" }, "v1", "Endpoints", "endpoints")?
+    check_reverse_mapper(mapper, RESTResource { resource: "memberlist", group: MAPPER_GROUP }, "apps.example.org/v1", "MemberList", "memberlists")?
+    assert (try mapper.kind_for(RESTResource { resource: "people", group: "apps", version: "v1" })).is_err()
+    for key in ["people/status", "pe", "member", "policy"] {
+        let q = RESTResource { group: MAPPER_GROUP, version: "v1", resource: key.clone() }
+        assert (try mapper.kind_for(q)).is_err() && (try mapper.resources_for(q)).is_err()
+    }
+}
+
+test "REST mapper singularizer takes the first discovery match even when a different version wins" {
+    let mapper = mapper_fixture()?
+    assert mapper.resource_singularizer("people")? == "person"
+    assert mapper.resource_singularizer("PERSON")? == "person"
+    assert mapper.resource_singularizer("policies")? == "policy"
+    assert mapper.resource_singularizer("endpoints")? == "endpoints"
+    assert mapper.resource_singularizer("memberlists")? == "memberlist"
+    assert mapper.resource_singularizer("lists")? == "list"
+    assert (try mapper.resource_singularizer("people/status")).is_err()
+}
+
+test "REST mapper refuses malformed or conflicting discovery without partially indexing it" {
+    let mapper = RESTMapper.new()
+    mapper.add_discovery(MAPPER_BETA, false)?
+    for invalid in [MAPPER_BETA, MAPPER_STABLE.replace("APIResourceList", "Status"),
+        MAPPER_STABLE.replace("apps.example.org/v1", "bad/../v1"),
+        MAPPER_STABLE.replace("people/status", "people"),
+        MAPPER_STABLE.replace("people/scale", "scale"),
+        MAPPER_BETA.replace("v1beta1", "v1").replace("policies", "person"),
+        MAPPER_STABLE.replace(r#""singularName":"person""#, r#""singularName":"x","singularName":"person""#)] {
+        let added: Option<()> = try mapper.add_discovery(invalid, true)
+        assert added.is_none()
+        assert mapper.rest_mapping(MAPPER_GROUP, "Member", [])?.version == "v1beta1"
+    }
+    mapper.add_discovery(MAPPER_OTHER, true)?
+    mapper.add_discovery(MAPPER_STABLE, true)?
+    let all = mapper.kinds_for(RESTResource { resource: "people" })?
+    assert all.len() == 3 && all[1].api_version == "apps.example.org/v1"
+    let conflict: Option<()> = try mapper.add_discovery(MAPPER_STABLE.replace("apps.example.org/v1", "apps.example.org/v3"), true)
+    assert conflict.is_none() && mapper.rest_mappings(MAPPER_GROUP, "Member", [])?.len() == 2
+}
+
+test "REST mapper imports exact singular names from the client cache with no extra I/O" {
+    let script = ApiScript.new([ApiStep { method: "GET", path: "/apis/apps.example.org/v1", reply: MAPPER_STABLE }])?
+    defer ApiScript.close(move script)
+    let mapper = RESTMapper.new()
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let version = "apps.example.org/v1"
+        assert (try mapper.add_cached(api, version, true)).is_err()
+        let result = api.resolve_kind(MAPPER_GROUP, "Member", version)?
+        assert result.resource == "people" && result.namespaced
+        mapper.add_cached(api, version, true)?
+        api.invalidate_discovery(version)
+    }
+    assert script.verify()?.len() == 1
+    assert mapper.resource_singularizer("people")? == "person"
+    assert mapper.kind_for(RESTResource { resource: "person" })?.kind == "Member"
+}

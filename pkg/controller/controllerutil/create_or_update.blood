@@ -1,0 +1,120 @@
+namespace mirror.runtime
+
+/// Reconcile a named object using a complete PUT at the observed revision.
+/// Desired maps are recursive subsets; arrays replace the entire value.
+pub fn ApiClient.create_or_update(mut api: ApiClient, resource: Resource, name: str, desired_json: str)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    write_named(mut api, resource, name, desired_json, true)?
+}
+
+/// Derive desired fields from the live observation or a creation scaffold
+/// with no UID or revision. The callback never runs on a terminating object.
+pub fn ApiClient.create_or_update_with(mut api: ApiClient, resource: Resource, name: str,
+    mutate: fn(Object) -> Result<str, Error>)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    resource.validate_key(name)?
+    let live = observed_named(mut api, resource, name)?
+    if live is .Some(obj) && obj.metadata.deleting.is_some() {
+        return CreateOrPatchResult { operation: .Terminating, object: obj.clone() }
+    }
+    let body = named_mutation_input(api, resource, name, live, mutate)?
+    let desired = named_fields(body)?
+    persist_named(mut api, resource, name, move live, desired, true)?
+}
+
+priv fn named_mutation_input(api: ApiClient, resource: Resource, name: str, live: Option<Object>,
+    mutate: fn(Object) -> Result<str, Error>) -> str from {} fails { Error, std.json.Bad } {
+    let result = if live is .Some(obj) { mutate(obj) } else { mutate(named_draft(api, resource, name)?) }
+    match move result {
+        .Ok(value) => move value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn named_draft(api: ApiClient, resource: Resource, name: str) -> Object from {} fails { Error, std.json.Bad } {
+    let target = resource.clone()
+    if !api.defaults.ns.is_empty() {
+        let actual = resolved_list_scope(api.discovered, resource)?
+        if actual.ns == "*" { target.ns = api.defaults.ns.clone() }
+    }
+    let raw = create_object_body(target, name, document("{}")?, .None)?
+    let metadata = Metadata { ns: target.ns.clone(), name: name.clone(), labels: .None, annotations: .None, deleting: .None }
+    Object { metadata, raw, version: resource.version.clone(), kind: resource.kind.clone(), data: .None }
+}
+
+priv fn update_body(have: std.json.Cursor, desired: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    let out = std.text.Builder.new()
+    let _ = overlay_fields(mut out, have, desired, false)?
+    std.text.Builder.finish(move out)
+}
+
+// Index only desired changes. Copy unmodified JSON values directly, preserving
+// exact numeric tokens and unknown fields including explicit nulls.
+// For a projected merge delta, null means removal rather than a value.
+// Track effective changes during this pass so a no-op does not need a
+// second deep comparison of the entire object.
+priv fn overlay_fields(mut out: std.text.Builder, have: std.json.Cursor, desired: std.json.Cursor, remove_null: bool)
+    -> bool fails { Error, std.json.Bad } {
+    let members = Map.new<str, u64>()
+    let values = Vec.new<std.json.Cursor>()
+    let changes = desired
+    loop {
+        let .Some(field) = changes.next_field()? else { break }
+        members.insert(field.key_str()?, values.len())
+        values.push(field.value)
+    }
+    out.push_str("{")
+    let comma = false
+    let modified = false
+    let current = have
+    loop {
+        let .Some(field) = current.next_field()? else { break }
+        let key = field.key_str()?
+        let changed = members.remove(key)
+        if remove_null && changed is .Some(i) && values[i].kind()? is .Null {
+            modified = true
+            continue
+        }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        let value = field.value
+        if changed is .Some(index) {
+            let change = values[index]
+            if change.kind()? is .Object && (remove_null || value.kind()? is .Object) {
+                let existing = value.kind()? is .Object
+                let base = if existing { value } else { std.json.Cursor.new(b"{}") }
+                let nested = overlay_fields(mut out, base, change, remove_null)?
+                if !existing || nested { modified = true }
+                continue
+            }
+            if !child_matches(change, value, true)? {
+                value = change
+                modified = true
+            }
+        }
+        out.push_str(std.bytes.to_str(value.raw()?) ?? fail Error { message: "invalid object value" })
+    }
+    let additions = desired
+    loop {
+        let .Some(field) = additions.next_field()? else { break }
+        let key = field.key_str()?
+        if !members.contains(key) { continue }
+        if remove_null && field.value.kind()? is .Null { continue }
+        modified = true
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        if remove_null && field.value.kind()? is .Object {
+            let _ = overlay_fields(mut out, std.json.Cursor.new(b"{}"), field.value, true)?
+            continue
+        }
+        out.push_str(std.bytes.to_str(field.value.raw()?) ?? fail Error { message: "invalid desired value" })
+    }
+    out.push_str("}")
+    modified
+}

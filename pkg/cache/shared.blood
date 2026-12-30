@@ -1,0 +1,372 @@
+namespace mirror.runtime
+
+// Only subscriptions for the same discovered collection, selector and
+// credentials can consume the same cursor. This key is never logged.
+@derive(Eq, Hash)
+priv struct FeedKey {
+    excluded: str = "",
+    http2: bool = false,
+    client_identity: str = "",
+    client_files: ClientFiles = ClientFiles {},
+    transform: u64 = 0,
+    metadata_only: bool = false,
+    strip_managed_fields: bool = false,
+    bookmarks: bool = true,
+    field_selector: str = "",
+    list_page_size: u64 = 0,
+    endpoint: str, ca_file: str, token_file: str, token: str, ca_identity: str = "",
+    base_path: str = "", server_name: str = "", proxy: str = "", proxy_identity: str = "",
+    collection: str, kind: str, selector: str,
+}
+
+@derive(Copy)
+priv struct Subscription { id: u64, level: u64 }
+
+priv struct Feed {
+    handoff: Option<u64> = .None,
+    follow: bool = false,
+    // Selected namespaces and partitioned wildcards override the logical
+    // binding with an independently filtered physical collection.
+    excluded: str = "",
+    physical: Option<Binding> = .None,
+    resource: Resource,
+    readable: bool = false,
+    consistent: bool = false,
+    paths: Vec<str> = Vec.new<str>(),
+    controller: str,
+    selector: str,
+    version: str,
+    subscribers: Vec<Subscription>,
+}
+
+priv struct Initial { remaining: u64, items: Vec<Object> }
+
+priv struct SharedFeeds {
+    cluster_bindings: Vec<ClusterPeer> = Vec.new<ClusterPeer>(),
+    handoffs: Option<view FeedHandoffs> = .None,
+    gate: Option<FeedGate> = .None,
+    offsets: Vec<Vec<u64>> = Vec.new<Vec<u64>>(),
+    roots: Vec<Resource> = Vec.new<Resource>(),
+    lifecycle: view Lifecycle,
+    dynamic: DynamicRegistry,
+    sources: Vec<Feed>,
+    stores: Vec<std.sync.Mutex<ReaderStore>>,
+    listeners: std.sync.Mutex<ListenerHub> = std.sync.Mutex.new(ListenerHub {}),
+    progress: Vec<std.sync.Mutex<CacheProgress>> = Vec.new_linear<std.sync.Mutex<CacheProgress>>(),
+    slots: Vec<Vec<u64>>,
+    initial: std.sync.Mutex<Vec<Initial>>,
+    channels: Vec<std.sync.Channel<InformerUpdate>>,
+}
+
+// Logical registration scopes determine queue keys. Physical feeds below
+// have concrete namespaces when a caller selected a subset.
+priv fn root_resource(feeds: SharedFeeds, id: u64) -> view Resource {
+    if id < feeds.roots.len() { return feeds.roots[id] }
+    feeds.sources[feeds.slots[id][0]].resource
+}
+
+priv fn feed_binding(source: Feed, bindings: Vec<Vec<Binding>>) -> view Binding {
+    if source.physical is .Some(part) { return part }
+    let first = source.subscribers[0]
+    bindings[first.id][first.level]
+}
+
+priv fn physical_collection(b: Binding, ns: str) -> str from {} fails { Error } {
+    if !multi_scope(b.resource.ns) || ns == "*" { return b.collection.clone() }
+    let .Some(list) = b.discovery else { fail Error { message: "expected a discovered resource" } }
+    if !valid_name(ns, false) || !scope_accepts(b.resource.ns, ns) {
+        fail Error { message: "invalid feed namespace" }
+    }
+    let version = b.resource.version
+    let prefix = if version == "v1" { "/api/v1" } else { "/apis/$version" }
+    resource_path(list, prefix, Operation { verb: "reconcile", version: version.clone(),
+        kind: b.resource.kind.clone(), ns: ns.clone() })?
+}
+
+priv fn physical_binding(b: Binding, resource: Resource, path: str, move filters: WatchSelectors) -> Binding from { b } {
+    Binding {
+        resource: resource.clone(), collection: path.clone(), legacy: false, endpoint: b.endpoint.clone(), identity: b.identity,
+        selectors: filters, metadata_only: b.metadata_only, watch_errors: b.watch_errors, rest: b.rest, rate: b.rate, max_retries: b.max_retries, watch_retries: b.watch_retries,
+        transform: b.transform,
+        strip_managed_fields: b.strip_managed_fields, list_page_size: b.list_page_size,
+    }
+}
+
+priv fn physical_feed_key(b: Binding, id: u64, ns: str, selector: str, filters: WatchSelectors, projection: CacheProjection, bookmarks: bool)
+    -> FeedKey from {} fails { Error } {
+    FeedKey {
+        transform: transform_identity(projection.transform, id),
+        strip_managed_fields: projection.strip, bookmarks,
+        metadata_only: b.metadata_only, field_selector: filters.field.clone(),
+        list_page_size: b.list_page_size,
+        endpoint: b.endpoint.authority.clone(), ca_file: b.endpoint.ca_file.clone(), token_file: b.endpoint.token_file.clone(),
+        client_files: b.endpoint.client_files.clone(),
+        http2: b.endpoint.http2, client_identity: b.endpoint.client_identity.clone(), base_path: b.endpoint.base_path.clone(), server_name: b.endpoint.server_name.clone(),
+        proxy: b.endpoint.proxy.clone(), proxy_identity: b.endpoint.proxy_identity.clone(),
+        ca_identity: b.endpoint.ca_identity.clone(), token: b.endpoint.token.clone(),
+        collection: physical_collection(b, ns)?, kind: b.resource.kind.clone(),
+        selector: watch_labels(selector, filters.label),
+    }
+}
+
+priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, members: u64, handoffs: Option<view FeedHandoffs>) -> SharedFeeds from { lifecycle, bindings, handoffs }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let receiving = handoffs.is_some() && members == election_groups(m).late
+    let roots = Vec.new<Resource>()
+    let offsets = Vec.new<Vec<u64>>()
+    let ids = Map.new<FeedKey, u64>()
+    let credentials = Vec.new<FeedKey>()
+    let options = Vec.new<Vec<WatchSource>>()
+    let sources = Vec.new<Feed>()
+    let slots = Vec.new<Vec<u64>>()
+    let initial = Vec.new<Initial>()
+    for id in 0..bindings.len() {
+        let config = m.entries[id].config
+        options.push(m.entries[id].sources.clone())
+        let readable = reads_cache(m.entries[id].reconciler.predicate())
+        roots.push(bindings[id][0].resource.clone())
+        let row = Vec.new<u64>()
+        let start = Vec.new<u64>()
+        // Preserve registration indices across phased startup. Only
+        // members of this group can submit dynamic requests here.
+        if (members & (1u64 << id)) == 0 {
+            credentials.push(FeedKey {
+                endpoint: "", ca_file: "", token_file: "", token: "", collection: "", kind: "", selector: "",
+            })
+            offsets.push([0])
+            slots.push([])
+            continue
+        }
+        for level in 0..bindings[id].len() {
+            start.push(row.len())
+            let b = bindings[id][level]
+            let selector = if level == 0 { config.selector } else { "" }
+            let plan = watch_partitions(m.entries[id], b.resource)
+            for ns in plan.names {
+                // Feed sharing depends on the final physical selectors, not
+                // on which defaults and overrides the caller used.
+                let filters = partition_filters(m.entries[id], b, ns, plan.excluded)
+                let projection = partition_projection(m.entries[id], b, ns)
+                let bookmarks = partition_bookmarks(m.entries[id], b, ns)
+                let key = physical_feed_key(b, id, ns, selector, filters, projection, bookmarks)?
+                if ns == "*" { key.excluded = plan.excluded.clone() }
+                if row.is_empty() { credentials.push(key.clone()) }
+                let index = ids.lookup(key) ?? sources.len()
+                if index == sources.len() {
+                    if index >= 4096 { fail Error { message: "manager supports at most 4096 distinct static feeds" } }
+                    let resource = Resource { ns: ns.clone(), version: b.resource.version.clone(), kind: b.resource.kind.clone() }
+                    let physical: Option<Binding> = if plan.physical {
+                        let part = physical_binding(bindings[id][level], resource, key.collection, move filters)
+                        part.bookmarks = bookmarks
+                        part.transform = projection.transform
+                        part.strip_managed_fields = projection.strip
+                        part.excluded = key.excluded.clone()
+                        .Some(move part)
+                    } else { .None }
+                    let handoff = if handoffs is .Some(plan) { plan.indexes.get_cloned(key) } else { Option.None<u64> }
+                    sources.push(Feed {
+                        handoff, follow: receiving && handoff.is_some(), excluded: key.excluded.clone(),
+                        controller: m.entries[id].name.clone(), selector: selector.clone(), version: "",
+                        subscribers: Vec.new<Subscription>(), resource, physical,
+                    })
+                    ids.insert(move key, index)
+                }
+                // Metadata and transformed feeds retain the original revision.
+                // A consistency barrier never changes the projected payload.
+                if m.read_your_writes && (level == 0 || readable) && !b.legacy {
+                    sources[index].consistent = true
+                }
+                if readable || sources[index].consistent { sources[index].readable = true }
+                for field in m.entries[id].indexes {
+                    if field.resource.version != b.resource.version || field.resource.kind != b.resource.kind { continue }
+                    sources[index].readable = true
+                    if field.callback { continue }
+                    let duplicate = for path in sources[index].paths {
+                        if path == field.path { break true }
+                    } else { false }
+                    if !duplicate { sources[index].paths.push(field.path.clone()) }
+                }
+                sources[index].subscribers.push(Subscription { id, level })
+                row.push(index)
+            }
+        }
+        start.push(row.len())
+        offsets.push(move start)
+        slots.push(move row)
+    }
+    // Complete and validate every physical snapshot before publishing any
+    // of them or starting a controller. Each stream has its own cursor.
+    let remaining = initial_counts(slots)
+    for source in mut sources {
+        if m.watch_list {
+            initial.push(Initial { remaining: source.subscribers.len(), items: Vec.new<Object>() })
+            continue
+        }
+        let binding = feed_binding(source, bindings)
+        let transform = cache_transform(m.entries[source.subscribers[0].id].reconciler, binding)?
+        let Snapshot { version, items } = try { start_snapshot(handoffs, source, binding, transform)? } catch {
+            Error { message, code, reason, .. } => fail Error {
+                message: "controller ${source.controller}: ${source.resource.kind} list: $message", code, reason,
+            },
+        }
+        source.version = move version
+        snapshot_synced(mut remaining, source, lifecycle)
+        initial.push(Initial { remaining: source.subscribers.len(), items })
+    }
+    // Seed one reader per distinct feed before workers can start. Unused
+    // feeds have only an empty slot and never clone or index object data.
+    let pending = Vec.new<ReaderStore>()
+    for i in 0..sources.len() {
+        let callbacks = feed_callbacks(m, sources[i])?
+        let store = try { static_reader(sources[i], initial[i].items, callbacks)? } catch {
+            Error { message, code, reason, .. } => fail Error {
+                message: "controller ${sources[i].controller} cache: $message", code, reason,
+            },
+        }
+        pending.push(move store)
+    }
+    // Allocate linear resources after every list succeeds.
+    let progress = Vec.new_linear<std.sync.Mutex<CacheProgress>>()
+    if m.read_your_writes {
+        for source in sources {
+            let state = CacheProgress { observed: cache_revision(source.version) }
+            progress.push_linear(std.sync.Mutex.new(move state))
+        }
+        // Dynamic slots follow the fixed physical feeds. Each cell belongs
+        // to just one producer generation at a time.
+        for i in 0..32 { progress.push_linear(std.sync.Mutex.new(CacheProgress {})) }
+    }
+    let stores = Vec.new_linear<std.sync.Mutex<ReaderStore>>()
+    for store in move pending { stores.push_linear(std.sync.Mutex.new(move store)) }
+    let channels = Vec.new_linear<std.sync.Channel<InformerUpdate>>()
+    for i in 0..bindings.len() { channels.push_linear(std.sync.Channel.new<InformerUpdate>(128)) }
+    let dynamic = new_dynamic_registry(move credentials)
+    dynamic.default_strip = m.default_strip_managed_fields
+    dynamic.default_bookmarks = m.default_enable_watch_bookmarks ?? true
+    dynamic.options = move options
+    let gate: Option<FeedGate> = if m.watch_list {
+        .Some(FeedGate { ready: std.sync.Channel.new<u64>(1), proceed: std.sync.Channel.new<()>(1) })
+    } else { .None }
+    SharedFeeds {
+        cluster_bindings: linked_peers(m, bindings),
+        gate, handoffs,
+        roots, offsets, sources, slots, stores, progress, initial: std.sync.Mutex.new(move initial), channels, lifecycle,
+        dynamic,
+    }
+}
+
+priv fn close_feeds(move feeds: SharedFeeds) {
+    let SharedFeeds { gate, initial, channels, stores, progress, dynamic, listeners, .. } = move feeds
+    close_listener_hub(move listeners)
+    std.Vec.drain_with(move progress) { move state => close_cache_progress(move state) }
+    if move gate is .Some(barrier) {
+        let FeedGate { ready, proceed } = move barrier
+        std.sync.Channel.release(move ready)
+        std.sync.Channel.release(move proceed)
+    }
+    close_dynamic_registry(move dynamic)
+    std.Vec.drain_with(move stores) { move store => let _ = std.sync.Mutex.into_inner(move store) }
+    let _ = std.sync.Mutex.into_inner(move initial)
+    std.Vec.drain_with(move channels) { move channel => std.sync.Channel.release(move channel) }
+}
+
+// Each queue owns its indexes. Give the last subscriber the original
+// snapshot so no extra startup copy stays alive for the life of the watch.
+priv fn feed_snapshot(feeds: SharedFeeds, id: u64, level: u64) -> Snapshot from {} fails { Error } {
+    let start = if feeds.offsets.is_empty() { level } else { feeds.offsets[id][level] }
+    let end = if feeds.offsets.is_empty() { level + 1 } else { feeds.offsets[id][level + 1] }
+    let index = feeds.slots[id][start]
+    let items = take_initial(feeds, index)?
+    for i in start + 1..end {
+        let next = take_initial(feeds, feeds.slots[id][i])?
+        for obj in move next { items.push(move obj) }
+    }
+    // Shared streams resume from their own Feed.version. A union has
+    // no single revision, so never synthesize one for the dispatcher.
+    let version = if end == start + 1 { feeds.sources[index].version.clone() } else { "" }
+    Snapshot { version, items }
+}
+
+priv fn take_initial(feeds: SharedFeeds, index: u64) -> Vec<Object> from {} fails { Error } {
+    feeds.initial.with { mut snapshots =>
+        if snapshots[index].remaining == 0 { fail Error { message: "informer snapshot already consumed" } }
+        snapshots[index].remaining -= 1
+        if snapshots[index].remaining == 0 {
+            std.mem.replace(mut snapshots[index].items, Vec.new<Object>())
+        } else { snapshots[index].items.clone() }
+    }
+}
+
+priv fn feed_channel(feeds: SharedFeeds, id: u64) -> view std.sync.Channel<InformerUpdate> {
+    feeds.channels[id]
+}
+
+// There may be more than 64 streams even with at most 64 controllers.
+// Group the long-running tasks so each stream has a live reader.
+priv fn run_feed_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds, bindings: Vec<Vec<Binding>>, start: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let count = std.num.min<u64>(64, feeds.sources.len() - start)
+    let result = std.tasks.all_n<(), Error>(count, count) { offset =>
+        let index = start + offset
+        let source = feeds.sources[index]
+        let binding = feed_binding(source, bindings)
+        try {
+            let callbacks = feed_callbacks(m, source)?
+            let target = InformerTarget.Group { feeds, index, callbacks }
+            let transform = cache_transform(m.entries[source.subscribers[0].id].reconciler, binding)?
+            if source.follow { follow_handoff(feeds, source, target)? }
+            else { produce_stream(binding, source.selector, source.version, target, transform)? }
+            Result.Ok(())
+        } catch {
+            Error { message, code, reason, .. } => Result.Err(Error {
+                message: "controller ${source.controller}: ${binding.resource.kind} watch: $message", code, reason,
+            }),
+        }
+    }
+    if move result is .Err(err) { fail err }
+}
+
+priv fn run_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds, bindings: Vec<Vec<Binding>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let groups = (feeds.sources.len() + 63) / 64
+    if groups == 1 { return run_feed_group(m, feeds, bindings, 0)? }
+    let result = std.tasks.all_n<(), Error>(groups, groups) { i =>
+        try run_feed_group(m, feeds, bindings, i * 64)
+    }
+    if move result is .Err(err) { fail err }
+}
+
+test "the final subscriber takes the original list and each stream uses its local level" {
+    let item = Object { data: .None }
+    item.metadata.name = "shared"
+    let sources = Vec.new<Feed>()
+    sources.push(Feed {
+        controller: "first", selector: "", version: "rv", resource: Resource { version: "v1", kind: "ConfigMap" },
+        subscribers: [Subscription { id: 0, level: 1 }, Subscription { id: 1, level: 2 }],
+    })
+    let channels = Vec.new_linear<std.sync.Channel<InformerUpdate>>()
+    for i in 0..2 { channels.push_linear(std.sync.Channel.new<InformerUpdate>(1)) }
+    let initial = Vec.new<Initial>()
+    initial.push(Initial { remaining: 2, items: [item.clone()] })
+    let lifecycle = new_lifecycle(0)
+    let feeds = SharedFeeds {
+        lifecycle, dynamic: new_dynamic_registry(Vec.new<FeedKey>()),
+        sources, stores: Vec.new_linear<std.sync.Mutex<ReaderStore>>(), slots: [[0u64, 0u64], [0u64, 0u64, 0u64]],
+        initial: std.sync.Mutex.new(move initial), channels,
+    }
+    defer close_feeds(move feeds)
+    let first = feed_snapshot(feeds, 0, 1)?
+    first.items[0].metadata.name = "changed"
+    assert first.items[0].metadata.name == "changed"
+    let second = feed_snapshot(feeds, 1, 2)?
+    assert second.items[0].metadata.name == "shared" && second.version == "rv"
+    assert feeds.initial.with { mut snapshots => snapshots[0].items.is_empty() }
+    let callbacks = Vec.new<LocalIndex>()
+    provide { std.tasks.Tasks.Deterministic } { inform(InformerTarget.Group { feeds, index: 0, callbacks }, .Upsert { obj: item })? }
+    for id in 0..2 {
+        let .Ok(update) = feed_channel(feeds, id).try_recv() else { assert false; return }
+        assert update.level == id + 1
+        assert update.change is .Upsert { obj } && obj.metadata.name == "shared"
+    }
+}

@@ -1,0 +1,104 @@
+namespace mirror.runtime
+
+// Update and Apply with the same manager name are distinct owners. An
+// unnamed ordinary writer still protects its field, but has no public entry.
+@derive(Eq)
+priv struct FakeFieldOwner { name: str, update: bool = false }
+
+@derive(Eq, Hash)
+priv struct FakeFieldSet { name: str, operation: str, subresource: str }
+
+priv struct FakeFieldNode {
+    member: bool = false,
+    children: Map<str, u64> = Map.new<str, u64>(),
+}
+
+// Decode each JSON Pointer segment once. FieldsV1 keys are literal "f:"
+// names; a slash, dot, quote or tilde within a name is not a separator.
+priv fn insert_managed_path(mut nodes: Vec<FakeFieldNode>, root: u64, path: str) {
+    let index = root
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let name = parts[i].replace("~1", "/").replace("~0", "~")
+        let key = if parts[i].starts_with("~k") { "k:${name[2..]}" }
+            else if parts[i].starts_with("~v") { "v:${name[2..]}" }
+            else { "f:$name" }
+        if nodes[index].children.lookup(key) is .Some(child) {
+            index = child
+        } else {
+            let child = nodes.len()
+            nodes[index].children.insert(move key, child)
+            nodes.push(FakeFieldNode {})
+            index = child
+        }
+    }
+    nodes[index].member = true
+}
+
+// Children are allocated after their parent. Encode bottom up so a key
+// shared by many leaves does not require reparsing its whole JSON subtree.
+priv fn render_field_nodes(nodes: Vec<FakeFieldNode>) -> Vec<str> from {} {
+    let encoded = Vec.new<str>()
+    for _i in 0..nodes.len() { encoded.push("") }
+    for i in 0..nodes.len() {
+        let pos = nodes.len() - 1 - i
+        let node = nodes[pos]
+        let fields = Map.new<str, str>()
+        if node.member && !node.children.is_empty() { fields.insert(".", "{}") }
+        for key in node.children.keys_view() {
+            if node.children.lookup(key) is .Some(child) {
+                fields.insert(key.clone(), std.mem.replace(mut encoded[child], ""))
+            }
+        }
+        encoded[pos] = fake_object(fields)
+    }
+    encoded
+}
+
+priv fn render_fake_ownership(version: str, separate: bool, owners: Map<str, Vec<FakeFieldOwner>>)
+    -> Option<str> from {} {
+    let nodes = Vec.new<FakeFieldNode>()
+    let roots = Map.new<FakeFieldSet, u64>()
+    let paths = owners.keys()
+    paths.sort()
+    for path in paths {
+        let .Some(writers) = owners.get_view(path) else { continue }
+        let status = separate && (path == "/status" || path.starts_with("/status/"))
+        for owner in writers {
+            if owner.name.is_empty() { continue }
+            let key = FakeFieldSet {
+                name: owner.name.clone(), operation: if owner.update { "Update" } else { "Apply" },
+                subresource: if status { "status" } else { "" },
+            }
+            let index = if roots.lookup(key) is .Some(pos) { pos } else {
+                let pos = nodes.len()
+                nodes.push(FakeFieldNode {})
+                roots.insert(move key, pos)
+                pos
+            }
+            insert_managed_path(mut nodes, index, path)
+        }
+    }
+    if roots.is_empty() { return .None }
+    let encoded = render_field_nodes(nodes)
+    let sets = roots.keys()
+    sets.sort_by { a, b =>
+        if a.operation != b.operation { a.operation.cmp(b.operation) }
+        else if a.name != b.name { a.name.cmp(b.name) }
+        else { a.subresource.cmp(b.subresource) }
+    }
+    let entries = Vec.new<str>()
+    for key in sets {
+        let .Some(index) = roots.lookup(key) else { continue }
+        let fields = Map.new<str, str>()
+        fields.insert("manager", std.json.encode(key.name))
+        fields.insert("operation", std.json.encode(key.operation))
+        fields.insert("apiVersion", std.json.encode(version))
+        fields.insert("fieldsType", std.json.encode("FieldsV1"))
+        fields.insert("fieldsV1", std.mem.replace(mut encoded[index], ""))
+        if !key.subresource.is_empty() { fields.insert("subresource", std.json.encode(key.subresource)) }
+        entries.push(fake_object(fields))
+    }
+    let json = std.text.join(entries, ",")
+    .Some("[$json]")
+}

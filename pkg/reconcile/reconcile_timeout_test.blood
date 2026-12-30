@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+// Simulate a callback that handles cancellation and publishes its own
+// decision before the deadline wrapper finishes joining it.
+test "deadline remembers handled cancellation and counts its result separately" {
+    provide { std.tasks.PoolTasks } {
+        let saved = std.sync.Mutex.new(Option.None<Outcome>)
+        defer { let _ = std.sync.Mutex.into_inner(move saved) }
+        let meters = std.sync.Mutex.new(AttemptMetrics { workers: 1 })
+        defer { let _ = std.sync.Mutex.into_inner(move meters) }
+        let gate = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move gate)
+        let job = Job { name: "app", uid: "old", snapshot: .None }
+        for i in 0..3 {
+            let expired = try {
+                with_timeout(std.time.millis(25)) {
+                    let _ = gate.recv_timeout(1_000_000_000)
+                    let outcome = if i == 0 { Outcome.Done }
+                        else if i == 1 { Outcome.Failed { error: Error.terminal("handled") } }
+                        else { Outcome.Requeue { delay: 500, expected: "old" } }
+                    saved.with { mut item => item = .Some(move outcome) }
+                }
+                false
+            } catch { std.tasks.Timeout { .. } => true }
+            assert expired
+            let completed = saved.with { mut item => item.take() }
+            let result = deadline_outcome(move completed, job)
+            observe_attempt(meters, result, 25_000_000, expired)
+        }
+        let item = meters.with { mut counts => counts.clone() }
+        assert item.timeouts == 3 && item.success == 1 && item.after == 1
+        assert item.terminal == 1 && item.errors == 1 && item.requeue == 0
+    }
+}
+
+test "deadline before callback start pins the snapshot or live job identity" {
+    let live = Job { name: "app", uid: "pinned", snapshot: .None }
+    let .Retry { expected: first, .. } = deadline_outcome(.None, live) else { assert false; return }
+    assert first == "pinned"
+    let root = Object { data: .None }
+    root.metadata.uid = "cached"
+    let cached = Job { name: "app", snapshot: .Some(root) }
+    let .Retry { expected: second, .. } = deadline_outcome(.None, cached) else { assert false; return }
+    assert second == "cached"
+}
+
+test "canceling an attempt removes the waiting source before connection cleanup" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        let retired = std.sync.Atomic.new<u64>(0)
+        let expired = try {
+            with_timeout(std.time.millis(25)) {
+                let slot = std.sync.IoSlot.new()
+                defer { let _ = std.sync.IoSlot.close(move slot) ?? () }
+                let source = slot.timer(std.sync.wait_clock_ns() + 1_000_000_000)
+                let ok: Option<()> = try wait_source(mut slot, source, std.u64.MAX)
+                if ok.is_none() && !(slot.remove(source) ?? true) { retired.store(1, .SeqCst) }
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert expired && retired.load(.SeqCst) == 1
+    }
+}

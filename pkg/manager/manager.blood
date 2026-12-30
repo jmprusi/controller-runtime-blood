@@ -1,0 +1,477 @@
+namespace mirror.runtime
+
+/// Construct dispatcher callbacks inside the task that owns them.
+pub trait Managed {
+    fn predicate(r: Self) -> Predicate;
+    /// Resolve a pure application diagnostic handler for an explicitly registered GET path.
+    fn metrics_handler(r: Self, path: str) -> Option<fn(MetricsRequest) -> MetricsResponse> { .None }
+    /// Optional pure predicate per static secondary. Called after built-in
+    /// watch filters. Suppression changes only routing from this event.
+    fn watch_predicate(r: Self, resource: Resource) -> Option<fn(ObjectEvent) -> bool> { .None }
+    /// Resolve a pure callback by API version and kind. A namespace-specific
+    /// registration additionally supplies the physical namespace or "*".
+    /// Return a complete JSON document. An empty result fails the watch.
+    fn transform(r: Self, resource: Resource) -> Option<fn(Object) -> str> { .None }
+    fn mapping(r: Self, resource: Resource) -> Option<EventMapper> { .None }
+    /// Resolve a pure mapper for map_requests inside the registration's dispatcher.
+    fn request_mapping(r: Self, resource: Resource) -> Option<fn(Object) -> Vec<RequestKey>> { .None }
+    /// Resolve an event handler inside the registration's dispatcher.
+    /// The callback sees both snapshots on update, the wire object on
+    /// delete, or the prior object and delete_state_unknown on relist loss.
+    fn request_handler(r: Self, resource: Resource) -> Option<fn(ObjectEvent) -> Vec<RequestKey>> { .None }
+    /// Resolve a pure, registration-local cache index. Return zero or more
+    /// strings per object. Empty and repeated keys have no effect.
+    fn index_keys(r: Self, resource: Resource, alias: str) -> Option<fn(Object) -> Vec<str>> { .None }
+    /// Optional producer of concrete keys once a request controller has synced.
+    fn source(r: Self, emitter: RequestEmitter) fails { Error } {}
+}
+
+/// Each named registration gets its own discovery binding, object store,
+/// queue and workers. Matching lists and watches can be shared explicitly.
+pub struct Manager<R> {
+    priv checks: ProbeChecks = ProbeChecks {},
+    priv runnables: Vec<Runnable> = Vec.new<Runnable>(),
+    /// A borrowed, single-use endpoint for runtime task registration and election notifications.
+    pub handle: Option<ManagerHandle> = .None,
+    /// A shared shutdown deadline for watched work and admitted HTTPS requests. Zero disables it.
+    pub graceful_shutdown_timeout_ms: u64 = 0,
+    pub metrics_address: str = "0",
+    priv metrics_targets: Vec<MetricsTarget> = [],
+    /// One shared token bucket for ordinary API traffic, including discovery.
+    /// Zero QPS disables it. Burst 0 selects 1. Watches and election are exempt.
+    pub api_qps: u64 = 0,
+    pub api_burst: u64 = 0,
+    /// Maximum extra GET attempts for a 429 or 5xx with one bounded
+    /// Retry-After header. Zero disables retries. Maximum 10.
+    pub api_max_retries: u64 = 0,
+    /// Maximum extra attempts for rejected watch handshakes, including
+    /// streaming initialization. Zero disables it. Maximum 10.
+    pub api_watch_retries: u64 = 0,
+    /// Select additional REST metrics for this manager only.
+    pub rest_metrics: RESTMetricOptions = RESTMetricOptions {},
+    /// Optional TLS for the dedicated metrics address. Health probes stay on HTTP.
+    pub metrics_tls: MetricsTLS = MetricsTLS {},
+    /// Require TokenReview and SubjectAccessReview on each secure scrape,
+    /// using the first registration's authenticated HTTPS API.
+    pub metrics_auth_filter: bool = false,
+    /// Application values shared by this run's request sources, workers
+    /// and runnables. These are never added to log fields or API headers.
+    pub context_values: Map<str, str> = Map.new<str, str>(),
+    /// Application-owned, nonblocking sink. A full or closed channel drops records.
+    pub log_sink: Option<view std.sync.Channel<ReconcileLog>> = .None,
+    /// One best-effort report per failed physical watch attempt. Keep the
+    /// channel alive through the manager run. Full or closed sinks drop records.
+    pub watch_errors: Option<view std.sync.Channel<WatchError>> = .None,
+    /// Shared ordered output for hosts using manager_log_options.
+    pub cli_logs: Option<view ManagerLogs> = .None,
+    /// Bounded public tags to include in every attempt record.
+    pub log_fields: Map<str, str> = Map.new<str, str>(),
+    /// Use controller-runtime healthz responses and allow aggregate check exclusions.
+    pub probe_compat: bool = false,
+    /// Literal probe paths. Empty settings default to /healthz and /readyz.
+    pub liveness_endpoint_name: str = "",
+    pub readiness_endpoint_name: str = "",
+    pub record_events: bool = false,
+    /// When recording events, combine identical observations within this idle interval. Zero disables aggregation.
+    pub event_series_ms: u64 = 0,
+    /// With series enabled, hold observations after count two for at most
+    /// this interval before sending a cumulative PATCH. Zero disables batching.
+    pub event_batch_ms: u64 = 0,
+    pub share_informers: bool = false,
+    /// Remove managedFields on shared cache feeds without a more specific
+    /// transform. Live reads and explicit bypass clients remain unchanged.
+    pub default_strip_managed_fields: bool = false,
+    /// Optional progress notifications on shared watches. None defaults to
+    /// enabled. Initial streaming LIST always needs a completion bookmark.
+    pub default_enable_watch_bookmarks: Option<bool> = .None,
+    /// Initial cache sync timeout. Zero uses the two-minute default.
+    pub cache_sync_timeout_ms: u64 = 0,
+    priv sync_timeouts: Map<str, u64> = Map.new<str, u64>(),
+    /// Wait for prior worker writes before serving cached reads on full-object feeds.
+    pub read_your_writes: bool = false,
+    /// Request streaming snapshots for discovered shared watches, with LIST fallback.
+    pub watch_list: bool = false,
+    priv entries: Vec<Entry<R>>,
+    priv election: Option<LeaderElection> = .None,
+}
+
+priv struct Entry<R> {
+    cluster_links: u64 = 0,
+    election: Option<ControllerElection> = .None,
+    name: str,
+    config: Registration,
+    reconciler: R,
+    children: Vec<Resource>,
+    owner_versions: Vec<OwnerVersion> = [],
+    every_owner: u64 = 0,
+    parents: Vec<u64> = Vec.new<u64>(),
+    mappings: Vec<FieldMapping>,
+    watch_filters: Vec<WatchRule> = [],
+    indexes: Vec<RegisteredIndex>,
+    sources: Vec<WatchSource> = Vec.new<WatchSource>(),
+    namespace_selectors: Map<NamespaceSelectorKey, WatchSelectors> = Map.new<NamespaceSelectorKey, WatchSelectors>(),
+    namespace_bookmarks: Map<NamespaceSelectorKey, bool> = Map.new<NamespaceSelectorKey, bool>(),
+    namespace_transforms: Map<NamespaceSelectorKey, CacheProjection> = Map.new<NamespaceSelectorKey, CacheProjection>(),
+}
+
+priv struct RegisteredIndex { resource: Resource, path: str, callback: bool }
+
+pub fn Manager.new<R: Reconciler + Managed + std.Shareable>() -> Manager<R> {
+    Manager { entries: Vec.new<Entry<R>>() }
+}
+
+/// Enable election before running. Without an explicit election config the
+/// first registration supplies the authenticated client for the Lease.
+pub fn Manager.elect<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, move e: LeaderElection)
+    fails { Error } {
+    if m.election.is_some() { fail Error { message: "duplicate leader election configuration" } }
+    validate_election(e)?
+    m.election = .Some(move e)
+}
+
+priv fn overlaps(a: Registry, b: Registry) -> bool {
+    for left in a.controllers {
+        for right in b.controllers {
+            if left.name == right.name || left.annotation == right.annotation { return true }
+        }
+    }
+    false
+}
+
+pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move config: Registration, move reconciler: R) fails { Error } {
+    // Each long-running watch needs one of all_n's 64 dispatch slots.
+    if m.entries.len() >= 64 { fail Error { message: "manager supports at most 64 controllers" } }
+    if !valid_name(name, false) { fail Error { message: "invalid controller name: $name" } }
+    validate_options(config)?
+    let policy = reconciler.predicate()
+    validate_retry_delay(config, policy)?
+    if config.keyed && !policy.with_client { fail Error { message: "requests require a worker client" } }
+    if policy.with_client {
+        if !policy.registry.is_empty() || config.legacy { fail Error { message: "controller $name: invalid operator registration" } }
+    } else if policy.registry.is_empty() { fail Error { message: "controller $name: empty policy" } }
+    let target = config.resource
+    validate_scope(target)?
+    for entry in m.entries {
+        if entry.name == name { fail Error { message: "duplicate controller name: $name" } }
+        if config.watch_slots != 0 && entry.config.watch_registry == config.watch_registry {
+            fail Error { message: "duplicate controller source registry" }
+        }
+        let other = entry.config.resource
+        let same_scope = scopes_overlap(other.ns, target.ns)
+        if other.version == target.version && other.kind == target.kind && same_scope &&
+           overlaps(entry.reconciler.predicate().registry, policy.registry) {
+            fail Error { message: "controller $name overlaps ${entry.name}" }
+        }
+    }
+    m.entries.push(Entry {
+        name: name.clone(), config, reconciler, children: Vec.new<Resource>(), mappings: Vec.new<FieldMapping>(),
+        indexes: Vec.new<RegisteredIndex>(),
+    })
+}
+
+/// Register an exact field index on an already watched resource. A
+/// shared feed builds each path only once, even across registrations.
+pub fn Manager.index_field<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, path: str) fails { Error } {
+    register_index(mut m, name, resource, path, false)?
+}
+
+/// Register a static index supplied by Managed.index_keys. An alias starts
+/// with @ followed by a DNS label. Read it via CacheQuery.fields or
+/// count_matches. Sharing a watch never shares a callback with another reader.
+pub fn Manager.index_callback<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, alias: str) fails { Error } {
+    register_index(mut m, name, resource, alias, true)?
+}
+
+priv fn register_index<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, path: str, callback: bool) fails { Error } {
+    let version = resource.version
+    let kind = resource.kind
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let root = m.entries[i].config.resource
+        let watched = dynamic_resource(root, resource)
+        for child in m.entries[i].children {
+            if dynamic_resource(child, resource) { watched = true }
+        }
+        for mapping in m.entries[i].mappings {
+            if dynamic_resource(mapping.resource, resource) { watched = true }
+        }
+        if !watched {
+            fail Error { message: "controller $name does not watch $version $kind in namespace ${resource.ns}" }
+        }
+        if callback {
+            if !path.starts_with("@") || !valid_name(path[1..], false) ||
+                m.entries[i].reconciler.index_keys(resource, path).is_none() {
+                fail Error { message: "expected a callback and an index alias @<dns-label>" }
+            }
+        } else { let _ = field_path(path)? }
+        for index in m.entries[i].indexes {
+            if index.resource.version == version && index.resource.kind == kind && index.path == path {
+                fail Error { message: "controller $name repeats field index $path" }
+            }
+        }
+        m.entries[i].indexes.push(RegisteredIndex { resource: resource.clone(), path: path.clone(), callback })
+        return
+    }
+    fail Error { message: "unknown controller $name" }
+}
+
+priv fn require_annotations<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    for entry in m.entries {
+        if entry.reconciler.predicate().with_client {
+            fail Error { message: "controller ${entry.name} requires run_operators or serve_operators" }
+        }
+    }
+}
+
+/// Bind the entire set before allowing a single reconciliation to run.
+/// A discovery or scope failure names the registration that failed.
+pub fn Manager.run<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error } {
+    require_annotations(m)?
+    provide { NoOperator } { Manager.run_operators(move m)? }
+}
+
+/// Run registrations that use Predicate.operator with the provided Operator layer.
+pub fn Manager.run_operators<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator }
+    fails { Error } {
+    require_object_controllers(m)?
+    provide { NoRequests } { run_endpoints(m, 0)? }
+}
+
+priv fn require_object_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    for entry in m.entries {
+        if entry.config.keyed { fail Error { message: "use run_requests or serve_requests with a Requests layer" } }
+    }
+}
+
+priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, lifecycle: Lifecycle,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests, Runnables }
+    fails { Error } {
+    if m.entries.is_empty() { fail Error { message: "manager requires at least one controller" } }
+    if m.default_enable_watch_bookmarks.is_some() && !m.share_informers {
+        fail Error { message: "default watch bookmarks require shared informers" }
+    }
+    if m.default_strip_managed_fields && !m.share_informers {
+        fail Error { message: "default transform requires shared informers" }
+    }
+    if m.runnables.len() + handle_limit(m.handle) > 32 { fail Error { message: "manager supports at most 32 runnables" } }
+    validate_manager_shutdown(m)?
+    if lifecycle.drain.is_none() {
+        for task in m.runnables {
+            if task.shutdown { fail Error { message: "shutdown hooks require Manager.serve or a manager handle" } }
+        }
+    }
+    validate_cache_sync(m)?
+    validate_api_rate(m.api_qps, m.api_burst)?
+    if m.api_max_retries > MAX_API_READ_RETRIES || m.api_watch_retries > MAX_API_READ_RETRIES {
+        fail Error { message: "API retry limit must be between 0 and 10" }
+    }
+    let linked = linked_members(m)?
+    validate_event_series(m.record_events, m.event_series_ms, m.event_batch_ms)?
+    for entry in m.entries {
+        if watch_sink(m).is_some() && (!entry.config.watching || entry.config.legacy) {
+            fail Error { message: "watch error reporting requires a discovered watch" }
+        }
+        if m.read_your_writes && (!m.share_informers || !entry.config.watching || !entry.config.cached) {
+            fail Error { message: "--read-your-writes requires shared watched caches" }
+        }
+        if m.watch_list && (!m.share_informers || entry.config.legacy) {
+            fail Error { message: "--watch-list requires shared discovered watched caches" }
+        }
+        if (!m.runnables.is_empty() || m.handle.is_some()) && !entry.config.watching { fail Error { message: "manager runnables require --watch" } }
+        if !m.share_informers {
+            if entry.reconciler.predicate().queue_driver.is_some() {
+                fail Error { message: "custom workqueues require shared watched caches" }
+            }
+            let selected_mapping = for mapping in entry.mappings {
+                if selected_scope(mapping.resource.ns) { break true }
+            } else { false }
+            let selected_child = for child in entry.children {
+                if selected_scope(child.ns) { break true }
+            } else { false }
+            if !entry.namespace_selectors.is_empty() || selected_scope(entry.config.resource.ns) || selected_mapping || selected_child {
+                fail Error { message: "selected namespaces require --share-informers, --watch and --cache" }
+            }
+        }
+        validate_sources(entry, m.share_informers)?
+        if entry.config.keyed && entry.config.watching && !m.share_informers {
+            fail Error { message: "watching requests requires shared informers" }
+        }
+        if m.share_informers && (!entry.config.watching || !entry.config.cached) {
+            fail Error { message: "--share-informers requires --watch and --cache" }
+        }
+        if !m.share_informers && (!entry.indexes.is_empty() || entry.reconciler.predicate().use_cache_reader) {
+            fail Error { message: "cache readers require --share-informers" }
+        }
+    }
+    if m.election is .Some(election) {
+        if election.release_on_cancel && release.is_none() {
+            fail Error { message: "leader election release on cancel requires Manager.serve or a manager handle" }
+        }
+        for entry in m.entries {
+            if !entry.config.watching || entry.config.http2 != m.entries[0].config.http2 {
+                fail Error { message: "leader election requires watches on a shared endpoint and protocol" }
+            }
+        }
+    }
+    // Load and validate all identities before discovery. Bindings borrow
+    // these handles for the lifetime of the joined manager task group.
+    let endpoints = Vec.new_linear<PreparedEndpoint>()
+    defer drop_endpoints(move endpoints)
+    for entry in m.entries {
+        try {
+            let prepared = registration_endpoint(entry.config)?
+            endpoints.push_linear(move prepared)
+        } catch {
+            Error { message, code, reason, .. } => fail Error { message: "controller ${entry.name}: $message", code, reason },
+            std.sys.IoError { path, kind } => fail Error { message: "controller ${entry.name}: $path: $kind" },
+        }
+    }
+    if m.election is .Some(e) && e.config is .Some(config) {
+        endpoints.push_linear(prepare_election_endpoint(config)?)
+    }
+    let budget = if m.api_qps > 0 { Option.Some(new_api_rate(m.api_qps, m.api_burst)) }
+        else { Option.None<std.sync.Shared<std.sync.Channel<APITokens>>> }
+    defer drop_api_rate(move budget)
+    let rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>> = if budget is .Some(bucket) { .Some(bucket) } else { .None }
+    let bindings = Vec.new<Vec<Binding>>()
+    for i in 0..m.entries.len() {
+        let entry = m.entries[i]
+        let name = entry.name
+        let config = entry.config
+        let chain = Vec.new<Binding>()
+        try {
+            if m.election.is_some() && (linked & (1u64 << i)) == 0 {
+                let first = endpoints[0].endpoint
+                if endpoints[i].endpoint.authority != first.authority || endpoints[i].endpoint.base_path != first.base_path ||
+                        endpoints[i].endpoint.server_name != first.server_name || endpoints[i].endpoint.proxy != first.proxy ||
+                        endpoints[i].endpoint.proxy_identity != first.proxy_identity {
+                    fail Error { message: "leader election requires watches on a shared endpoint" }
+                }
+            }
+            chain.push(bind_resource(endpoints[i], config.resource, config.legacy, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+            for child in entry.children {
+                chain.push(bind_resource(endpoints[i], child, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+            }
+            for mapping in entry.mappings {
+                chain.push(bind_resource(endpoints[i], mapping.resource, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+            }
+            bind_owner_versions(mut chain, entry.owner_versions)?
+        } catch {
+            Error { message, code, reason, .. } => fail Error { message: "controller $name: $message", code, reason },
+            std.sys.IoError { path, kind } => fail Error { message: "controller $name: $path: $kind" },
+            std.json.Bad { .. } => fail Error { message: "controller $name: invalid discovery response" },
+        }
+        for binding in mut chain {
+            binding.bookmarks = m.default_enable_watch_bookmarks ?? true
+            configure_binding(mut binding, entry.sources, m.default_strip_managed_fields)
+            binding.watch_retries = m.api_watch_retries
+            binding.watch_errors = watch_sink(m)
+        }
+        bindings.push(move chain)
+    }
+    if m.election is .Some(e) && e.config.is_some() {
+        let lease = discover_lease(endpoints[m.entries.len()], e, lifecycle.rest, .None)?
+        run_bound_manager(m, bindings, lease, lifecycle, release)?
+    } else {
+        run_bound_manager(m, bindings, bindings[0][0], lifecycle, release)?
+    }
+}
+
+priv fn run_bound_manager<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lease: Binding,
+    lifecycle: Lifecycle, release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests, Runnables }
+    fails { Error } {
+    if lifecycle.drain is .Some(d) {
+        if m.election is .Some(e) {
+            return run_renewing_group(m, bindings, lease, e, lifecycle, release, d)?
+        }
+        if d.ordered {
+            if !claim_drain_election(d) { return }
+            return run_until_stop(m, bindings, lease, lifecycle, release, d)?
+        }
+    }
+    run_bound_work(m, bindings, lease, lifecycle, release)?
+}
+
+priv fn run_bound_work<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lease: Binding,
+    lifecycle: Lifecycle, release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests, Runnables }
+    fails { Error } {
+    start_handle(m.handle, m.runnables, m.election.is_some())
+    if m.runnables.is_empty() && handle_limit(m.handle) == 0 { run_elected(m, bindings, lease, lifecycle, .None, release)? }
+    else { run_background(m, bindings, lease, lifecycle, release)? }
+}
+
+priv fn run_elected<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lease: Binding,
+    lifecycle: Lifecycle, acquired_gate: Option<view std.sync.Channel<()>>, release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests }
+    fails { Error } {
+    if m.election is .Some(e) {
+        defer { if lifecycle.drain.is_none() { set_leader(lifecycle, false) } }
+        if election_groups(m).early != 0 {
+            race {
+                elect_and_renew(m, lease, e, lifecycle, acquired_gate, release)?,
+                run_manager(m, bindings, lifecycle)?,
+            }
+        } else {
+            let acquired = acquire_leadership(m, lease, e, lifecycle, acquired_gate, release)?
+            if acquired == 0 { return maintain_leadership(lease, e, acquired, release, lifecycle)? }
+            race {
+                maintain_leadership(lease, e, acquired, release, lifecycle)?,
+                run_manager(m, bindings, lifecycle)?,
+            }
+        }
+    } else {
+        run_manager(m, bindings, lifecycle)?
+    }
+}
+
+priv fn elect_and_renew<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, binding: Binding,
+    e: LeaderElection, lifecycle: Lifecycle, acquired_gate: Option<view std.sync.Channel<()>>,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let acquired = acquire_leadership(m, binding, e, lifecycle, acquired_gate, release)?
+    maintain_leadership(binding, e, acquired, release, lifecycle)?
+}
+
+priv fn acquire_leadership<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, binding: Binding,
+    e: LeaderElection, lifecycle: Lifecycle, acquired_gate: Option<view std.sync.Channel<()>>,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>) -> u64
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    // Acquisition is canceled at stop even while all-replica tasks are
+    // cleaning up. A warm standby must not become active during that wait.
+    let acquired = if lifecycle.drain is .Some(d) && d.ordered {
+        race {
+            obtain_lease(binding, e, .None)?,
+            { let _ = d.stopping.wait_cancel(.None); 0u64 },
+        }
+    } else { obtain_lease(binding, e, .None)? }
+    if acquired == 0 { return 0 }
+    remember_lease(release, binding, e, acquired)
+    if lifecycle.drain is .Some(d) {
+        let start = d.gate.with { mut gate =>
+            gate.acquired_at = acquired
+            gate.leader_hooks = !gate.stopping
+            gate.leader_hooks
+        }
+        d.acquired.notify_all()
+        if !start { return 0 }
+    }
+    set_leader(lifecycle, true)
+    elect_handle(m.handle)
+    if acquired_gate is .Some(gate) {
+        for task in m.runnables {
+            if task.needs_leader { let _ = gate.send(()) }
+        }
+    }
+    if lifecycle.activation is .Some(start) { std.sync.Channel.close(start) }
+    acquired
+}

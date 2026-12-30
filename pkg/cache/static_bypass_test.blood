@@ -1,0 +1,55 @@
+namespace mirror.runtime
+
+test "static bypass rejects filters and projections in either configuration order" {
+    let pods = Resource { version: "v1", kind: "Pod", ns: "dev+qa" }
+    let m = Manager.requests()
+    m.share_informers = true
+    m.register_request("filtered", Registration.requests("8001", pods, "tier=dev"))?
+    assert (try m.bypass_static_cache("filtered", "v1", "Pod")).is_err()
+    m.register_request("selected", Registration.requests("8001", pods, ""))?
+    m.select_namespace_watch("selected", "v1", "Pod", "dev", WatchSelectors { label: "tier=dev" })?
+    assert (try m.bypass_static_cache("selected", "v1", "Pod")).is_err()
+    m.register_request("metadata", Registration.requests("8001", pods, ""))?
+    m.watch_metadata("metadata", "v1", "Pod")?
+    assert (try m.bypass_static_cache("metadata", "v1", "Pod")).is_err()
+    m.register_request("full", Registration.requests("8001", pods, ""))?
+    assert (try m.bypass_static_cache("full", "v1", "Secret")).is_err()
+    m.bypass_static_cache("full", "v1", "Pod")?
+    assert (try m.bypass_static_cache("full", "v1", "Pod")).is_err()
+    assert (try m.select_watch("full", "v1", "Pod", WatchSelectors { label: "app=web" })).is_err()
+    assert (try m.select_namespace_watch("full", "v1", "Pod", "qa", WatchSelectors { field: "metadata.name=web" })).is_err()
+    assert (try m.watch_metadata("full", "v1", "Pod")).is_err()
+    assert (try m.strip_managed_fields("full", "v1", "Pod")).is_err()
+    assert (try validate_sources(m.entries[3], false)).is_err()
+}
+
+test "static bypass leaves strict snapshots and sibling registrations local and checks current UID" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let pods = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    feeds.dynamic.options.push([WatchSource { resource: pods.clone(), dynamic: false, options: WatchOptions { bypass: true } }])
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let peer = CacheReader { feeds, id: 1, root: .Some(root) }
+    let endpoint = Endpoint { authority: "fixture", token: "same", addresses: [], config: .None }
+    let worker = ReadWorker { id: 0, endpoint }
+    let foreign = ReadWorker { id: 1, endpoint }
+    assert (try plan_read(reader, .Some(foreign), pods, "", "root", root)).is_err()
+    assert (try plan_collection(reader, .Some(foreign), pods, "", CacheQuery {}, root)).is_err()
+    let outside = Resource { version: "v1", kind: "Pod", ns: "prod" }
+    assert (try plan_collection(reader, .Some(worker), outside, "", CacheQuery {}, root)).is_err()
+    let query = CacheQuery {}
+    query.fields.insert("spec.node", "west")
+    assert (try plan_collection(reader, .Some(worker), pods, "", query, root)).is_err()
+    feeds.stores[0].with { mut store => index_store_field(mut store, "spec.node")? }
+    assert plan_read(reader, .Some(worker), pods, "", "root", root)? is .Live { .. }
+    assert plan_collection(reader, .Some(worker), pods, "", query, root)? is .Live { .. }
+    assert cached_collection(peer, pods, query, root)? is .Some(rows) && rows.len() == 1
+    assert local_result(peer, pods, "", "root", root)? is .Present { .. }
+    assert reader.list(pods, query)?.len() == 1 && reader.get(pods, "root")?.is_some()
+    assert dynamic_request(feeds, 0).is_none()
+    dynamic_forget(feeds, 0, root)
+    assert plan_read(reader, .Some(worker), pods, "", "root", root)? is .Local { result: .Pending }
+    assert plan_collection(reader, .Some(worker), pods, "", query, root)? is .Local { result: .None }
+}

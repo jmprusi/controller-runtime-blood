@@ -1,0 +1,110 @@
+namespace mirror.runtime
+
+priv const ELECTION_ANNOTATION: str = "control-plane.alpha.kubernetes.io/leader"
+
+// client-go LeaderElectionRecord uses leaderTransitions, unlike LeaseSpec.
+@derive(std.Json)
+priv struct AnnotationRecord {
+    @std.Json(rename: "holderIdentity") holder: str,
+    @std.Json(rename: "leaseDurationSeconds") duration: u64,
+    @std.Json(rename: "leaderTransitions") transitions: u64,
+    @std.Json(rename: "acquireTime") acquired: str,
+    @std.Json(rename: "renewTime") renewed: str,
+}
+
+@derive(std.Json)
+priv struct ConfigMapLockWrite {
+    @std.Json(rename: "apiVersion", omit_empty) api: str = "",
+    @std.Json(omit_empty) kind: str = "",
+    metadata: LeaseMetadata,
+}
+
+priv fn encode_lock(e: LeaderElection, write: LeaseWrite) -> str from {} {
+    if !(e.lock is .ConfigMap) { return std.json.encode(write) }
+    encode_configmap_lock(write)
+}
+
+priv fn encode_configmap_lock(write: LeaseWrite) -> str from {} {
+    let s = write.spec
+    let record = AnnotationRecord {
+        holder: s.holder.clone(), duration: s.duration, transitions: s.transitions,
+        acquired: s.acquired.clone(), renewed: s.renewed.clone(),
+    }
+    let doc = ConfigMapLockWrite { metadata: write.metadata.clone() }
+    if doc.metadata.version.is_empty() {
+        doc.api = "v1"
+        doc.kind = "ConfigMap"
+    }
+    doc.metadata.annotations.insert(ELECTION_ANNOTATION.clone(), std.json.encode(record))
+    std.json.encode(doc)
+}
+
+priv fn parse_lock(body: str, e: LeaderElection) -> ElectionRecord from {} fails { Error, std.json.Bad } {
+    if !(e.lock is .ConfigMap) { return parse_lease(body, e)? }
+    ElectionRecord.from_configmap(body, e.ns, e.id)?
+}
+
+priv fn validate_configmap_lock_key(ns: str, name: str) fails { Error } {
+    if !valid_name(ns, false) || !valid_name(name, true) { fail invalid_lease("invalid lock identity") }
+}
+
+/// Decode a live ConfigMap at the exact expected key. Reject absent, malformed
+/// and ambiguous election annotations; only a confirmed 404 means no lock.
+pub fn ElectionRecord.from_configmap(raw: str, ns: str, name: str) -> ElectionRecord from {} fails { Error, std.json.Bad } {
+    validate_configmap_lock_key(ns, name)?
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let meta = doc.field("metadata")?
+    if doc.field("apiVersion")?.as_str()? != "v1" || doc.field("kind")?.as_str()? != "ConfigMap" ||
+            meta.field("name")?.as_str()? != name || meta.field("namespace")?.as_str()? != ns ||
+            meta.opt_field("deletionTimestamp")?.is_some() {
+        fail invalid_lease("expected a live ConfigMap lock")
+    }
+    let annotation = meta.field("annotations")?.field(ELECTION_ANNOTATION)?.as_str()?
+    let record = document(annotation)?
+    unique_patch_keys(record)?
+    let cursor = record
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        match field.key_str()? {
+            "holderIdentity" | "leaseDurationSeconds" | "leaderTransitions" | "acquireTime" | "renewTime" => {},
+            "strategy" | "preferredHolder" => {
+                if !field.value.as_str()?.is_empty() { fail invalid_lease("coordinated election record") }
+            },
+            _ => fail invalid_lease("unknown election field"),
+        }
+    }
+    let result = ElectionRecord {
+        version: meta.field("resourceVersion")?.as_str()?,
+        holder: record.field("holderIdentity")?.as_str()?,
+        duration: record.field("leaseDurationSeconds")?.as_u64()?,
+        transitions: record.field("leaderTransitions")?.as_u64()?,
+        acquired: record.field("acquireTime")?.as_str()?, renewed: record.field("renewTime")?.as_str()?,
+    }
+    validate_lock_record(result)?
+    result
+}
+
+/// Produce a ConfigMap POST document for exclusive creation when version is
+/// empty, otherwise a merge patch guarded by the supplied resourceVersion.
+/// Only the election annotation and requested label keys are written.
+pub fn ElectionRecord.configmap_body(record: ElectionRecord, ns: str, name: str, labels: Map<str, str>)
+    -> str from {} fails { Error } {
+    validate_configmap_lock_key(ns, name)?
+    validate_record_fields(record)?
+    let meta = LeaseMetadata { version: record.version.clone(), labels: labels.clone() }
+    if record.version.is_empty() {
+        if record.holder.is_empty() { fail invalid_lease("cannot create an unheld lock") }
+        meta.name = name.clone()
+        meta.ns = ns.clone()
+    }
+    for key in labels.keys() {
+        let value = labels.get_cloned(key) ?? continue
+        if !valid_label(key, value) { fail invalid_lease("invalid lock label") }
+    }
+    let spec = LeaseSpec {
+        holder: record.holder.clone(), duration: record.duration, transitions: record.transitions,
+        acquired: record.acquired.clone(), renewed: record.renewed.clone(),
+    }
+    encode_configmap_lock(LeaseWrite { metadata: meta, spec })
+}

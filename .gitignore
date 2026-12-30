@@ -1,0 +1,26 @@
+.tools/
+.build/
+.blood/
+.codex/
+.DS_Store
+__pycache__/
+*.pyc
+/dist/
+/my-operator/
+
+# Local clusters and certificate material
+.kube/
+kubeconfig
+*.kubeconfig
+*.crt
+*.pem
+*.key
+*.p12
+.env
+.env.*
+!.env.example
+
+# Test and profiling output
+*.test
+*.prof
+coverage.out

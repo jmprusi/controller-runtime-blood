@@ -1,0 +1,68 @@
+namespace mirror.runtime
+
+// Keep just the parsed TLS server. The library shares its immutable
+// identity with in-flight handshakes and wipes it after the last release.
+priv linear struct ActiveIdentity {
+    server: tls.TlsServer,
+    next: u64,
+    loading: bool = false,
+}
+
+priv linear struct ServingIdentity {
+    settings: view WebhookServer,
+    admission_sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    clients: Option<tls.ClientRoots>,
+    active: std.sync.Mutex<ActiveIdentity>,
+}
+
+priv fn reload_deadline(cfg: WebhookServer) -> u64 {
+    std.sync.wait_clock_ns().saturating_add(cfg.reload_ms * 1_000_000)
+}
+
+priv fn serving_identity(cfg: WebhookServer, move server: tls.TlsServer, move clients: Option<tls.ClientRoots>) -> ServingIdentity from { cfg } {
+    ServingIdentity { settings: cfg, clients, active: std.sync.Mutex.new(ActiveIdentity { server, next: reload_deadline(cfg) }) }
+}
+
+priv fn close_serving_identity(move identity: ServingIdentity) {
+    let ServingIdentity { active, .. } = move identity
+    let ActiveIdentity { server, .. } = move std.sync.Mutex.into_inner(move active)
+    tls.TlsServer.close(move server)
+}
+
+// One worker reopens the configured paths for each interval. Other workers
+// may continue to use the current pair while file I/O and validation run.
+priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdentity>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let needed = active.with { mut item =>
+        if item.loading || std.sync.wait_clock_ns() < item.next { return false }
+        item.loading = true
+        true
+    }
+    if !needed { return }
+    let fresh = try { webhook_identity(cfg)? } catch {
+        Error { .. } | std.sys.IoError { .. } => {
+            active.with { mut item =>
+                item.next = reload_deadline(cfg)
+                item.loading = false
+            }
+            return
+        },
+    }
+    let next = reload_deadline(cfg)
+    active.with { mut item =>
+        std.mem.swap(mut item.server, mut fresh)
+        item.next = next
+        item.loading = false
+    }
+    tls.TlsServer.close(move fresh)
+}
+
+priv fn start_webhook_handshake(identity: ServingIdentity, seed: [u8; 32]) -> tls.ServerHandshake from {}
+    needs { std.sys.Fs, std.sys.Clock } {
+    if identity.settings.reload_ms != 0 { refresh_identity(identity.settings, identity.active) }
+    if identity.clients is .Some(roots) {
+        let now = std.sys.Clock.wall()
+        return identity.active.with { mut item => item.server.handshake_authenticated(seed, roots, now) }
+    }
+    identity.active.with { mut item => item.server.handshake(seed) }
+}

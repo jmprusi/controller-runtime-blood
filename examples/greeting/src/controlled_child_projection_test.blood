@@ -1,0 +1,67 @@
+namespace greeting
+
+priv const SAVED_CHILD: str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"hello","namespace":"dev","uid":"cm-owner","resourceVersion":"14","ownerReferences":[{"apiVersion":"lab.example/v1","kind":"Greeting","name":"hello","uid":"owner","controller":true}]},"data":{"message":"hello"}}"#
+priv const WANT_CHILD: str = r#"{"data":{"message":"hello"}}"#
+
+test "offline Greeting controlled observations return acknowledged fields without a follow-up read" {
+    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let child = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let stale = SAVED_CHILD.replace(r#""message":"hello""#, r#""message":"stale""#).replace("14", "13")
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", status: 404, reply: "" },
+        mirror.runtime.ApiStep { method: "POST", path: CM_PATH, status: 201, reply: SAVED_CHILD },
+        mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", reply: SAVED_CHILD },
+        mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", reply: stale },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$CM_PATH/hello", reply: SAVED_CHILD.replace("14", "15") },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let (created, first) = api.ensure_controlled_object(root, child, "hello", WANT_CHILD)?
+        assert created == .Created && first is .Some(obj) && obj.raw == SAVED_CHILD
+        let (steady, unchanged) = api.ensure_controlled_object(root, child, "hello", WANT_CHILD)?
+        assert steady == .Unchanged && unchanged is .Some(obj) && obj.metadata.version == "14"
+        let (updated, ack) = api.ensure_controlled_object(root, child, "hello", WANT_CHILD)?
+        assert updated == .Updated && ack is .Some(obj) && obj.metadata.version == "15"
+        let partial = mirror.runtime.Object.from_json(SAVED_CHILD)?
+        partial.raw = "{}"
+        assert !confirmed_child(partial, ack, true, "hello")
+        partial.metadata.version = "15"
+        assert confirmed_child(partial, ack, true, "hello")
+        assert !confirmed_child(partial, ack, true, "wrong")
+        assert !confirmed_child(partial, ack, false, "hello")
+        partial.metadata.uid = "replacement"
+        assert !confirmed_child(partial, ack, true, "hello")
+    }
+    let calls = script.verify()?
+    assert calls.len() == 6 && calls[5].body == r#"{"metadata":{"resourceVersion":"13"},"data":{"message":"hello"}}"#
+}
+
+test "offline Greeting controlled observations reject changed identity and owner after admission" {
+    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let child = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let get = mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", reply: SAVED_CHILD }
+    let patch = mirror.runtime.ApiStep { method: "PATCH", path: "$CM_PATH/hello", reply: SAVED_CHILD.replace("cm-owner", "replacement") }
+    let foreign = SAVED_CHILD.replace(r#""uid":"owner""#, r#""uid":"foreign""#)
+    let terminating = SAVED_CHILD.replace(r#""uid":"cm-owner""#, r#""uid":"cm-owner","deletionTimestamp":"2025-01-01T00:00:00Z""#)
+    let desired = r#"{"data":{"message":"new"}}"#
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
+        get.clone(), patch, get.clone(), mirror.runtime.ApiStep { method: "PATCH", path: "$CM_PATH/hello", reply: foreign },
+        get, mirror.runtime.ApiStep { method: "PATCH", path: "$CM_PATH/hello", reply: terminating },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let invalid: Option<(mirror.runtime.ChildOutcome, Option<mirror.runtime.Object>)> = try api.ensure_controlled_object(root, child, "hello", desired)
+        assert invalid.is_none()
+        let (conflict, adopted) = api.ensure_controlled_object(root, child, "hello", desired)?
+        assert conflict == .Conflict && adopted.is_none()
+        let (deleting, observed) = api.ensure_controlled_object(root, child, "hello", desired)?
+        assert deleting == .Terminating && observed.is_none()
+    }
+    assert script.verify()?.len() == 7
+}

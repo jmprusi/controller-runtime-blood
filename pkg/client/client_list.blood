@@ -1,0 +1,182 @@
+namespace mirror.runtime
+
+/// A zero limit leaves page size to the server. Use continuation only with
+/// list_page. A CRD may override the default item kind plus "List".
+pub struct ListOptions {
+    pub label_selector: str = "",
+    pub field_selector: str = "",
+    pub resource_version: str = "",
+    /// Exact or NotOlderThan, sent only on the first page of a snapshot.
+    pub resource_version_match: str = "",
+    pub timeout_seconds: u64 = 0,
+    pub limit: u64 = 0,
+    pub continuation: str = "",
+    pub list_kind: str = "",
+    pub metadata_only: bool = false,
+}
+
+/// Objects are returned in server order with original JSON and decoded
+/// metadata. The collection's resource_version is the snapshot revision.
+pub struct ObjectList {
+    pub api_version: str,
+    pub kind: str,
+    pub resource_version: str = "",
+    pub continuation: str = "",
+    pub items: Vec<Object> = Vec.new<Object>(),
+    priv raw_metadata: str = "",
+}
+
+/// Fetch a single page. A continuation token supersedes resource_version.
+pub fn ApiClient.list_page(mut api: ApiClient, resource: Resource, options: ListOptions)
+    -> ObjectList from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    read_pages(mut api, resource, options, false, .None)?
+}
+
+/// Return a complete snapshot or fail without publishing any partial result.
+/// For a namespaced kind an empty namespace lists every namespace.
+pub fn ApiClient.list_objects(mut api: ApiClient, resource: Resource, options: ListOptions)
+    -> ObjectList from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    read_pages(mut api, resource, options, true, .None)?
+}
+
+priv fn validate_list_kind(item: str, kind: str) fails { Error } {
+    if !kind.is_empty() && (kind == "Status" || kind == item || !resource_name(std.text.lower(kind))) {
+        fail Error { message: "invalid list kind" }
+    }
+}
+
+priv fn list_scope(discovery: Discovery, resource: Resource) -> Resource from {} {
+    let scope = resource.clone()
+    if scope.ns.is_empty() {
+        for api in discovery.resources {
+            if api.kind == scope.kind && !api.name.contains("/") && api.namespaced {
+                scope.ns = "*"
+                break
+            }
+        }
+    }
+    scope
+}
+
+priv fn read_pages(mut api: ApiClient, resource: Resource, options: ListOptions, all: bool,
+    expected_scope: Option<str>) -> ObjectList from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if all && !options.continuation.is_empty() { fail Error { message: "cannot list all pages from a continuation" } }
+    if options.limit > 9223372036854775807 { fail Error { message: "invalid list limit" } }
+    validate_list_kind(resource.kind, options.list_kind)?
+    let bare = Operation {
+        verb: "list", metadata_only: options.metadata_only, version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(),
+    }
+    let op = bare.clone()
+    op.label_selector = options.label_selector.clone()
+    op.field_selector = options.field_selector.clone()
+    op.version_cursor = options.resource_version.clone()
+    op.resource_version_match = options.resource_version_match.clone()
+    op.timeout_seconds = options.timeout_seconds
+    op.limit = options.limit
+    op.continuation = options.continuation.clone()
+    validate_op(op)?
+    // Discover the URL once without any first-page query parameters.
+    let path = resolve(mut api, bare)?
+    let scope = resolved_list_scope(api.discovered, resource)?
+    if !api.defaults.ns.is_empty() && !scope.ns.is_empty() { scope.ns = api.defaults.ns.clone() }
+    if expected_scope is .Some(ns) && !scope_accepts(ns, scope.ns) && scope.ns != ns {
+        fail Error { message: "discovered resource scope differs from typed list" }
+    }
+    if !api.defaults.ns.is_empty() && scope.ns != "*" { op.ns = scope.ns.clone() }
+    let kind = if options.list_kind.is_empty() { "${resource.kind}List" } else { options.list_kind.clone() }
+    let result = ObjectList { api_version: resource.version.clone(), kind }
+    if options.metadata_only {
+        result.api_version = METADATA_VERSION
+        result.kind = METADATA_LIST_KIND
+    }
+    let accept = if options.metadata_only { METADATA_LIST_ACCEPT } else { "application/json" }
+    let seen = Map.new<str, bool>()
+    let keys = Map.new<str, bool>()
+    loop {
+        if !op.continuation.is_empty() {
+            seen.insert(op.continuation.clone(), true)
+            op.version_cursor = ""
+            op.resource_version_match = ""
+        }
+        client_preflight(api, op, "")?
+        let target = ResourceTarget { path: "$path${query_for(op)}" }
+        let reply = if !api.interceptors.is_empty() && move intercept_fake(api, op, target, "")? is .Some(synthetic) {
+            move synthetic
+        } else { api_request(mut api, WireRequest { method: "GET", path: target.path, accept })? }
+        if !api.interceptors.is_empty() { client_response_with_kind(api, op, result.kind, mut reply)? }
+        let data = if options.metadata_only { checked_metadata_body(move reply)? } else { checked_body(move reply)? }
+        append_page(mut result, scope, data, mut keys, options)?
+        if seen.contains(result.continuation) { fail Error { message: "repeated list continuation" } }
+        if !all || result.continuation.is_empty() {
+            if all { result.raw_metadata = "" }
+            return move result
+        }
+        op.continuation = result.continuation.clone()
+    }
+}
+
+priv fn resolved_list_scope(cache: Map<str, Discovery>, resource: Resource) -> Resource from {} fails { Error } {
+    let .Some(discovery) = cache.get_view(resource.version) else { fail Error { message: "missing list discovery" } }
+    list_scope(discovery, resource)
+}
+
+priv fn append_page(mut result: ObjectList, scope: Resource, body: str, mut keys: Map<str, bool>, options: ListOptions)
+    fails { Error, std.json.Bad } {
+    let page = document(body)?
+    let version = page.field("apiVersion")?.as_str()?
+    let kind = page.field("kind")?.as_str()?
+    let meta = page.field("metadata")?
+    if options.metadata_only {
+        if !metadata_list_type(scope, options.list_kind, version, kind) { fail Error { message: "unexpected metadata list type" } }
+        result.raw_metadata = std.bytes.to_str(meta.raw()?) ?? fail Error { message: "invalid UTF-8 list metadata" }
+    } else if version != result.api_version || kind != result.kind {
+        fail Error { message: "unexpected list kind or version" }
+    }
+    let rv = meta.field("resourceVersion")?.as_str()?
+    if rv.is_empty() || (!result.resource_version.is_empty() && result.resource_version != rv) {
+        fail Error { message: "missing or inconsistent list resourceVersion" }
+    }
+    if meta.opt_field("remainingItemCount")? is .Some(count) && count.as_u64()? > 9223372036854775807 {
+        fail Error { message: "invalid remainingItemCount" }
+    }
+    result.resource_version = rv.clone()
+    result.continuation = if meta.get_field("continue")? is .Some(token) { token.as_str()? } else { "" }
+    let rows = page.field("items")?
+    if options.metadata_only && empty_metadata_items(version, kind, rows)? { return }
+    if !(rows.kind()? is .Array) { fail Error { message: "expected list items array" } }
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        let item = if options.metadata_only {
+            metadata_object(row, scope, true, false)?
+        } else {
+            match_identity(row, "apiVersion", scope.version)?
+            match_identity(row, "kind", scope.kind)?
+            let obj = resource_object(row, scope, true)?
+            check_key(obj.metadata, scope.ns, false)?
+            require_revision(obj)?
+            move obj
+        }
+        let key = scope_key(scope.ns, item.metadata.ns, item.metadata.name)
+        if keys.contains(key) { fail Error { message: "duplicate list object" } }
+        keys.insert(move key, true)
+        result.items.push(move item)
+    }
+}
+
+// Reuse the original item JSON, including integer and decimal tokens.
+priv fn list_json(result: ObjectList) -> str from {} {
+    let api = std.json.encode(result.api_version)
+    let kind = std.json.encode(result.kind)
+    let rv = std.json.encode(result.resource_version)
+    let meta = if result.raw_metadata.is_empty() { "{\"resourceVersion\":$rv}" } else { result.raw_metadata.clone() }
+    let out = "{\"apiVersion\":$api,\"kind\":$kind,\"metadata\":$meta,\"items\":["
+    for i in 0..result.items.len() {
+        if i > 0 { out.push(",") }
+        out.push(result.items[i].raw)
+    }
+    out.push("]}")
+    out
+}

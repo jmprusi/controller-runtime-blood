@@ -1,0 +1,389 @@
+namespace mirror.runtime
+
+// Keep the gate separate from route metrics. A registration can drain with no
+// diagnostics listener, and the final encrypted response is part of the wait.
+priv struct WebhookGate {
+    stopping: bool = false,
+    active: u64 = 0,
+    work_pending: bool = false,
+    all_running: u64 = 0,
+    leader_running: u64 = 0,
+    leader_hooks: bool = false,
+    timed_out: bool = false,
+    supervised: bool = false,
+    acquired_at: u64 = 0,
+    failure: Option<Error> = .None,
+}
+
+priv struct WebhookDrain {
+    gate: std.sync.Mutex<WebhookGate>,
+    stopping: std.sync.WaitFlag,
+    finished: std.sync.WaitFlag,
+    acquired: std.sync.WaitFlag,
+    webhook_cutoff: std.sync.WaitFlag,
+    ordered: bool = false,
+    all_joined: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+    stop_leader: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+    leader_joined: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+}
+
+priv fn WebhookDrain.new() -> WebhookDrain {
+    WebhookDrain {
+        gate: std.sync.Mutex.new(WebhookGate {}),
+        stopping: std.sync.WaitFlag.new(),
+        finished: std.sync.WaitFlag.new(),
+        acquired: std.sync.WaitFlag.new(),
+        webhook_cutoff: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn WebhookDrain.close(move d: WebhookDrain) {
+    let WebhookDrain { gate, stopping, finished, acquired, webhook_cutoff, all_joined, stop_leader, leader_joined, .. } = move d
+    std.sync.WaitFlag.close(move all_joined)
+    std.sync.WaitFlag.close(move stop_leader)
+    std.sync.WaitFlag.close(move leader_joined)
+    let _ = std.sync.Mutex.into_inner(move gate)
+    std.sync.WaitFlag.close(move stopping)
+    std.sync.WaitFlag.close(move finished)
+    std.sync.WaitFlag.close(move acquired)
+    std.sync.WaitFlag.close(move webhook_cutoff)
+}
+
+priv fn admit_webhook(d: WebhookDrain) -> bool {
+    d.gate.with { mut gate =>
+        if gate.stopping { false } else {
+            gate.active += 1
+            true
+        }
+    }
+}
+
+priv fn complete_webhook(d: WebhookDrain) {
+    let last = d.gate.with { mut gate =>
+        gate.active -= 1
+        drain_complete(gate)
+    }
+    if last { d.finished.notify_all() }
+}
+
+priv fn WebhookDrain.begin(d: WebhookDrain) {
+    let (idle, all_done, leader_done) = d.gate.with { mut gate =>
+        gate.stopping = true
+        (drain_complete(gate), gate.all_running == 0, gate.leader_running == 0)
+    }
+    if d.ordered {
+        if all_done { d.all_joined.notify_all() }
+        if leader_done { d.leader_joined.notify_all() }
+    }
+    d.stopping.notify_all()
+    if idle { d.finished.notify_all() }
+}
+
+priv fn peer_drain(metrics: Option<view WebhookMetrics>) -> Option<view WebhookDrain> from { metrics } {
+    if metrics is .Some(m) { return m.drain }
+    .None
+}
+
+// Signal and handle share exactly one timer. An error in the manager group
+// instead cancels this arm and all TLS workers immediately.
+priv fn await_manager_shutdown(d: WebhookDrain, local: u64, total: u64, signal: Option<std.os.BorrowedFd>, handle: Option<ManagerHandle>)
+    needs { std.sys.Poll, std.tasks.Tasks } fails { Error } {
+    if signal is .Some(fd) {
+        if handle is .Some(h) {
+            race { wait_shutdown(fd)?, wait_manager_stop(h)?, }
+        } else { wait_shutdown(fd)? }
+    } else if handle is .Some(h) {
+        wait_manager_stop(h)?
+    } else { fail Error { message: "expected a manager stop source" } }
+    if std.tasks.scope_cancelled() { return }
+    let started = std.sync.wait_clock_ns()
+    d.begin()
+    if handle is .Some(h) { let _ = h.stop() }
+    wait_for_shutdown(d, started, local, total)
+}
+
+priv fn run_draining_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, probes: u16,
+    webhook: Option<view WebhookServer>, release: std.sync.Mutex<LeaseHandoff>, signal: Option<std.os.BorrowedFd>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error } {
+    validate_manager_shutdown(m)?
+    let local = webhook_grace(webhook)
+    if local > 60000 { fail Error { message: "webhook drain timeout exceeds 60000ms" } }
+    let drain = WebhookDrain.new()
+    defer WebhookDrain.close(move drain)
+    let total = m.graceful_shutdown_timeout_ms
+    if total > 0 {
+        drain.ordered = true
+        drain.gate.with { mut gate => gate.work_pending = true }
+    }
+    race {
+        run_service_group(m, probes, webhook, .Some(release), .Some(drain))?,
+        await_manager_shutdown(drain, local, total, signal, m.handle)?,
+    }
+    // A fatal renewal may have canceled the final socket just as the
+    // timeout expired. Joining must never convert that loss into release.
+    let failure = drain.gate.with { mut gate => gate.failure.take() }
+    if move failure is .Some(err) { fail err }
+    if (drain.gate.with { mut gate => gate.timed_out }) {
+        fail Error { message: "graceful shutdown timeout" }
+    }
+}
+
+// Cancel discovery and controller work immediately on a stop. A bound
+// election has its own inner cancellation boundary so it can keep renewing
+// without keeping discovery, reconciliation or acquisition alive.
+priv fn run_service_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, lifecycle: Lifecycle,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, Runnables }
+    fails { Error } {
+    let .Some(d) = lifecycle.drain else { return run_controllers(m, lifecycle, release)? }
+    race {
+        run_controllers(m, lifecycle, release)?,
+        wait_controller_stop(d),
+    }
+    if d.stopping.is_set() {
+        controllers_joined(d)
+        let _ = d.finished.wait_cancel(.None)
+    }
+}
+
+test "webhook drain closes admission before joining the last peer without metrics" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    let metrics = new_webhook_metrics([], false)?
+    metrics.drain = .Some(d)
+    defer close_webhook_metrics(move metrics)
+    let .Some(gate) = peer_drain(.Some(metrics)) else { assert false; return }
+    assert admit_webhook(gate) && admit_webhook(gate)
+    assert !gate.stopping.is_set() && !gate.finished.is_set()
+    d.begin()
+    assert gate.stopping.is_set() && !admit_webhook(gate)
+    complete_webhook(gate)
+    assert !gate.finished.is_set()
+    complete_webhook(gate)
+    assert gate.finished.is_set() && !admit_webhook(gate)
+}
+
+test "webhook drain on an idle handle stop never waits for the timeout" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let handle = owner.handle()
+    assert admit_webhook(d)
+    complete_webhook(d)
+    assert handle.stop()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        await_manager_shutdown(d, 1, 0, .None, .Some(handle))?
+    }
+    assert d.finished.is_set() && !admit_webhook(d)
+}
+
+test "webhook drain joins a bounded concurrent peer group after handle stop" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let handle = owner.handle()
+    for _ in 0..8 { assert admit_webhook(d) }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        scope {
+            let draining = fork { try await_manager_shutdown(d, 2000, 0, .None, .Some(handle)) }
+            assert handle.stop()
+            assert d.stopping.wait_cancel(.Some(1_000_000_000))
+            assert !d.finished.is_set() && !admit_webhook(d)
+            std.tasks.for_n_bounded(8, 4) { _i => complete_webhook(d) }
+            assert std.tasks.Task.join_ok(move draining).is_ok()
+        }
+    }
+    assert d.finished.is_set() && !admit_webhook(d)
+}
+
+test "webhook drain is a co-host option with a bounded positive interval" {
+    let args: Vec<str> = ["--tls-cert-file=cert", "--tls-key-file=key", "--webhook-bind-address=127.0.0.1:8080"]
+    let rest = Vec.new<str>()
+    let .Some(defaults) = WebhookServer.options(args, mut rest)? else { assert false; return }
+    assert defaults.drain_ms == 0
+    assert (try WebhookServer.options(["--webhook-drain-ms=10"], mut rest)).is_err()
+    assert (try webhook_config(["127.0.0.1:8080", "--tls-cert-file=cert", "--tls-key-file=key", "--webhook-drain-ms=10"])).is_err()
+    for value in ["", "+1", "-1", "1.0", "0", "60001"] {
+        let invalid = args.clone()
+        invalid.push("--webhook-drain-ms=$value")
+        assert (try WebhookServer.options(invalid, mut rest)).is_err()
+    }
+    args.push("--webhook-drain-ms=60000")
+    let .Some(cfg) = WebhookServer.options(args, mut rest)? else { assert false; return }
+    assert cfg.drain_ms == 60000
+    args.push("--webhook-drain-ms=1")
+    assert (try WebhookServer.options(args, mut rest)).is_err()
+}
+
+test "webhook drain immediately closes readiness even on a late sync" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    let metrics = new_webhook_metrics([], false)?
+    metrics.drain = .Some(d)
+    defer close_webhook_metrics(move metrics)
+    let state = new_lifecycle(1)
+    state.webhooks = .Some(metrics)
+    state.drain = .Some(d)
+    set_ready(state, 0, true)
+    assert is_ready(state)
+    d.begin()
+    set_ready(state, 0, true)
+    assert ready_mask(state) == 0 && !is_ready(state)
+}
+
+test "webhook drain cancels discovery without advancing to election" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    assert admit_webhook(d)
+    d.begin()
+    assert !claim_drain_election(d)
+    wait_controller_stop(d)
+    assert !d.finished.is_set() && !d.acquired.is_set()
+    complete_webhook(d)
+    assert d.finished.is_set()
+}
+
+test "webhook drain keeps a supervisor until the last admitted response" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    assert claim_drain_election(d) && !claim_drain_election(d)
+    assert admit_webhook(d)
+    d.begin()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let outer = fork {
+                wait_controller_stop(d)
+                d.finished.is_set()
+            }
+            assert !d.finished.is_set() && !d.acquired.is_set()
+            complete_webhook(d)
+            assert std.tasks.Task.join_ok(move outer)
+        }
+    }
+}
+
+test "webhook drain cancellation after leadership loss cannot signal success" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    assert claim_drain_election(d)
+    assert admit_webhook(d)
+    d.begin()
+    d.gate.with { mut gate => gate.failure = .Some(lost_lease()) }
+    // A canceled TLS peer still retires its own in-flight entry.
+    complete_webhook(d)
+    assert !d.finished.is_set()
+    let failed = d.gate.with { mut gate => gate.active == 0 && gate.failure.is_some() }
+    assert failed
+}
+
+test "graceful shutdown joins both controllers and admissions in either order" {
+    for work_first in [true, false] {
+        let d = WebhookDrain.new()
+        defer WebhookDrain.close(move d)
+        d.gate.with { mut gate => gate.work_pending = true }
+        assert admit_webhook(d)
+        d.begin()
+        if work_first { controllers_joined(d) } else { complete_webhook(d) }
+        assert !d.finished.is_set() && !admit_webhook(d)
+        if work_first { complete_webhook(d) } else { controllers_joined(d) }
+        assert d.finished.is_set()
+    }
+}
+
+test "graceful shutdown times out pending work without a webhook and latches failure" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    d.gate.with { mut gate => gate.work_pending = true }
+    let owner = ManagerControl.new(0)?
+    defer ManagerControl.close(move owner)
+    let handle = owner.handle()
+    assert handle.stop()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        await_manager_shutdown(d, 0, 1, .None, .Some(handle))?
+    }
+    assert d.stopping.is_set() && !d.finished.is_set()
+    controllers_joined(d)
+    assert !d.finished.is_set() && !d.webhook_cutoff.is_set()
+    let expired = d.gate.with { mut gate => gate.timed_out }
+    assert expired
+}
+
+test "graceful shutdown earlier webhook cutoff preserves remaining controller time" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    d.gate.with { mut gate => gate.work_pending = true }
+    assert admit_webhook(d)
+    d.begin()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiting = fork { wait_for_shutdown(d, std.sync.wait_clock_ns(), 1, 2000) }
+            assert d.webhook_cutoff.wait_cancel(.Some(1_000_000_000))
+            complete_webhook(d)
+            assert !d.finished.is_set()
+            controllers_joined(d)
+            std.tasks.Task.join_ok(move waiting)
+        }
+    }
+    let expired = d.gate.with { mut gate => gate.timed_out }
+    assert !expired && d.finished.is_set()
+}
+
+
+test "ordered shutdown closes late arrival before waiting for both callback groups" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    d.ordered = true
+    d.gate.with { mut gate => gate.work_pending = true }
+    assert enter_phase(d, false) && enter_phase(d, false) && enter_phase(d, true)
+    assert admit_webhook(d)
+    d.begin()
+    assert !admit_webhook(d) && !enter_phase(d, false) && !enter_phase(d, true)
+    assert !d.all_joined.is_set() && !d.leader_joined.is_set()
+    exit_phase(d, false)
+    assert !d.all_joined.is_set()
+    exit_phase(d, false)
+    assert d.all_joined.is_set() && !d.stop_leader.is_set()
+    d.stop_leader.notify_all()
+    exit_phase(d, true)
+    assert d.leader_joined.is_set() && !d.finished.is_set()
+    controllers_joined(d)
+    assert !d.finished.is_set()
+    complete_webhook(d)
+    assert d.finished.is_set()
+}
+
+test "ordered shutdown joins canceled callbacks without reviving a finished group" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    d.ordered = true
+    assert enter_phase(d, true)
+    exit_phase(d, true)
+    assert !d.leader_joined.is_set()
+    assert enter_phase(d, true) && enter_phase(d, false)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { await_phase_stop(d, true); exit_phase(d, true) }
+            let all = fork { await_phase_stop(d, false); exit_phase(d, false) }
+            d.begin()
+            assert d.all_joined.wait_cancel(.Some(1_000_000_000))
+            assert !d.leader_joined.is_set()
+            d.stop_leader.notify_all()
+            assert d.leader_joined.wait_cancel(.Some(1_000_000_000))
+            std.tasks.Task.join_ok(move all)
+            std.tasks.Task.join_ok(move leader)
+        }
+    }
+}
+
+test "ordered shutdown signals empty phases immediately" {
+    let d = WebhookDrain.new()
+    defer WebhookDrain.close(move d)
+    d.ordered = true
+    d.begin()
+    assert d.all_joined.is_set() && d.leader_joined.is_set() && !d.stop_leader.is_set()
+}

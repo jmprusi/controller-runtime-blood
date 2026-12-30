@@ -1,0 +1,142 @@
+namespace mirror.runtime
+
+priv struct WebhookRoute { method: str, path: str, name: str }
+
+/// Register routes before starting the server. An empty table preserves
+/// path-based review dispatch. Each configured route supplies its trusted
+/// name as WebhookRequest.route, independently of any query string.
+pub struct WebhookMux { priv routes: Vec<WebhookRoute> = [] }
+
+pub fn WebhookMux.new() -> WebhookMux { WebhookMux {} }
+
+priv const WEBHOOK_PARAMETERS: u64 = 8
+
+/// Bind a bodyless GET (also HEAD) or DELETE, or a JSON POST, PUT or PATCH.
+/// A {parameter} captures exactly one unescaped, unreserved ASCII segment.
+/// The most specific matching pattern wins independently for each method.
+pub fn WebhookMux.register(mut mux: WebhookMux, method: str, path: str, name: str) fails { Error } {
+    match method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" => {},
+        _ => fail Error { message: "invalid webhook method" },
+    }
+    if !valid_webhook_pattern(path) || !valid_dns_label(name) {
+        fail Error { message: "invalid webhook pattern or route name" }
+    }
+    if mux.routes.len() >= 32 { fail Error { message: "at most 32 webhook routes are supported" } }
+    for route in mux.routes {
+        if route.method == method && ambiguous_webhook_patterns(route.path, path) {
+            fail Error { message: "duplicate or ambiguous webhook route" }
+        }
+    }
+    mux.routes.push(WebhookRoute { method: method.clone(), path: path.clone(), name: name.clone() })
+}
+
+priv fn valid_webhook_pattern(path: str) -> bool {
+    if path.len() > 256 || path == "/healthz" || !path.starts_with("/") { return false }
+    let params = Vec.new<str>()
+    let rest = path[1..].clone()
+    for part in rest.split("/") {
+        if !part.starts_with("{") {
+            if !valid_literal_segment(part) { return false }
+            continue
+        }
+        // A top-level wildcard would include the reserved /healthz.
+        if part.len() < 3 || !part.ends_with("}") || params.len() >= WEBHOOK_PARAMETERS || part.len() == rest.len() {
+            return false
+        }
+        for previous in params { if previous == part { return false } }
+        for i in 1..part.len() - 1 {
+            let b = part.byte(i)
+            if b != '_' && !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') &&
+                !(i > 1 && b >= '0' && b <= '9') { return false }
+        }
+        params.push(part.clone())
+    }
+    true
+}
+
+// Overlapping patterns for one method must be strictly ordered by inclusion.
+priv fn ambiguous_webhook_patterns(left: str, right: str) -> bool {
+    let a = left.split("/")
+    let b = right.split("/")
+    if a.len() != b.len() { return false }
+    let more = false
+    let less = false
+    for i in 0..a.len() {
+        let x = a[i].starts_with("{")
+        let y = b[i].starts_with("{")
+        if x && !y { less = true }
+        else if !x && y { more = true }
+        else if !x && a[i] != b[i] { return false }
+    }
+    more == less
+}
+
+/// Distinct paths in registration order for bounded webhook metrics.
+pub fn WebhookMux.paths(mux: WebhookMux) -> Vec<str> from {} {
+    let paths = Vec.new<str>()
+    for route in mux.routes {
+        let found = for path in paths { if path == route.path { break true } } else { false }
+        if !found { paths.push(route.path.clone()) }
+    }
+    paths
+}
+
+priv struct WebhookMatch { name: str = "", pattern: str = "", status: u64 = 404 }
+
+priv fn webhook_captures(pattern: str, parts: Vec<str>) -> Option<u64> {
+    let segments = pattern.split("/")
+    if segments.len() != parts.len() { return .None }
+    let count: u64 = 0
+    for i in 0..segments.len() {
+        if segments[i].starts_with("{") { count += 1 }
+        else if segments[i] != parts[i] { return .None }
+    }
+    .Some(count)
+}
+
+priv fn match_webhook(mux: WebhookMux, method: str, path: str) -> WebhookMatch from {} {
+    let best = WebhookMatch {}
+    if path.len() > 256 || !valid_literal_path(path) { return best }
+    let parts = path.split("/")
+    // Only strictly ordered patterns can overlap within one method.
+    // The fewest captures gives the most specific matching pattern.
+    let limit = WEBHOOK_PARAMETERS + 1
+    for route in mux.routes {
+        let same = route.method == method || (method == "HEAD" && route.method == "GET")
+        if !same && best.status == 0 { continue }
+        let .Some(count) = webhook_captures(route.path, parts) else { continue }
+        if count >= limit && (!same || best.status == 0) { continue }
+        limit = count
+        best = if same {
+            WebhookMatch { name: route.name.clone(), pattern: route.path.clone(), status: 0 }
+        } else { WebhookMatch { pattern: route.path.clone(), status: 405 } }
+    }
+    best
+}
+
+/// Per-listener lifecycle check. Allocate one per server, lend it to
+/// WebhookServer.started and to checks in the same or a nested scope.
+/// This tests TLS setup and listener lifetime without making a network call.
+pub struct WebhookStarted { priv running: std.sync.Atomic<bool> = std.sync.Atomic.new(false) }
+
+pub fn WebhookStarted.new() -> WebhookStarted { WebhookStarted {} }
+
+pub fn WebhookStarted.is_started(check: WebhookStarted) -> bool { check.running.load(.Acquire) }
+
+pub fn WebhookStarted.started_checker(check: WebhookStarted) fails { Error } {
+    if !check.is_started() { fail Error { message: "webhook server is not running" } }
+}
+
+priv fn WebhookStarted.begin(check: WebhookStarted) -> bool { !check.running.swap(true, .SeqCst) }
+priv fn WebhookStarted.end(check: WebhookStarted) { check.running.store(false, .Release) }
+
+priv fn mark_webhook_started(check: Option<view WebhookStarted>) fails { Error } {
+    if check is .Some(state) && !state.begin() {
+        fail Error { message: "webhook started state is already in use" }
+    }
+}
+
+priv fn mark_webhook_stopped(check: Option<view WebhookStarted>) {
+    if check is .Some(state) { state.end() }
+}

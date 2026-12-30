@@ -1,0 +1,72 @@
+namespace greeting
+
+priv const LOG_DISCOVERY: str = r#"{"groupVersion":"v1","resources":[{"name":"pods/log","namespaced":true,"kind":"Pod","verbs":["get"]},{"name":"pods","namespaced":true,"kind":"Pod"}]}"#
+
+test "offline Greeting pod logs expose raw chunks, bound collected bytes and retain discovery" {
+    let path = "/api/v1/namespaces/dev/pods/web-0/log"
+    let raw = r#"{"kind":"Status","status":"Failure","message":"this is a log line"}"#
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: LOG_DISCOVERY },
+        mirror.runtime.ApiStep { method: "GET", path: "$path?follow=true", reply: raw.clone() },
+        mirror.runtime.ApiStep { method: "GET", path: "$path?tailLines=0", reply: "line\r\n" },
+        mirror.runtime.ApiStep { method: "GET", path: path.clone(), reply: "too big" },
+        mirror.runtime.ApiStep { method: "GET", path: path.clone(), status: 204 },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let follow = mirror.runtime.PodLogOptions { follow: true }
+        let rejected: Option<std.bytes.Bytes> = try api.pod_logs("dev", "web-0", follow, 100)
+        assert rejected.is_none()
+        let stream = api.stream_pod_logs("dev", "web-0", follow)?
+        defer mirror.runtime.PodLogStream.close(move stream)
+        let .Some(chunk) = stream.next()? else { assert false; return }
+        assert chunk.to_str()? == raw
+        assert stream.next()?.is_none()
+        let tail = mirror.runtime.PodLogOptions { tail_lines: .Some(0) }
+        let bytes = api.pod_logs("dev", "web-0", tail, 6)?
+        assert bytes.to_str()? == "line\r\n"
+        let plain = mirror.runtime.PodLogOptions {}
+        let large: Option<std.bytes.Bytes> = try api.pod_logs("dev", "web-0", plain, 4)
+        assert large.is_none()
+        let empty = api.pod_logs("dev", "web-0", plain, 1)?
+        assert empty.is_empty()
+    }
+    let calls = script.verify()?
+    assert calls[1].accept == "application/json" && calls[1].body.is_empty()
+}
+
+test "offline Greeting pod logs preserve structured status hints and redact raw errors" {
+    let path = "/api/v1/namespaces/dev/pods/web-0/log"
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: LOG_DISCOVERY },
+        mirror.runtime.ApiStep { method: "GET", path: path.clone(), status: 429, retry_after_ms: 2000,
+            reply: r#"{"kind":"Status","status":"Failure","reason":"TooManyRequests","code":429,"details":{"retryAfterSeconds":1}}"# },
+        mirror.runtime.ApiStep { method: "GET", path: path.clone(), status: 502, reply: r#"{"message":"sensitive log line"}"# },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let options = mirror.runtime.PodLogOptions {}
+        try {
+            let _ = api.pod_logs("dev", "web-0", options, 32)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, http_code, retry_after_ms, details, .. } => {
+                assert code == 429 && http_code == 429 && retry_after_ms == 2000
+                assert details is .Some(info) && info.retry_after_seconds == .Some(1)
+            },
+            err => fail err,
+        }
+        try {
+            let _ = api.pod_logs("dev", "web-0", options, 32)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, message, .. } => { assert code == 502 && !message.contains("sensitive") },
+            err => fail err,
+        }
+    }
+    let _ = script.verify()?
+}

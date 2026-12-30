@@ -1,0 +1,288 @@
+namespace mirror.runtime
+
+priv fn dynamic_listen_refused(reader: CacheReader, resource: Resource, capacity: u64) -> bool {
+    let stream = reader.listen_dynamic(resource, capacity) ?? return true
+    CacheListener.close(move stream)
+    false
+}
+
+priv fn dynamic_row(name: str, rv: str) -> Object from {} {
+    let item = dynamic_item(name, rv)
+    item.metadata.uid = "uid-$name"
+    item
+}
+
+test "dynamic cache listener attaches after sync and follows the entire filtered feed through relists" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let source = CacheReader { feeds, id: 0 }
+    let other = CacheReader { feeds, id: 1 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert dynamic_listen_refused(source, resource, 8)
+    assert !worker.watch_object(resource, "a", root)?
+    assert dynamic_listen_refused(source, resource, 8)
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("c", "3"), dynamic_row("a", "1")] })?
+    assert dynamic_listen_refused(other, resource, 8) && dynamic_listen_refused(source, listener_pods("dev"), 8)
+    assert dynamic_listen_refused(source, resource, 0) && dynamic_listen_refused(source, resource, 16385)
+    assert dynamic_listen_refused(source, resource, 1)
+    assert listener_count(feeds) == 0
+    let listener = source.listen_dynamic(resource, 8)?
+    defer CacheListener.close(move listener)
+    assert !listener.has_synced() && notice(listener, "ADDED", "a", "", "1")?.initial
+    assert notice(listener, "ADDED", "c", "", "3")?.initial && listener.has_synced()
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "2") })?
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "2") })?
+    let _ = dynamic_publish(feeds, 0, 1, .Delete { obj: dynamic_item("a", "3") })?
+    let _ = notice(listener, "MODIFIED", "a", "1", "2")?
+    assert listener.try_next()?.is_none()
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("b", "4") })?.is_empty()
+    assert !notice(listener, "ADDED", "b", "", "4")?.initial
+    let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+    assert listener.try_next()?.is_none()
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("c", "3"), dynamic_row("b", "7")] })?
+    assert notice(listener, "DELETED", "a", "2", "")?.tombstone
+    let _ = notice(listener, "MODIFIED", "b", "4", "7")?
+    let _ = notice(listener, "MODIFIED", "c", "3", "3")?
+    let _ = dynamic_publish(feeds, 0, 1, .Delete { obj: dynamic_row("b", "9") })?
+    assert !notice(listener, "DELETED", "b", "9", "")?.tombstone
+    assert listener.try_next()?.is_none() && dynamic_request(feeds, 1).is_none()
+}
+
+test "dynamic cache listener ends on controller detach without stopping a shared feed or following slot reuse" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let first = CacheReader { feeds, id: 0, root: .Some(root) }
+    let second = CacheReader { feeds, id: 1, root: .Some(root) }
+    let outsider = CacheReader { feeds, id: 2, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !first.watch_object(resource, "a", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert first.watch_collection(resource, "other", root)?
+    assert second.watch_object(resource, "b", root)?
+    let a = first.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move a)
+    let b = second.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move b)
+    assert a.has_synced() && b.has_synced()
+    assert !outsider.watch_object(resource, "a", root)?
+    assert dynamic_listen_refused(outsider, resource, 2)
+    assert first.watch_object(resource, "", root)?
+    assert listener_count(feeds) == 2
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "3") })?
+    assert first.unwatch_slot(resource, "other", root)?
+    assert listener_count(feeds) == 1 && dynamic_listen_refused(first, resource, 2)
+    assert first.get(resource, "a")?.is_some()
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "4") })?
+    let _ = notice(a, "ADDED", "a", "", "3")?
+    assert a.stream.is_closed() && a.next()?.is_none()
+    let _ = notice(b, "ADDED", "a", "", "3")?
+    let _ = notice(b, "MODIFIED", "a", "3", "4")?
+    dynamic_forget(feeds, 1, root)
+    assert b.stream.is_closed() && b.next()?.is_none() && listener_count(feeds) == 0
+    assert !first.watch_object(resource, "a", root)?
+    let _ = dynamic_publish(feeds, 0, 3, .Replace { items: [dynamic_row("a", "10")] })?
+    let again = first.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move again)
+    a.stop()
+    b.stop()
+    assert listener_count(feeds) == 1
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "stale") })?
+    let _ = dynamic_publish(feeds, 0, 3, .Upsert { obj: dynamic_row("a", "11") })?
+    assert notice(again, "ADDED", "a", "", "10")?.initial
+    let _ = notice(again, "MODIFIED", "a", "10", "11")?
+    assert again.try_next()?.is_none() && a.try_next()?.is_none() && b.try_next()?.is_none()
+    unpin_dynamic(second)
+}
+
+test "dynamic cache listener counts distinct roots and rejects retired pins even when the new generation is ready" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let peer = reader_item("peer", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    publish_cache_event(feeds, 0, [], peer, false)?
+    dynamic_observe(feeds, 0, peer, true)
+    let first = CacheReader { feeds, id: 0, root: .Some(root) }
+    let second = CacheReader { feeds, id: 0, root: .Some(peer) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !first.watch_object(resource, "a", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert first.watch_object(resource, "a", root)?
+    assert second.watch_object(resource, "b", peer)?
+    assert second.watch_object(resource, "c", peer)?
+    let listener = first.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move listener)
+    dynamic_forget(feeds, 0, root)
+    assert listener_count(feeds) == 1
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("c", "1") })?
+    let _ = notice(listener, "ADDED", "c", "", "1")?
+    dynamic_observe(feeds, 0, peer, false)
+    assert listener.stream.is_closed() && listener.next()?.is_none()
+    dynamic_observe(feeds, 0, root, true)
+    assert !first.watch_object(resource, "a", root)?
+    let _ = dynamic_publish(feeds, 0, 2, .Replace { items: [] })?
+    assert dynamic_listen_refused(second, resource, 2)
+    unpin_dynamic(second)
+    unpin_dynamic(first)
+    let source = CacheReader { feeds, id: 0 }
+    let next = source.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move next)
+    assert next.has_synced()
+}
+
+test "dynamic cache listener scopes cluster grants and disconnects only the overflowing consumer" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let target = Resource { version: "v1", kind: "Namespace" }
+    let grant = WatchSource { resource: target.clone(), dynamic: true, options: WatchOptions { cluster: true } }
+    feeds.dynamic.options.push([grant])
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let source = CacheReader { feeds, id: 0 }
+    let other = CacheReader { feeds, id: 1 }
+    assert !worker.watch_collection(target, "", root)?
+    let item = dynamic_row("dev", "1")
+    item.kind = "Namespace"
+    item.metadata.ns = ""
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [item.clone()] })?
+    assert dynamic_listen_refused(other, target, 8)
+    for ns in ["dev", "*", "dev+qa"] {
+        assert dynamic_listen_refused(source, Resource { version: "v1", kind: "Namespace", ns: ns.clone() }, 8)
+    }
+    let slow = source.listen_dynamic(target, 1)?
+    defer CacheListener.close(move slow)
+    let fast = source.listen_dynamic(target, 2)?
+    defer CacheListener.close(move fast)
+    item.metadata.version = "2"
+    let _ = dynamic_publish(feeds, 0, 1, .Upsert { obj: item })?
+    assert listener_count(feeds) == 1
+    assert notice(fast, "ADDED", "dev", "", "1")?.initial
+    let _ = notice(fast, "MODIFIED", "dev", "1", "2")?
+    dynamic_forget(feeds, 0, root)
+    assert fast.stream.is_closed() && fast.next()?.is_none()
+    assert notice(slow, "ADDED", "dev", "", "1")?.initial
+    try { let _ = slow.try_next()?; assert false }
+        catch { Error { reason, .. } => assert reason == "ListenerOverflow" }
+}
+
+test "dynamic cache listener registration races publication without gaps or duplicate snapshots" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let source = CacheReader { feeds, id: 0 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !worker.watch_collection(resource, "", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("a", "0")] })?
+    provide { std.tasks.PoolTasks } {
+        for i in 1..33 {
+            let previous = std.text.show(i - 1)
+            let current = "$i"
+            scope {
+                let writer = fork {
+                    (try dynamic_publish(source.feeds, 0, 1, .Upsert { obj: dynamic_row("a", current) })).is_ok()
+                }
+                let stream = source.listen_dynamic(resource, 2) ?? {
+                    std.tasks.Task.cancel(move writer)
+                    assert false
+                    return
+                }
+                defer CacheListener.close(move stream)
+                assert std.tasks.Task.join_ok(move writer)
+                let .Some(snapshot) = stream.try_next()? else { assert false; return }
+                assert snapshot.initial && snapshot.event_type == "ADDED" && stream.has_synced()
+                let .Some(image) = snapshot.current else { assert false; return }
+                if image.metadata.version == previous {
+                    let _ = notice(stream, "MODIFIED", "a", previous, current)?
+                } else { assert image.metadata.version == current }
+                assert stream.try_next()?.is_none()
+            }
+        }
+    }
+    assert listener_count(feeds) == 0
+}
+
+test "dynamic cache listener retirement wakes a blocked receiver and its independent resync timer" {
+    let lifecycle = new_lifecycle(0)
+    let root = reader_item("root", "1", "null")
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !worker.watch_object(resource, "a", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_row("a", "2")] })?
+    let listener = worker.listen_dynamic(resource, 2)?
+    defer CacheListener.close(move listener)
+    let timer = listener.resync_task()
+    let events = listener.reader()
+    let _ = notice(listener, "ADDED", "a", "", "2")?
+    assert replay_dynamic_listener(timer, "dev")
+    assert events.try_next()? is .Some(replayed) && same_image(replayed, "a", "2")
+    let done = std.sync.Channel.new<bool>(2)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let idle = fork { let _ = done.send((try timer.run(60_000)).is_ok()) }
+            let waiting = fork { let _ = done.send((try events.next()) is .Ok(.None)) }
+            assert wait_resync_timer(timer)
+            dynamic_forget(feeds, 0, root)
+            let a = done.recv_timeout(2_000_000_000)
+            let b = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move idle)
+            std.tasks.Task.cancel(move waiting)
+            assert a == .Ok(true) && b == .Ok(true)
+        }
+    }
+    assert listener_count(feeds) == 0 && !replay_dynamic_listener(timer, "dev")
+}
+
+priv fn listen_at_revision(source: CacheReader, resource: Resource, rv: str) -> bool {
+    let stream = source.listen_dynamic(resource, 1) ?? return false
+    defer CacheListener.close(move stream)
+    (try notice(stream, "ADDED", "a", "", rv)) is .Ok(event) && event.initial
+}
+
+priv fn dynamic_listener_waiting(feeds: SharedFeeds) -> bool needs { std.tasks.Tasks } {
+    for i in 0..200 {
+        if (feeds.progress[1].with { mut progress => !progress.waiters.is_empty() }) { return true }
+        if (try std.tasks.sleep(std.time.millis(5))).is_err() { return false }
+    }
+    false
+}
+
+test "dynamic cache listener waits for prior writes off lock and refuses a retired generation while waiting" {
+    let lifecycle = new_lifecycle(1)
+    let root = reader_item("root", "1", "null")
+    let feeds = consistent_dynamic_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let worker = CacheReader { feeds, id: 0, root: .Some(root) }
+    let source = CacheReader { feeds, id: 0 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !worker.watch_collection(resource, "", root)?
+    let _ = dynamic_publish_at(feeds, 0, 1, .Replace { items: [dynamic_row("a", "1")] }, "1")?
+    feeds.progress[1].with { mut progress => progress.pending.insert("a", 3u64) }
+    assert listen_at_revision(source.without_read_your_writes(), resource, "1")
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiting = fork { listen_at_revision(source, resource, "3") }
+            assert dynamic_listener_waiting(feeds) && listener_count(feeds) == 0
+            assert (try dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_row("a", "3") })).is_ok()
+            assert std.tasks.Task.join_ok(move waiting)
+        }
+        feeds.progress[1].with { mut progress => progress.pending.insert("a", 4u64) }
+        scope {
+            let waiting = fork { dynamic_listen_refused(source, resource, 1) }
+            assert dynamic_listener_waiting(feeds) && listener_count(feeds) == 0
+            dynamic_forget(feeds, 0, root)
+            assert std.tasks.Task.join_ok(move waiting)
+        }
+    }
+    assert listener_count(feeds) == 0
+}

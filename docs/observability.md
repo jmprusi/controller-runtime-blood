@@ -1,0 +1,443 @@
+# Health, readiness and shutdown
+
+[All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
+
+- [Structured reconciliation logs](#structured-reconciliation-logs)
+- [Admission decision logs](#admission-decision-logs)
+- [Watch recovery logs](#watch-recovery-logs)
+- [Prometheus metrics and Kubernetes Events](#prometheus-metrics-and-kubernetes-events)
+
+To bound shutdown work across all registrations, see
+[Set a manager shutdown deadline](webhooks.md#set-a-manager-shutdown-deadline).
+
+The optional probe server accepts `--health-probe-bind-address=127.0.0.1:PORT`
+on IPv4 loopback only. Omit the flag or pass `0` to disable it. The manager
+binds the port before API discovery. A bind error prevents all writes.
+
+| HTTP request | When it returns 200 |
+| --- | --- |
+| `GET /healthz` | The manager is serving probes, including during discovery |
+| `GET /readyz` | Every controller has loaded its current snapshot and the manager holds the Lease if election is enabled |
+
+Set `--liveness-endpoint-name=/operator/live` and
+`--readiness-endpoint-name=/operator/ready` to move the checks, including
+their named subpaths. Blood exposes `manager.liveness_endpoint_name` and
+`manager.readiness_endpoint_name`. Empty library fields keep the defaults.
+Use distinct absolute paths up to 255 bytes with unreserved ASCII segments,
+no empty or dot segments and no trailing slash. The endpoints cannot
+contain each other or use the `/metrics` subtree. The old paths stop serving.
+
+Readiness returns 503 during startup, while a requested informer loads
+its first list and while a controller replaces an expired snapshot.
+A normal watch reconnect keeps the snapshot ready.
+Workers can still have outstanding repairs when readiness returns 200.
+The listener is intended for local checks. A kubelet connecting to a Pod IP
+cannot reach a loopback listener directly.
+
+Register additional checks with `--health-check=NAME,CHECK` or
+`--ready-check=NAME,CHECK`. Use a unique DNS label per endpoint.
+For example, `--ready-check=initial-write,reconciled,web` requires
+controller `web` to complete a successful reconciliation. The other
+built-ins are `ping`, `cache`, `leader` and `controller,NAME` for one
+controller's synchronization state.
+
+`GET /readyz/initial-write` runs just that check. `GET /readyz?verbose`
+reports each result and still requires all caches to be ready.
+`/healthz/NAME` and `/healthz?verbose` provide the same views for liveness.
+A failing check returns 503 and an unknown check returns 404.
+
+Use `--probe-compat` to match controller-runtime's health check format
+(`manager.probe_compat` in Blood and `Manager.ProbeCompat` in Go). A
+success returns `ok`. An aggregate failure returns 500 and a sorted report
+with the reason withheld. Add `?verbose` to get the report on success too. For
+example, `/readyz?verbose&exclude=initial-write&exclude=other` skips
+the specified checks for one request. A named path always runs its check.
+If there are no configured checks the handler supplies `ping`.
+
+The manager still requires caches to sync for aggregate readiness. No
+exclusion can remove this safeguard. It ignores non-printable or oversized
+exclusion names. The default probe mode accepts GET only. Compatibility mode
+runs checks for ordinary HTTP methods, including POST and HEAD. HEAD sends
+no body. Probe request bodies are limited to 64 KiB. CONNECT and protocol
+upgrades are unsupported. Metrics remain GET-only. See the [routing comparison](../test/integration/envtest_probe_routing_test.go)
+and [live manager test](../test/integration/envtest_manager_add_test.go).
+
+For a custom check, register `manager.add_readyz_check(name, .Custom)?` or
+`manager.add_healthz_check(name, .Custom)?`. Supply a [HealthChecks
+layer](../pkg/healthz/probes.blood) and use `Manager.serve_with_checks`,
+`serve_operators_with_checks` or `serve_requests_with_checks`.
+The callback gets a snapshot of leadership, pending informers, cache
+readiness and per-controller activity and outcomes.
+
+Send SIGINT (Ctrl+C) or SIGTERM to stop the manager. It cancels discovery,
+watches, pending retries and in-flight requests, closes the probe listener,
+waits for its tasks and exits successfully. A fatal controller error still
+exits nonzero. Cancellation cannot undo an API write that the server has
+already accepted.
+
+## Structured reconciliation logs
+
+Enable `--log-reconciles` on `operator`, `manager` or `assignments` for
+one JSON record per line on stderr. Use `--log-field=KEY=VALUE` repeatedly
+for public tags. For example, on a local fixture run
+
+```sh
+.build/mirror operator 8001 dev --watch --workers=4 \
+  --log-reconciles --log-field=region=test
+```
+
+Follow `reconcileID` from `start` through any `application` records to
+`finish`. Every retry gets a new ID. The final record carries `result`,
+`elapsedNanos`, `terminal` and `timedOut`. Object callbacks include the
+controller, namespace and name. The typed target worker uses its own ID
+and controller name and leaves namespace and name empty to avoid
+serializing an arbitrary application key. The projection still identifies
+the source object.
+
+For a custom sink, lend a `std.sync.Channel<mirror.runtime.ReconcileLog>`
+to `manager.log_sink` and set `manager.log_fields` before serving. In the
+callback, `api.reconcile_context()` returns the optional identity and
+`api.log_reconcile("child-ready", fields)` submits a public event. A
+[managed typed worker](../examples/stream/src/managed.blood) can use
+`route.run_managed_with_context(api, input, name) { key, logger => ... }`.
+The borrowed `logger` exposes those same two methods for that attempt.
+The [context](../pkg/log/reconcile_log.blood) is an owned copy.
+
+Keep tags free of secrets. Event identifiers and tag names start with an
+ASCII letter and allow letters, digits, dot, underscore and hyphen, up to
+63 bytes. Each record allows 16 distinct tags across both sources, with
+1–128 printable ASCII bytes per value. Invalid, duplicate or unavailable
+application records return `false`. Logging is best effort. The CLI uses
+a 256-record channel and drops records under pressure so a slow log
+consumer cannot hold up reconciliation. Logs omit object bodies,
+credentials and raw errors. Standalone queues do not install a manager
+logger.
+
+## Admission decision logs
+
+Add `--log-admission` to `webhook`, or to `manager` or `operator` when
+serving webhooks. Each successfully encoded AdmissionReview decision
+produces a JSON record on stderr. The server assigns a new `admissionID`
+per invocation. It includes the request UID only when it is a canonical
+UUID. Records also carry the operation, registered API version and kind,
+`allowed` and `patched`. They omit the object, namespace, user identity,
+headers, patch, warnings and decision text. Conversion, health checks
+and malformed reviews produce no decision records. A logged decision
+does not guarantee delivery of its HTTP response.
+
+In a custom handler, set `WebhookServer.admission_logs` to a borrowed
+channel of [AdmissionLog](../pkg/log/admission_log.blood). Use
+`req.respond_with_context(decision, request)?` after parsing the
+AdmissionReview to associate the response with the current
+`WebhookRequest`. The original `req.respond(decision)?` stays silent.
+The CLI shares one bounded writer with the other log modes. See the
+[live audit comparison](../test/integration/envtest_admission_context_test.go)
+and [backpressure tests](../test/conformance/webhook_admission_logs_test.go).
+
+## Watch recovery logs
+
+Use `--log-watch-errors` with `--watch` on `manager`, `operator` or
+`assignments` to report watch failures on stderr. This option works
+alone or alongside `--log-reconciles`. A shared physical watch emits
+one record per failed attempt regardless of subscriber count.
+
+```json
+{"event":"watch-error","apiVersion":"lab.example/v1","kind":"Greeting","namespace":"dev","code":410,"action":"relist"}
+```
+
+`retry` keeps the cursor, `relist` replaces the snapshot and `stop`
+ends recovery. Code zero covers transport, decoding and incomplete
+initialization failures. Normal EOF, cancellation, ordinary LIST failures
+and discovery errors do not produce watch records. The record omits the
+URL, selector, resource version, object and raw server diagnostics. The
+CLI shares a bounded channel across both logging modes. Applications
+can borrow their own channel through `manager.watch_errors` to receive
+[WatchError](../pkg/cache/watch_errors.blood) directly. These reports cover
+handled retries too. The [live test](../test/integration/envtest_watch_errors_test.go)
+injects 429, 503 and 410 in sequence, then requires successful reconciliation
+of a newly created resource.
+
+## Prometheus metrics and Kubernetes Events
+
+These features are independent and disabled by default. This example
+uses the local test API on port 8001 and shares one listener for
+`/metrics`, `/healthz` and `/readyz`.
+
+```sh
+.build/mirror manager 8001 --watch --cache --workers=4 \
+  --controller=messages,v1,ConfigMap,dev,message \
+  --health-probe-bind-address=127.0.0.1:8081 \
+  --metrics-bind-address=127.0.0.1:8081 --record-events
+```
+
+Set different ports to isolate the two HTTP services. Each address accepts
+only `127.0.0.1:PORT` or `0` (disabled). A bind failure stops startup before
+discovery. Scrape `GET /metrics` using the
+[Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/)
+version 0.0.4. The per-controller `mirror_*` metrics below use a
+`controller` label containing the registration name. Object names,
+namespaces, values and error messages never become labels.
+
+| Metric | What it measures |
+| --- | --- |
+| `mirror_manager_leader` | 1 when elected or election is disabled, 0 on standby |
+| `mirror_controller_ready` | 1 after the controller loads its complete snapshot, 0 while listing |
+| `mirror_active_workers` | Workers currently reconciling an object |
+| `mirror_reconcile_total` | Completed attempts by `result`, either `success` (including no change) or `error` |
+| `mirror_retries_total` | Retries actually scheduled |
+| `mirror_patches_total` | Successful patches and applies, excluding dry runs |
+| `mirror_events_total` | Event outcomes by `result`, either `sent`, `failed` or `dropped` |
+
+### Add a diagnostic endpoint
+
+Add `--metrics-info-path=/debug/info` to an enabled metrics listener to
+serve `{"runtime":"controller","status":"ok"}`. Repeat it for multiple
+paths. Only the metrics listener serves these routes. They inherit its
+TLS, client certificate and delegated authorization settings.
+
+For a custom [handler](../pkg/metrics/metrics_handlers.blood), implement
+`Managed.metrics_handler` and call
+`manager.add_metrics_handler("/debug/task", "work")?` after registering
+the controller named `work`. The callback sees the method, registered
+path, a `verbose` flag and the current probe status. It receives no
+request headers or raw query. Return up to 64 KiB of plain text or one
+JSON object and a status of 200, 400, 404, 500 or 503. See the [complete
+callback](../pkg/metrics/metrics_handlers_test.blood).
+
+Register up to 32 GET routes. Use distinct literal paths with no segment
+overlap with each other, `/metrics`, the default probe paths or custom
+probe paths. The [shared tests](../test/conformance/metrics_extra_test.go) cover
+routing, validation and listener isolation.
+
+### Protect the metrics listener
+
+Set `--metrics-tls-cert-file` and `--metrics-tls-key-file` together on
+a dedicated loopback address. Probes continue to serve plain HTTP on
+a separate port. Use `--metrics-client-ca-file` to require client
+certificates signed by the specified CA. Without a verifier, HTTPS
+alone allows any caller that can reach the listener to scrape it.
+
+```sh
+.build/greeting 8001 dev --watch --health-probe-bind-address=127.0.0.1:8081 \
+  --metrics-bind-address=127.0.0.1:8443 \
+  --metrics-tls-cert-file=server.crt --metrics-tls-key-file=server.key \
+  --metrics-client-ca-file=scrapers.crt --metrics-tls-reload-ms=30000
+```
+
+Blood exposes `manager.metrics_tls` with `cert_file`, `key_file`,
+`client_ca_file` and `reload_ms`. Go exposes `Manager.MetricsTLS`.
+The [listener](../pkg/metrics/metrics_tls.blood) uses TLS 1.3. The client
+CA stays pinned at startup. Set a reload interval of 1–86,400,000 ms
+to recheck the serving pair on new connections. The default loads once.
+A missing or mismatched replacement leaves the last working pair active.
+The [live comparison](../test/integration/envtest_metrics_tls_test.go) rotates
+a projected Secret and checks rejected callers, the new certificate,
+controller progress and Prometheus metrics.
+
+### Delegate scrape permissions to Kubernetes
+
+Set `--metrics-auth-filter` with the metrics TLS options and an
+authenticated HTTPS connection to the API server. The first registration
+supplies the API credentials. In Blood set `manager.metrics_auth_filter = true`.
+The Go field is `Manager.MetricsAuthFilter`. If a metrics client CA is
+also configured, a caller needs both its client certificate and bearer
+token.
+
+- The manager service account needs cluster-wide `create` permissions
+  for `tokenreviews.authentication.k8s.io` and
+  `subjectaccessreviews.authorization.k8s.io`.
+- Grant each authorized scraper `get` on the non-resource URL `/metrics`.
+  A scrape first authenticates its bearer token through a TokenReview.
+  A SubjectAccessReview checks the resulting user's access to `/metrics`.
+  Each [diagnostic endpoint](#add-a-diagnostic-endpoint) requires a
+  separate grant for its own path, excluding the query string.
+- Missing credentials and unauthenticated callers receive HTTP 401.
+  A denied review returns 403. A failed, malformed or timed-out review
+  returns 500 without exposing the API response. The two reviews share a
+  three-second budget. A rejected request receives no metrics.
+
+The [native filter](../pkg/metrics/metrics_auth.blood) checks each scrape.
+The [live comparison](../test/integration/envtest_metrics_filter_test.go)
+uses separate operator and scraper accounts. It checks that an account
+allowed to read `/debug/info` cannot read `/metrics` or `/debug/private`,
+then revokes a scraper role binding.
+The next local scrape reflects the revocation after RBAC propagation.
+Upstream's default filter caches the previous allow decision.
+
+### Kubernetes REST calls
+
+With metrics enabled, `rest_client_requests_total` counts each HTTP
+attempt by `code`, `host` and `method`. The host is the API authority.
+The labels exclude paths, credentials, query strings and TLS name overrides.
+An active watch counts as a GET when the response headers arrive. A watch
+error in the stream does not rewrite the HTTP status. A transport failure
+before headers has code `<error>`.
+
+These counters belong to the manager. They cover discovery, list/watch,
+worker requests, Event writes and built-in election clients, including
+retries. Independently constructed clients, application-owned lock transports
+and the metrics endpoint's own authorization checks are outside that scope.
+The [live comparison](../test/integration/envtest_rest_metrics_test.go) checks each
+scrape against the requests at an HTTPS gateway, including a real revision
+conflict, child creation and deletion.
+
+To measure latency and payload sizes, select one or more histograms with
+`--rest-metrics=duration,request-size,response-size` and enable the metrics
+listener. In Blood, set `manager.rest_metrics` to a `RESTMetricOptions`
+with the desired `duration`, `request_size`, `response_size` and
+`rate_limiter` fields set to `true`. In Go, set `Manager.RESTMetrics`
+with `Duration`, `RequestSize`, `ResponseSize` and `RateLimiter`.
+Each defaults to off.
+
+| Option | Prometheus histogram |
+| --- | --- |
+| `duration` | `rest_client_request_duration_seconds` |
+| `request-size` | `rest_client_request_size_bytes` |
+| `response-size` | `rest_client_response_size_bytes` |
+| `rate-limiter` | `rest_client_rate_limiter_duration_seconds` |
+
+With [API throttling](client.md#limit-api-traffic) enabled, `rate-limiter` records
+a sample at the end of each token wait, including immediate grants and
+interrupted waits. A cancelled wait can therefore appear in the histogram
+without an HTTP attempt. See the [shared cases](../test/conformance/api_rate_metrics_test.go).
+
+The histogram labels are `host` and uppercase HTTP `verb`. Empty request
+bodies count as zero bytes. For an ordinary read with retries, request
+size is sampled per attempt. Duration covers the whole call, including
+waits. Response size measures the final decoded reply. Watches, streaming
+lists and log streams have no ordinary duration or size samples.
+The [live comparison](../test/integration/envtest_rest_histogram_test.go)
+checks counts, size sums and cumulative buckets against the API traffic.
+
+Enable `--rest-metrics=retries` or the `retries` field in Blood
+(`Retries` in Go) for `rest_client_request_retries_total`, labeled by
+`code`, `verb` and `host`. It counts the result of each extra attempt.
+For example, a 429 followed by 503 and then 200 contributes one retry
+each to the 503 and 200 series. A cancelled wait before sending contributes
+no retry. The [live comparison](../test/integration/envtest_rest_retry_test.go)
+checks backpressure on both a watch and a child read.
+
+### Election and controller metrics
+
+When election is enabled, `leader_election_master_status{name="<lock ID>"}`
+is zero in standby and one while holding the Lease. The label is the
+Lease name alone. The series is absent without election.
+The [warmup comparison](../test/integration/envtest_warmup_test.go) checks the
+gauge on both sides of a takeover.
+
+The same endpoint exposes [controller-runtime metrics](../pkg/metrics/metrics_reconcile.blood).
+Use these names in dashboards that expect the upstream label schema.
+
+| Family | What a sample represents |
+| --- | --- |
+| `controller_runtime_reconcile_total` | Completed attempts split by `result` into `success`, `requeue_after`, `requeue` and `error` |
+| `controller_runtime_reconcile_errors_total` | All attempts that returned an error, including terminal errors |
+| `controller_runtime_reconcile_timeouts_total` | Attempts for which the controller's own deadline fired, including a handled cancellation |
+| `controller_runtime_terminal_reconcile_errors_total` | Explicit terminal errors. Exhausting a retry budget alone does not count. |
+| `controller_runtime_active_workers` | Current number of workers reconciling keys |
+| `controller_runtime_max_concurrent_reconciles` | Configured worker count |
+| `controller_runtime_reconcile_time_seconds` | Classic histogram with 40 finite upper bounds from 5 ms to 60 s, `+Inf`, count and sum |
+
+The broader `mirror_reconcile_total{result="success"}` includes both
+kinds of successful requeue. Each scrape takes one consistent snapshot
+per controller for these results and the duration histogram. The
+[real API comparison](../test/integration/envtest_metrics_test.go) checks the
+families, labels, counters, worker settings and bucket boundaries
+against the installed upstream manager. Timing values vary per attempt.
+
+For example, this PromQL query computes the 95th percentile in seconds
+for each controller over a five-minute window.
+
+```promql
+histogram_quantile(0.95,
+  sum by (controller, le) (rate(controller_runtime_reconcile_time_seconds_bucket[5m])))
+```
+
+The [workqueue metrics](../pkg/metrics/metrics_queue.blood) use both
+`controller` and `name` for the registration. `workqueue_depth` also has a
+`priority` label. A priority appears when work first becomes ready at that
+level. Each controller keeps the first 25 distinct levels and combines
+the rest as `exceeded_cardinality_limit`.
+
+| Family | What a sample represents |
+| --- | --- |
+| `workqueue_depth` | Ready keys at that priority, excluding running work and pending timers |
+| `workqueue_adds_total` | Entries into the ready queue after coalescing |
+| `workqueue_retries_total` | Positive delays scheduled, including successful polls and explicit requeues |
+| `workqueue_unfinished_work_seconds` | Total elapsed time for current attempts |
+| `workqueue_longest_running_processor_seconds` | Age of the oldest current attempt |
+| `workqueue_queue_duration_seconds` | Time from ready admission to dispatch |
+| `workqueue_work_duration_seconds` | Time from dispatch to completion |
+
+The two duration histograms each have 12 finite bounds from 10 ns through
+1,000 seconds and a `+Inf` bucket. The local hosts compute current worker
+ages at scrape time. Upstream updates those gauges periodically.
+[Live tests](../test/integration/envtest_queue_metrics_test.go) compare all seven
+families, queue order and the effects of a delayed requeue.
+
+Cohosted webhooks can expose three additional metric families on the
+manager's metrics listener. Set `WebhookServer.metric_paths` in Blood
+or `MetricPaths` in Go to the routes the handler serves. The Greeting
+example registers `/mutate-greetings`, `/validate-greetings` and
+`/convert-greetings`. Use up to 32 unique absolute paths of at most
+256 bytes each. Only plain path segments with ASCII letters, digits,
+`-`, `.`, `_` and `~` are accepted. Empty segments and the special
+segments `.` and `..` are invalid. The default list is empty.
+
+| Family | What a sample represents |
+| --- | --- |
+| `controller_runtime_webhook_requests_total` | Completed requests by `webhook` path and HTTP `code`. The 200 and 500 series start at zero. |
+| `controller_runtime_webhook_requests_in_flight` | Active handlers by `webhook` path, including time spent reading a request body |
+| `controller_runtime_webhook_latency_seconds` | Duration by `webhook` path, using the workqueue histogram bounds from the first observation |
+
+Query strings and arbitrary URLs never become labels. A denied
+AdmissionReview still counts as HTTP 200 if the handler answered
+successfully. The [live comparison](../test/integration/envtest_webhook_mtls_test.go)
+checks this against upstream by admitting one dry run and rejecting another
+through the API server. Standalone webhook mode has no metrics listener.
+
+With `--record-events`, each successful annotation repair queues a `Normal` Event
+with reason `Reconciled` and action `Patch`. The reference identifies the
+object and its pre-patch resourceVersion. The note contains no object
+data. Grant `create` on `events` in the `events.k8s.io` API group in
+each object's namespace. For cluster-scoped objects, Events go to the
+`default` namespace.
+
+Custom operators decide when to call `api.record_event`. The Greeting
+example emits a notification when it changes status. Avoid including
+resource contents or credentials in an Event note.
+
+Add `--event-series-ms=60000` to combine matching occurrences up to one
+minute apart. The option requires `--record-events` and accepts 1 through
+86,400,000 milliseconds. Grant `patch` as well as `create` on Events.
+The [series test](../test/integration/envtest_event_series_test.go) uses a service
+account without permission to read Events.
+
+The first occurrence creates an Event. A repeat patches its `series.count`
+and `lastObservedTime` with the last acknowledged resourceVersion. A change
+in object UID, reporter, type, reason, action or note starts a new series.
+Each controller tracks its 256 most recently used series in memory. An
+expired or evicted entry, process restart or failed update causes the next
+occurrence to start a new Event. Each repeat makes an API call by default.
+
+For frequent repeats, add `--event-batch-ms=1000`. Choose a value from 1
+through the configured series interval. The sender writes occurrences one
+and two immediately. On the third it starts a fixed window. At the deadline
+it patches the cumulative count and latest observation time together.
+Further arrivals never postpone a pending deadline. Each sender keeps at
+most 64 pending batches and flushes the oldest early under pressure.
+`mirror_events_total` counts successful or failed HTTP writes, so one
+successful batch adds one to `sent`. The [live test](../test/integration/envtest_event_series_test.go)
+checks that six occurrences produce one POST and two PATCH requests.
+
+Each controller has one background sender and space for 64 waiting Events.
+A full queue drops the next Event. Failed sends are counted once and do
+not cause another repair. In a one-shot run, each controller gets up to
+one second to finish sending after its own queue drains. Cancellation can
+discard outstanding Events. Treat these notifications as best effort.
+
+In code, set `metrics_address`, `record_events`, `event_series_ms` and
+`event_batch_ms` on the Blood manager, or `MetricsBindAddress`,
+`RecordEvents`, `EventSeriesMS` and `EventBatchMS` on the Go manager. The
+[integration tests](../test/integration/observability_test.go) cover blocked
+senders, lost Events and a scrape with all 64 controllers registered.

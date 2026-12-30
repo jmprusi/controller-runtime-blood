@@ -1,0 +1,41 @@
+namespace mirror.runtime
+
+priv const OPENAPI_BODY_LIMIT: u64 = 8 * 1024 * 1024
+
+priv fn openapi_version(value: str) -> bool {
+    if !value.starts_with("3.0.") || value.len() < 5 || (value.len() > 5 && value.byte(4) == '0') { return false }
+    for i in 4..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '9' { return false }
+    }
+    true
+}
+
+// Validate the envelope without interpreting extensions, following references
+// or reserializing numbers and escaped names.
+priv fn valid_openapi_v3(body: str) -> bool fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    if !openapi_version(doc.field("openapi")?.as_str()?) || !(doc.field("paths")?.kind()? is .Object) ||
+        !(doc.field("components")?.field("schemas")?.kind()? is .Object) { return false }
+    unique_patch_keys(doc)?
+    true
+}
+
+/// Return one complete Kubernetes OpenAPI 3.0 document, byte-for-byte, up to
+/// 8 MiB after decompression. No index, external reference or retry is needed.
+pub fn ApiClient.openapi_v3(mut api: ApiClient, version: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    validate_api_version(version)?
+    let path = if version == "v1" { "/openapi/v3/api/v1" } else { "/openapi/v3/apis/$version" }
+    let reply = bounded_api_request(mut api, WireRequest { method: "GET", path }, .OpenAPI)?
+    let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
+    if wire < 200 || wire >= 300 || (api_status(reply.body) is .Some(status) && status.status == "Failure") {
+        let err = response_error(wire, reply.body, reply.retry_after_ms)
+        if err.status_message.is_some() { fail move err }
+        fail Error { message: "API error $wire: API request failed", code: wire, http_code: wire, retry_after_ms: reply.retry_after_ms }
+    }
+    if wire == 204 || !(valid_openapi_v3(reply.body) ?? false) {
+        fail Error { message: "invalid Kubernetes OpenAPI 3.0 document" }
+    }
+    move reply.body
+}

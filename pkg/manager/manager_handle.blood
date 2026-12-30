@@ -1,0 +1,191 @@
+namespace mirror.runtime
+
+priv struct TaskRegistrations {
+    claimed: bool = false,
+    started: bool = false,
+    elected: bool = false,
+    stopping: bool = false,
+    stopped: bool = false,
+    names: Map<str, bool> = Map.new<str, bool>(),
+    added: u64 = 0,
+}
+
+/// A one-run, shareable registration endpoint. Lend it to manager.handle
+/// and to any scoped tasks that need to wait or register additional work.
+/// Close the owner only after the manager and all borrowers have returned.
+pub linear struct ManagerControl {
+    priv limit: u64,
+    priv state: std.sync.Mutex<TaskRegistrations>,
+    priv arrivals: std.sync.Channel<Runnable>,
+    priv startup: std.sync.WaitFlag,
+    priv election: std.sync.WaitFlag,
+    priv stopping: std.sync.WaitFlag,
+}
+
+/// Copyable access for scoped callers. The control must outlive the handle.
+@derive(Copy)
+pub struct ManagerHandle {
+    priv limit: u64,
+    priv state: view std.sync.Mutex<TaskRegistrations>,
+    priv arrivals: view std.sync.Channel<Runnable>,
+    priv startup: view std.sync.WaitFlag,
+    priv election: view std.sync.WaitFlag,
+    priv stopping: view std.sync.WaitFlag,
+}
+
+pub fn ManagerControl.handle(owner: ManagerControl) -> ManagerHandle from { owner } {
+    ManagerHandle { limit: owner.limit, state: owner.state, arrivals: owner.arrivals,
+        startup: owner.startup, election: owner.election, stopping: owner.stopping }
+}
+
+/// Reserve slots for additional tasks. Zero enables notifications alone.
+/// The combined limit for initial and late task names is 32.
+pub fn ManagerControl.new(limit: u64) -> ManagerControl fails { Error } {
+    if limit > 32 { fail Error { message: "manager supports at most 32 runnables" } }
+    ManagerControl {
+        limit, state: std.sync.Mutex.new(TaskRegistrations {}),
+        arrivals: std.sync.Channel.new<Runnable>(limit),
+        startup: std.sync.WaitFlag.new(), election: std.sync.WaitFlag.new(), stopping: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn ManagerControl.close(move h: ManagerControl) {
+    let ManagerControl { state, arrivals, startup, election, stopping, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move arrivals)
+    std.sync.WaitFlag.close(move startup)
+    std.sync.WaitFlag.close(move election)
+    std.sync.WaitFlag.close(move stopping)
+}
+
+pub fn ManagerHandle.is_running(h: ManagerHandle) -> bool {
+    h.state.with { mut state => state.started && !state.stopping && !state.stopped }
+}
+
+/// Request graceful cancellation without waiting for any callback to finish.
+/// Only the first request returns true. A request before Run prevents startup.
+/// Join the manager itself before closing ManagerControl or releasing resources.
+pub fn ManagerHandle.stop(h: ManagerHandle) -> bool {
+    let first = h.state.with { mut state =>
+        if state.stopping || state.stopped { false }
+        else {
+            state.stopping = true
+            true
+        }
+    }
+    if first {
+        h.stopping.notify_all()
+        h.startup.notify_all()
+        h.election.notify_all()
+    }
+    first
+}
+
+/// True while an explicit shutdown is pending, or after the manager exits.
+pub fn ManagerHandle.is_stopping(h: ManagerHandle) -> bool {
+    h.state.with { mut state => state.stopping || state.stopped }
+}
+
+priv fn handle_requested_stop(handle: Option<ManagerHandle>) -> bool {
+    handle is .Some(h) && h.stopping.is_set()
+}
+
+priv fn wait_manager_stop(h: ManagerHandle) fails { Error } {
+    if !h.stopping.wait_cancel(.None) { fail Error { message: "manager stop wait cancelled" } }
+}
+
+/// Return false if the manager stops before startup or this wait is cancelled.
+pub fn ManagerHandle.wait_started(h: ManagerHandle) -> bool {
+    h.startup.wait_cancel(.None) && h.is_running()
+}
+
+/// Leadership is a one-time event. It stays observed after the manager stops.
+pub fn ManagerHandle.is_elected(h: ManagerHandle) -> bool {
+    h.state.with { mut state => state.elected }
+}
+
+/// Return immediately once elected, including when election is disabled.
+/// Stopping before acquisition or cancelling the wait returns false.
+pub fn ManagerHandle.wait_elected(h: ManagerHandle) -> bool {
+    h.election.wait_cancel(.None) && h.is_elected()
+}
+
+/// Validate a name before adding a task declaration to an application.
+pub fn ManagerHandle.validate_name(name: str) fails { Error } {
+    if !valid_name(name, false) { fail Error { message: "invalid runnable name" } }
+}
+
+/// Add a named task to a running manager. Its Runnables layer dispatches
+/// this name once. Normal completion does not free the name or slot.
+pub fn ManagerHandle.add_runnable(h: ManagerHandle, name: str, needs_leader: bool) fails { Error } {
+    ManagerHandle.validate_name(name)?
+    let limit = h.limit
+    h.state.with { mut state =>
+        if !state.started || state.stopping || state.stopped { fail Error { message: "manager is not running" } }
+        if state.names.contains(name) { fail Error { message: "duplicate runnable $name" } }
+        if state.added >= limit { fail Error { message: "manager runnable limit reached" } }
+        state.names.insert(name.clone(), true)
+        state.added += 1
+    }
+    // Every possible addition owns a slot. The channel remains open
+    // until all borrowers, including submitting tasks, have returned.
+    if h.arrivals.send(Runnable { name: name.clone(), needs_leader }).is_err() {
+        fail Error { message: "manager runnable cancelled" }
+    }
+}
+
+priv fn handle_limit(handle: Option<ManagerHandle>) -> u64 {
+    if handle is .Some(h) { return h.limit }
+    0
+}
+
+priv fn claim_handle(handle: Option<ManagerHandle>) fails { Error } {
+    let .Some(h) = handle else { return }
+    h.state.with { mut state =>
+        if state.claimed { fail Error { message: "manager handle already used" } }
+        state.claimed = true
+    }
+}
+
+priv fn start_handle(handle: Option<ManagerHandle>, tasks: Vec<Runnable>, election: bool) {
+    let .Some(h) = handle else { return }
+    h.state.with { mut state =>
+        if !state.stopping && !state.stopped {
+            for task in tasks { state.names.insert(task.name.clone(), true) }
+            state.started = true
+            state.elected = !election
+        }
+    }
+    if !election { h.election.notify_all() }
+    h.startup.notify_all()
+}
+
+priv fn elect_handle(handle: Option<ManagerHandle>) {
+    let .Some(h) = handle else { return }
+    h.state.with { mut state =>
+        if !state.stopping && !state.stopped { state.elected = true }
+    }
+    h.election.notify_all()
+}
+
+priv fn stop_handle(handle: Option<ManagerHandle>) {
+    let .Some(h) = handle else { return }
+    h.state.with { mut state => state.stopped = true }
+    h.startup.notify_all()
+    h.election.notify_all()
+}
+
+priv fn run_added_task(handle: Option<ManagerHandle>, binding: Binding, lifecycle: Lifecycle)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, Runnables } fails { Error } {
+    let .Some(h) = handle else { return }
+    let task = h.arrivals.recv() ?? return
+    if task.needs_leader && !h.wait_elected() { return }
+    if !h.is_running() { return }
+    run_managed_task(task, binding, lifecycle, .None, handle)?
+}
+
+/// A runnable's registration and election endpoint, if configured. Return
+/// a scoped copy. It cannot outlive this client or transfer to a pool.
+pub fn ApiClient.manager_handle(api: ApiClient) -> Option<ManagerHandle> from { api } {
+    api.manager
+}

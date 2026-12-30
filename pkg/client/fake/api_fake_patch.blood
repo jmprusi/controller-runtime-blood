@@ -1,0 +1,126 @@
+namespace mirror.runtime
+
+// RFC 6901. Split before unescaping, and process ~1 first so that ~01
+// denotes the two characters "~1". Empty member names are valid.
+priv fn fake_tokens(pointer: str) -> Vec<str> from {} {
+    if pointer.is_empty() { return [] }
+    let tail = pointer[1..].clone()
+    let parts = tail.split("/")
+    let path = Vec.with_capacity<str>(parts.len())
+    for part in parts { path.push(part.replace("~1", "/").replace("~0", "~")) }
+    path
+}
+
+priv fn fake_array_index(token: str) -> u64 fails { Error } {
+    if token.is_empty() || token.starts_with("+") || (token.len() > 1 && token.starts_with("0")) {
+        fail Error { message: "invalid array index" }
+    }
+    std.num.parse_u64(token) ?? fail Error { message: "invalid array index" }
+}
+
+priv fn fake_fragment(node: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    std.bytes.to_str(node.raw()?) ?? fail Error { message: "invalid JSON fragment" }
+}
+
+@derive(Copy)
+priv enum FakeEdit { Read, Add, Remove, Replace }
+
+// Incoming fragments and untouched siblings stay in wire form. JSON null
+// is a value here, never a request to delete an object member.
+priv fn fake_member(parent: std.json.Cursor, token: str, edit: FakeEdit, value: str) -> str from {}
+    fails { Error, std.json.Bad } {
+    if parent.kind()? is .Object {
+        let fields = fake_fields(fake_fragment(parent)?)?
+        if !(edit is .Add) && !fields.contains(token) { fail Error { message: "missing JSON Patch target" } }
+        if edit is .Remove { let _ = fields.remove(token) }
+        else { fields.insert(token.clone(), value.clone()) }
+        return fake_object(fields)
+    }
+    let elements = Vec.new<str>()
+    let next = parent
+    loop {
+        let .Some(child) = next.next_elem()? else { break }
+        elements.push(fake_fragment(child)?)
+    }
+    let pos = if edit is .Add && token == "-" { elements.len() } else { fake_array_index(token)? }
+    if edit is .Add {
+        elements.insert(pos, value.clone()) ?? fail Error { message: "invalid JSON Patch insertion" }
+    } else {
+        if pos >= elements.len() { fail Error { message: "missing JSON Patch element" } }
+        if edit is .Remove { let _ = elements.remove(pos) ?? fail Error { message: "missing JSON Patch element" } }
+        else { elements[pos] = value.clone() }
+    }
+    let items = std.text.join(elements, ",")
+    "[$items]"
+}
+
+// Collect borrowed ancestors and rebuild only this branch, bottom up.
+// The number of pointer components never controls the native stack depth.
+priv fn fake_edit(root: std.json.Cursor, path: Vec<str>, edit: FakeEdit, value: str) -> str from {}
+    fails { Error, std.json.Bad } {
+    if path.is_empty() && !(edit is .Read) {
+        if edit is .Remove { fail Error { message: "cannot remove an entire resource" } }
+        return value.clone()
+    }
+    let parents = Vec.new<std.json.Cursor>()
+    let node = root
+    let depth = if edit is .Read { path.len() } else { path.len() - 1 }
+    for i in 0..depth {
+        if !(edit is .Read) { parents.push(node) }
+        let parent = node
+        if parent.kind()? is .Array { node = parent.index(fake_array_index(path[i])?)? }
+        else { node = parent.field(path[i])? }
+    }
+    if edit is .Read { return fake_fragment(node)? }
+    let result = fake_member(node, path[path.len() - 1], edit, value)?
+    let i = parents.len()
+    while i > 0 {
+        i -= 1
+        result = fake_member(parents[i], path[i], .Replace, result)?
+    }
+    result
+}
+
+priv fn fake_json_step(root: std.json.Cursor, op: std.json.Cursor) -> str from {}
+    fails { Error, std.json.Bad } {
+    validate_patch_operation(op)?
+    let kind = op.field("op")?.as_str()?
+    let path = fake_tokens(op.field("path")?.as_str()?)
+    match kind {
+        "test" => {
+            let actual = fake_edit(root, path, .Read, "")?
+            if !child_matches(op.field("value")?, document(actual)?, true)? {
+                fail Error { message: "JSON Patch test failed" }
+            }
+            fake_fragment(root)?
+        },
+        "remove" => fake_edit(root, path, .Remove, "")?,
+        "move" | "copy" => {
+            let from_path = fake_tokens(op.field("from")?.as_str()?)
+            let value = fake_edit(root, from_path, .Read, "")?
+            if kind == "copy" { return fake_edit(root, path, .Add, value)? }
+            if path == from_path { return fake_fragment(root)? }
+            // Resolve the destination against the post-removal array.
+            let removed = fake_edit(root, from_path, .Remove, "")?
+            fake_edit(document(removed)?, path, .Add, value)?
+        },
+        "add" | "replace" => {
+            let edit = if kind == "add" { FakeEdit.Add } else { FakeEdit.Replace }
+            fake_edit(root, path, edit, fake_fragment(op.field("value")?)?)?
+        },
+        _ => fail Error { message: "unsupported JSON Patch operation" },
+    }
+}
+
+// Apply every step privately. Repeated copies can grow exponentially,
+// so bound the intermediate document before proceeding to another step.
+priv fn fake_json_patch(raw: str, patch: str) -> str from {} fails { Error, std.json.Bad } {
+    let steps = document(patch)?
+    let current = raw.clone()
+    loop {
+        let .Some(step) = steps.next_elem()? else { break }
+        current = fake_json_step(document(current)?, step)?
+        if current.len() > 8_388_608 { fail Error { message: "fake JSON Patch result exceeds 8 MiB" } }
+    }
+    current
+}

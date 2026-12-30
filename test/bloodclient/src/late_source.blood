@@ -1,0 +1,92 @@
+namespace bloodclient
+
+// Share the channels with the controller lifetime. Only the source
+// description moves from the Reconcile call to the registry.
+@derive(Copy)
+priv struct EventStreams {
+    a: view std.sync.Channel<str>,
+    b: view std.sync.Channel<str>,
+}
+
+impl mirror.runtime.SourceHandler<str> for EventStreams {
+    fn start(s: EventStreams, id: str, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        if id == "bad" { fail mirror.runtime.Error { message: "late source rejected" } }
+        if out.controller() != "main" || (try out.mark_synced()).is_ok() {
+            fail mirror.runtime.Error { message: "wrong source context" }
+        }
+        let ns = out.context_value("namespace") ?? fail mirror.runtime.Error { message: "missing source context" }
+        out.emit(ns, "$id-attached", 0)?
+    }
+
+    fn run(s: EventStreams, id: str, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        let ns = out.resource().ns
+        loop {
+            let key = if id == "a" { s.a.recv() ?? break } else { s.b.recv() ?? break }
+            out.emit(ns, "$id-$key", 0)?
+        }
+    }
+}
+
+priv fn route_source(registry: mirror.runtime.WatchSources<str>, streams: EventStreams, key: str)
+    fails { mirror.runtime.Error } {
+    if key.starts_with("attach-") {
+        let id = key[7..]
+        let result = try registry.watch(id.clone())
+        if id == "bad" {
+            if !(result is .Err(err) && err.message == "late source rejected") {
+                fail mirror.runtime.Error { message: "expected a rejected start" }
+            }
+        } else if move result is .Err(err) { fail err }
+    } else if key.starts_with("send-") {
+        let parts = std.text.split_once(key[5..], "-") ?? fail mirror.runtime.Error { message: "invalid stream event" }
+        let sent = if parts.before == "a" { streams.a.send(parts.after.clone()) }
+                   else { streams.b.send(parts.after.clone()) }
+        if sent.is_err() { fail mirror.runtime.Error { message: "stream closed" } }
+    }
+}
+
+priv layer AttachSources(registry: mirror.runtime.WatchSources<str>, a: std.sync.Channel<str>,
+    b: std.sync.Channel<str>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        let prefix = req.controller
+        let key = req.name
+        if prefix == "main" { route_source(registry, EventStreams { a, b }, key)? }
+        read_marker(mut api, "$prefix-$key")?
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+priv fn serve_late_source(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let a = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move a)
+    let b = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move b)
+    let registry = mirror.runtime.WatchSources.new<str>(2)?
+    defer mirror.runtime.WatchSources.release(move registry)
+    run_late_source(endpoint, ns, registry, a, b)?
+    if (try registry.watch("after-stop")).is_ok() {
+        fail mirror.runtime.Error { message: "watch accepted after shutdown" }
+    }
+}
+
+priv fn run_late_source(endpoint: str, ns: str, registry: mirror.runtime.WatchSources<str>,
+    a: std.sync.Channel<str>, b: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.new<mirror.runtime.SourceController<str, EventStreams>>()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let plan = mirror.runtime.ControllerBuilder.new(move config)
+    plan.name = "main"
+    plan.complete_source_binding(mut manager, mirror.runtime.SourceBinding { registry, handler: EventStreams { a, b } })?
+    plan.name = "peer"
+    plan.complete(mut manager, mirror.runtime.SourceController.plain())?
+    provide { AttachSources(registry, a, b) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

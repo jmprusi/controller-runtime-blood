@@ -1,0 +1,118 @@
+namespace mirror.workqueue
+
+/// Dispatcher-owned timer storage. Use only the containers your driver
+/// needs. Keys are opaque and match those delivered to ReadyQueue.
+pub struct DelayStorage {
+    pub rows: Vec<str> = [],
+    pub deadlines: Map<str, u64> = Map.new<str, u64>(),
+    pub priorities: Map<str, i32> = Map.new<str, i32>(),
+    pub positions: Map<str, u64> = Map.new<str, u64>(),
+    pub values: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Hooks are synchronous and use absolute monotonic nanoseconds. put
+/// inserts a timer at or after the given deadline, returning its actual
+/// deadline. A second put raises priority and must preserve that deadline.
+/// cancel removes a successful fixed requeue superseded by a fresh event.
+/// pop_due removes one earliest timer, breaking ties in application order.
+/// len counts waiting timers only. next_deadline is None exactly when empty.
+///
+/// The queue retains its own indexed deadlines to validate callbacks and
+/// enforce retry floors. No worker, timer task or external handle is needed.
+@derive(Copy)
+pub struct DelayQueue {
+    pub start: fn(mut DelayStorage, str, str, RetryPolicy),
+    pub put: fn(mut DelayStorage, str, u64, i32) -> u64,
+    pub cancel: fn(mut DelayStorage, str),
+    pub pop_due: fn(mut DelayStorage, u64) -> Option<str>,
+    pub next_deadline: fn(DelayStorage) -> Option<u64>,
+    pub len: fn(DelayStorage) -> u64,
+}
+
+priv struct DelayBackend {
+    controller: str,
+    scope: str,
+    data: DelayStorage = DelayStorage {},
+}
+
+priv fn timers_match(b: DelayBackend, hooks: DelayQueue, count: u64, first: Option<u64>) -> bool {
+    let len = hooks.len
+    let next = hooks.next_deadline
+    len(b.data) == count && next(b.data) == first
+}
+
+/// Install on an empty queue, independently of any ready storage. A failed
+/// hook permanently invalidates the queue. Check valid() when driving a
+/// standalone queue. Managed dispatchers propagate a terminal error.
+pub fn Queue.use_delay_queue(mut q: Queue, controller: str, scope: str, hooks: DelayQueue) -> bool {
+    if q.timers.is_some() || q.has_driver() || !q.keys.is_empty() || q.broken { return false }
+    let b = DelayBackend { controller: controller.clone(), scope: scope.clone() }
+    let start = hooks.start
+    start(mut b.data, controller, scope, q.policy)
+    q.timer_hooks = .Some(hooks)
+    q.broken = !timers_match(b, hooks, 0, .None)
+    q.timers = .Some(std.Box.new(move b))
+    !q.broken
+}
+
+priv fn reset_timers(mut q: Queue) {
+    let .Some(hooks) = q.timer_hooks else { return }
+    let .Some(boxed) = q.timers.take() else { return }
+    let b = boxed.take()
+    let start = hooks.start
+    b.data = DelayStorage {}
+    start(mut b.data, b.controller, b.scope, q.policy)
+    q.broken = q.broken || !timers_match(b, hooks, 0, .None)
+    boxed.set(move b)
+    q.timers = .Some(move boxed)
+}
+
+// Validate the count and minimum before committing the new heap slot.
+// Priority updates may change tie order but never move a running timer.
+priv fn put_timer(mut q: Queue, key: str, floor: u64, priority: i32, update: bool) -> u64 {
+    if q.broken { return floor }
+    let .Some(hooks) = q.timer_hooks else { return floor }
+    let .Some(boxed) = q.timers.take() else { return floor }
+    let b = boxed.take()
+    let put = hooks.put
+    let actual = put(mut b.data, key, floor, priority)
+    let count = if update { q.delayed.len() } else { q.delayed.len() + 1 }
+    let first = std.num.min(q.next_deadline() ?? actual, actual)
+    q.broken = actual < floor || (update && actual != floor) || !timers_match(b, hooks, count, .Some(first))
+    boxed.set(move b)
+    q.timers = .Some(move boxed)
+    actual
+}
+
+// Called after the corresponding heap slot has been removed.
+priv fn cancel_timer(mut q: Queue, key: str) {
+    if q.broken { return }
+    let .Some(hooks) = q.timer_hooks else { return }
+    let .Some(boxed) = q.timers.take() else { return }
+    let b = boxed.take()
+    let cancel = hooks.cancel
+    cancel(mut b.data, key)
+    q.broken = !timers_match(b, hooks, q.delayed.len(), q.next_deadline())
+    boxed.set(move b)
+    q.timers = .Some(move boxed)
+}
+
+// An invalid key cannot remove any other timer, bypass a future deadline,
+// or reach the ready queue. The caller only invokes us for a due minimum.
+priv fn pop_timer(mut q: Queue, now: u64) -> Option<str> from {} {
+    if q.broken { return .None }
+    let .Some(hooks) = q.timer_hooks else { return .None }
+    let .Some(boxed) = q.timers.take() else { return .None }
+    let b = boxed.take()
+    let pop = hooks.pop_due
+    let next = pop(mut b.data, now).clone()
+    if next is .Some(key) && q.keys.lookup(key) is .Some(state) && state.slot != 0 && !state.running &&
+        q.delayed[state.slot - 1].deadline == q.delayed[0].deadline {
+        remove_delay(mut q, state.slot - 1)
+        q.broken = !timers_match(b, hooks, q.delayed.len(), q.next_deadline())
+    } else { q.broken = true }
+    boxed.set(move b)
+    q.timers = .Some(move boxed)
+    if q.broken { return .None }
+    move next
+}

@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+priv fn fake_virtuals() -> ApiFake fails { Error } {
+    let account = SchemeType { version: "v1", kind: "ServiceAccount", namespaced: true }
+    let pod = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    ApiFake.new([
+        FakeResource { descriptor: account, plural: "serviceaccounts", subresources: ["token"] },
+        FakeResource { descriptor: pod, plural: "pods", subresources: ["eviction"] },
+    ])?
+}
+
+test "fake subresources validate exact built-in registrations before use" {
+    let entry = scalable_fake("Deployment")
+    for route in ["scale", "token", "eviction", "status", "", "sub/route"] {
+        entry.subresources = ["scale", route.clone()]
+        assert invalid_fake([entry.clone()])
+    }
+    entry.subresources = ["scale"]
+    entry.descriptor.namespaced = false
+    assert invalid_fake([entry.clone()])
+    entry.descriptor.namespaced = true
+    entry.descriptor.version = "example.org/v1"
+    assert invalid_fake([entry.clone()])
+    let fake = fake_virtuals()?
+    defer ApiFake.close(move fake)
+    let found = fake_exchange(fake, "GET", "/api/v1", "")?
+    let discovery = decode_discovery(found.body, "v1")?
+    assert discovery.resources.len() == 4
+    let token = Operation { version: "v1", kind: "ServiceAccount", verb: "create", ns: "dev", name: "demo", subresource: "token" }
+    let target = resolve_resource(discovery, "/api/v1", token)?
+    assert target.kind == "TokenRequest" && target.version == "authentication.k8s.io/v1"
+    token.verb = "get"
+    assert (try resolve_resource(discovery, "/api/v1", token)).is_err()
+    assert fake_exchange(fake, "GET", "/api/v1/namespaces/dev/serviceaccounts/demo/token", "")?.code == 405
+    assert fake_exchange(fake, "POST", "/api/v1/namespaces/dev/pods/demo/token", "{}")?.code == 404
+}
+
+test "fake subresources token preserves audiences without changing the parent or emitting a watch event" {
+    let fake = fake_virtuals()?
+    defer ApiFake.close(move fake)
+    let path = "/api/v1/namespaces/dev/serviceaccounts"
+    let before = fake_exchange(fake, "POST", path, r#"{"metadata":{"name":"demo"}}"#)?
+    let sub = fake.watch(Resource { version: "v1", kind: "ServiceAccount", ns: "dev" })?
+    defer FakeWatch.close(move sub)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let token = Operation { version: "v1", kind: "ServiceAccount", verb: "create", ns: "dev", name: "demo", subresource: "token" }
+        let body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"audiences":["test"]},"status":{"token":"supplied"}}"#
+        let response = api.execute(token, body)?
+        let doc = document(response)?
+        assert doc.field("status")?.field("token")?.as_str()? == "fake-token"
+        assert doc.field("status")?.field("expirationTimestamp")?.as_str()? == "6041-01-01T00:00:00Z"
+        assert review_raw(doc.field("spec")?.field("audiences")?)? == r#"["test"]"#
+        assert !response.contains("supplied")
+        token.name = "absent"
+        let missing: Option<str> = try api.execute(token, body)
+        assert missing.is_none()
+    }
+    assert fake_exchange(fake, "GET", "$path/demo", "")?.body == before.body && sub.try_next()?.is_none()
+}
+
+test "fake subresources eviction checks preconditions and dry run and respects pod finalizers" {
+    let fake = fake_virtuals()?
+    defer ApiFake.close(move fake)
+    let path = "/api/v1/namespaces/dev/pods"
+    assert fake_exchange(fake, "POST", path, r#"{"metadata":{"name":"free"}}"#)?.code == 201
+    assert fake_exchange(fake, "POST", path, r#"{"metadata":{"name":"held","finalizers":["example.org/hold"]}}"#)?.code == 201
+    let sub = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move sub)
+    let route = "$path/free/eviction"
+    assert fake_exchange(fake, "POST", route, r#"{"deleteOptions":{"preconditions":{"uid":"replaced"}}}"#)?.code == 409
+    assert fake_exchange(fake, "POST", "$route?unknown=1", "{}")?.code == 405
+    assert fake_exchange(fake, "POST", route, r#"{"deleteOptions":{"dryRun":["All"]}}"#)?.code == 204
+    assert sub.try_next()?.is_none()
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let op = Operation { version: "v1", kind: "Pod", verb: "create", ns: "dev", name: "free", subresource: "eviction", dry_run: true }
+        let body = r#"{"apiVersion":"policy/v1","kind":"Eviction"}"#
+        let _ = api.execute(op, body)?
+        assert sub.try_next()?.is_none()
+        op.dry_run = false
+        let _ = api.execute(op, body)?
+        let _ = expect_fake_event(sub, "DELETED", "dev", "free")?
+        op.name = "held"
+        let _ = api.execute(op, body)?
+        let held = expect_fake_event(sub, "MODIFIED", "dev", "held")?
+        assert held.metadata.deleting.is_some() && held.metadata.finalizers.len() == 1
+        assert sub.try_next()?.is_none()
+    }
+    assert fake_exchange(fake, "GET", "$path/held", "")?.code == 200
+    assert fake_exchange(fake, "GET", "$path/free", "")?.code == 404
+}

@@ -1,0 +1,74 @@
+namespace mirror.runtime
+
+priv fn series_sample() -> KubernetesEvent from {} {
+    KubernetesEvent {
+        metadata: EventMetadata { ns: "dev", generate: "watcher-" },
+        stamp: "2026-01-02T03:04:05.123456Z", controller: "mirror.blood.dev/watcher", instance: "a",
+        regarding: EventReference { api: "v1", kind: "Pod", ns: "dev", name: "demo", uid: "original", version: "1" },
+    }
+}
+
+test "Event series group repeated observations but distinguish identity and description" {
+    let e = series_sample()
+    let key = series_key(e)
+    e.regarding.version = "updated"
+    e.stamp = "2026-01-02T03:04:05.345678Z"
+    assert key == series_key(e)
+    e.regarding.uid = "replacement"
+    assert key != series_key(e)
+    e.regarding.uid = "original"
+    e.note = "Another observation"
+    assert key != series_key(e)
+    e.note = key.note.clone()
+    e.instance = "b"
+    assert key != series_key(e)
+}
+
+test "Event series evict only the least recently acknowledged entry and bound idle time and count" {
+    let cache = EventSeriesCache { window_ns: 10 }
+    let e = series_sample()
+    for i in 0..256 {
+        e.note = "observation $i"
+        put_series(mut cache, series_key(e), SeriesRecord { observed: 10, count: 1 })
+    }
+    e.note = "observation 0"
+    let prev = take_series(mut cache, series_key(e), 11)
+    assert prev.count == 1
+    put_series(mut cache, series_key(e), move prev)
+    e.note = "observation 256"
+    put_series(mut cache, series_key(e), SeriesRecord { observed: 12, count: 1 })
+    assert cache.entries.len() == 256
+    e.note = "observation 1"
+    assert take_series(mut cache, series_key(e), 13).count == 0
+    e.note = "observation 0"
+    assert take_series(mut cache, series_key(e), 19).count == 1
+    e.note = "observation 2"
+    assert take_series(mut cache, series_key(e), 20).count == 0
+    e.note = "observation 3"
+    assert take_series(mut cache, series_key(e), 9).count == 0
+    put_series(mut cache, series_key(e), SeriesRecord { observed: 12, count: 2147483647 })
+    assert take_series(mut cache, series_key(e), 13).count == 0
+}
+
+test "Event series issue a revision guarded merge patch and retire ambiguous replies" {
+    let cache = EventSeriesCache { window_ns: 100 }
+    let e = series_sample()
+    let first = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"watcher-ok","namespace":"dev","uid":"event-a","resourceVersion":"v1"}}"#
+    accept_series(mut cache, e, SeriesRecord {}, 10, 1, first)?
+    let prev = take_series(mut cache, series_key(e), 11)
+    assert prev.name == "watcher-ok" && prev.uid == "event-a" && prev.count == 1
+    let body = series_patch(prev, e.stamp, 2)
+    let doc = document(body)?
+    assert doc.field("metadata")?.field("resourceVersion")?.as_str()? == "v1"
+    assert doc.field("series")?.field("count")?.as_u64()? == 2
+    assert doc.field("series")?.field("lastObservedTime")?.as_str()? == e.stamp
+    accept_series(mut cache, e, prev, 11, 2, first)?
+    assert cache.entries.len() == 0
+    let wrong = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"watcher-ok","namespace":"dev","uid":"event-a","resourceVersion":"v2"},"series":{"count":5}}"#
+    accept_series(mut cache, e, prev, 11, 2, wrong)?
+    assert cache.entries.len() == 0
+    let next = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"watcher-ok","namespace":"dev","uid":"event-a","resourceVersion":"v2"},"series":{"count":2}}"#
+    accept_series(mut cache, e, prev, 11, 2, next)?
+    let confirmed = take_series(mut cache, series_key(e), 12)
+    assert confirmed.version == "v2" && confirmed.count == 2
+}

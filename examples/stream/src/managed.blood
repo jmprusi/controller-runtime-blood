@@ -1,0 +1,100 @@
+namespace stream
+
+// Project a cached root into one queue key. Use a typed integer decoder
+// so large adjacent shard numbers cannot collapse to the same value.
+@derive(std.Json)
+priv struct AssignmentSpec { target: str, shard: u64 }
+
+@derive(std.Json)
+priv struct AssignmentInput { spec: AssignmentSpec }
+
+priv fn project_assignment(req: mirror.runtime.Request, current: Option<mirror.runtime.Object>)
+    -> Result<Option<mirror.runtime.TypedRequest<Assignment>>, mirror.runtime.Error> from {} {
+    let .Some(obj) = current else { return .Ok(.None) }
+    if obj.metadata.deleting.is_some() { return .Ok(.None) }
+    let invalid = mirror.runtime.Error.terminal("invalid ShardAssignment identity, target or shard")
+    let .Ok(input) = move try std.json.decode<AssignmentInput>(obj.raw) else { return .Err(invalid) }
+    if obj.metadata.uid.is_empty() || obj.metadata.version.is_empty() ||
+       !mirror.runtime.valid_dns_subdomain(input.spec.target) || input.spec.shard > 9223372036854775807 {
+        return .Err(invalid)
+    }
+    let key = Assignment { ns: req.resource.ns.clone(), name: move input.spec.target, shard: input.spec.shard }
+    .Ok(.Some(mirror.runtime.TypedRequest { key }))
+}
+
+priv layer Assignments(route: mirror.runtime.TypedRoute<Assignment>,
+    input: std.sync.Channel<mirror.runtime.TypedRequest<Assignment>>): mirror.runtime.Requests {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error } {
+        route.project(input, req, reader, project_assignment)?
+    }
+}
+
+priv layer Partitions(route: mirror.runtime.TypedRoute<Assignment>,
+    input: std.sync.Channel<mirror.runtime.TypedRequest<Assignment>>): mirror.runtime.Runnables
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(name: str, mut api: mirror.runtime.ApiClient) fails { mirror.runtime.Error } {
+        let pool = route.pool(api)?
+        defer mirror.runtime.ApiClientPool.close(move pool)
+        let clients = pool.borrow()
+        route.run_managed_with_context(api, input, name) { key, logger =>
+            let _ = logger.log_reconcile("assignment-reconcile", Map.new<str, str>())
+            assign(clients, key)
+        }?
+    }
+}
+
+/// A manager owns the watch, leadership, cancellation and scoped workers.
+/// The sample processes existing assignments and live changes indefinitely.
+pub fn managed(args: Vec<str>, start: u64)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    managed_with_logs(args, start, .None)?
+}
+
+/// Optionally direct managed projection and typed worker logs to stderr.
+pub fn managed_cli(args: Vec<str>, start: u64)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    if !mirror.runtime.log_requested(args) { return managed(args, start)? }
+    let remaining = Vec.new<str>()
+    let logs = std.sync.Channel.new<mirror.runtime.ManagerLog>(256)
+    defer std.sync.Channel.release(move logs)
+    let options = mirror.runtime.manager_log_options(args, mut remaining, logs)?
+    scope {
+        let writer = fork { mirror.runtime.write_manager_logs(logs) }
+        defer { std.sync.Channel.close(logs); std.tasks.Task.join_ok(move writer) }
+        managed_with_logs(remaining, start, .Some(options))?
+    }
+}
+
+priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view mirror.runtime.ManagerLogs>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    if args.len() < start + 2 || !mirror.runtime.valid_dns_label(args[start + 1]) {
+        fail mirror.runtime.Error { message: "usage: assignments ENDPOINT NAMESPACE --watch [options]" }
+    }
+    let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "ShardAssignment", ns: args[start + 1].clone() }
+    let source = mirror.runtime.Registration.new(args[start], resource, "")
+    let manager = mirror.runtime.Manager.requests()
+    manager.cli_logs = logs
+    let flags = Vec.new<str>()
+    for i in start + 2..args.len() { flags.push(args[i].clone()) }
+    let options = Vec.new<str>()
+    let address = manager.options(flags, mut options)?
+    source.options(options)?
+    if !source.watching || source.verify_after_ms > 0 {
+        fail mirror.runtime.Error { message: "assignments requires --watch without --verify-after-ms" }
+    }
+    source.cached = true
+    manager.share_informers = true
+    let controller = mirror.runtime.TypedController {
+        workers: source.workers, max_pending: 32, retry: source.retry, reconcile_timeout_ms: source.reconcile_timeout_ms,
+    }
+    let route = manager.register_typed<Assignment>("assignments", move source, controller)?
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    provide { Assignments(route, input), Partitions(route, input) } {
+        mirror.runtime.Manager.serve_requests_with_runnables(move manager, address)?
+    }
+}

@@ -1,0 +1,22 @@
+# Deploy server/ first. Register these policies once the Service has ready Pods.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - server
+  - admission.yaml
+replacements:
+  - source:
+      kind: Secret
+      name: greeting-webhook-tls
+      fieldPath: data.[ca.crt]
+    targets:
+      - select:
+          kind: MutatingWebhookConfiguration
+          name: greeting-lab-defaults
+        fieldPaths:
+          - webhooks.0.clientConfig.caBundle
+      - select:
+          kind: ValidatingWebhookConfiguration
+          name: greeting-lab-checks
+        fieldPaths:
+          - webhooks.0.clientConfig.caBundle

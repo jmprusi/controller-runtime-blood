@@ -1,0 +1,181 @@
+namespace mirror.runtime
+
+priv fn fake_node() -> FakeResource {
+    FakeResource { descriptor: SchemeType { version: "v1", kind: "Node", list_kind: "Roster", namespaced: false },
+        plural: "nodes", status: true }
+}
+
+priv fn invalid_fake(move resources: Vec<FakeResource>) -> bool {
+    let store = ApiFake.new(move resources) ?? return true
+    ApiFake.close(move store)
+    false
+}
+
+test "fake registration refuses empty, malformed and ambiguous resources" {
+    assert invalid_fake([])
+    assert invalid_fake([fake_node(), fake_node()])
+    let kind = fake_node()
+    kind.index_fields = ["spec.names", "spec.names"]
+    assert invalid_fake([kind.clone()])
+    kind.index_fields = ["spec.names[0]"]
+    assert invalid_fake([kind.clone()])
+    kind.index_fields = []
+    kind.plural = "../nodes"
+    assert invalid_fake([kind.clone()])
+    kind.plural = "services"
+    kind.descriptor.kind = "Roster"
+    kind.descriptor.list_kind = "Services"
+    assert invalid_fake([fake_node(), kind.clone()])
+    kind.plural = "nodes"
+    kind.descriptor.kind = "Service"
+    assert invalid_fake([fake_node(), move kind])
+}
+
+test "fake collection deletion selects indexed keys across arrays and never crosses kinds" {
+    let node = fake_node()
+    node.index_fields = ["spec.tags"]
+    let other = FakeResource { descriptor: SchemeType { version: "v1", kind: "Namespace", namespaced: false },
+        plural: "namespaces", index_fields: ["spec.tags"] }
+    let fake = ApiFake.new([node, other])?
+    defer ApiFake.close(move fake)
+    let nodes = "/api/v1/nodes"
+    let raw = r#"{"metadata":{"name":"x","labels":{"tier":"blue"}},"spec":{"tags":["x","a,b=c"]}}"#
+    let held = r#"{"metadata":{"name":"held","labels":{"tier":"blue"},"finalizers":["example.org/hold"]},"spec":{"tags":"a,b=c"}}"#
+    let retained = r#"{"metadata":{"name":"keep","labels":{"tier":"red"}},"spec":{"tags":["a,b=c"]}}"#
+    let other_row = fake_exchange(fake, "POST", "/api/v1/namespaces", raw)?
+    assert fake_exchange(fake, "POST", nodes, raw)?.code == 201
+    assert fake_exchange(fake, "POST", nodes, held)?.code == 201
+    let keep = fake_exchange(fake, "POST", nodes, retained)?
+    let query = "?fieldSelector=spec.tags%3Da%5C%2Cb%5C%3Dc&labelSelector=tier%3Dblue"
+    let before = fake_exchange(fake, "GET", nodes, "")?
+    assert fake_exchange(fake, "DELETE", "$nodes$query", r#"{"dryRun":["All"]}"#)?.code == 204
+    assert fake_exchange(fake, "GET", nodes, "")?.body == before.body
+    assert fake_exchange(fake, "DELETE", "$nodes$query", "")?.code == 200
+    assert fake_exchange(fake, "GET", "$nodes/x", "")?.code == 404
+    let terminating = fake_exchange(fake, "GET", "$nodes/held", "")?
+    let meta = Object.from_json(terminating.body)?.metadata
+    assert meta.deleting.is_some() && meta.finalizers.len() == 1
+    assert fake_exchange(fake, "GET", "$nodes/keep", "")?.body == keep.body
+    assert fake_exchange(fake, "GET", "/api/v1/namespaces/x", "")?.body == other_row.body
+    assert fake_exchange(fake, "PATCH", "$nodes/held", r#"{"metadata":{"finalizers":[]}}"#)?.code == 200
+    assert fake_exchange(fake, "GET", "$nodes/held", "")?.code == 404
+    assert fake_exchange(fake, "DELETE", nodes, "")?.code == 200
+    assert fake_exchange(fake, "GET", nodes, "")?.body.contains("\"items\":[]")
+}
+
+priv fn fake_exchange(fake: ApiFake, method: str, path: str, body: str) -> Response from {} fails { Error } {
+    let media = if method == "PATCH" { "application/merge-patch+json" } else { "application/json" }
+    scripted_reply(fake.script, WireRequest { method, path, body, media })?
+}
+
+test "fake cluster resources honor server-assigned UID, revision and conditional writes across replacement" {
+    let fake = ApiFake.new([fake_node()])?
+    defer ApiFake.close(move fake)
+    let path = "/api/v1/nodes/n"
+    let raw = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"n"},"spec":{"retire":[1,2],"keep":{"n":99999999999999999999}}}"#
+    let created = fake_exchange(fake, "POST", "/api/v1/nodes", raw)?
+    assert created.code == 201
+    let old = Object.from_json(created.body)?
+    let list = fake_exchange(fake, "GET", "/api/v1/nodes", "")?
+    assert list.code == 200 && document(list.body)?.field("kind")?.as_str()? == "Roster"
+    assert fake_exchange(fake, "PUT", path, raw)?.code == 422
+    assert fake_exchange(fake, "PATCH", path, r#"{"metadata":{"uid":"other"}}"#)?.code == 409
+    assert fake_exchange(fake, "PATCH", path, r#"{"metadata":{"resourceVersion":"bad"}}"#)?.code == 409
+    assert fake_exchange(fake, "DELETE", path, r#"{"preconditions":{"uid":"other"}}"#)?.code == 409
+    assert fake_exchange(fake, "GET", path, "")?.body == created.body
+    let patch = r#"{"spec":{"retire":[3],"keep":{"flag":true}}}"#
+    let changed = fake_exchange(fake, "PATCH", path, patch)?
+    assert changed.body.contains("99999999999999999999")
+    let next = Object.from_json(changed.body)?
+    assert next.metadata.uid == old.metadata.uid && next.metadata.version != old.metadata.version
+    let fields = document(changed.body)?.field("spec")?
+    assert fields.field("keep")?.field("flag")?.as_bool()?
+    let array = fields.field("retire")?
+    let .Some(value) = array.next_elem()? else { assert false; return }
+    assert value.as_u64()? == 3 && array.next_elem()?.is_none()
+    assert fake_exchange(fake, "DELETE", path, "")?.code == 200
+    let again = fake_exchange(fake, "POST", "/api/v1/nodes", raw)?
+    let fresh = Object.from_json(again.body)?
+    assert fresh.metadata.uid != old.metadata.uid
+    let stale = "{\"preconditions\":{\"uid\":\"${old.metadata.uid}\"}}"
+    assert fake_exchange(fake, "DELETE", path, stale)?.code == 409
+    assert fake_exchange(fake, "GET", path, "")?.body == again.body
+}
+
+test "fake unsupported operations and invalid patches cannot alter state" {
+    let node = fake_node()
+    node.index_fields = ["metadata.name"]
+    let fake = ApiFake.new([move node])?
+    defer ApiFake.close(move fake)
+    let path = "/api/v1/nodes/n"
+    let first = fake_exchange(fake, "POST", "/api/v1/nodes", r#"{"metadata":{"name":"n"}}"#)?
+    assert first.code == 201
+    for option in ["limit=1", "watch=true", "labelSelector=x&watch=true", "fieldSelector=metadata.name%3Dn&continue=x"] {
+        assert fake_exchange(fake, "GET", "/api/v1/nodes?$option", "")?.code == 405
+        assert fake_exchange(fake, "DELETE", "/api/v1/nodes?$option", "")?.code == 405
+    }
+    let filtered = fake_exchange(fake, "GET", "/api/v1/nodes?labelSelector=x", "")?
+    assert filtered.code == 200 && filtered.body.contains("\"items\":[]")
+    let matching = fake_exchange(fake, "GET", "/api/v1/nodes?fieldSelector=metadata.name%3Dn", "")?
+    assert matching.code == 200 && matching.body.contains(first.body)
+    for option in ["fieldSelector=y", "fieldSelector=unknown%3Dn", "fieldSelector=metadata.name!=n",
+                   "fieldSelector=metadata.name===n", "fieldSelector=metadata.name=n,",
+                   "fieldSelector=metadata.name=n%5C", "fieldSelector=metadata.name=n%5Cq",
+                   "labelSelector=team+in+", "labelSelector=x&labelSelector=y",
+                   "labelSelector=%GG", "fieldSelector=metadata.name=%FF"] {
+        assert fake_exchange(fake, "GET", "/api/v1/nodes?$option", "")?.code == 400
+        assert fake_exchange(fake, "DELETE", "/api/v1/nodes?$option", "")?.code == 400
+    }
+    for method in ["GET", "DELETE", "PATCH", "PUT"] {
+        assert fake_exchange(fake, method, "$path?labelSelector=x", "{}")?.code == 405
+    }
+    assert fake_exchange(fake, "POST", "/api/v1/nodes?fieldSelector=metadata.name=n", first.body)?.code == 405
+    for media in ["application/apply-patch+yaml", "application/strategic-merge-patch+json"] {
+        let reply = scripted_reply(fake.script, WireRequest { method: "PATCH", path, media, body: "{}" })?
+        assert reply.code == 405
+    }
+    assert fake_exchange(fake, "DELETE", path, r#"{"dryRun":["All"]}"#)?.code == 204
+    for options in [r#"{"dryRun":["Other"]}"#, r#"{"dryRun":[]}"#, r#"{"dryRun":null}"#,
+                    r#"{"dryRun":["All"],"dryRun":[]}"#, r#"{"dryRun":["All","Other"]}"#] {
+        assert fake_exchange(fake, "DELETE", path, options)?.code == 422
+        assert fake_exchange(fake, "DELETE", "/api/v1/nodes", options)?.code == 422
+    }
+    for options in [r#"{"propagationPolicy":"Background"}"#, r#"{"gracePeriodSeconds":0}"#,
+                    r#"{"preconditions":{"uid":"n"}}"#, r#"{"dryrun":["All"]}"#] {
+        assert fake_exchange(fake, "DELETE", "/api/v1/nodes", options)?.code == 405
+    }
+    for option in ["dryRun=all", "dryRun=All&unknown=x", "dryRun=All&dryRun=All"] {
+        assert fake_exchange(fake, "PATCH", "$path?$option", "{}")?.code == 405
+        assert fake_exchange(fake, "DELETE", "/api/v1/nodes?$option", "")?.code == 405
+    }
+    assert fake_exchange(fake, "PATCH", path, r#"{"spec":{"a":1,"a":2}}"#)?.code == 422
+    assert fake_exchange(fake, "PATCH", path, r#"{"metadata":{"finalizers":false}}"#)?.code == 422
+    assert fake_exchange(fake, "GET", path, "")?.body == first.body
+}
+
+test "fake list intersects labels and exact multi-valued fields with escapes on the current revision" {
+    let node = fake_node()
+    node.index_fields = ["metadata.name", "spec.groups[*].tags"]
+    let other = FakeResource { descriptor: SchemeType { version: "v1", kind: "Namespace", namespaced: false },
+        plural: "namespaces", index_fields: ["metadata.name"] }
+    let fake = ApiFake.new([node, other])?
+    defer ApiFake.close(move fake)
+    let create = r#"{"metadata":{"name":"n","labels":{"tier":"blue","active":"yes"}},"spec":{"groups":[{"tags":["a,b=c\\d","x+y & z"]},null,{"tags":"last"}]}}"#
+    let row = fake_exchange(fake, "POST", "/api/v1/nodes", create)?
+    assert row.code == 201
+    for value in [r#"a\,b\=c\\d"#, "x+y & z", "last"] {
+        let options = Operation { version: "v1", kind: "Node", verb: "list",
+            label_selector: "tier in (blue,canary),active", field_selector: "metadata.name=n,spec.groups[*].tags==$value" }
+        let query = query_for(options)
+        let reply = fake_exchange(fake, "GET", "/api/v1/nodes$query", "")?
+        assert reply.code == 200 && reply.body.contains(row.body)
+        assert fake_exchange(fake, "GET", "/api/v1/namespaces$query", "")?.code == 400
+    }
+    let query = "?fieldSelector=spec.groups%5B%2A%5D.tags%3Dlast&labelSelector=tier+in+%28blue%2Cred%29"
+    assert fake_exchange(fake, "GET", "/api/v1/nodes$query", "")?.body.contains(row.body)
+    assert fake_exchange(fake, "PATCH", "/api/v1/nodes/n", r#"{"spec":{"groups":[{"tags":"new"}]}}"#)?.code == 200
+    let stale = fake_exchange(fake, "GET", "/api/v1/nodes$query", "")?
+    assert stale.code == 200 && stale.body.contains("\"items\":[]")
+    let fresh = fake_exchange(fake, "GET", "/api/v1/nodes?fieldSelector=spec.groups[*].tags=new", "")?
+    assert fresh.code == 200 && fresh.body.contains("\"name\":\"n\"")
+}

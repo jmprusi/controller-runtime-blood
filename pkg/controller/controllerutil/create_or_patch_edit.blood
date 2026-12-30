@@ -1,0 +1,71 @@
+namespace mirror.runtime
+
+/// Edit a complete copy of one live object or a named creation scaffold.
+/// Omitted fields are removals. On create, status is ignored. For a live
+/// object, status is patched separately with the last acknowledged revision.
+/// A later failure does not roll back or retry an earlier successful write.
+pub fn ApiClient.create_or_patch_edit(mut api: ApiClient, resource: Resource, name: str,
+    edit: Object -> str from {} fails E) -> CreateOrPatchResult from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad, E } {
+    let before = editable_named(mut api, resource, name)?
+    if before.metadata.deleting.is_some() {
+        return CreateOrPatchResult { operation: .Terminating, object: before }
+    }
+    let raw = edit(before)?
+    let desired = document(raw)?
+    validate_named_edit(before, desired)?
+    if desired.opt_field("status")? is .Some(status) && !(status.kind()? is .Object) {
+        fail Error { message: "expected a status object" }
+    }
+    if before.metadata.uid.is_empty() { return create_edited(mut api, before, edit_without_status(desired)?)? }
+    let .Some(delta) = merge_delta(document(before.raw)?, desired)? else {
+        return CreateOrPatchResult { operation: .Unchanged, object: before }
+    }
+    persist_patch_edit(mut api, move before, document(delta)?)?
+}
+
+// Use the computed field-level delta, not the complete desired status, for
+// the second request. Unrelated values introduced by admission survive.
+priv fn edit_without_status(doc: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    let fields = doc
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let comma = false
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let name = field.key_str()?
+        if name == "status" { continue }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(name))
+        out.push_str(":")
+        out.push_str(review_raw(field.value)?)
+    }
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+priv fn persist_patch_edit(mut api: ApiClient, move live: Object, delta: std.json.Cursor)
+    -> CreateOrPatchResult from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let main = edit_without_status(delta)?
+    let status: Option<str> = .None
+    if delta.get_field("status")? is .Some(change) { status = .Some(review_raw(change)?) }
+    let outcome = PatchOperation.Unchanged
+    if main != "{}" {
+        if status.is_some() { api.require_status(live)? }
+        let op = live.operation("patch")
+        let reply = api.execute(op, observed_patch(live, main)?)?
+        live = applied_object(op, reply, live.metadata.uid)?
+        validate_merge_document(live, document(live.raw)?)?
+        if live.metadata.deleting.is_some() {
+            return CreateOrPatchResult { operation: .Terminating, object: live }
+        }
+        if status is .Some(changes) {
+            status = status_delta(changes, document(live.raw)?)?
+        }
+        outcome = .Updated
+    }
+    write_named_status(mut api, move live, outcome, move status)?
+}

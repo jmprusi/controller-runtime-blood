@@ -1,0 +1,50 @@
+namespace mirror.runtime
+
+priv fn patch_observation() -> Object {
+    let obj = Object { version: "apps/v1", kind: "Deployment", data: .None }
+    obj.metadata.name = "app"
+    obj.metadata.ns = "dev"
+    obj.metadata.uid = "original"
+    obj.metadata.version = "rv/\"\\3"
+    obj
+}
+
+test "observed patch preserves exact numbers, nulls and nested identities" {
+    let obj = patch_observation()
+    let changes = r#"{"met\u0061data":{"annotations":{"remove":null}},"spec":{"items":[{},[],null,900719925474099312345,1.2300000000000045],"template":{"metadata":{"name":"pod"}}}}"#
+    let want = r#"{"metadata":{"resourceVersion":"rv/\"\\3","annotations":{"remove":null}},"spec":{"items":[{},[],null,900719925474099312345,1.2300000000000045],"template":{"metadata":{"name":"pod"}}}}"#
+    assert observed_patch(obj, changes)? == want
+    obj.metadata.version = "updated"
+    let plain = observed_patch(obj, r#"{"spec":{"replicas":3}}"#)?
+    assert plain == r#"{"metadata":{"resourceVersion":"updated"},"spec":{"replicas":3}}"#
+    assert observed_patch(obj, "{}")? == r#"{"metadata":{"resourceVersion":"updated"}}"#
+}
+
+test "observed patch rejects malformed members, identity overrides and duplicate decoded keys" {
+    let obj = patch_observation()
+    for changes in ["null", "[]", "\"object\"", "{", "{} {}", r#"{"metadata":null}"#, r#"{"metadata":[]}"#,
+        r#"{"apiVersion":"apps/v1"}"#, r#"{"ki\u006ed":"Deployment"}"#, r#"{"metadata":{"name":"app"}}"#,
+        r#"{"metadata":{"namespace":"dev"}}"#, r#"{"metadata":{"generateName":null}}"#,
+        r#"{"metadata":{"uid":null}}"#, r#"{"met\u0061data":{"resource\u0056ersion":"bypass"}}"#,
+        r#"{"metadata":{},"meta\u0064ata":{}}"#, r#"{"metadata":{"labels":{},"la\u0062els":{}}}"#,
+        r#"{"spec":{"items":[{"x":0,"\u0078":1}]}}"#] {
+        let patch: Option<str> = try observed_patch(obj, changes)
+        assert patch.is_none()
+    }
+}
+
+test "observed patch requires a concrete target, UID and revision" {
+    for field in ["uid", "resourceVersion", "name", "namespace", "kind", "apiVersion"] {
+        let obj = patch_observation()
+        match field {
+            "uid" => obj.metadata.uid = "",
+            "resourceVersion" => obj.metadata.version = "",
+            "name" => obj.metadata.name = "../other",
+            "namespace" => obj.metadata.ns = "*",
+            "kind" => obj.kind = "",
+            _ => obj.version = "../v1",
+        }
+        let patch: Option<str> = try observed_patch(obj, "{}")
+        assert patch.is_none()
+    }
+}

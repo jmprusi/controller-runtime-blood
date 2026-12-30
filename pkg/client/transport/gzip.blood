@@ -1,0 +1,44 @@
+namespace mirror.runtime
+
+// Keep the inflater across socket reads. A watch can run indefinitely, so
+// bound each expansion and let the JSON reader apply its per-event limit.
+priv struct Decoder { stream: std.compress.gzip.Decoder }
+
+priv fn new_decoder() -> Decoder {
+    Decoder { stream: std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: std.u64.MAX }
+    ) }
+}
+
+priv fn decompress(mut decoder: Decoder, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, eof: bool)
+    fails { Error } {
+    let limit: u64 = 64 * 1024 * 1024
+    let decoded = Vec.new<u8>()
+    let (_, made) = decoder.stream.push_bounded(input, limit, mut decoded)
+        ?? fail Error { message: "invalid gzip response" }
+    if made == limit { fail Error { message: "oversized gzip chunk" } }
+    if eof {
+        let _ = decoder.stream.finish_bounded(limit - made, mut decoded)
+            ?? fail Error { message: "invalid gzip trailer" }
+        if !decoder.stream.is_finished() { fail Error { message: "oversized gzip tail" } }
+    }
+    input.clear()
+    out.push_bytes(decoded)
+}
+
+test "gzip reads across boundaries and checks the trailer" {
+    let compressed = std.compress.gzip.compress(b"one watch event")
+    let decoder = new_decoder()
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for b in compressed {
+        input.push_byte(b)
+        decompress(mut decoder, mut input, mut out, false)?
+        assert input.is_empty()
+    }
+    decompress(mut decoder, mut input, mut out, true)?
+    assert out.to_str()? == "one watch event"
+    let truncated = new_decoder()
+    input.push_bytes(compressed.view_of()[..compressed.len() - 3])
+    assert (try decompress(mut truncated, mut input, mut out, true)).is_err()
+}

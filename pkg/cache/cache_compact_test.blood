@@ -1,0 +1,88 @@
+namespace mirror.runtime
+
+priv fn compact_fixture() -> Source fails { Error } {
+    let registry = Registry.new()
+    registry.register(Controller { name: "message", annotation: "actual" })?
+    let policy = Predicate {
+        registry, eligible: |obj| !obj.metadata.uid.is_empty(),
+        desired: |c, obj| .Ok(lookup(obj.data, c.name)),
+    }
+    Source { queue: mirror.workqueue.Queue.new(), cached: true, store: ObjectStore.new("dev", false),
+        live: Map.new<str, str>(), policy }
+}
+
+priv fn compact_item(name: str, rv: str, desired: str) -> Object from {} {
+    let fields = Map.new<str, str>()
+    fields.insert("message", desired.clone())
+    let annotations = Map.new<str, str>()
+    annotations.insert("actual", "a")
+    Object { metadata: Metadata {
+        name: name.clone(), ns: "dev", uid: "u", version: rv.clone(), labels: .None, deleting: .None,
+        annotations: .Some(annotations),
+    }, data: .Some(fields) }
+}
+
+test "compact one-shot LIST keeps full rows only for work and silent duplicate revisions" {
+    let src = compact_fixture()?
+    src.policy.compact_seed = true
+    let versions = Map.new<str, str>()
+    for i in 0..10_000 {
+        let row = compact_item("row-$i", "initial", "a")
+        if i % 2 == 1 { row.metadata.uid = "" }
+        compact_observe(mut src, mut versions, move row)?
+    }
+    assert versions.len() == 10_000 && src.store.entries.is_empty() && src.queue.pending() == 0
+    compact_observe(mut src, mut versions, compact_item("row-0", "new", "drift"))?
+    compact_observe(mut src, mut versions, compact_item("row-1", "new", "drift"))?
+    compact_observe(mut src, mut versions, compact_item("row-2", "initial", "silent"))?
+    compact_observe(mut src, mut versions, compact_item("row-2", "new", "silent"))?
+    compact_observe(mut src, mut versions, compact_item("row-4", "new", "a"))?
+    compact_observe(mut src, mut versions, compact_item("row-0", "new", "latest"))?
+    assert versions.len() == 9_997 && src.store.entries.len() == 3 && src.queue.pending() == 2
+    assert src.queue.priority("row-0").is_some() && src.queue.priority("row-1").is_some()
+    assert src.queue.priority("row-2").is_none()
+    let .Some(latest) = src.store.get_view("row-0") else { assert false; return }
+    assert lookup(latest.data, "message") == .Some("latest")
+    let .Some(duplicate) = src.store.get_view("row-2") else { assert false; return }
+    assert duplicate.metadata.version == "new"
+}
+
+test "compact one-shot LIST is opt-in and excludes readers, filters, live reads, operators and watches" {
+    let src = compact_fixture()?
+    assert !can_compact_seed(src)
+    src.policy.compact_seed = true
+    assert can_compact_seed(src)
+    src.cached = false
+    assert !can_compact_seed(src)
+    src.cached = true
+    src.watching = true
+    assert !can_compact_seed(src)
+    src.watching = false
+    src.keyed = true
+    assert !can_compact_seed(src)
+    src.keyed = false
+    src.policy.use_cache_reader = true
+    assert !can_compact_seed(src)
+    src.policy.use_cache_reader = false
+    src.policy.with_client = true
+    assert !can_compact_seed(src)
+    src.policy.with_client = false
+    src.policy.filter = .Some(|_event| true)
+    assert !can_compact_seed(src)
+}
+
+test "compact one-shot LIST validates before replacing a version, and retains isolated errors" {
+    let src = compact_fixture()?
+    src.policy.compact_seed = true
+    let versions = Map.new<str, str>()
+    compact_observe(mut src, mut versions, compact_item("a", "initial", "a"))?
+    let wrong = compact_item("a", "initial", "drift")
+    wrong.metadata.ns = "other"
+    assert (try compact_observe(mut src, mut versions, move wrong)).is_err()
+    assert (try compact_observe(mut src, mut versions, compact_item("a", "", "drift"))).is_err()
+    assert versions.len() == 1 && src.store.entries.is_empty()
+    src.policy.desired = |_c, _obj| .Err(Error { message: "invalid field" })
+    src.isolate = true
+    compact_observe(mut src, mut versions, compact_item("a", "next", "x"))?
+    assert src.store.entries.len() == 1 && src.queue.pending() == 1 && versions.is_empty()
+}

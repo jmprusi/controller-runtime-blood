@@ -1,0 +1,112 @@
+# Disposable local clusters only. Install greeting.yaml first and pre-load
+# the matching Linux image on every node. No image is pulled from a registry.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: greeting-lab
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: greeting-worker
+  namespace: greeting-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: greeting-worker
+  namespace: greeting-lab
+rules:
+  - apiGroups: ["lab.example"]
+    resources: ["greetings"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["lab.example"]
+    resources: ["greetings/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["greeting-worker"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: greeting-worker
+  namespace: greeting-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: greeting-worker
+subjects:
+  - kind: ServiceAccount
+    name: greeting-worker
+    namespace: greeting-lab
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeting-worker
+  namespace: greeting-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: greeting-worker
+  template:
+    metadata:
+      labels:
+        app: greeting-worker
+    spec:
+      serviceAccountName: greeting-worker
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: localhost/greeting-operator:lab
+          imagePullPolicy: Never
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          args:
+            - in-cluster
+            - $(POD_NAMESPACE)
+            - --watch
+            - --watch-list
+            - --workers=4
+            - --conditions
+            - --record-events
+            - --event-series-ms=60000
+            - --retry-qps=10
+            - --retry-burst=20
+            - --isolate-errors
+            - --leader-elect
+            - --leader-election-warmup
+            - --leader-election-release-on-cancel
+            - --leader-election-namespace=$(POD_NAMESPACE)
+            - --leader-election-id=greeting-worker
+            - --leader-election-identity=$(POD_UID)
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

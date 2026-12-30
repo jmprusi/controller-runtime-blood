@@ -1,0 +1,105 @@
+namespace bloodclient
+
+// Deliberately refuse one subscription from add_handler, after start has
+// succeeded. A later successful subscription never reports initial sync.
+priv struct OnlineJobs {
+    events: view std.sync.Channel<str>,
+    active: view std.sync.Atomic<bool>,
+    refuse: bool = false,
+}
+
+priv fn mark_online(active: std.sync.Atomic<bool>, value: bool) -> bool { active.swap(value, .SeqCst) }
+
+impl mirror.runtime.Informer<ExternalJob> for OnlineJobs {
+    fn add_handler(h: OnlineJobs) -> u64 fails { mirror.runtime.Error } {
+        if h.refuse { fail mirror.runtime.Error { message: "late source rejected" } }
+        if mark_online(h.active, true) { fail mirror.runtime.Error { message: "duplicate subscription" } }
+        1
+    }
+    fn handler_synced(h: OnlineJobs, id: u64) -> bool { false }
+    fn next_event(h: OnlineJobs, id: u64) -> Option<mirror.runtime.InformerEvent<ExternalJob>> fails { mirror.runtime.Error } {
+        let version = h.events.recv() ?? return .None
+        let initial = version == "attached"
+        .Some(.Create { item: ExternalJob { version }, initial })
+    }
+    fn remove_handler(h: OnlineJobs, id: u64) {
+        let _ = mark_online(h.active, false)
+    }
+}
+
+impl mirror.runtime.SourceHandler<bool> for OnlineJobs {
+    fn start(h: OnlineJobs, refuse: bool, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {}
+    fn run(h: OnlineJobs, refuse: bool, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        let feed = OnlineJobs { events: h.events, active: h.active, refuse }
+        out.listen_informer<ExternalJob, OnlineJobs>(feed, job_selected, route_job)?
+    }
+}
+
+priv layer PublishOnline(registry: mirror.runtime.WatchSources<bool>, startup: mirror.runtime.InformerChannel<ExternalJob>,
+    events: std.sync.Channel<str>, active: std.sync.Atomic<bool>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        if req.controller == "main" {
+            match req.name {
+                "boot" => startup.publish(.Create { item: ExternalJob { version: "boot" }, initial: true })?,
+                "refuse" => {
+                    let result = try registry.watch_informer(true)
+                    if !(result is .Err(err) && err.message == "late source rejected") || active.load(.SeqCst) {
+                        fail mirror.runtime.Error { message: "missed attachment failure" }
+                    }
+                    startup.publish(.Create { item: ExternalJob { version: "survivor" }, initial: false })?
+                },
+                "attach" => {
+                    registry.watch_informer(false)?
+                    if !active.load(.SeqCst) || events.send("attached").is_err() {
+                        fail mirror.runtime.Error { message: "watch returned before attachment" }
+                    }
+                },
+                "emit" => {
+                    if events.send("fresh").is_err() { fail mirror.runtime.Error { message: "missing handler" } }
+                    startup.publish(.Create { item: ExternalJob { version: "last" }, initial: false })?
+                },
+                _ => {},
+            }
+        }
+        read_marker(mut api, "${req.controller}-${req.name}")?
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+priv fn serve_late_informer(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let events = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move events)
+    let active = std.sync.Atomic.new(false)
+    defer { let _ = std.sync.Atomic.into_inner(move active) }
+    let startup = mirror.runtime.InformerChannel.new<ExternalJob>(1)?
+    defer mirror.runtime.InformerChannel.release(move startup)
+    defer startup.close()
+    let registry = mirror.runtime.WatchSources.new<bool>(1)?
+    defer mirror.runtime.WatchSources.release(move registry)
+    run_late_informer(endpoint, ns, registry, startup, events, active)?
+    if active.load(.SeqCst) { fail mirror.runtime.Error { message: "subscription remained active" } }
+}
+
+priv fn run_late_informer(endpoint: str, ns: str, registry: mirror.runtime.WatchSources<bool>,
+    startup: mirror.runtime.InformerChannel<ExternalJob>, events: std.sync.Channel<str>, active: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.new<mirror.runtime.CombinedController<ExternalJob,
+        mirror.runtime.InformerChannel<ExternalJob>, JobFeed, bool, OnlineJobs>>()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let plan = mirror.runtime.ControllerBuilder.new(move config)
+    plan.name = "main"
+    plan.complete_informer_sources(mut manager, mirror.runtime.InformerBinding { source: startup, handler: JobFeed {} },
+        mirror.runtime.SourceBinding { registry, handler: OnlineJobs { events, active } })?
+    plan.name = "peer"
+    plan.complete(mut manager, mirror.runtime.CombinedController.plain())?
+    provide { PublishOnline(registry, startup, events, active) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

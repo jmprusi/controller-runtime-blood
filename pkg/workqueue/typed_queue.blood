@@ -1,0 +1,129 @@
+namespace mirror.workqueue
+
+/// One dispatch of a typed key. Return this item to the same dispatcher.
+/// A copy is valid until the first completion. The item is Portable when
+/// K is Portable, and never holds a reference to the scheduler.
+pub struct TypedItem<K> {
+    pub key: K,
+    priv receipt: u64,
+}
+
+/// Single-owner scheduler for application keys. Equality and hashing belong
+/// to K. Only opaque internal names reach the priority and deadline heaps.
+/// Keep equality and hashes stable while a key is pending.
+///
+///     let q = mirror.workqueue.TypedQueue.new<str>()
+///     q.add("builds/weekly")
+///     if q.take(now_ns) is .Some(item) {
+///         let _ = q.finish_after(item, now_ns, 60_000)
+///     }
+pub struct TypedQueue<K> {
+    priv queue: Queue,
+    priv ids: Map<K, str>,
+    priv keys: Map<str, K>,
+    priv receipts: Map<str, u64>,
+    priv serial: u64 = 0,
+}
+
+pub fn TypedQueue.new<K: Eq + std.Hash + std.Clone>() -> TypedQueue<K> {
+    TypedQueue.with_policy<K>(RetryPolicy {})
+}
+
+/// Use RetryPolicy { attempts: 0 } for unlimited attempts.
+pub fn TypedQueue.with_policy<K: Eq + std.Hash + std.Clone>(policy: RetryPolicy) -> TypedQueue<K> {
+    TypedQueue {
+        queue: Queue.with_policy(policy), ids: Map.new<K, str>(),
+        keys: Map.new<str, K>(), receipts: Map.new<str, u64>(),
+    }
+}
+
+/// Attach a dedicated queue meter for up to 32 simultaneous dispatches.
+pub fn TypedQueue.set_metrics<K>(mut q: TypedQueue<K>, meter: std.sync.Mutex<QueueMetrics>) {
+    q.queue.metrics = .Some(meter)
+}
+
+pub fn TypedQueue.pending<K>(q: TypedQueue<K>) -> u64 { q.queue.pending() }
+pub fn TypedQueue.running<K>(q: TypedQueue<K>) -> u64 { q.queue.running() }
+pub fn TypedQueue.next_deadline<K>(q: TypedQueue<K>) -> Option<u64> { q.queue.next_deadline() }
+
+pub fn TypedQueue.num_requeues<K: Eq + std.Hash>(q: TypedQueue<K>, key: K) -> u64 {
+    let .Some(id) = q.ids.lookup(key) else { return 0 }
+    q.queue.num_requeues(id)
+}
+
+pub fn TypedQueue.add<K: Eq + std.Hash + std.Clone>(mut q: TypedQueue<K>, key: K) {
+    q.add_priority(key, 0)
+}
+
+/// Equal pending keys coalesce at their highest priority. A burst while
+/// running requests one follow-up, never another simultaneous dispatch.
+pub fn TypedQueue.add_priority<K: Eq + std.Hash + std.Clone>(mut q: TypedQueue<K>, key: K, priority: i32) {
+    if q.ids.lookup(key) is .Some(id) {
+        q.queue.add_priority(id, priority)
+        return
+    }
+    let id = "${q.serial}"
+    q.serial += 1
+    q.ids.insert(key.clone(), id.clone())
+    q.keys.insert(id.clone(), key.clone())
+    q.queue.add_priority(id, priority)
+}
+
+/// Place due keys ahead of later arrivals even while all workers are busy.
+/// Take also promotes before dispatch.
+pub fn TypedQueue.promote<K>(mut q: TypedQueue<K>, now: u64) {
+    q.queue.promote(now)
+}
+
+/// Promote due work first. All now values use monotonic nanoseconds.
+pub fn TypedQueue.take<K: Eq + std.Hash + std.Clone>(mut q: TypedQueue<K>, now: u64) -> Option<TypedItem<K>> {
+    let .Some(id) = q.queue.take(now) else { return .None }
+    let .Some(key) = q.keys.lookup(id) else { return .None }
+    // Runtime-wide nonces keep even a receipt from an independently
+    // constructed queue with the same keys from completing this attempt.
+    let receipt = std.sync.next_unique_id()
+    q.receipts.insert(move id, receipt)
+    .Some(TypedItem { key, receipt })
+}
+
+priv fn typed_receipt<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>) -> Option<str> {
+    let .Some(id) = q.ids.lookup(item.key) else { return .None }
+    if q.receipts.lookup(id) != .Some(item.receipt) { return .None }
+    let _ = q.receipts.remove(id)
+    .Some(id)
+}
+
+priv fn retire_typed<K: Eq + std.Hash>(mut q: TypedQueue<K>, id: str) {
+    // An exhausted retry can leave a fresh dirty notification behind.
+    if q.queue.keys.contains(id) { return }
+    if q.keys.remove(id) is .Some(key) { let _ = q.ids.remove(key) }
+}
+
+pub fn TypedQueue.finish<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>) -> bool {
+    q.finish_after(item, 0, 0)
+}
+
+/// Success resets the limiter. A fresh event preempts the delay.
+pub fn TypedQueue.finish_after<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64,
+    delay_ms: u64) -> bool {
+    let .Some(id) = typed_receipt(mut q, item) else { return false }
+    let accepted = q.queue.finish_after(id, now, delay_ms)
+    retire_typed(mut q, id)
+    accepted
+}
+
+/// Apply the limiter without consuming a failed attempt.
+pub fn TypedQueue.poll<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64) -> bool {
+    let .Some(id) = typed_receipt(mut q, item) else { return false }
+    q.queue.poll_with(id, now, .None)
+}
+
+/// False for a stale receipt or exhaustion. A dirty notification survives
+/// exhaustion with a fresh budget. The floor is measured in milliseconds.
+pub fn TypedQueue.retry<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64,
+    floor_ms: u64) -> bool {
+    let .Some(id) = typed_receipt(mut q, item) else { return false }
+    let scheduled = q.queue.retry(id, now, floor_ms)
+    retire_typed(mut q, id)
+    scheduled
+}

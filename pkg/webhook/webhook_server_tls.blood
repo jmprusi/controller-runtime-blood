@@ -1,0 +1,98 @@
+namespace mirror.runtime
+
+// Reuse the nonblocking record buffers and I/O helpers of the API client.
+// The server path only reads authenticated application records.
+priv fn webhook_handshake(mut peer: Client, fd: std.os.Fd, server: ServingIdentity, deadline: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error, std.sys.IoError } {
+    // Do not pin a certificate, refresh the files or consume entropy for
+    // idle TCP connections that never start a TLS handshake.
+    let rx = std.bytes.Bytes.new()
+    if receive_raw(mut peer.slot, fd, mut rx, deadline)? == 0 {
+        fail interrupted_exchange("truncated TLS handshake")
+    }
+    let random = std.sys.Random.bytes(32) ?? fail Error { message: "random source unavailable" }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    let tx = std.bytes.Bytes.new()
+    loop (hs: tls.ServerHandshake = start_webhook_handshake(server, seed)) {
+        let progress = tls.ServerHandshake.step(move hs, mut rx, mut tx)
+            ?? fail Error { message: "webhook TLS handshake failed" }
+        match move progress {
+            .Established { session, peer: _ } => {
+                errdefer tls.Session.abort(move session)
+                send_raw(mut peer.slot, fd, tx, deadline)?
+                peer.rx = rx
+                save_session(mut peer, move session)
+                break
+            },
+            .NeedMore { hs: waiting } => {
+                errdefer { let _ = tls.ServerHandshake.abort(move waiting) }
+                send_raw(mut peer.slot, fd, tx, deadline)?
+                tx.clear()
+                if receive_raw(mut peer.slot, fd, mut rx, deadline)? == 0 {
+                    fail interrupted_exchange("truncated TLS handshake")
+                }
+                continue(move waiting)
+            },
+        }
+    }
+}
+
+priv fn webhook_read(mut peer: Client, fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    loop {
+        if open_records(mut peer, fd, mut buf, deadline)? is .Some(n) { return n }
+        let rx = std.mem.replace(mut peer.rx, std.bytes.Bytes.new())
+        if receive_raw(mut peer.slot, fd, mut rx, deadline)? == 0 { return 0 }
+        peer.rx = rx
+    }
+}
+
+// Both HTTPS servers send one response per connection, followed by close_notify.
+priv fn send_server_response(mut peer: Client, fd: std.os.Fd, wire: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let .Some(session) = move peer.session.take() else { fail Error { message: "TLS session missing" } }
+    defer tls.Session.abort(move session)
+    let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(wire.len()))
+    if session.seal(wire, mut tx).is_err() { fail Error { message: "TLS write failed" } }
+    session.close_notify_in_place(mut tx)
+    send_raw(mut peer.slot, fd, tx, deadline)?
+}
+
+priv fn webhook_peer(fd: std.os.Fd, server: ServingIdentity, metrics: Option<view WebhookMetrics>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, WebhookHTTP } fails { Error, std.sys.IoError } {
+    let peer = connectable(Endpoint { authority: "", token: "", addresses: [], config: .None })
+    defer close_client(move peer)
+    let deadline = timeout()
+    webhook_handshake(mut peer, fd, server, deadline)?
+    let request = WebhookExchange {}
+    defer {
+        if request.admitted && peer_drain(metrics) is .Some(d) { complete_webhook(d) }
+    }
+    let logger = admission_logger(server.settings, server.admission_sequence)
+    let (response, media) = try { webhook_request(mut peer, fd, deadline, server.settings, logger, metrics, mut request)? } catch {
+        Error { .. } | std.json.Bad { .. } => (WebhookResponse { code: 400, body: "" }, PLAIN_REPLY),
+        err => {
+            finish_webhook(metrics, request.observation, 400)
+            fail err
+        },
+    }
+    if !request.admitted && peer_drain(metrics) is .Some(d) && d.stopping.is_set() { return }
+    finish_webhook(metrics, request.observation, response.code)
+    let wire = webhook_wire(response, media, request.head)
+    send_server_response(mut peer, fd, wire, timeout())?
+    if response.code >= 400 && request.uploading {
+        // Send the alert and FIN before dropping an in-flight upload. A short
+        // discard of queued ciphertext prevents TCP reset from racing the 413.
+        std.sys.Net.shutdown_write(fd)?
+        let until = std.sync.wait_clock_ns() + 100_000_000
+        let discarded: u64 = 0
+        let buf = std.bytes.Bytes.new()
+        while discarded < 4 * 1024 * 1024 {
+            let count = receive_raw(mut peer.slot, fd, mut buf, until)?
+            if count == 0 { break }
+            discarded += count
+            buf.clear()
+        }
+    }
+}

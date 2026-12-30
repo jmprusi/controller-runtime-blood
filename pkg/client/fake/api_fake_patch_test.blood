@@ -1,0 +1,77 @@
+namespace mirror.runtime
+
+priv fn fake_patch_request(fake: ApiFake, path: str, body: str) -> Response from {} fails { Error } {
+    scripted_reply(fake.script, WireRequest { method: "PATCH", path, media: "application/json-patch+json", body })?
+}
+
+test "fake JSON Patch preserves nulls, numeric precision, empty keys and escaped pointer tokens" {
+    let source = r#"{"spec":{"":{"a/b~":1.00},"~1":[9007199254740993,null,{"a":"β"}]}}"#
+    let patch = r#"[
+        {"op":"test","path":"/spec//a~1b~0","value":1e0},
+        {"op":"test","path":"/spec/~01/1","value":null},
+        {"op":"test","path":"/spec/~01/0","value":9007199254740993},
+        {"op":"copy","from":"/spec/~01/0","path":"/spec//big"},
+        {"op":"move","from":"/spec/~01/1","path":"/spec/~01/-"},
+        {"op":"move","from":"/spec/~01/0","path":"/spec/~01/0"},
+        {"op":"replace","path":"/spec/~01/1/a","value":null},
+        {"op":"add","path":"/spec/0","value":false},
+        {"op":"add","path":"/spec/-","value":"literal"},
+        {"op":"add","path":"/spec/~01/3","value":true},
+        {"op":"copy","from":"/spec/","path":"/copy"},
+        {"op":"remove","path":"/spec//a~1b~0"}
+    ]"#
+    let expected = r#"{"spec":{"":{"big":9007199254740993},"~1":[9007199254740993,{"a":null},null,true],"0":false,"-":"literal"},"copy":{"a/b~":1.00,"big":9007199254740993}}"#
+    let result = fake_json_patch(source, patch)?
+    assert child_matches(document(expected)?, document(result)?, true)?
+    assert result.contains("1.00") && result.contains("9007199254740993")
+    let replacement = r#"[{"op":"replace","path":"","value":{"items":[2]}},{"op":"test","path":"","value":{"items":[2]}}]"#
+    assert fake_json_patch(source, replacement)? == r#"{"items":[2]}"#
+}
+
+test "fake JSON Patch rejects invalid paths, ambiguous documents and identity changes atomically" {
+    let fake = ApiFake.new([fake_node()])?
+    defer ApiFake.close(move fake)
+    let path = "/api/v1/nodes/n"
+    let raw = r#"{"metadata":{"name":"n"},"spec":{"items":[0,1],"n":9007199254740993}}"#
+    let first = fake_exchange(fake, "POST", "/api/v1/nodes", raw)?
+    assert first.code == 201
+    for patch in [
+        "{}", "null",
+        r#"[{"op":"remove","path":""}]"#,
+        r#"[{"op":"remove","path":"/kind"}]"#,
+        r#"[{"op":"remove","path":"/metadata/uid"}]"#,
+        r#"[{"op":"replace","path":"/metadata/name","value":"other"}]"#,
+        r#"[{"op":"add","path":"/metadata/namespace","value":"other"}]"#,
+        r#"[{"op":"test","path":"/spec/n","value":9007199254740992}]"#,
+        r#"[{"op":"test","path":"/missing","value":null}]"#,
+        r#"[{"op":"remove","path":"/spec/items/-"}]"#,
+        r#"[{"op":"add","path":"/spec/items/03","value":99}]"#,
+        r#"[{"op":"replace","path":"/spec/items/01","value":1}]"#,
+        r#"[{"op":"add","path":"/spec/items/+1","value":1}]"#,
+        r#"[{"op":"remove","path":"/spec/items/-1"}]"#,
+        r#"[{"op":"add","path":"/spec/items/18446744073709551616","value":1}]"#,
+        r#"[{"op":"remove","path":"/spec/n"},{"op":"copy","from":"/spec/n","path":"/n"}]"#,
+        r#"[{"op":"move","from":"/spec/items","path":"/spec/items/0"}]"#,
+        r#"[{"op":"move","from":"/spec/n","path":"/spec/items/9"}]"#,
+        r#"[{"op":"replace","path":"/missing","value":1}]"#,
+        r#"[{"op":"add","path":"/spec/n/a","value":1}]"#,
+        r#"[{"op":"add","path":"/bad~2","value":1}]"#,
+        r#"[{"op":"add","path":"/n","value":{"n":1,"\u006e":2}}]"#,
+        r#"[{"op":"add","path":"/n","value":1,"op":"remove"}]"#,
+    ] {
+        let reply = fake_patch_request(fake, path, patch)?
+        assert reply.code == 422
+        assert fake_exchange(fake, "GET", path, "")?.body == first.body
+    }
+    let conflict = r#"[{"op":"replace","path":"/metadata/uid","value":"other"}]"#
+    assert fake_patch_request(fake, "$path/status", conflict)?.code == 409
+    assert fake_patch_request(fake, "$path?dryRun=All", conflict)?.code == 204
+    assert fake_exchange(fake, "GET", path, "")?.body == first.body
+    let changed = fake_patch_request(fake, path, r#"[{"op":"replace","path":"/spec/n","value":3}]"#)?
+    let obj = Object.from_json(changed.body)?
+    assert changed.code == 200 && obj.metadata.generation == 2 && obj.metadata.version == "2"
+    let status = fake_patch_request(fake, "$path/status", r#"[{"op":"add","path":"/status","value":{"ready":true}}]"#)?
+    let next = Object.from_json(status.body)?
+    assert status.code == 200 && next.metadata.generation == 2 && next.metadata.version == "3"
+    assert document(next.raw)?.field("spec")?.field("n")?.as_u64()? == 3
+}

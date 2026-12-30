@@ -1,0 +1,61 @@
+namespace mirror.runtime
+
+test "streaming snapshot commits only at the annotated bookmark and retains same-frame live events" {
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true, strip: true, metadata_only: true }
+    let version = ""
+    frames.pending.push_str(r#"{"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x","namespace":"dev","uid":"uid-1","resourceVersion":"9"},"data":{"note":"private"}}}"#)
+    frames.pending.push_str(r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11","annotations":{"k8s.io/initial-events-end":"false"}}}}"#)
+    let .Item { obj, deleted } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert !deleted && version.is_empty() && frames.initial
+    assert document(obj.raw)?.get_field("data")?.is_none()
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert frames.initial && version.is_empty()
+    frames.pending.push_str(r#"{"type":"BOOKMARK","object":{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":{"resourceVersion":"12","managedFields":[{}],"annotations":{"k8s.io/initial-events-end":"true"}}}}"#)
+    frames.pending.push_str(r#"{"type":"DELETED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x","namespace":"dev","uid":"uid-1","resourceVersion":"13"}}}"#)
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Boundary
+    assert !frames.initial && version == "12"
+    let .Item { obj: gone, deleted: removed } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert removed && gone.metadata.name == "x" && version == "13"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+}
+
+test "initial streaming duplicate keys include namespace and initial deletes are invalid" {
+    let r = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    let snapshot = InitialEvents {}
+    let obj = Object { data: .None }
+    obj.metadata.name = "demo"
+    obj.metadata.ns = "dev"
+    add_initial_event(mut snapshot, r, obj.clone())?
+    obj.metadata.ns = "qa"
+    add_initial_event(mut snapshot, r, obj.clone())?
+    assert (try add_initial_event(mut snapshot, r, move obj)).is_err()
+    assert snapshot.items.len() == 2
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true }
+    let version = ""
+    frames.pending.push_str(r#"{"type":"DELETED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x","namespace":"dev","uid":"uid-1","resourceVersion":"13"}}}"#)
+    let result: Option<WatchFrame> = try next_watch_frame(mut frames, r, false, mut version)
+    assert result.is_none() && version.is_empty() && frames.initial
+}
+
+test "only v1 Status objects can expire a watch" {
+    let r = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    for raw in [r#"{"type":"ERROR","object":{"code":410}}"#,
+                r#"{"type":"ERROR","object":{"apiVersion":"v1","kind":"ConfigMap","code":410}}"#,
+                r#"{"type":"ERROR","object":{"apiVersion":"other/v1","kind":"Status","code":410}}"#] {
+        let frames = WatchBuffer { pending: std.bytes.Bytes.new(), initial: true }
+        frames.pending.push_str(raw)
+        let version = ""
+        let result: Option<WatchFrame> = try next_watch_frame(mut frames, r, false, mut version)
+        assert result.is_none() && version.is_empty()
+        let raw_client = std.bytes.Bytes.new()
+        raw_client.push_str(raw)
+        try {
+            let _ = next_event(mut raw_client, true, .None)?
+            assert false
+        } catch {
+            Error { message, code, .. } => { assert message == "invalid watch status" && code == 0 },
+            std.json.Bad { .. } => assert false,
+        }
+    }
+}

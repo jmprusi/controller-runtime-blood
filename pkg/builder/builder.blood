@@ -1,0 +1,202 @@
+namespace mirror.runtime
+
+/// How a secondary event reaches this controller's queue. Requests and
+/// Handler resolve Managed.request_mapping and Managed.request_handler.
+/// Fields and Events join within the primary namespace via field paths or
+/// Managed.mapping. They never imply a cross-namespace join.
+pub enum WatchRoute {
+    RequestField { path: str },
+    Requests,
+    Handler,
+    EventFields { fields: RequestEventFields },
+    Fields { event: str, root: str },
+    Events,
+}
+
+priv struct BuilderOwner { child: Resource, parent: Option<Resource> = .None }
+priv struct BuilderWatch { resource: Resource, route: WatchRoute }
+
+priv enum BuilderOption {
+    EveryOwner,
+    Metadata,
+    StripManagedFields,
+    StripStatus,
+    Transform,
+    Select { selectors: WatchSelectors },
+    SelectNamespace { ns: str, selectors: WatchSelectors },
+    Filter { filter: str },
+    Index { field: str, callback: bool },
+}
+
+priv struct BuilderSetting { resource: Resource, option: BuilderOption }
+
+/// A detached plan for one registration. Configure the primary through
+/// config (including workers, event_filters and retry). No manager state
+/// is changed until complete. A blank name defaults to lowercase kind.
+pub struct ControllerBuilder {
+    pub name: str = "",
+    pub config: Registration,
+    pub cache_sync_timeout_ms: u64 = 0,
+    pub election: Option<ControllerElection> = .None,
+    priv owners: Vec<BuilderOwner> = [],
+    priv routes: Vec<BuilderWatch> = [],
+    priv settings: Vec<BuilderSetting> = [],
+}
+
+pub fn ControllerBuilder.new(move config: Registration) -> ControllerBuilder from {} {
+    ControllerBuilder { config }
+}
+
+/// Each owns call watches a direct dependent of the primary. Specify the
+/// actual watch namespace, including "" for a cluster-scoped child.
+pub fn ControllerBuilder.owns(mut b: ControllerBuilder, child: Resource) {
+    b.owners.push(BuilderOwner { child: child.clone() })
+}
+
+/// A deeper edge must reference an earlier owner or the primary.
+pub fn ControllerBuilder.owns_under(mut b: ControllerBuilder, child: Resource, parent: Resource) {
+    b.owners.push(BuilderOwner { child: child.clone(), parent: .Some(parent.clone()) })
+}
+
+pub fn ControllerBuilder.watches(mut b: ControllerBuilder, resource: Resource, move route: WatchRoute) {
+    b.routes.push(BuilderWatch { resource: resource.clone(), route })
+}
+
+priv fn setting(mut b: ControllerBuilder, resource: Resource, move option: BuilderOption) {
+    b.settings.push(BuilderSetting { resource: resource.clone(), option })
+}
+
+pub fn ControllerBuilder.match_every_owner(mut b: ControllerBuilder, child: Resource) {
+    setting(mut b, child, .EveryOwner)
+}
+
+pub fn ControllerBuilder.watch_metadata(mut b: ControllerBuilder, resource: Resource) {
+    setting(mut b, resource, .Metadata)
+}
+
+pub fn ControllerBuilder.strip_managed_fields(mut b: ControllerBuilder, resource: Resource) {
+    setting(mut b, resource, .StripManagedFields)
+}
+
+pub fn ControllerBuilder.strip_status(mut b: ControllerBuilder, resource: Resource) {
+    setting(mut b, resource, .StripStatus)
+}
+
+pub fn ControllerBuilder.transform_watch(mut b: ControllerBuilder, resource: Resource) {
+    setting(mut b, resource, .Transform)
+}
+
+pub fn ControllerBuilder.select_watch(mut b: ControllerBuilder, resource: Resource, move selectors: WatchSelectors) {
+    setting(mut b, resource, .Select { selectors })
+}
+
+pub fn ControllerBuilder.select_namespace_watch(mut b: ControllerBuilder, resource: Resource, ns: str,
+    move selectors: WatchSelectors) {
+    setting(mut b, resource, .SelectNamespace { ns: ns.clone(), selectors })
+}
+
+/// Filter a secondary with the same names as Manager.watch_filter.
+/// For the primary, use config.event_filters.add(...).
+pub fn ControllerBuilder.watch_filter(mut b: ControllerBuilder, resource: Resource, filter: str) {
+    setting(mut b, resource, .Filter { filter: filter.clone() })
+}
+
+pub fn ControllerBuilder.index_field(mut b: ControllerBuilder, resource: Resource, path: str) {
+    setting(mut b, resource, .Index { field: path.clone(), callback: false })
+}
+
+pub fn ControllerBuilder.index_callback(mut b: ControllerBuilder, resource: Resource, alias: str) {
+    setting(mut b, resource, .Index { field: alias.clone(), callback: true })
+}
+
+priv fn install_route<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    primary: Resource, source: BuilderWatch) fails { Error } {
+    let r = source.resource
+    if r.ns != primary.ns { fail Error { message: "builder mappings require the same scope as the primary" } }
+    match source.route {
+        .RequestField { path } => m.map_request_field(name, r, path)?,
+        .Requests => m.map_requests(name, r)?,
+        .Handler => m.handle_requests(name, r)?,
+        .EventFields { fields } => m.handle_request_fields(name, r, fields)?,
+        .Fields { event, root } => m.map_fields(name, r.version, r.kind, FieldPaths { event, root })?,
+        .Events => m.map_events(name, r.version, r.kind)?,
+    }
+}
+
+priv fn install_setting<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    item: BuilderSetting) fails { Error } {
+    let r = item.resource
+    // Manager options that accept only GVK must not silently target a
+    // different scope from the one the caller passed to this builder.
+    let entry = m.entries[m.entries.len() - 1]
+    if !(static_resource(entry, r) is .Some(actual) && dynamic_resource(actual, r)) {
+        fail Error { message: "builder option requires a watched resource in the same scope" }
+    }
+    match item.option {
+        .EveryOwner => m.match_every_owner(name, r.version, r.kind)?,
+        .Metadata => m.watch_metadata(name, r.version, r.kind)?,
+        .StripManagedFields => m.strip_managed_fields(name, r.version, r.kind)?,
+        .StripStatus => m.strip_status(name, r.version, r.kind)?,
+        .Transform => m.transform_watch(name, r.version, r.kind)?,
+        .Select { selectors } => m.select_watch(name, r.version, r.kind, selectors.clone())?,
+        .SelectNamespace { ns, selectors } => m.select_namespace_watch(name, r.version, r.kind, ns, selectors.clone())?,
+        .Filter { filter } => m.watch_filter(name, r.version, r.kind, filter)?,
+        .Index { field, callback } => register_index(mut m, name, r, field, callback)?,
+    }
+}
+
+priv fn configure_builder<R: Reconciler + Managed + std.Shareable>(b: ControllerBuilder, mut m: Manager<R>,
+    name: str) fails { Error } {
+    let root = b.config.resource
+    // Index into the plan directly. A loop-local view passed through
+    // Manager<R> can otherwise outlive the iteration for borrowed policies.
+    for i in 0..b.owners.len() {
+        if b.owners[i].parent is .Some(parent) { m.owns_from(name, b.owners[i].child, .Some(parent))? }
+        else { m.owns_from(name, b.owners[i].child, .Some(root))? }
+    }
+    for i in 0..b.routes.len() { install_route(mut m, name, root, b.routes[i])? }
+    for i in 0..b.settings.len() { install_setting(mut m, name, b.settings[i])? }
+    if b.election is .Some(mode) { m.set_controller_election(name, mode)? }
+    // The setter validates before insertion. Keep this the final fallible
+    // operation so rollback never removes a pre-existing named override.
+    if b.cache_sync_timeout_ms != 0 { m.set_cache_sync_timeout(name, b.cache_sync_timeout_ms)? }
+}
+
+priv fn builder_name(b: ControllerBuilder) -> str from {} {
+    if b.name.is_empty() { std.text.lower(b.config.resource.kind) } else { b.name.clone() }
+}
+
+/// Install one complete registration. Declaration errors leave the manager
+/// unchanged. As with direct registration, discovery and checks involving
+/// the whole manager (such as shared mode) still run at manager startup.
+pub fn ControllerBuilder.complete<R: Reconciler + Managed + std.Shareable>(b: ControllerBuilder,
+    mut m: Manager<R>, move policy: R) fails { Error } {
+    let name = builder_name(b)
+    m.register(name, b.config.clone(), move policy)?
+    // Exclusive manager access and the unique name guarantee that all
+    // registration-local operations below select only this new last entry.
+    errdefer { let _ = try m.entries.pop() }
+    configure_builder(b, mut m, name)?
+}
+
+/// Install a watched request registration and its typed worker queue as
+/// one operation. Use the returned route for projection and the runnable.
+pub fn ControllerBuilder.complete_typed<K: Eq + std.Hash + std.Clone + std.Portable>(b: ControllerBuilder,
+    mut m: Manager<RequestController>, controller: TypedController) -> TypedRoute<K> from {} fails { Error } {
+    b.complete_typed_with(mut m, RequestController {}, controller)?
+}
+
+/// A custom policy supplies Managed predicates, handlers and external
+/// sources. The worker stage inherits this registration's election mode.
+pub fn ControllerBuilder.complete_typed_with<R: Reconciler + Managed + std.Shareable,
+    K: Eq + std.Hash + std.Clone + std.Portable>(b: ControllerBuilder,
+    mut m: Manager<R>, move policy: R, controller: TypedController) -> TypedRoute<K> from {} fails { Error } {
+    let name = builder_name(b)
+    let route = m.register_typed_with<R, K>(name, b.config.clone(), move policy, controller)?
+    errdefer {
+        let _ = try m.runnables.pop()
+        let _ = try m.entries.pop()
+    }
+    configure_builder(b, mut m, name)?
+    route
+}

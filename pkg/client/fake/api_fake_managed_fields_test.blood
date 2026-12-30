@@ -1,0 +1,180 @@
+namespace mirror.runtime
+
+priv fn managed_widget() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    ApiFake.new([FakeResource {
+        descriptor, plural: "widgets", status: true, apply: true, return_managed_fields: true,
+    }])?
+}
+
+priv fn managed_entry(manager: str, fields: str, status: bool, update: bool) -> str from {} {
+    let op = if update { "Update" } else { "Apply" }
+    let sub = if status { r#","subresource":"status""# } else { "" }
+    let name = std.json.encode(manager)
+    "{\"manager\":$name,\"operation\":\"$op\",\"apiVersion\":\"lab.example/v1\",\"fieldsType\":\"FieldsV1\",\"fieldsV1\":$fields$sub}"
+}
+
+priv fn expected_owners(raw: str, entries: Vec<str>) fails { Error, std.json.Bad } {
+    let actual = document(raw)?.field("metadata")?.get_field("managedFields")?
+    if entries.is_empty() { assert actual.is_none(); return }
+    let .Some(fields) = actual else { fail Error { message: "missing managed fields" } }
+    let joined = std.text.join(entries, ",")
+    assert child_matches(document("[$joined]")?, fields, true)?
+}
+
+test "fake managed fields require apply support and stay hidden by default" {
+    let descriptor = SchemeType { version: "v1", kind: "Widget", namespaced: true }
+    assert invalid_fake([FakeResource { descriptor, plural: "widgets", return_managed_fields: true }])
+    let fake = widget_store()?
+    defer ApiFake.close(move fake)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let created = api.apply_object(apply_widget(), "sample", r#"{"spec":{"k":"v"}}"#, ApplyOptions { field_manager: "alpha" })?
+        expected_owners(created.raw, [])?
+        let list = api.list_objects(apply_widget(), ListOptions {})?
+        expected_owners(list.items[0].raw, [])?
+    }
+}
+
+test "fake managed fields expose escaped nested keys and atomic lists across co-ownership force and omission" {
+    let fake = managed_widget()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let watch = fake.watch(widget)?
+    defer FakeWatch.close(move watch)
+    let first = r#"{"metadata":{"labels":{"example.org/key":"red"},"annotations":{"a/b~c":"v"}},"spec":{"nested":{"a/b~c":"same","items":[1,2],"empty":{},"unique":123}}}"#
+    let second = r#"{"spec":{"nested":{"a/b~c":"same","items":[1,2]}}}"#
+    let third = r#"{"spec":{"nested":{"a/b~c":"other","items":[1,3]}}}"#
+    let all = r#"{"f:metadata":{"f:annotations":{".":{},"f:a/b~c":{}},"f:labels":{".":{},"f:example.org/key":{}}},"f:spec":{".":{},"f:nested":{".":{},"f:a/b~c":{},"f:empty":{},"f:items":{},"f:unique":{}}}}"#
+    let shared = r#"{"f:spec":{".":{},"f:nested":{".":{},"f:a/b~c":{},"f:items":{}}}}"#
+    let retained = r#"{"f:metadata":{"f:annotations":{".":{},"f:a/b~c":{}},"f:labels":{".":{},"f:example.org/key":{}}},"f:spec":{".":{},"f:nested":{".":{},"f:empty":{},"f:unique":{}}}}"#
+    let a = managed_entry("alpha", all, false, false)
+    let b = managed_entry("beta", shared, false, false)
+    let left = managed_entry("alpha", retained, false, false)
+    let alpha = ApplyOptions { field_manager: "alpha", dry_run: true }
+    let beta = ApplyOptions { field_manager: "beta" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let preview = api.apply_object(widget, "sample", first, alpha)?
+        expected_owners(preview.raw, [a.clone()])?
+        assert preview.metadata.version.is_empty() && api.get_object(widget, "sample")?.is_none() && watch.try_next()?.is_none()
+        alpha.dry_run = false
+        let made = api.apply_object(widget, "sample", first, alpha)?
+        expected_owners(made.raw, [a.clone()])?
+        assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == made.raw
+        let together = api.apply_object(widget, "sample", second, beta)?
+        expected_owners(together.raw, [a.clone(), b.clone()])?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == together.raw
+        assert widget_conflict(mut api, third, beta)
+        beta.force = true
+        beta.dry_run = true
+        let hypothetical = api.apply_object(widget, "sample", third, beta)?
+        expected_owners(hypothetical.raw, [left.clone(), b.clone()])?
+        assert hypothetical.metadata.version == together.metadata.version && watch.try_next()?.is_none()
+        assert api.get_object(widget, "sample")? is .Some(saved) && saved.raw == together.raw
+        beta.dry_run = false
+        let forced = api.apply_object(widget, "sample", third, beta)?
+        expected_owners(forced.raw, [left, b.clone()])?
+        let list = api.list_objects(widget, ListOptions {})?
+        assert list.items.len() == 1 && list.items[0].raw == forced.raw
+        let dropped = api.apply_object(widget, "sample", "{}", alpha)?
+        expected_owners(dropped.raw, [b.clone()])?
+        let patch = Operation { version: "lab.example/v1", kind: "Widget", ns: "dev", name: "sample", verb: "patch", manager: "editor" }
+        let updated = api.execute(patch, r#"{"spec":{"nested":{"items":[2,3]}}}"#)?
+        let edit = managed_entry("editor", r#"{"f:spec":{"f:nested":{"f:items":{}}}}"#, false, true)
+        let remaining = managed_entry("beta", r#"{"f:spec":{".":{},"f:nested":{".":{},"f:a/b~c":{}}}}"#, false, false)
+        expected_owners(updated, [remaining, edit])?
+    }
+}
+
+test "fake managed fields isolate status for the same manager and co-owner on a separate subresource" {
+    let fake = managed_widget()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let owner = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let spec = managed_entry("alpha", r#"{"f:spec":{".":{},"f:name":{}}}"#, false, false)
+    let field = r#"{"f:status":{".":{},"f:phase":{}}}"#
+    let status = managed_entry("alpha", field, true, false)
+    let other = managed_entry("beta", field, true, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let created = api.apply_object(widget, "sample", r#"{"spec":{"name":"original"}}"#, owner)?
+        expected_owners(created.raw, [spec.clone()])?
+        let ready = api.apply_status(created, r#"{"phase":"ok"}"#, owner)?
+        expected_owners(ready.raw, [spec.clone(), status.clone()])?
+        let together = api.apply_status(ready, r#"{"phase":"ok"}"#, beta)?
+        expected_owners(together.raw, [spec.clone(), status.clone(), other.clone()])?
+        assert status_conflict(mut api, together, r#"{"phase":"stopped"}"#, beta)
+        let change = api.apply_object(widget, "sample", r#"{"spec":{"name":"changed"}}"#, owner)?
+        expected_owners(change.raw, [spec.clone(), status.clone(), other.clone()])?
+        beta.force = true
+        let transferred = api.apply_status(change, r#"{"phase":"stopped"}"#, beta)?
+        let parent = managed_entry("alpha", r#"{"f:status":{}}"#, true, false)
+        expected_owners(transferred.raw, [spec, parent, other])?
+        let fresh = api.list_objects(widget, ListOptions {})?
+        assert fresh.items.len() == 1 && fresh.items[0].raw == transferred.raw
+    }
+}
+
+test "fake managed fields ignore forged metadata and track only changed fields of named ordinary writes" {
+    let fake = managed_widget()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let create = Operation { version: "lab.example/v1", kind: "Widget", ns: "dev", verb: "create", manager: "writer" }
+    let draft = r#"{"metadata":{"name":"sample","managedFields":[{"manager":"forged","operation":"Apply","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{"f:items":{}}}}]},"spec":{"count":"a","items":["original"]}}"#
+    let found = managed_entry("writer", r#"{"f:spec":{".":{},"f:count":{},"f:items":{}}}"#, false, true)
+    let written = managed_entry("writer", r#"{"f:spec":{".":{},"f:items":{}}}"#, false, true)
+    let edited = managed_entry("editor", r#"{"f:spec":{"f:count":{}}}"#, false, true)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let original = api.execute(create, draft)?
+        assert !original.contains("forged")
+        expected_owners(original, [found])?
+        let update = create.clone()
+        update.name = "sample"
+        update.verb = "update"
+        update.manager = "editor"
+        let modified = set_review_field(original, "spec", r#"{"count":"b","items":["original"]}"#)?
+        let response = api.execute(update, modified.replace("writer", "forged"))?
+        expected_owners(response, [edited.clone(), written.clone()])?
+        let edit = ApplyOptions { field_manager: "editor" }
+        assert widget_conflict(mut api, r#"{"spec":{"count":"other"}}"#, edit)
+        let equal = api.apply_object(widget, "sample", r#"{"spec":{"count":"b"}}"#, edit)?
+        let co = managed_entry("editor", r#"{"f:spec":{".":{},"f:count":{}}}"#, false, false)
+        expected_owners(equal.raw, [co, edited, written])?
+        let patch = update.clone()
+        patch.verb = "patch"
+        patch.manager = ""
+        let changed = api.execute(patch, r#"{"metadata":{"managedFields":[]},"spec":{"count":"external"}}"#)?
+        let map_only = managed_entry("editor", r#"{"f:spec":{}}"#, false, false)
+        let unchanged = managed_entry("writer", r#"{"f:spec":{".":{},"f:items":{}}}"#, false, true)
+        expected_owners(changed, [map_only, unchanged])?
+        assert widget_conflict(mut api, r#"{"spec":{"count":"other"}}"#, edit)
+    }
+}
+
+test "fake managed fields decode literal pointers only once and disappear with the last owner" {
+    let fake = managed_widget()?
+    defer ApiFake.close(move fake)
+    let widget = apply_widget()
+    let alpha = ApplyOptions { field_manager: "owner\"a" }
+    let raw = r#"{"spec":{"~1":"literal","/":"slash","quote\"x":"quote",".":"dot"}}"#
+    let tree = r#"{"f:spec":{".":{},"f:~1":{},"f:/":{},"f:quote\"x":{},"f:.":{}}}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(widget, "sample", raw, alpha)?
+        expected_owners(made.raw, [managed_entry(alpha.field_manager, tree, false, false)])?
+        let same = api.apply_object(widget, "sample", raw, alpha)?
+        assert same.raw == made.raw
+        let released = api.apply_object(widget, "sample", "{}", alpha)?
+        expected_owners(released.raw, [])?
+        let list = api.list_objects(widget, ListOptions {})?
+        assert list.items.len() == 1 && list.items[0].raw == released.raw
+    }
+}

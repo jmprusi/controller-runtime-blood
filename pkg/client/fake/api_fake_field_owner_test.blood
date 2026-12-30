@@ -1,0 +1,85 @@
+namespace mirror.runtime
+
+priv fn fake_managed_write(mut client: ApiClient, op: Operation, body: str) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let preview = op.clone()
+    preview.dry_run = true
+    let dry = client.execute(preview, body)?
+    assert dry.is_empty()
+    let reply = client.execute(op, body)?
+    assert !reply.contains("managedFields")
+    reply
+}
+
+test "fake field owner allows ordinary writes and status without dry-run or managed field side effects" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let policy = ClientDefaults { ns: "dev", field_owner: "jobs manager/a&b" }
+        let stored = api.with_defaults<str>(policy) { mut client =>
+            let op = Operation { version: "v1", kind: "Pod", verb: "create" }
+            let created = fake_managed_write(mut client, op, WATCH_POD)?
+            op.name = "a"
+            op.verb = "update"
+            let put = set_review_field(created, "spec", r#"{"nodeName":"assigned"}"#)?
+            let updated = fake_managed_write(mut client, op, put)?
+            assert updated.contains("assigned")
+            op.verb = "patch"
+            op.manager = "other"
+            let patch = r#"{"metadata":{"labels":{"phase":"blue"}}}"#
+            let changed = fake_managed_write(mut client, op, patch)?
+            op.manager = ""
+            op.verb = "update"
+            op.status = true
+            let active = set_review_field(changed, "status", r#"{"phase":"Running"}"#)?
+            let ready = fake_managed_write(mut client, op, active)?
+            assert ready.contains("Running")
+            op.verb = "patch"
+            op.patch_type = "json"
+            let finish = r#"[{"op":"replace","path":"/status/phase","value":"Succeeded"}]"#
+            fake_managed_write(mut client, op, finish)?
+        }?
+        let added = expect_fake_event(stream, "ADDED", "dev", "a")?
+        let assigned = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        let labelled = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        let active = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        let done = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        assert !added.raw.contains("assigned") && assigned.raw.contains("assigned")
+        assert lookup(labelled.metadata.labels, "phase") == .Some("blue")
+        assert active.raw.contains("Running") && done.raw == stored && stream.try_next()?.is_none()
+        let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+        let .Some(item) = api.get_object(target, "a")? else { fail Error { message: "missing pod" } }
+        assert item.raw == stored && item.raw.contains("assigned") && item.raw.contains("Succeeded")
+        assert lookup(item.metadata.labels, "phase") == .Some("blue")
+    }
+}
+
+test "fake field owner rejects malformed or unrelated options before any change" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let first = fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let path = "$POD_PATH/a"
+    let patch = r#"{"spec":{"nodeName":"unsafe"}}"#
+    let valid = "fieldManager=writer%26a%3D0&dryRun=All"
+    assert fake_exchange(fake, "PATCH", "$path?$valid", patch)?.code == 204
+    for option in ["fieldManager=", "fieldManager=%20", "fieldManager=%0a", "fieldManager=%gg",
+                   "fieldManager=a&field%4Danager=b", "fieldManager=writer&dryRun", "dryRun=All&fieldManager=writer&dryRun=All",
+                   "fieldManager=writer&dryRun=all", "fieldManager=writer&watch=true", "fieldManager=writer&fieldValidation=Strict"] {
+        assert fake_exchange(fake, "PATCH", "$path?$option", patch)?.code == 405
+    }
+    for method in ["GET", "DELETE"] {
+        assert fake_exchange(fake, method, "$path?fieldManager=writer", "")?.code == 405
+        assert fake_exchange(fake, method, "$POD_PATH?fieldManager=writer", "")?.code == 405
+    }
+    let url = "$path?fieldManager=writer"
+    let apply = WireRequest { method: "PATCH", path: url, media: "application/apply-patch+yaml", body: patch }
+    assert scripted_reply(fake.script, apply)?.code == 405
+    assert fake_exchange(fake, "GET", path, "")?.body == first.body && stream.try_next()?.is_none()
+}

@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.blood text eol=lf
+*.svg linguist-generated=true
+benchmarks/live.csv linguist-generated=true
+test/bloodclient/src/*_generated.blood linguist-generated=true
+examples/greeting/src/greeting_v1.blood linguist-generated=true
+
+# Unified diffs require a literal space on empty context lines.
+scripts/blood-tls-client/tls.patch whitespace=-blank-at-eol

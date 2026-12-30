@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+// Validate the full patch before applying a retain directive. As in
+// strategicpatch, explicit null removals need not appear in the keep set,
+// and sibling order/deletion directives are not resource fields.
+priv fn fake_retain_keys(mut fields: Map<str, str>, changes: Map<str, str>, raw: str)
+    fails { Error, std.json.Bad } {
+    let keep = Map.new<str, bool>()
+    for name in move std.json.decode<Vec<str>>(raw)? {
+        if name.is_empty() || name.starts_with(r#"$"#) || keep.contains(name) {
+            fail Error { message: "invalid or repeated strategic retain key" }
+        }
+        keep.insert(move name, true)
+    }
+    for name in changes.keys_view() {
+        if name.starts_with(r#"$"#) || keep.contains(name) { continue }
+        if changes.get_view(name) is .Some(value) && value != "null" {
+            fail Error { message: "strategic retain keys omit a changed field" }
+        }
+    }
+    fields.retain { name, _ => keep.contains(name) }
+}
+
+// An order-only member may have disappeared from storage. An explicit
+// deletion of a missing member is also harmless. Never allow the caller
+// to introduce and delete the same value in a single patch.
+priv fn fake_delete_primitives(mut list: FakeStrategicList, rule: str, raw: str, order: Vec<str>) fails { Error, std.json.Bad } {
+    let seen = Map.new<str, bool>()
+    for item in order { seen.insert(item.clone(), true) }
+    let values = document(raw)?
+    loop {
+        let .Some(value) = values.next_elem()? else { break }
+        let item = fake_row_id(mut list, value, rule)?
+        if seen.contains(item) { fail Error { message: "duplicate or contradictory primitive list deletion" } }
+        let _ = list.rows.remove(item)
+        seen.insert(move item, true)
+    }
+}

@@ -1,0 +1,145 @@
+namespace mirror.workqueue
+
+priv fn recent_storage() -> ReadyQueue {
+    ReadyQueue {
+        start: { mut s, name, ns, policy =>
+            s.values.insert("controller", name.clone())
+            s.values.insert("scope", ns.clone())
+            s.positions.insert("limit", policy.attempts)
+        },
+        push: { mut s, move name, priority =>
+            s.priorities.insert(name.clone(), priority)
+            s.rows.push(move name)
+        },
+        touch: { mut s, name, priority =>
+            for i in 0..s.rows.len() {
+                if s.rows[i] != name { continue }
+                let _ = try s.rows.remove(i)
+                s.rows.push(name.clone())
+                s.priorities.insert(name.clone(), priority)
+                s.positions.insert("touch", (s.positions.get_cloned("touch") ?? 0) + 1)
+                break
+            }
+        },
+        pop: { mut s =>
+            if (try s.rows.pop()) is .Ok(key) {
+                let _ = s.priorities.remove(key)
+                .Some(key.clone())
+            } else { .None }
+        },
+        len: { s => s.rows.len() },
+    }
+}
+
+test "object queue reorders touched requests and preserves delayed dirty and retry behavior" {
+    let q = Queue.with_policy(RetryPolicy { base_ms: 50, attempts: 4 })
+    assert q.use_ready_queue("recent", "team", recent_storage())
+    assert !q.use_ready_queue("recent", "other", recent_storage())
+    for key in ["a", "b", "a", "c"] { q.add(key) }
+    assert q.pending() == 3 && q.take(0) == .Some("c")
+    q.add("c")
+    q.add("c")
+    assert q.finish("c")
+    assert q.take(0) == .Some("c") && q.finish("c")
+    assert q.take(0) == .Some("a") && q.finish_after("a", 0, 200)
+    assert q.take(0) == .Some("b") && q.retry("b", 0, 0)
+    assert q.take(49_999_999).is_none() && !q.has_ready()
+    assert q.take(50_000_000) == .Some("b") && q.finish("b")
+    assert q.take(199_999_999).is_none()
+    assert q.take(200_000_000) == .Some("a") && q.finish("a")
+    assert q.valid() && q.pending() == 0
+    if q.storage is .Some(b) {
+        let data = b.view()
+        assert data.data.positions.get_cloned("touch") == .Some(1)
+        assert data.data.positions.get_cloned("limit") == .Some(4)
+        assert data.data.values.get_cloned("controller") == .Some("recent")
+        assert data.data.values.get_cloned("scope") == .Some("team")
+    } else { assert false }
+}
+
+test "object queue raises priority once and reports depth under custom order" {
+    let m = std.sync.Mutex.new(QueueMetrics.new())
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let q = Queue.with_metrics(RetryPolicy {}, "dev+qa", .None, m)
+    assert q.use_ready_queue("team", "dev+qa", recent_storage())
+    q.add_priority("qa/x", 2)
+    q.add_priority("dev/x", 2)
+    q.add_priority("qa/x", 5)
+    q.add_priority("qa/x", 1)
+    if q.storage is .Some(b) {
+        assert b.view().data.priorities.get_cloned("qa/x") == .Some(5)
+        assert b.view().data.positions.get_cloned("touch") == .Some(2)
+    } else { assert false }
+    let stats = m.with { mut value => value.snapshot() }
+    assert stats.adds == 2 && stats.classes == 2 && stats.depth[0] == 1 && stats.depth[1] == 1
+    assert q.take(0) == .Some("qa/x") && q.finish_after("qa/x", 0, 200)
+    q.add_priority("qa/x", 7)
+    assert q.take(0) == .Some("qa/x") && q.finish("qa/x")
+    assert q.take(0) == .Some("dev/x") && q.finish("dev/x")
+    assert q.next_deadline().is_none() && q.valid()
+    let after = m.with { mut value => value.snapshot() }
+    assert after.adds == 3 && after.retries == 1 && after.classes == 3
+    for i in 0..after.classes { assert after.depth[i] == 0 }
+}
+
+test "object queue rebuilds only its own ready storage on expired snapshot" {
+    let a = Queue.new()
+    let b = Queue.new()
+    let hooks = recent_storage()
+    assert a.use_ready_queue("left", "one", hooks)
+    assert b.use_ready_queue("right", "two", hooks)
+    a.add("discard")
+    a.add("discard")
+    b.add("keep")
+    a.discard_snapshot()
+    assert !a.has_ready() && a.pending() == 0 && a.valid()
+    if a.storage is .Some(boxed) {
+        assert boxed.view().data.values.get_cloned("scope") == .Some("one")
+        assert !boxed.view().data.positions.contains("touch")
+    } else { assert false }
+    a.add("fresh")
+    assert b.take(0) == .Some("keep") && b.finish("keep")
+    assert a.take(0) == .Some("fresh") && a.finish("fresh")
+    assert a.valid() && b.valid()
+}
+
+test "object queue detects bad counts at initialization insertion and touch" {
+    for mode in 0..3 {
+        let hooks = recent_storage()
+        if mode == 0 { hooks.start = { mut s, _name, _ns, _policy => s.rows.push("orphan") } }
+        if mode == 1 { hooks.push = { mut _s, move _name, _priority => () } }
+        if mode == 2 { hooks.touch = { mut s, name, _priority => s.rows.push(name.clone()) } }
+        let q = Queue.new()
+        assert q.use_ready_queue("bad", "", hooks) == (mode != 0)
+        q.add("key")
+        q.add("key")
+        assert !q.valid() && q.take(0).is_none() && q.running() == 0
+        q.discard_snapshot()
+        assert !q.valid()
+    }
+}
+
+test "object queue never dispatches unknown running delayed or missing pop keys" {
+    for mode in 0..4 {
+        let hooks = recent_storage()
+        hooks.pop = { mut s =>
+            if (try s.rows.pop()) is .Ok(k) {
+                if k == "bogus" { .Some("not-offered") }
+                else if k == "none" { .None }
+                else { .Some("busy") }
+            } else { .None }
+        }
+        let q = Queue.new()
+        assert q.use_ready_queue("invalid", "*", hooks)
+        if mode < 2 {
+            q.add("busy")
+            assert q.take(0) == .Some("busy")
+            if mode == 1 { assert q.retry("busy", 0, 80) }
+        }
+        if mode == 2 { q.add("bogus") }
+        else if mode == 3 { q.add("none") }
+        else { q.add("other") }
+        assert q.take(0).is_none() && !q.valid()
+        assert q.running() == if mode == 0 { 1u64 } else { 0u64 }
+    }
+}

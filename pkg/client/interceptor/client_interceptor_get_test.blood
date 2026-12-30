@@ -1,0 +1,150 @@
+namespace mirror.runtime
+
+test "client interceptor GET transforms compose without changing the fake store or unrelated calls" {
+    let descriptor = SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "configmaps" }])?
+    defer ApiFake.close(move fake)
+    let input = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev","labels":{"app":"demo"}},"data":{"private":"not-for-output","public":"yes"}}"#
+    let scope = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let saved = api.execute(Operation { verb: "create", version: "v1", kind: "ConfigMap", ns: "dev" }, input)?
+        let ok = api.with_get_transform<bool>({ op, body =>
+            let _ = visits.fetch_add(1, .SeqCst)
+            if op.name != "demo" || !body.contains("not-for-output") {
+                return .Err(Error { message: "unexpected GET" })
+            }
+            let doc = Unstructured.new(body) ?? return .Err(Error { message: "bad object" })
+            let _ = doc.remove_nested(["data", "private"]) ?? return .Err(Error { message: "invalid field" })
+            .Ok(doc.raw())
+        }) { mut outer =>
+            let done = try outer.with_get_transform<bool>({ _op, body =>
+                let _ = visits.fetch_add(1, .SeqCst)
+                if body.contains("not-for-output") { return .Err(Error { message: "invalid transform order" }) }
+                .Ok(body.replace("yes", "visible"))
+            }) { mut inner =>
+                let scope = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+                let got = inner.get_object(scope, "demo") ?? return false
+                let .Some(obj) = got else { return false }
+                let list = inner.list_objects(scope, ListOptions {}) ?? return false
+                !obj.raw.contains("private") && obj.raw.contains("visible") && list.items.len() == 1 &&
+                    list.items[0].raw.contains("not-for-output")
+            }
+            done is .Ok(valid) && valid
+        }?
+        assert ok && visits.load(.SeqCst) == 2 && api.interceptors.is_empty()
+        let .Some(stored) = api.get_object(scope, "demo")? else { assert false; return }
+        assert stored.raw == saved
+    }
+}
+
+test "client interceptor GET transformations protect type metadata status and source identity" {
+    let get = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED }
+    let broken = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED.replace("dev", "qa") }
+    let attempts: Vec<str> = [
+        "", "{}", "[]", EDIT_STORED.replace("dev", "qa"), EDIT_STORED.replace("Greeting", "Other"),
+        EDIT_STORED.replace("lab.example/v1", "lab.example/v2"),
+        EDIT_STORED.replace(r#""uid":"u""#, r#""uid":"other""#),
+        EDIT_STORED.replace(r#""name":"x""#, r#""name":"other""#),
+        EDIT_STORED.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#),
+        EDIT_STORED.replace("example.org/hold", "example.org/drop"),
+        EDIT_STORED.replace("keep", "edited"), EDIT_STORED.replace("false", "true"),
+        EDIT_STORED.replace(r#""metadata":"#, r#""metaData":{},"metadata":"#),
+        EDIT_STORED.replace(r#""spec":"#, r#""sp\u0065c":{},"spec":"#),
+    ]
+    let steps: Vec<ApiStep> = [defaults_discovery(), broken]
+    for row in attempts { steps.push(get.clone()) }
+    let script = ApiScript.new(move steps)?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for i in 0..attempts.len()+1 {
+            let item = if i == 0 { EDIT_STORED } else { attempts[i - 1].clone() }
+            let denied = api.with_get_transform<bool>({ _op, _body =>
+                let _ = visits.fetch_add(1, .SeqCst)
+                .Ok(item.clone())
+            }) { mut scoped =>
+                let reply: Option<Option<Object>> = try scoped.get_object(edit_resource(), "x")
+                reply.is_none()
+            }?
+            assert denied && api.interceptors.is_empty()
+        }
+    }
+    assert visits.load(.Acquire) == attempts.len()
+    assert script.verify()?.len() == attempts.len()+2
+}
+
+test "client interceptor GET transforms skip misses writes metadata and subresources and propagate errors" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x/scale", reply: r#"{"kind":"Scale","apiVersion":"autoscaling/v1"}"# },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+    ])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_get_transform<bool>({ _op, _body =>
+            let _ = visits.fetch_add(1, .SeqCst)
+            .Err(Error { code: 429, message: "pause", retry_after_ms: 75, is_terminal: true })
+        }) { mut inner =>
+            let op = defaults_op("get")
+            op.ns = "dev"
+            let missing = inner.get_object(edit_resource(), "x") ?? return false
+            if !missing.is_none() || !check_rejection(mut inner, op, "") { return false }
+            let meta = inner.get_metadata(edit_resource(), "x") ?? return false
+            if meta.is_none() { return false }
+            op.subresource = "scale"
+            let _ = inner.execute(op, "") ?? return false
+            op.subresource = ""
+            op.verb = "patch"
+            let response = inner.execute(op, "{}") ?? return false
+            response == EDIT_STORED
+        }?
+        assert ok && visits.load(.SeqCst) == 1
+    }
+    assert script.verify()?.len() == 6
+}
+
+test "client interceptor response visits each page and never exposes metadata only fallback bodies" {
+    let first = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"5","continue":"more"},"items":[]}"#
+    let last = r#"{"apiVersion":"lab.example/v1","kind":"GreetingList","metadata":{"resourceVersion":"5"},"items":[]}"#
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "GET", path: DEFAULTS_PATH, reply: first },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?continue=more", reply: last },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 403, reply: "sensitive server diagnostic" },
+    ])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_response_interceptor<bool>({ op, reply =>
+            let i = visits.fetch_add(1, .SeqCst)
+            if !op.metadata_only || !reply.body.is_empty() || (i == 2 && op.continuation != "more") || (i == 3 && reply.http_code != 403) {
+                let _ = visits.fetch_add(100, .SeqCst)
+            }
+            ClientDecision.Proceed
+        }) { mut scoped =>
+            let scope = edit_resource()
+            let row = scoped.get_metadata(scope, "x") ?? return false
+            let list = scoped.list_objects(scope, ListOptions { metadata_only: true }) ?? return false
+            let denied: Option<Option<Object>> = try scoped.get_metadata(scope, "x")
+            row.is_some() && list.items.is_empty() && denied.is_none()
+        }?
+        assert ok && visits.load(.SeqCst) == 4
+    }
+    assert script.verify()?.len() == 5
+}

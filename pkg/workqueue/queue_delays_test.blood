@@ -1,0 +1,247 @@
+namespace mirror.workqueue
+
+// A small test implementation. Quantize to 10ms and prefer the most
+// recently scheduled timer among ties, independent of opaque key sorting.
+priv fn timer_first(s: DelayStorage) -> Option<u64> {
+    let first: Option<u64> = .None
+    for name in s.rows {
+        let when = s.deadlines.lookup(name) ?? return .None
+        first = .Some(std.num.min(first ?? when, when))
+    }
+    first
+}
+
+priv fn timer_remove(mut s: DelayStorage, key: str) {
+    for i in 0..s.rows.len() {
+        if s.rows[i] == key {
+            let _ = try s.rows.remove(i)
+            break
+        }
+    }
+    let _ = s.deadlines.remove(key)
+    let _ = s.priorities.remove(key)
+}
+
+priv fn tick_timers() -> DelayQueue {
+    DelayQueue {
+        start: { mut s, name, ns, policy =>
+            s.values.insert("controller", name.clone())
+            s.values.insert("scope", ns.clone())
+            s.positions.insert("limit", policy.attempts)
+        },
+        put: { mut s, key, floor, priority =>
+            let rem = floor % 10_000_000
+            let deadline = if rem == 0 { floor } else { floor.saturating_add(10_000_000 - rem) }
+            if !s.deadlines.contains(key) { s.rows.push(key.clone()) }
+            s.deadlines.insert(key.clone(), deadline)
+            s.priorities.insert(key.clone(), priority)
+            deadline
+        },
+        next_deadline: timer_first,
+        len: { s => s.rows.len() },
+        cancel: { mut s, key =>
+            s.values.insert("canceled", key.clone())
+            timer_remove(mut s, key)
+        },
+        pop_due: { mut s, now =>
+            let first = timer_first(s) ?? return .None
+            if first > now { return .None }
+            let i = s.rows.len()
+            while i > 0 {
+                i -= 1
+                if s.deadlines.lookup(s.rows[i]) == .Some(first) {
+                    let key = s.rows[i].clone()
+                    timer_remove(mut s, key)
+                    return .Some(move key)
+                }
+            }
+            .None
+        },
+    }
+}
+
+test "object delays round up both retries and requeues and preempt only fixed waits" {
+    let q = Queue.with_policy(RetryPolicy { base_ms: 12, max_ms: 1000 })
+    assert q.use_delay_queue("object-delays", "dev+qa", tick_timers())
+    assert !q.use_delay_queue("another", "*", tick_timers())
+    for name in ["dev/app", "qa/app", "dev/other"] { q.add(name) }
+    assert q.take(0) == .Some("dev/app") && q.finish_after("dev/app", 0, 87)
+    assert q.take(0) == .Some("qa/app") && q.retry("qa/app", 0, 0)
+    assert q.take(0) == .Some("dev/other") && q.finish_after("dev/other", 0, 21)
+    assert q.pending() == 3 && q.next_deadline() == .Some(20_000_000)
+    assert !q.drained() && q.running() == 0
+    q.add("dev/app")
+    q.add("qa/app")
+    assert q.take(5_000_000) == .Some("dev/app") && q.finish("dev/app")
+    assert q.take(19_999_999).is_none() && q.is_retry("qa/app")
+    assert q.take(20_000_000) == .Some("qa/app") && q.retry("qa/app", 20_000_000, 0)
+    assert q.take(29_999_999).is_none()
+    assert q.take(30_000_000) == .Some("dev/other") && q.finish("dev/other")
+    assert q.take(49_999_999).is_none()
+    assert q.take(50_000_000) == .Some("qa/app") && q.finish_after("qa/app", 50_000_000, 3_600_000)
+    assert q.num_requeues("qa/app") == 0 && q.drained() && q.pending() == 1
+    assert q.take(100_000_000).is_none() && q.valid()
+    if q.timers is .Some(b) {
+        assert b.view().data.values.get_cloned("controller") == .Some("object-delays")
+        assert b.view().data.values.get_cloned("scope") == .Some("dev+qa")
+        assert b.view().data.values.get_cloned("canceled") == .Some("dev/app")
+        assert b.view().data.deadlines.lookup("qa/app") == .Some(3_600_050_000_000)
+    } else { assert false }
+}
+
+test "object delays break ties independently then use ready storage and reset each factory" {
+    let a = Queue.new()
+    let b = Queue.new()
+    let hooks = tick_timers()
+    assert a.use_delay_queue("a", "dev", hooks)
+    assert b.use_delay_queue("b", "qa", hooks)
+    assert b.use_ready_queue("b", "qa", recent_storage())
+    for name in ["a", "z"] {
+        a.add(name)
+        b.add(name)
+        assert a.take(0).is_some() && a.finish_after(name, 0, 1)
+        assert b.take(0).is_some() && b.finish_after(name, 0, 2)
+    }
+    assert a.take(10_000_000) == .Some("z") && a.finish("z")
+    assert a.take(10_000_000) == .Some("a") && a.finish("a")
+    a.add("discard")
+    assert a.take(0).is_some() && a.finish_after("discard", 0, 1)
+    a.add("discard")
+    assert a.valid() && a.has_ready()
+    a.discard_snapshot()
+    if a.timers is .Some(t) {
+        assert t.view().data.values.get_cloned("controller") == .Some("a")
+        assert !t.view().data.values.contains("canceled")
+    } else { assert false }
+    assert a.pending() == 0 && b.pending() == 2 && b.drained()
+    assert b.take(10_000_000) == .Some("a") && b.finish("a")
+    assert b.take(10_000_000) == .Some("z") && b.finish("z")
+    assert a.valid() && b.valid() && b.pending() == 0 && b.next_deadline().is_none()
+}
+
+test "object delays keep dirty priority raises retry floors and polls under one reservation" {
+    let q = Queue.with_policy(RetryPolicy { attempts: 2, base_ms: 5 })
+    assert q.use_delay_queue("retries", "*", tick_timers())
+    q.add_priority("old", -5)
+    assert q.take(0) == .Some("old")
+    q.add_priority("old", 3)
+    assert q.retry("old", 0, 52)
+    q.add_priority("old", 7)
+    q.add_priority("old", 6)
+    assert q.next_deadline() == .Some(60_000_000) && q.take(59_999_999).is_none()
+    if q.timers is .Some(t) {
+        assert t.view().data.priorities.lookup("old") == .Some(7)
+        assert t.view().data.deadlines.len() == 1
+    } else { assert false }
+    assert q.take(60_000_000) == .Some("old")
+    q.add_priority("old", -9)
+    assert !q.retry("old", 60_000_000, 50)
+    assert q.next_deadline().is_none() && q.num_requeues("old") == 0
+    assert q.take(60_000_000) == .Some("old") && q.priority("old") == .Some(-9)
+    assert q.poll_with("old", 60_000_000, .None)
+    q.add_priority("old", 2)
+    assert q.drained() && !q.waiting_requeue("old") && q.take(69_999_999).is_none()
+    assert q.take(70_000_000) == .Some("old") && q.priority("old") == .Some(2)
+    q.add("old")
+    q.add("old")
+    assert q.finish_after("old", 70_000_000, 1000)
+    assert q.next_deadline().is_none() && q.take(70_000_000) == .Some("old")
+    assert q.finish_after("old", std.u64.MAX-1, 100)
+    assert q.next_deadline() == .Some(std.u64.MAX)
+    assert q.take(std.u64.MAX) == .Some("old") && q.finish("old")
+    assert q.valid() && q.pending() == 0
+}
+
+test "object delays reject missing early duplicate or inconsistent reservations without dispatch" {
+    for mode in 0..8 {
+        let hooks = tick_timers()
+        if mode == 0 { hooks.start = { mut s, _name, _ns, _policy => s.rows.push("orphan") } }
+        if mode == 1 { hooks.next_deadline = { _s => .Some(0) } }
+        if mode == 2 { hooks.put = { mut _s, _key, floor, _priority => floor } }
+        if mode == 3 {
+            hooks.put = { mut s, key, floor, _priority =>
+                s.rows.push(key.clone())
+                s.deadlines.insert(key.clone(), floor-1)
+                floor-1
+            }
+        }
+        if mode == 4 { hooks.next_deadline = { _s => .None } }
+        if mode == 5 {
+            hooks.put = { mut s, key, floor, _priority =>
+                s.rows.push(key.clone())
+                s.rows.push(key.clone())
+                s.deadlines.insert(key.clone(), floor)
+                floor
+            }
+        }
+        if mode == 6 { hooks.cancel = { mut _s, _key => () } }
+        if mode == 7 {
+            hooks.put = { mut s, key, floor, _priority =>
+                let adjusted = if s.deadlines.contains(key) { floor+1 } else { floor }
+                if !s.deadlines.contains(key) { s.rows.push(key.clone()) }
+                s.deadlines.insert(key.clone(), adjusted)
+                adjusted
+            }
+        }
+        let q = Queue.new()
+        assert q.use_delay_queue("bad", "", hooks) == (mode >= 2)
+        if mode >= 2 {
+            q.add("app")
+            assert q.take(0) == .Some("app")
+            assert q.finish_after("app", 0, 20)
+            if mode == 6 { q.add("app") }
+            if mode == 7 { q.raise_priority("app", 1) }
+        }
+        q.add("fresh")
+        assert !q.valid() && !q.has_ready() && q.take(std.u64.MAX).is_none() && q.running() == 0
+        q.discard_snapshot()
+        assert !q.valid()
+    }
+}
+
+test "object delays detect lying pop results even when counts and minimum look plausible" {
+    for mode in 0..6 {
+        let hooks = tick_timers()
+        hooks.pop_due = { mut s, _now =>
+            let action = s.values.get_cloned("controller") ?? ""
+            if action != "retain" { timer_remove(mut s, "first") }
+            match action {
+                "missing" => Option.None<str>,
+                "unknown" => .Some("bogus"),
+                "early" => .Some("later"),
+                "busy" => .Some("busy"),
+                "ready" => .Some("ready"),
+                _ => .Some("first"),
+            }
+        }
+        let modes = ["missing", "unknown", "early", "busy", "ready", "retain"]
+        let q = Queue.new()
+        assert q.use_delay_queue(modes[mode], "", hooks)
+        q.add("busy")
+        assert q.take(0) == .Some("busy")
+        q.add("first")
+        assert q.take(0) == .Some("first") && q.finish_after("first", 0, 10)
+        q.add("later")
+        assert q.take(0) == .Some("later") && q.finish_after("later", 0, 20)
+        assert q.take(9_999_999).is_none() && q.valid()
+        q.add("ready")
+        assert q.take(10_000_000).is_none() && !q.valid() && q.running() == 1
+        assert q.take(20_000_000).is_none()
+    }
+}
+
+test "object delays reject a repeated pop in one due batch before any worker dispatch" {
+    let hooks = tick_timers()
+    hooks.pop_due = { mut s, _now =>
+        let _ = try s.rows.pop()
+        .Some("z")
+    }
+    let q = Queue.new()
+    assert q.use_delay_queue("duplicate", "*", hooks)
+    for name in ["a", "z"] {
+        q.add(name)
+        assert q.take(0) == .Some(name.clone())
+        assert q.finish_after(name, 0, 1)
+    }
+    assert q.take(10_000_000).is_none() && !q.valid() && q.running() == 0
+}

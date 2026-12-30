@@ -1,0 +1,225 @@
+namespace mirror.runtime
+
+// Match apimachinery's IsGone and IsResourceExpired. A known reason wins
+// over a conflicting HTTP code. Unrecognized reasons fall back to the code.
+priv fn expired(reason: str, code: u64) -> bool {
+    if reason == "Gone" || reason == "Expired" { return true }
+    if code != 410 { return false }
+    for known in ["Unauthorized", "Forbidden", "NotFound", "AlreadyExists",
+                  "Conflict", "Invalid", "ServerTimeout", "StorageReadError",
+                  "Timeout", "TooManyRequests", "BadRequest", "MethodNotAllowed",
+                  "NotAcceptable", "RequestEntityTooLarge", "UnsupportedMediaType",
+                  "InternalError", "ServiceUnavailable"] {
+        if reason == known { return false }
+    }
+    true
+}
+
+priv const MAX_FRAME: u64 = 16 * 1024 * 1024
+
+// Single-resource controllers and independent informer tasks share the
+// transport and decoder. Each caller chooses how to wait for the next read.
+priv struct WatchReader { transfer: Transfer, frames: WatchBuffer }
+priv enum WatchOpening { Open { reader: WatchReader }, Relist { code: u64 } }
+priv struct WatchBuffer {
+    excluded: str = "",
+    transform: LocalTransform = .None,
+    pending: std.bytes.Bytes, offset: u64 = 0, metadata_only: bool = false,
+    strip: bool = false, initial: bool = false,
+}
+priv enum WatchFrame { More, Expired, Boundary, Item { obj: Object, deleted: bool } }
+
+// An expired HTTP status requests a new snapshot before any events arrive.
+priv fn open_watch(mut client: Client, fd: std.os.Fd, move transfer: Transfer, metadata_only: bool, initial: bool,
+    deadline: u64) -> WatchOpening from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    decode_body(mut transfer, mut pending, false)?
+    let code = transfer.headers.code
+    if code == 200 { return .Open { reader: WatchReader { transfer, frames: WatchBuffer { pending, metadata_only, initial } } } }
+    while !(transfer.phase is .Done) {
+        if pending.len() > MAX_FRAME { fail Error { message: "oversized watch error" } }
+        let count = receive_transfer(mut client, fd, mut transfer, deadline)?
+        decode_body(mut transfer, mut pending, count == 0)?
+    }
+    if pending.len() > MAX_FRAME { fail Error { message: "oversized watch error" } }
+    let status = api_status(pending) ?? Status { kind: "", code }
+    let effective = if status.code != 0 { status.code } else { code }
+    if code != 401 && code != 403 && status.reason != "Unauthorized" && status.reason != "Forbidden" {
+        if expired(status.reason, effective) { return .Relist { code: 410 } }
+        if initial && (code == 400 || code == 422) { return .Relist { code } }
+    }
+    let err = watch_api_error(code, pending, transfer.headers.retry_after_ms)
+    if metadata_only { fail metadata_error(err) }
+    fail err
+}
+
+// Only a typed Kubernetes Status may trigger fallback, expiry or retries.
+// A constant diagnostic also avoids echoing fields from a malformed object.
+priv fn check_watch_status(obj: std.json.Cursor) fails { Error, std.json.Bad } {
+    if obj.str_or("kind", "")? != "Status" || obj.str_or("apiVersion", "")? != "v1" {
+        fail Error { message: "invalid watch status" }
+    }
+}
+
+// Return one complete event or request more bytes. Bookmarks advance only
+// the cursor. A partial document at clean EOF can be replayed on reconnect.
+priv fn next_watch_frame(mut frames: WatchBuffer, resource: Resource, legacy: bool, mut version: str) -> WatchFrame from {}
+    fails { Error, std.json.Bad } {
+    // Advance through a batch without shifting its remaining bytes per event.
+    let cursor = std.json.Cursor.new(frames.pending.view_of()[frames.offset..])
+    loop {
+        let doc = try { cursor.next_doc()? } catch {
+            std.json.Bad { found: .End, .. } => break,
+            err => fail err,
+        }
+        let .Some(event) = doc else { break }
+        if event.raw()?.len > MAX_FRAME { fail Error { message: "oversized watch frame" } }
+        let action = event.field("type")?.as_str()?
+        let obj = event.field("object")?
+        if action == "ERROR" {
+            check_watch_status(obj)?
+            let reason = obj.str_or("reason", "")?
+            let code = obj.u64_or("code", 0)?
+            if expired(reason, code) { return .Expired }
+            let err = watch_api_error(0, obj.raw()?, 0)
+            if frames.metadata_only { fail metadata_error(err) }
+            fail err
+        }
+        let item = if legacy {
+            decode_event(obj, resource, true, action == "BOOKMARK")?
+        } else { transform_object(obj, resource, false, action == "BOOKMARK", frames.metadata_only, frames.strip, frames.transform, frames.excluded)? }
+        if action == "BOOKMARK" {
+            if frames.initial {
+                let .Some(annotations) = item.metadata.annotations else { continue }
+                if annotations.lookup("k8s.io/initial-events-end") != .Some("true") { continue }
+                version = item.metadata.version.clone()
+                frames.initial = false
+                frames.offset += cursor.offset()
+                return .Boundary
+            }
+            version = item.metadata.version.clone()
+            continue
+        }
+        if frames.initial && action != "ADDED" { fail Error { message: "unexpected event before initial-events-end" } }
+        if action != "ADDED" && action != "MODIFIED" && action != "DELETED" {
+            if frames.metadata_only { fail Error { message: "unknown metadata watch event" } }
+            fail Error { message: "unknown watch event: $action" }
+        }
+        if !frames.initial { version = item.metadata.version.clone() }
+        let deleted = action == "DELETED"
+        frames.offset += cursor.offset()
+        return .Item { obj: item, deleted }
+    }
+    let consumed = frames.offset + cursor.offset()
+    frames.pending.consume(consumed)
+    frames.offset = 0
+    if frames.pending.len() > MAX_FRAME { fail Error { message: "oversized watch frame" } }
+    .More
+}
+
+priv fn watch_once<M: Managed + std.Shareable>(managed: M, mut client: Client, results: std.sync.ChanSource<Completion>, binding: Binding, selector: str,
+                   mut version: str, mut src: Source, pool: Pool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    if !binding.legacy {
+        recovering_watch(managed, mut client.slot, results, binding, selector, version, mut src, pool)?
+        return false
+    }
+    let path = binding_watch_path(binding, selector, version)?
+    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut client, path, binding.metadata_only, std.u64.MAX, false)?
+    defer std.sys.Net.close_quiet(move fd)
+    let .Open { reader } = open_watch(mut client, fd, move transfer, binding.metadata_only, false, deadline)? else { return false }
+    loop {
+        match move next_watch_frame(mut reader.frames, binding.resource, binding.legacy, mut version)? {
+            .Expired => return false,
+            .Boundary => fail Error { message: "unexpected initial snapshot" },
+            .Item { obj, deleted } => {
+                if deleted {
+                    let key = scope_key(src.store.ns, obj.metadata.ns, obj.metadata.name)
+                    src.store.evict(key)
+                    continue
+                }
+                observe(mut src, move obj)?
+                pump(mut src, pool)?
+            },
+            .More => {
+                if reader.transfer.phase is .Done { return true }
+                let n = read_watch(mut client, fd, results, mut reader.transfer.buf, mut src, pool)?
+                decode_body(mut reader.transfer, mut reader.frames.pending, n == 0)?
+            },
+        }
+    }
+}
+
+// Sleep until the socket, a worker completion or the next delayed key is
+// ready. A quiet watch thus has no polling interval and never hides errors.
+priv fn read_watch(mut client: Client, fd: std.os.Fd, results: std.sync.ChanSource<Completion>,
+                   mut buf: std.bytes.Bytes, mut src: Source, pool: Pool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let secure = client.endpoint.config.is_some()
+    if secure && open_records(mut client, fd, mut buf, timeout())? is .Some(count) { return count }
+    let socket = client.slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+    loop {
+        wait_for_watch(mut client.slot, results, socket, mut src, pool)?
+        let n = try {
+            if secure { std.sys.Net.recv_upto(fd, mut client.rx, 32 * 1024)? }
+            else { std.sys.Net.recv_upto(fd, mut buf, 32 * 1024)? }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            err => fail err,
+        }
+        let count = n
+        if secure {
+            if n == 0 { fail Error { message: "truncated TLS watch" } }
+            let .Some(decoded) = open_records(mut client, fd, mut buf, timeout())? else { continue }
+            count = decoded
+        }
+        let _ = client.slot.remove(socket)?
+        return count
+    }
+}
+
+// Both the direct socket and a producer channel can wake the dispatcher.
+// Worker failures and retry deadlines remain observable on a quiet stream.
+priv fn wait_for_watch(mut slot: std.sync.IoSlot, results: std.sync.ChanSource<Completion>, input: std.sync.WaitSource,
+                       mut src: Source, pool: Pool)
+    needs { std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    loop {
+        pump(mut src, pool)?
+        let deadline: Option<u64> = if src.queue.running() < pool.limit { dispatch_deadline(src) } else { Option.None }
+        let ready = try { std.sync.wait_any(mut slot, [results.source(), input], deadline)? } catch {
+            std.tasks.Cancelled {} => fail Error { message: "watch cancelled" },
+            err => fail err,
+        }
+        if ready == .Some(1) { return }
+        if ready == .Some(0) && slot.chan_recv(results) is .Ok(done) { complete(mut src, move done, pool.observer)? }
+    }
+}
+
+test "controller watch preserves a split document after a complete batch and a bookmark" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new() }
+    let version = "1"
+    frames.pending.push_str(r#"{"type":"ADDED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","resourceVersion":"2"}}}"#)
+    frames.pending.push_str(r#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"Pod","metadata":{"resourceVersion":"3"}}}"#)
+    frames.pending.push_str(r#"{"type":"DELE"#)
+    let .Item { obj, deleted } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert obj.metadata.name == "a" && !deleted && version == "2"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert version == "3"
+    frames.pending.push_str(r#"TED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"b","namespace":"dev","resourceVersion":"4"}}}"#)
+    let .Item { obj: gone, deleted: removed } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert gone.metadata.name == "b" && removed && version == "4"
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert frames.pending.is_empty()
+}
+
+test "expired watch stops the batch without advancing past the last good version" {
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new() }
+    let version = "before"
+    frames.pending.push_str(r#"{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","code":410,"reason":"Expired"}}"#)
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .Expired
+    assert version == "before"
+}

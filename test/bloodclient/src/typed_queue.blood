@@ -1,0 +1,56 @@
+namespace bloodclient
+
+// Application keys are tuples, independent of Kubernetes namespace and name.
+@derive(Eq, Hash, std.Json)
+priv struct StreamKey { group: str, path: str, shard: u64 }
+
+@derive(std.Json)
+priv struct QueueAction {
+    op: str, key: StreamKey, now: u64, priority: i32, delay: u64, receipt: u64,
+}
+
+@derive(std.Json)
+priv struct QueueState {
+    ok: bool, taken: Option<StreamKey>, pending: u64, running: u64,
+    deadline: u64, requeues: u64,
+}
+
+priv fn check_queue(input: str) needs { std.sys.Stdio }
+    fails { mirror.runtime.Error, std.json.Bad, std.sys.IoError } {
+    let queue = mirror.workqueue.TypedQueue.with_policy<StreamKey>(mirror.workqueue.RetryPolicy {
+        base_ms: 10, max_ms: 50, attempts: 2,
+    })
+    let actions = std.json.decode<Vec<QueueAction>>(input)?
+    let receipts = Vec.new<mirror.workqueue.TypedItem<StreamKey>>()
+    let results = Vec.with_capacity<QueueState>(actions.len())
+    for step in actions {
+        let taken: Option<StreamKey> = .None
+        let accepted = true
+        if step.op == "add" {
+            queue.add_priority(step.key, step.priority)
+        } else if step.op == "take" {
+            if move queue.take(step.now) is .Some(item) {
+                taken = .Some(item.key.clone())
+                receipts.push(move item)
+            } else { accepted = false }
+        } else {
+            if step.receipt >= receipts.len() {
+                fail mirror.runtime.Error { message: "no dispatch at receipt ${step.receipt} in step ${results.len()}" }
+            }
+            let item = receipts[step.receipt].clone()
+            if step.op == "tamper" { item.key = step.key.clone() }
+            accepted = match step.op {
+                "done" | "tamper" | "replay" => queue.finish(item),
+                "after" => queue.finish_after(item, step.now, step.delay),
+                "poll" => queue.poll(item, step.now),
+                "retry" => queue.retry(item, step.now, step.delay),
+                _ => fail mirror.runtime.Error { message: "invalid queue operation" },
+            }
+        }
+        results.push(QueueState {
+            ok: accepted, taken, pending: queue.pending(), running: queue.running(),
+            deadline: queue.next_deadline() ?? 0, requeues: queue.num_requeues(step.key),
+        })
+    }
+    std.sys.Stdio.write_out(std.json.encode(results))?
+}

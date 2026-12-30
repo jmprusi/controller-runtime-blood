@@ -1,0 +1,212 @@
+namespace mirror.runtime
+
+// Ownership is private to the fake, per GVK/ns/name and escaped JSON
+// pointer, never inferred from user-supplied metadata.managedFields.
+// A previously present value without an entry belongs to a non-apply
+// writer. The empty string is reserved for that class of writer.
+priv struct FakeApply {
+    manager: str = "",
+    lists: FakeApplyLists = FakeApplyLists {},
+    defaults: FakeDefaults = FakeDefaults {},
+    default_budget: u64 = FAKE_DEFAULT_BUDGET,
+    force: bool = false,
+    dry: bool = false,
+    changed: bool = false,
+    owners: Map<str, Vec<FakeFieldOwner>> = Map.new<str, Vec<FakeFieldOwner>>(),
+}
+
+priv fn fake_apply_options(query: str) -> FakeApply from {} fails { Error } {
+    let plan = FakeApply {}
+    let force_set = false
+    for part in query.split("&") {
+        let pair = std.text.split_once(part, "=") ?? fail Error { message: "invalid apply option" }
+        let name = fake_decode(pair.before)?
+        let value = fake_decode(pair.after)?
+        if name == "fieldManager" && plan.manager.is_empty() && valid_field_manager(value) {
+            plan.manager = move value
+        } else if name == "force" && !force_set && (value == "true" || value == "false") {
+            force_set = true
+            plan.force = value == "true"
+        } else if name == "dryRun" && !plan.dry && value == "All" {
+            plan.dry = true
+        } else { fail Error { message: "unsupported apply option" } }
+    }
+    if plan.manager.is_empty() { fail Error { message: "missing field manager" } }
+    plan
+}
+
+priv fn fake_apply_reply(mut store: FakeStore, target: FakeTarget, body: str, query: str) -> Response from {} {
+    let plan = fake_apply_options(query) ?? return fake_failure(400, "BadRequest")
+    try { fake_apply(mut store, target, body, move plan)? } catch {
+        Error { code: 409, .. } => fake_failure(409, "Conflict"),
+        Error { .. } => fake_failure(422, "Invalid"),
+        std.json.Bad { .. } => fake_failure(422, "Invalid"),
+    }
+}
+
+priv fn fake_apply_path(path: str, key: str) -> str from {} {
+    let segment = key.replace("~", "~0").replace("/", "~1")
+    "$path/$segment"
+}
+
+// Changes are staged in a detached plan. Conflicts can occur after other
+// keys have been visited; nothing is visible to readers until fake_store.
+priv fn claim_fake_field(mut plan: FakeApply, path: str, present: bool, supplied: bool, changed: bool)
+    -> bool fails { Error } {
+    let manager = FakeFieldOwner { name: plan.manager.clone() }
+    // An explicitly empty set denotes a server default. A missing entry for
+    // an existing value still protects an ordinary, unnamed writer.
+    let owners = plan.owners.remove(path)
+    let untracked = owners.is_none()
+    let managers = move owners ?? Vec.new<FakeFieldOwner>()
+    if present && untracked { managers.push(FakeFieldOwner { name: "", update: true }) }
+    if !supplied {
+        if managers.contains(manager) {
+            managers.retain { owner => owner != manager }
+            plan.changed = true
+        }
+    } else {
+        if changed {
+            if !plan.force {
+                for owner in managers {
+                    if owner != manager { fail Error { code: 409, message: "conflicting apply ownership" } }
+                }
+            }
+            managers = []
+            plan.changed = true
+        }
+        if !managers.contains(manager) {
+            managers.push(move manager)
+            plan.changed = true
+        }
+    }
+    if managers.is_empty() { return false }
+    plan.owners.insert(path.clone(), move managers)
+    true
+}
+
+// Raw "" denotes an absent member, never a JSON string or null. A map's
+// presence is separate from its children: omitting one manager's map must
+// not remove the other manager's leaves. Explicit list policies descend
+// to row- or value-level ownership. All other arrays are indivisible.
+priv fn merge_apply_field(mut plan: FakeApply, path: str, before: str, supplied: str)
+    -> str from {} fails { Error, std.json.Bad } {
+    if supplied == "null" && !plan.defaults.nodes.is_empty() && default_for_apply(plan.defaults, path) is .Some(i) {
+        let rule = plan.defaults.nodes[i]
+        if !rule.value.is_empty() && !rule.nullable {
+            // A non-nullable null relinquishes this writer's field. Apply
+            // the default only if no other writer still supplies a value.
+            return merge_apply_field(mut plan, path, before, "")?
+        }
+    }
+    if fake_apply_list_rule(plan.lists, path, supplied)? is .Some(rule) {
+        let old = fake_apply_rows(before, rule, [])?
+        let desired = fake_apply_rows(supplied, rule, old.columns.clone())?
+        return merge_apply_list(mut plan, path, rule, move old, move desired)?
+    }
+    let had = !before.is_empty()
+    let has = !supplied.is_empty()
+    if before.starts_with("{") || supplied.starts_with("{") {
+        if had && has && before.starts_with("{") != supplied.starts_with("{") {
+            fail Error { message: "cannot convert a granular map to or from an atomic field" }
+        }
+        let retain = claim_fake_field(mut plan, path, had, has, false)?
+        let old = if had { fake_fields(before)? } else { Map.new<str, str>() }
+        let desired = if has { fake_fields(supplied)? } else { Map.new<str, str>() }
+        let result = merge_apply_map(mut plan, path, old, desired, retain)?
+        if result.is_empty() && !retain { return "" }
+        return fake_object(result)
+    }
+    if supplied == "null" && (plan.defaults.nodes.is_empty() || !nullable_fake_field(plan.defaults, path)) {
+        fail Error { message: "omit a field to release ownership" }
+    }
+    if supplied.starts_with("[") && !plan.defaults.nodes.is_empty() && default_for_apply(plan.defaults, path) is .Some(i) {
+        // Compare an atomic list after filling its rows. Repeating the
+        // same partial rows must not bump the resource version.
+        let effective = fill_fake_defaults(plan.defaults, i, supplied, mut plan.default_budget)?
+        return claim_atomic_value(mut plan, path, before, effective)?
+    }
+    claim_atomic_value(mut plan, path, before, supplied)?
+}
+
+priv fn claim_atomic_value(mut plan: FakeApply, path: str, before: str, supplied: str)
+    -> str from {} fails { Error, std.json.Bad } {
+    let had = !before.is_empty()
+    let has = !supplied.is_empty()
+    let changed = had && has && !child_matches(document(before)?, document(supplied)?, true)?
+    if !claim_fake_field(mut plan, path, had, has, changed)? { return "" }
+    if has { supplied.clone() } else { before.clone() }
+}
+
+priv fn merge_apply_map(mut plan: FakeApply, path: str, before: Map<str, str>, supplied: Map<str, str>, retain: bool)
+    -> Map<str, str> from {} fails { Error, std.json.Bad } {
+    let merged = Map.new<str, str>()
+    for key in before.keys_view() {
+        let child = fake_apply_path(path, key)
+        // A server-supplied sibling survives an unrelated edit, even when
+        // the original default was declared only on the parent object.
+        // Generated members alone cannot keep a deleted parent alive.
+        if retain && !plan.defaults.nodes.is_empty() && !supplied.contains(key) &&
+            plan.owners.get_view(child) is .Some(writers) && writers.is_empty() {
+            fake_copy(mut merged, before, key)
+            continue
+        }
+        let raw = merge_apply_field(mut plan, child,
+            before.get_cloned(key) ?? "", supplied.get_cloned(key) ?? "")?
+        if !raw.is_empty() { merged.insert(key.clone(), move raw) }
+    }
+    for key in supplied.keys_view() {
+        if before.contains(key) { continue }
+        let raw = merge_apply_field(mut plan, fake_apply_path(path, key), "", supplied.get_cloned(key) ?? "")?
+        if !raw.is_empty() { merged.insert(key.clone(), move raw) }
+    }
+    merged
+}
+
+// A normal write claims only changed fields. A map entry and its children
+// can have different writers. Removed fields disappear from the new table.
+// This covers the fake's apply surface, including labels and annotations,
+// and excludes identity, managed fields and server-managed metadata.
+priv fn retained_fake_owners(before: str, current: str, path: str, owners: Map<str, Vec<FakeFieldOwner>>,
+    mut kept: Map<str, Vec<FakeFieldOwner>>, manager: str, lists: FakeApplyLists) fails { Error, std.json.Bad } {
+    if fake_apply_list_rule(lists, path, current)? is .Some(rule) {
+        let old = fake_apply_rows(before, rule, [])?
+        let next = fake_apply_rows(current, rule, old.columns.clone())?
+        for selector in next.order {
+            let .Some(row) = next.rows.remove(selector) else { continue }
+            retained_fake_owners(old.rows.remove(selector) ?? "", row, fake_row_path(path, selector, rule.set),
+                owners, mut kept, manager, lists)?
+        }
+        return
+    }
+    let changed = before.is_empty()
+    if current.starts_with("{") {
+        changed = !before.starts_with("{")
+        let old = if changed { Map.new<str, str>() } else { fake_fields(before)? }
+        let next = fake_fields(current)?
+        for key in next.keys_view() {
+            if path.is_empty() && (key == "kind" || key == "apiVersion") { continue }
+            if path == "/metadata" && key != "labels" && key != "annotations" { continue }
+            let .Some(now) = next.get_cloned(key) else { continue }
+            let prev = old.remove(key) ?? ""
+            if prev.is_empty() && manager.is_empty() && lists.rules.is_empty() { continue }
+            retained_fake_owners(prev, now, fake_apply_path(path, key), owners, mut kept, manager, lists)?
+        }
+    } else if !changed { changed = !child_matches(document(before)?, document(current)?, true)? }
+    if path.is_empty() || path == "/metadata" { return }
+    if changed {
+        if !manager.is_empty() {
+            kept.insert(path.clone(), [FakeFieldOwner { name: manager.clone(), update: true }])
+        }
+    } else if owners.get_cloned(path) is .Some(managers) { kept.insert(path.clone(), move managers) }
+}
+
+priv fn updated_fake_owners(store: FakeStore, key: FakeKey, raw: str, manager: str)
+    -> Map<str, Vec<FakeFieldOwner>> from {} fails { Error, std.json.Bad } {
+    let kept = Map.new<str, Vec<FakeFieldOwner>>()
+    let before = store.rows.get_cloned(key) ?? ""
+    let empty = Map.new<str, Vec<FakeFieldOwner>>()
+    let owners = store.owners.get_cloned(key) ?? empty
+    retained_fake_owners(before, raw, "", owners, mut kept, manager, store.resources[key.id].apply_lists)?
+    kept
+}

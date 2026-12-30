@@ -1,0 +1,251 @@
+namespace mirror.runtime
+
+// The default upstream fake hides field ownership. Honor dryRun regardless
+// of the option order and reject duplicate keys even if encoded differently.
+priv struct FakeWrite { dry: bool, manager: str }
+priv fn fake_write_dry_run(query: str) -> bool fails { Error } { fake_write_options(query)?.dry }
+
+priv fn fake_write_options(query: str) -> FakeWrite from {} fails { Error } {
+    let dry = false
+    let manager = ""
+    for arg in query.split("&") {
+        let pair = std.text.split_once(arg, "=") ?? fail Error { message: "invalid fake write option" }
+        let key = fake_decode(pair.before)?
+        let value = fake_decode(pair.after)?
+        if key == "dryRun" && !dry && value == "All" {
+            dry = true
+        } else if key == "fieldManager" && manager.is_empty() && valid_field_manager(value) {
+            manager = move value
+        } else { fail Error { message: "unsupported fake write option" } }
+    }
+    FakeWrite { dry, manager }
+}
+
+// Assign one opaque monotonically increasing version for the whole store.
+// Build and validate the resulting object before changing any shared state.
+priv fn fake_store(mut store: FakeStore, key: FakeKey, move fields: Map<str, str>, move meta: Map<str, str>,
+    creating: bool, move apply: Option<FakeApply>, manager: str, original_spec: Option<str>)
+    -> Response from {} fails { Error, std.json.Bad } {
+    let next = store.revision + 1
+    // A provider can seed a pre-existing, externally versioned object.
+    if !creating && !store.backend.is_empty() {
+        let current = store.rows.get_view(key) ?? fail Error { message: "missing current tracker row" }
+        let previous = document(current)?.field("metadata")?.field("resourceVersion")?.as_str()?
+        if previous == "$next" { next += 1 }
+    }
+    let t = store.resources[key.id].descriptor
+    fields.insert("kind", std.json.encode(t.kind))
+    fields.insert("apiVersion", std.json.encode(t.version))
+    meta.insert("name", std.json.encode(key.name))
+    if !key.ns.is_empty() { meta.insert("namespace", std.json.encode(key.ns)) }
+    meta.insert("resourceVersion", std.json.encode("$next"))
+    if creating {
+        meta.insert("uid", std.json.encode("fake-$next"))
+        if fields.contains("spec") { meta.insert("generation", "1") }
+        else { let _ = meta.remove("generation") }
+    }
+    let expose = store.resources[key.id].return_managed_fields
+    if expose { let _ = meta.remove("managedFields") }
+    fields.insert("metadata", fake_object(meta))
+    let raw = fake_object(fields)
+    let obj = Object.from_json(raw)?
+    let defaulted = original_spec.is_some() && store.resources[key.id].apply
+    if apply.is_none() && (defaulted || store.owners.contains(key) || (expose && !manager.is_empty()) ||
+        !store.resources[key.id].apply_lists.rules.is_empty()) {
+        let writers = updated_fake_owners(store, key, raw, if expose { manager } else { "" })?
+        apply = .Some(FakeApply { owners: move writers })
+    }
+    if defaulted && original_spec is .Some(before) {
+        let current = fields.get_cloned("spec") ?? fail Error { message: "missing defaulted spec" }
+        let .Some(plan) = move apply else { fail Error { message: "missing fake ownership" } }
+        mark_fake_defaults(mut plan.owners, store.resources[key.id].apply_lists, "/spec", before, current)?
+        apply = .Some(move plan)
+    }
+    if expose && apply is .Some(plan) &&
+        render_fake_ownership(t.version, store.resources[key.id].status, plan.owners) is .Some(entries) {
+        meta.insert("managedFields", move entries)
+        fields.insert("metadata", fake_object(meta))
+        raw = fake_object(fields)
+    }
+    if apply is .Some(plan) && plan.dry {
+        if creating {
+            let _ = meta.remove("resourceVersion")
+            meta.insert("uid", std.json.encode("fake-preview-$next"))
+        } else {
+            let saved = store.rows.get_view(key) ?? fail Error { message: "missing dry-run target" }
+            meta.insert("resourceVersion", std.json.encode(document(saved)?.field("metadata")?.field("resourceVersion")?.as_str()?))
+        }
+        fields.insert("metadata", fake_object(meta))
+        return api_response(if creating { 201 } else { 200 }, fake_object(fields), 0)
+    }
+    if obj.metadata.deleting.is_some() && obj.metadata.finalizers.is_empty() {
+        // The final update is not stored. Like the upstream tracker, send
+        // the previously persisted object, including its terminating state.
+        if commit_tracker(mut store, key, "", false) is .Some(err) { return move err }
+        let last = store.rows.remove(key) ?? fail Error { message: "missing terminating object" }
+        let _ = store.owners.remove(key)
+        notify_fake(mut store, key, "DELETED", last)
+    } else {
+        if commit_tracker(mut store, key, raw, creating) is .Some(err) { return move err }
+        if move apply is .Some(plan) {
+            store.owners.insert(key.clone(), move plan.owners)
+        }
+        store.rows.insert(key.clone(), raw.clone())
+        notify_fake(mut store, key, if creating { "ADDED" } else { "MODIFIED" }, raw)
+    }
+    store.revision = next
+    api_response(if creating { 201 } else { 200 }, move raw, 0)
+}
+
+priv fn fake_create(mut store: FakeStore, target: FakeTarget, body: str) -> Response from {}
+    fails { Error, std.json.Bad } {
+    let key = target.key.clone()
+    let desc = store.resources[key.id]
+    if desc.descriptor.namespaced && key.ns.is_empty() { return fake_failure(405, "MethodNotAllowed") }
+    let meta = document(body)?.field("metadata")?
+    key.name = meta.field("name")?.as_str()?
+    if !object_name(key.name) || !meta.str_or("resourceVersion", "")?.is_empty() ||
+       meta.opt_field("deletionTimestamp")?.is_some() { return fake_failure(422, "Invalid") }
+    if load_tracker_rows(mut store, key) is .Some(err) { return move err }
+    if store.rows.contains(key) { return fake_failure(409, "AlreadyExists") }
+    let fields = fake_fields(body)?
+    if desc.status { let _ = fields.remove("status") }
+    let metadata = fake_fields(fields.remove("metadata") ?? "{}")?
+    let original = default_fake_spec(desc, mut fields, FAKE_DEFAULT_BUDGET)?
+    fake_store(mut store, key, move fields, move metadata, true, .None, target.manager, original)?
+}
+
+priv fn fake_conflict(check: std.json.Cursor, current: Metadata) -> bool fails { std.json.Bad } {
+    if check.get_field("uid")? is .Some(uid) && uid.as_str()? != current.uid { return true }
+    if check.get_field("resourceVersion")? is .Some(rv) && rv.as_str()? != current.version { return true }
+    false
+}
+
+// Check options even when the selection is empty. An unknown option or an
+// invalid dryRun must never accidentally become a destructive request.
+priv fn fake_delete_options(body: str, collection: bool) -> Option<Response> from {}
+    fails { Error, std.json.Bad } {
+    if body.is_empty() { return .None }
+    let fields = fake_fields(body)?
+    for key in fields.keys_view() {
+        if key == "kind" || key == "apiVersion" || key == "dryRun" { continue }
+        if !collection && key == "preconditions" { continue }
+        return .Some(fake_failure(405, "MethodNotAllowed"))
+    }
+    if fields.get_view("dryRun") is .Some(raw) {
+        let dry = std.json.decode<Vec<str>>(raw)?
+        if dry.len() != 1 || dry[0] != "All" { return .Some(fake_failure(422, "Invalid")) }
+        return .Some(api_response(204, "", 0))
+    }
+    .None
+}
+
+priv fn fake_delete_collection(mut store: FakeStore, key: FakeKey, selector: FakeSelector, body: str) -> Response from {}
+    fails { Error, std.json.Bad } {
+    if !body.is_empty() { unique_patch_keys(document(body)?)? }
+    if fake_delete_options(body, true)? is .Some(reply) { return move reply }
+    if load_tracker_rows(mut store, key) is .Some(err) { return move err }
+    let keys = fake_keys(store, key, selector)
+    for item in keys {
+        let .Some(raw) = store.rows.get_cloned(item) else { return fake_failure(500, "InternalError") }
+        let old = Object.from_json(raw)?
+        let reply = fake_delete(mut store, item, old, "")?
+        if reply.code != 200 { return move reply }
+    }
+    api_response(200, r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"#, 0)
+}
+
+priv fn fake_delete(mut store: FakeStore, key: FakeKey, old: Object, body: str) -> Response from {}
+    fails { Error, std.json.Bad } {
+    if !body.is_empty() {
+        let options = document(body)?
+        if options.opt_field("preconditions")? is .Some(check) && fake_conflict(check, old.metadata)? {
+            return fake_failure(409, "Conflict")
+        }
+    }
+    if old.metadata.finalizers.is_empty() {
+        if commit_tracker(mut store, key, "", false) is .Some(err) { return move err }
+        let _ = store.rows.remove(key)
+        let _ = store.owners.remove(key)
+        store.revision += 1
+        notify_fake(mut store, key, "DELETED", old.raw)
+        return api_response(200, old.raw.clone(), 0)
+    }
+    let fields = fake_fields(old.raw)?
+    let metadata = fake_fields(fields.remove("metadata") ?? "{}")?
+    // No clock, grace period scheduler or garbage collector in this store.
+    metadata.insert("deletionTimestamp", std.json.encode("2000-01-01T00:00:00Z"))
+    fake_store(mut store, key, move fields, move metadata, false, .None, "", .None)?
+}
+
+priv fn fake_update(mut store: FakeStore, target: FakeTarget, old: Object, body: str, patch: bool)
+    -> Response from {} fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    if doc.get_field("metadata")? is .Some(check) {
+        if fake_conflict(check, old.metadata)? { return fake_failure(409, "Conflict") }
+        if !patch && check.str_or("resourceVersion", "")?.is_empty() { return fake_failure(422, "Invalid") }
+    } else if !patch { return fake_failure(422, "Invalid") }
+    let updated = if patch { fake_merge(old.raw, doc)? } else { body.clone() }
+    let previous = fake_fields(old.raw)?
+    let desired = fake_fields(updated)?
+    let fields = if target.status { previous.clone() } else { desired.clone() }
+    if target.status { fake_copy(mut fields, desired, "status") }
+    else if store.resources[target.key.id].status { fake_copy(mut fields, previous, "status") }
+    let meta = fake_fields(fields.remove("metadata") ?? "{}")?
+    meta.insert("uid", std.json.encode(old.metadata.uid))
+    if old.metadata.deleting is .Some(stamp) {
+        if meta.get_view("finalizers") is .Some(raw) {
+            let remaining = std.json.decode<Vec<str>>(raw)?
+            for name in remaining {
+                if !old.metadata.finalizers.contains(name) { return fake_failure(422, "Invalid") }
+            }
+        }
+        meta.insert("deletionTimestamp", std.json.encode(stamp))
+    } else { let _ = meta.remove("deletionTimestamp") }
+    let original = if target.status { Option.None<str> } else {
+        default_fake_spec(store.resources[target.key.id], mut fields, FAKE_DEFAULT_BUDGET)?
+    }
+    let generation = old.metadata.generation
+    if !target.status && fake_spec_changed(previous, fields)? { generation += 1 }
+    if generation != 0 { meta.insert("generation", "$generation") }
+    else { let _ = meta.remove("generation") }
+    fake_store(mut store, target.key, move fields, move meta, false, .None, target.manager, original)?
+}
+
+priv fn fake_mutate(mut store: FakeStore, target: FakeTarget, req: WireRequest) -> Response from {}
+    fails { Error, std.json.Bad } {
+    let body = req.body.to_owned()
+    if !body.is_empty() { unique_patch_keys(document(body)?)? }
+    if target.key.name.is_empty() {
+        if req.method == "POST" { return fake_create(mut store, target, body)? }
+        return fake_failure(405, "MethodNotAllowed")
+    }
+    if req.method == "DELETE" && !target.status {
+        if fake_delete_options(body, false)? is .Some(reply) { return move reply }
+    }
+    if load_tracker_rows(mut store, target.key) is .Some(err) { return move err }
+    let .Some(raw) = store.rows.get_cloned(target.key) else { return fake_failure(404, "NotFound") }
+    let old = Object.from_json(raw)?
+    if req.method == "DELETE" && !target.status { return fake_delete(mut store, target.key, old, body)? }
+    if req.method == "PATCH" && (req.media == "application/json-patch+json" || req.media == "application/strategic-merge-patch+json") {
+        let updated = if req.media == "application/json-patch+json" { fake_json_patch(raw, body)? }
+        else {
+            let .Some(schema) = store.resources[target.key.id].strategic else { return fake_failure(405, "MethodNotAllowed") }
+            fake_strategic_patch(schema, raw, body)?
+        }
+        let doc = document(updated)?
+        let meta = doc.field("metadata")?
+        if fake_conflict(meta, old.metadata)? { return fake_failure(409, "Conflict") }
+        if doc.get_field("kind")?.is_none() || doc.get_field("apiVersion")?.is_none() {
+            return fake_failure(422, "Invalid")
+        }
+        validate_merge_document(old, doc)?
+        // The patch produced a complete object. Use the same commit
+        // path as PUT for status isolation, generation and finalizer removal.
+        return fake_update(mut store, target, old, updated, false)?
+    }
+    if req.method == "PUT" || req.method == "PATCH" {
+        return fake_update(mut store, target, old, body, req.method == "PATCH")?
+    }
+    fake_failure(405, "MethodNotAllowed")
+}

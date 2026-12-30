@@ -1,0 +1,121 @@
+namespace mirror.runtime
+
+priv fn object_route(name: str) -> TypedSubresource<MergeView> from {} fails { Error } {
+    let parent = Resource { version: "lab.example/v1", kind: "Item", ns: "dev" }
+    let body = SubresourceContract { collection: "items", version: "lab.example/v1", kind: "Item" }
+    parent.typed_subresource<MergeView>(name, body, true, SubresourceVerbs { get: true, update: true, patch: true })?
+}
+
+priv fn route_discovery() -> ApiStep {
+    let discovery = typed_put_discovery()
+    discovery.reply = discovery.reply.replace(r#"["update"]"#, r#"["get","update","patch"]"#)
+    discovery
+}
+
+test "typed subresources preserve complete JSON on PUT and guard status patches" {
+    let first = TYPED_MERGE_RAW
+    let second = first.replace("18", "19").replace("true}}", "false}}")
+    let third = first.replace("18", "20")
+    let path = "$PUT_ITEM/status"
+    let script = ApiScript.new([
+        route_discovery(),
+        ApiStep { method: "GET", path: path.clone(), reply: first },
+        ApiStep { method: "PUT", path: "$path?fieldManager=writer", reply: second.clone() },
+        ApiStep { method: "PATCH", path: "$path?dryRun=All&fieldValidation=Strict", reply: third },
+        ApiStep { method: "GET", path: path.clone(), status: 404, reply: r#"{"kind":"Status","reason":"NotFound","code":404}"# },
+    ])?
+    defer ApiScript.close(move script)
+    let route = object_route("status")?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let item = api.get_subresource_typed(route, "demo")? ?? fail Error { message: "expected a status" }
+        let desired = item.value.clone()
+        assert api.update_subresource_typed(item, desired, UpdateOptions {})?.is_none()
+        assert api.merge_subresource_typed(item, desired, UpdateOptions {})?.is_none()
+        desired.status.ready = false
+        let saved = api.update_subresource_typed(item, desired, UpdateOptions { field_manager: "writer" })? ??
+            fail Error { message: "missing full update" }
+        assert !saved.value.status.ready && saved.observed.metadata.version == "19"
+        let options = UpdateOptions { dry_run: true, field_validation: "Strict" }
+        let preview = api.merge_subresource_typed(saved, item.value, options)? ?? fail Error { message: "missing merge" }
+        assert preview.value.status.ready
+        assert api.get_subresource_typed(route, "demo")?.is_none()
+    }
+    let calls = script.verify()?
+    assert calls[2].body.contains("9007199254740993")
+    assert calls[2].body.contains(r#""resourceVersion":"18""#)
+    assert calls[3].media == "application/merge-patch+json"
+    assert calls[3].body == r#"{"metadata":{"resourceVersion":"19"},"status":{"ready":true}}"#
+}
+
+test "typed subresources reject changed discovery and response identity" {
+    let route = object_route("status")?
+    let source = route_discovery()
+    for raw in [
+        source.reply.replace("items", "others"), source.reply.replace("status", "stats"),
+        source.reply.replace(r#""items/status""#, r#""items/status","version":"v2""#),
+        source.reply.replace(r#"["get","update","patch"]"#, r#"["patch"]"#),
+        source.reply.replace(r#"["get","update","patch"]"#, "[]"),
+    ] {
+        let script = ApiScript.new([ApiStep { method: "GET", path: source.path.clone(), reply: raw.clone() }])?
+        defer ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer ApiClient.close(move api)
+            let read: Option<Option<TypedSubresourceObject<MergeView>>> = try api.get_subresource_typed(route, "demo")
+            assert read.is_none()
+        }
+        assert script.verify()?.len() == 1
+    }
+    let op = named_operation(route, "demo", "update")?
+    let raw = TYPED_MERGE_RAW
+    for changed in [
+        raw.replace("original", "replacement"), raw.replace("lab.example/v1", "lab.example/v2"),
+        raw.replace("Item", "Other"), raw.replace("dev", "qa"), raw.replace("demo", "another"),
+        raw.replace(r#""resourceVersion":"18""#, r#""resourceVersion":"""#),
+        raw.replace(r#""uid":"original""#, r#""uid":"original","UID":"another""#),
+    ] {
+        let reply: Option<TypedSubresourceObject<MergeView>> = try named_response(route, op, changed, "original")
+        assert reply.is_none()
+    }
+}
+
+test "typed subresources support update-only bindings and reject unsafe edits without requests" {
+    let parent = Resource { version: "lab.example/v1", kind: "Item", ns: "dev" }
+    let body = SubresourceContract { collection: "items", version: "lab.example/v1", kind: "Item" }
+    let verbs = SubresourceVerbs { update: true }
+    let route = parent.typed_subresource<MergeView>("finalize", body, true, verbs)?
+    assert (try named_operation(route, "demo", "get")).is_err()
+    assert (try named_operation(route, "demo", "patch")).is_err()
+    assert (try named_operation(route, "../demo", "update")).is_err()
+    for sub in ["", "log", "proxy", "attach", "../other"] {
+        assert (try parent.typed_subresource<MergeView>(sub, body, true, verbs)).is_err()
+    }
+    let alt = body.clone()
+    alt.kind = "Other"
+    assert (try parent.typed_subresource<MergeView>("status", alt, true, verbs)).is_err()
+    let distinct = parent.typed_subresource<MergeView>("scale", alt, true, verbs)?
+    let obj = Object.from_json(TYPED_MERGE_RAW)?
+    let wrong: Option<TypedSubresourceObject<MergeView>> = try distinct.observe_parent(move obj)
+    assert wrong.is_none()
+    let item = route.observe_parent(Object.from_json(TYPED_MERGE_RAW)?)?
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let changed = item.value.clone()
+        changed.status.ready = false
+        let bad_status: Option<Option<TypedSubresourceObject<MergeView>>> = try api.update_subresource_typed(item, changed, UpdateOptions {})
+        assert bad_status.is_none()
+        changed.status.ready = true
+        changed.spec.items.clear()
+        let bad_items: Option<Option<TypedSubresourceObject<MergeView>>> = try api.update_subresource_typed(item, changed, UpdateOptions {})
+        assert bad_items.is_none()
+        let status = object_route("status")?.observe_parent(Object.from_json(TYPED_MERGE_RAW)?)?
+        let bad_merge: Option<Option<TypedSubresourceObject<MergeView>>> = try api.merge_subresource_typed(status, changed, UpdateOptions {})
+        assert bad_merge.is_none()
+    }
+    assert script.verify()?.is_empty()
+}

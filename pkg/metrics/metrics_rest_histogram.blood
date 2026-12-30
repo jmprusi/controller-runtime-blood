@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+/// Optional REST client histograms and retry counter for ordinary API operations.
+/// Initial watch attempts bypass the limiter. Additional watch handshakes
+/// and pod logs count their limiter waits, but no transfer duration or size.
+@derive(Copy)
+pub struct RESTMetricOptions {
+    pub duration: bool = false,
+    pub request_size: bool = false,
+    pub response_size: bool = false,
+    pub rate_limiter: bool = false,
+    pub retries: bool = false,
+}
+
+priv fn rest_enabled(options: RESTMetricOptions) -> bool {
+    options.duration || options.request_size || options.response_size || options.rate_limiter || options.retries
+}
+
+priv fn parse_rest_metrics(value: str) -> RESTMetricOptions from {} fails { Error } {
+    let next = RESTMetricOptions {}
+    if value.is_empty() || value.starts_with(",") || value.ends_with(",") { fail Error { message: "expected REST metric names" } }
+    for name in value.split(",") {
+        if name == "duration" && !next.duration { next.duration = true }
+        else if name == "request-size" && !next.request_size { next.request_size = true }
+        else if name == "response-size" && !next.response_size { next.response_size = true }
+        else if name == "retries" && !next.retries { next.retries = true }
+        else if name == "rate-limiter" && !next.rate_limiter { next.rate_limiter = true }
+        else { fail Error { message: "expected unique REST metric names from duration,request-size,response-size,rate-limiter,retries" } }
+    }
+    next
+}
+
+// controller-runtime v0.25.3 pkg/metrics/client_go_adapter.go. Express the
+// inclusive duration bounds in whole nanoseconds until scrape time.
+priv const REST_NS: [u64; 12] = [5000000, 25000000, 100000000, 250000000, 500000000, 1000000000,
+    2000000000, 4000000000, 8000000000, 15000000000, 30000000000, 60000000000]
+priv const REST_BYTES: [u64; 11] = [64, 256, 512, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216]
+
+@derive(std.Eq, std.Hash)
+priv struct RestHistogramKey { host: str, verb: str, metric: u64 }
+
+priv struct RestHistogram {
+    buckets: [u64; 13] = [0; 13],
+    sum: u64 = 0,
+}
+
+priv fn rest_duration(metric: u64) -> bool { metric == 0 || metric == 3 }
+
+// The metrics mutex protects a complete observation. Keep the unbounded
+// request path, object and query out of both the key and the stored value.
+priv fn record_rest(mut rows: RestRows, host: str, method: str, metric: u64, value: u64) {
+    let key = RestHistogramKey { host: host.clone(), verb: method.clone(), metric }
+    let row = rows.histograms.get_cloned(key) ?? RestHistogram {}
+    let index = 0u64
+    if rest_duration(metric) {
+        while index < 12 && value > REST_NS[index] { index += 1 }
+    } else {
+        while index < 11 && value > REST_BYTES[index] { index += 1 }
+    }
+    row.buckets[index] += 1
+    row.sum += value
+    rows.histograms.insert(move key, move row)
+}
+
+priv fn finish_api_rate(client: Client, method: str, started: u64) {
+    let .Some(m) = client.rest else { return }
+    let host = client.endpoint.authority
+    if !valid_rest_labels(host, method) { return }
+    let elapsed = std.sync.wait_clock_ns() - started
+    m.shared.with { store =>
+        store.with { mut rows => record_rest(mut rows, host, method, 3, elapsed) }
+    }
+}
+
+priv fn finish_rest(client: Client, method: str, start: u64, size: Option<u64>) {
+    let .Some(m) = client.rest else { return }
+    if !m.options.duration && (!m.options.response_size || size.is_none()) { return }
+    let host = client.endpoint.authority
+    if !valid_rest_labels(host, method) { return }
+    let elapsed = if m.options.duration { std.sync.wait_clock_ns() - start } else { 0u64 }
+    m.shared.with { store =>
+        store.with { mut rows =>
+            if m.options.duration { record_rest(mut rows, host, method, 0, elapsed) }
+            if m.options.response_size && size is .Some(bytes) { record_rest(mut rows, host, method, 2, bytes) }
+        }
+    }
+}
+
+priv fn rest_value(metric: u64, value: u64) -> str from {} {
+    if rest_duration(metric) { return seconds_text(value / 1000000000, value % 1000000000) }
+    "$value"
+}
+
+priv fn write_rest_histograms(mut out: std.bytes.Bytes, rows: Map<RestHistogramKey, RestHistogram>) {
+    for metric in 0..4 {
+        let name = match metric {
+            0 => "rest_client_request_duration_seconds",
+            1 => "rest_client_request_size_bytes",
+            2 => "rest_client_response_size_bytes",
+            _ => "rest_client_rate_limiter_duration_seconds",
+        }
+        let help = match metric {
+            0 => "Request latency in seconds. Broken down by verb and host.",
+            1 => "Request size in bytes. Broken down by verb and host.",
+            2 => "Response size in bytes. Broken down by verb and host.",
+            _ => "Client side rate limiter latency in seconds. Broken down by verb, and host.",
+        }
+        let first = true
+        rows.for_each { key, row =>
+            if key.metric == metric {
+                if first {
+                    out.push_str("# HELP $name $help\n# TYPE $name histogram\n")
+                    first = false
+                }
+                let labels = "host=\"${key.host}\",verb=\"${key.verb}\""
+                let count = 0u64
+                let finite = if rest_duration(metric) { 12u64 } else { 11u64 }
+                for i in 0..finite {
+                    count += row.buckets[i]
+                    let bound = if rest_duration(metric) { REST_NS[i] } else { REST_BYTES[i] }
+                    out.push_str("${name}_bucket{$labels,le=\"${rest_value(metric, bound)}\"} $count\n")
+                }
+                count += row.buckets[finite]
+                out.push_str("${name}_bucket{$labels,le=\"+Inf\"} $count\n")
+                out.push_str("${name}_sum{$labels} ${rest_value(metric, row.sum)}\n")
+                out.push_str("${name}_count{$labels} $count\n")
+            }
+        }
+    }
+}

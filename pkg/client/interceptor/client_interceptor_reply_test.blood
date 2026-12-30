@@ -1,0 +1,153 @@
+namespace mirror.runtime
+
+test "client interceptor response ordering and rejection leave subsequent scopes clean" {
+    let get = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT }
+    let script = ApiScript.new([defaults_discovery(), get.clone(), get.clone(), get])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for i in 0..2 {
+            let passed = api.with_response_interceptor<bool>({ op, reply =>
+                let index = visits.fetch_add(1, .SeqCst)
+                if !(index % 2 == 0 && op.verb == "get" && op.ns == "dev") { let _ = visits.fetch_add(100, .SeqCst) }
+                if !(reply.http_code == 200 && reply.code == 200 && reply.body == DEFAULTS_SUBJECT) { let _ = visits.fetch_add(100, .SeqCst) }
+                ClientDecision.Proceed
+            }) { mut outer =>
+                let nested = try outer.with_response_interceptor<bool>({ op, reply =>
+                    let index = visits.fetch_add(1, .SeqCst)
+                    if index % 2 != 1 { let _ = visits.fetch_add(100, .SeqCst) }
+                    reject_call(op, reply.body)
+                }) { mut inner =>
+                    let op = defaults_op("get")
+                    op.ns = "dev"
+                    check_rejection(mut inner, op, "")
+                }
+                nested is .Ok(done) && done
+            }?
+            assert passed && api.interceptors.is_empty()
+        }
+        assert api.get_object(edit_resource(), "x")?.is_some()
+    }
+    assert visits.load(.SeqCst) == 4 && script.verify()?.len() == 4
+}
+
+test "client interceptor only sees delegated replies including actual HTTP failures" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 429, retry_after_ms: 750 },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", interrupted: true },
+    ])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let done = api.with_response_interceptor<bool>({ _op, reply =>
+            let i = visits.fetch_add(1, .SeqCst)
+            if i == 0 { if !(reply.http_code == 404 && reply.code == 404) { let _ = visits.fetch_add(100, .SeqCst) } }
+            else { if !(reply.http_code == 429 && reply.retry_after_ms == 750) { let _ = visits.fetch_add(100, .SeqCst) } }
+            ClientDecision.Proceed
+        }) { mut outer =>
+            let blocked = try outer.with_interceptor<bool>(reject_call) { mut inner =>
+                let op = defaults_op("get")
+                op.ns = "dev"
+                check_rejection(mut inner, op, "")
+            }
+            if !(blocked is .Ok(done) && done) || visits.load(.Acquire) != 0 { return false }
+            let missing: Option<Option<Object>> = try outer.get_object(edit_resource(), "x")
+            let limited: Option<Option<Object>> = try outer.get_object(edit_resource(), "x")
+            let interrupted: Option<Option<Object>> = try outer.get_object(edit_resource(), "x")
+            missing is .Some(row) && row.is_none() && limited.is_none() && interrupted.is_none()
+        }?
+        assert done && visits.load(.SeqCst) == 2
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "client interceptor rejected write acknowledgment still advances revision barriers and metrics" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    lifecycle.controllers.push(controller_metrics("test"))
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let path = "/api/v1/namespaces/dev/pods/a/status"
+    let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"14"}}"#
+    let script = ApiScript.new([
+        ApiStep { method: "PATCH", path: path.clone(), reply: raw.clone() },
+        ApiStep { method: "PATCH", path: "$path?dryRun=All", reply: raw },
+        ApiStep { method: "PATCH", path, status: 403 },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", Discovery { version: "v1", resources: [
+            APIResource { kind: "Pod", name: "pods", namespaced: true },
+            APIResource { kind: "Pod", name: "pods/status", namespaced: true },
+        ] })
+        let done = api.with_response_interceptor<bool>({ op, reply =>
+            if !(op.status && op.verb == "patch") { return ClientDecision.Reject { error: Error { message: "expected a status patch" } } }
+            if reply.code == 200 { return reject_call(op, reply.body) }
+            ClientDecision.Proceed
+        }) { mut scoped =>
+            let op = root.operation("patch")
+            op.status = true
+            if !check_rejection(mut scoped, op, "{}") { return false }
+            op.dry_run = true
+            if !check_rejection(mut scoped, op, "{}") { return false }
+            op.dry_run = false
+            let denied: Option<str> = try scoped.execute(op, "{}")
+            denied.is_none()
+        }?
+        assert done
+        assert feeds.progress[0].with { mut state =>
+            state.pending.get_cloned("dev/a") == .Some(14) && state.active.is_empty()
+        }
+        assert lifecycle.controllers.get_view(0) is .Some(metric) && counter_value(metric.patches) == 1
+    }
+    assert script.verify()?.len() == 3
+}
+
+test "client interceptor observes fake typed GET PATCH and LIST after delegation" {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Greeting", namespaced: true }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "greetings", status: true }])?
+    defer ApiFake.close(move fake)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    let stream = fake.watch(edit_resource())?
+    defer FakeWatch.close(move stream)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let binding = edit_resource().typed<ScopedView>()?
+        let created = api.create_typed(binding, "x", ScopedView { spec: ScopedSpec { answer: 42 } }, CreateOptions {})?
+        let _ = expect_fake_event(stream, "ADDED", "dev", "x")?
+        let ok = api.with_response_interceptor<bool>({ op, reply =>
+            let index = visits.fetch_add(1, .SeqCst)
+            if index == 0 { if !(op.verb == "get" && reply.body.contains("42")) { let _ = visits.fetch_add(100, .SeqCst) } }
+            if index == 1 {
+                if !(op.verb == "patch" && reply.body.contains("99")) { let _ = visits.fetch_add(100, .SeqCst) }
+                return reject_call(op, reply.body)
+            }
+            if index == 2 { if !(op.verb == "list" && reply.body.contains("99")) { let _ = visits.fetch_add(100, .SeqCst) } }
+            ClientDecision.Proceed
+        }) { mut scoped =>
+            let read: Option<Option<TypedObject<ScopedView>>> = try scoped.get_typed(binding, "x")
+            let .Some(inner) = read else { return false }
+            let .Some(item) = inner else { return false }
+            let desired = ScopedView { spec: ScopedSpec { answer: 99 } }
+            let patch: Option<bool> = try scoped.merge_typed(binding, item.observed, desired)
+            let list = scoped.list_typed(binding, ListOptions {}) ?? return false
+            patch.is_none() && list.items.len() == 1 && list.items[0].value.spec.answer == 99
+        }?
+        assert ok && visits.load(.Acquire) == 3
+        let stored = expect_fake_event(stream, "MODIFIED", "dev", "x")?
+        assert stored.metadata.version != created.observed.metadata.version && stream.try_next()?.is_none()
+    }
+}

@@ -1,0 +1,42 @@
+namespace webhookcert
+
+test "service DNS enforces DNS1035 then DNS1123 labels without wildcards or suffixes" {
+    let full = "abc123456789012345678901234567890123456789012345678901234567890"
+    assert full.len() == 63 && service_dns("$full.$full.svc")
+    assert service_dns("web-hook.42-demo.svc")
+    assert service_dns("a.0.svc")
+    assert !service_dns("${full}1.ns.svc") && !service_dns("a.${full}1.svc")
+    for bad in ["", "web.ns", "web.ns.svc.", "web.ns.svc.cluster.local", "*.ns.svc", ".ns.svc",
+                "9web.ns.svc", "-web.ns.svc", "web-.ns.svc", "web..svc", "web.ns-.svc", "web.-ns.svc",
+                "web.NS.svc", "web/ns.svc", "web.ns.SVC", "web.my_ns.svc", "web.ë.svc"] {
+        assert !service_dns(bad)
+    }
+}
+
+test "short-lived certificates include five minutes of skew" {
+    let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
+    let window = lifetime(now)?
+    assert window.not_before == std.time.parse_rfc3339("2026-02-28T23:57:00Z")?
+    assert window.not_after == std.time.parse_rfc3339("2026-03-02T00:02:00Z")?
+}
+
+test "an in-memory fixture issues once and keeps the CA key out of the directory" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs() } {
+        let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
+        let bad: Option<()> = try generate("bad", "certs", now)
+        assert bad.is_none() && !std.sys.Fs.exists("certs")?
+        generate("web.test.svc", "certs", now)?
+        assert !std.sys.Fs.exists("certs/ca.key")?
+        let ca = std.sys.Fs.read_text("certs/ca.crt")?
+        let cert = std.sys.Fs.read_text("certs/tls.crt")?
+        assert ca.starts_with("-----BEGIN CERTIFICATE-----") && cert.starts_with("-----BEGIN CERTIFICATE-----")
+        assert ca != cert
+        let key = std.sys.Fs.read("certs/tls.key")?
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        assert key.len() > 0
+        let duplicate: Option<()> = try generate("other.test.svc", "certs", now)
+        assert duplicate.is_none() && std.sys.Fs.read_text("certs/tls.crt")? == cert
+        assert (try write_new("certs/ca.crt", "overwrite")).is_err()
+        assert std.sys.Fs.read_text("certs/ca.crt")? == ca
+    }
+}

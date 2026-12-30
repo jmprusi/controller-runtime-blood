@@ -1,0 +1,141 @@
+namespace mirror.runtime
+
+priv struct CleanupState {
+    attempts: u64 = 0,
+    sync_attempts: u64 = 0,
+    blocked_attempts: u64 = 0,
+    status: str = "",
+}
+
+priv fn finalizer_meta(move keys: Vec<str>) -> Metadata {
+    Metadata { labels: .None, annotations: .None, finalizers: keys, deleting: .None }
+}
+
+priv fn cleanup_success(mut _meta: Metadata, mut state: CleanupState) -> FinalizerResult {
+    state.attempts += 1
+    FinalizerResult {}
+}
+
+priv fn cleanup_never(mut _meta: Metadata, mut _state: CleanupState) -> FinalizerResult {
+    assert false
+    FinalizerResult {}
+}
+
+priv fn cleanup_sync(mut _meta: Metadata, mut state: CleanupState) -> FinalizerResult {
+    state.sync_attempts += 1
+    if state.sync_attempts == 1 {
+        state.status = "waiting"
+        return FinalizerResult { status_updated: true, error: .Some(Error { message: "sync failed", code: 409, retry_after_ms: 75 }) }
+    }
+    state.status = "done"
+    FinalizerResult { status_updated: true }
+}
+
+priv fn cleanup_blocked(mut meta: Metadata, mut state: CleanupState) -> FinalizerResult {
+    state.blocked_attempts += 1
+    if state.blocked_attempts == 1 {
+        let labels = Map.new<str, str>()
+        labels.insert("cleanup", "pending")
+        meta.labels = .Some(move labels)
+        return FinalizerResult { updated: true, error: .Some(Error { message: "blocked", code: 403 }) }
+    }
+    FinalizerResult {}
+}
+
+test "finalizer registry registers once and ensures live keys without running callbacks" {
+    let registry = Finalizers.new<CleanupState>()
+    let state = CleanupState {}
+    let meta = finalizer_meta(["other.org/preserve", "example.org/cleanup"])
+    let empty = registry.finalize(mut meta, mut state)
+    assert !empty.updated && !empty.status_updated && empty.errors.is_empty()
+    registry.register("example.org/cleanup", cleanup_never)?
+    registry.register("example.org/sync", cleanup_never)?
+    registry.register("example.org/blocked", cleanup_never)?
+    let duplicate = try registry.register("example.org/cleanup", cleanup_success)
+    assert duplicate.is_err()
+    meta.deleting = .Some("0001-01-01T00:00:00Z")
+    let first = registry.finalize(mut meta, mut state)
+    assert first.updated && !first.status_updated && first.errors.is_empty()
+    assert meta.finalizers.len() == 4 && meta.finalizers[0] == "other.org/preserve" && meta.finalizers[1] == "example.org/cleanup"
+    assert meta.finalizers.contains("example.org/sync") && meta.finalizers.contains("example.org/blocked")
+    meta.deleting = .None
+    let again = registry.finalize(mut meta, mut state)
+    assert !again.updated && !again.status_updated && again.errors.is_empty() && meta.finalizers.len() == 4
+    assert state.attempts == 0
+}
+
+test "finalizer registry preserves partial progress and retries only failures" {
+    let registry = Finalizers.new<CleanupState>()
+    let state = CleanupState {}
+    let meta = finalizer_meta(["example.org/cleanup", "other.org/preserve", "example.org/sync", "example.org/cleanup", "example.org/blocked"])
+    meta.deleting = .Some("2026-01-01T00:00:00Z")
+    registry.register("example.org/absent", cleanup_never)?
+    registry.register("example.org/cleanup", cleanup_success)?
+    let duplicate = try registry.register("example.org/cleanup", cleanup_never)
+    assert duplicate.is_err()
+    registry.register("example.org/sync", cleanup_sync)?
+    registry.register("example.org/blocked", cleanup_blocked)?
+    let first = registry.finalize(mut meta, mut state)
+    assert first.updated && first.status_updated && first.errors.len() == 2
+    assert state.status == "waiting" && lookup(meta.labels, "cleanup") == .Some("pending")
+    assert meta.finalizers.len() == 3 && meta.finalizers[0] == "other.org/preserve"
+    assert meta.finalizers[1] == "example.org/sync" && meta.finalizers[2] == "example.org/blocked"
+    let synced = false
+    let blocked = false
+    for failure in first.errors {
+        if failure.key == "example.org/sync" {
+            synced = failure.error.code == 409 && failure.error.retry_after_ms == 75
+        }
+        if failure.key == "example.org/blocked" {
+            blocked = failure.error.code == 403 && failure.error.message == "blocked"
+        }
+    }
+    assert synced && blocked
+    let second = registry.finalize(mut meta, mut state)
+    assert second.updated && second.status_updated && second.errors.is_empty() && state.status == "done"
+    assert meta.finalizers.len() == 1 && meta.finalizers[0] == "other.org/preserve"
+    let last = registry.finalize(mut meta, mut state)
+    assert !last.updated && !last.status_updated && last.errors.is_empty()
+    assert state.attempts == 1 && state.sync_attempts == 2 && state.blocked_attempts == 2
+}
+
+test "finalizer registry carries independent update flags from failed callbacks" {
+    let registry = Finalizers.new<FinalizerResult>()
+    registry.register("example.org/cleanup", |mut _meta, mut state| state.clone())?
+    let meta = finalizer_meta(["example.org/cleanup"])
+    meta.deleting = .Some("2026-01-01T00:00:00Z")
+    for updated in [true, false] {
+        for status_updated in [true, false] {
+            let state = FinalizerResult { updated, status_updated, error: .Some(Error { message: "retry me" }) }
+            let result = registry.finalize(mut meta, mut state)
+            assert result.updated == updated && result.status_updated == status_updated
+            assert result.errors.len() == 1 && result.errors[0].error.message == "retry me"
+            assert meta.finalizers.len() == 1 && meta.finalizers[0] == "example.org/cleanup"
+        }
+    }
+}
+
+test "finalizer registry callback can check cleanup with its caller's API client" {
+    let descriptor = SchemeType { version: "v1", kind: "Node", namespaced: false }
+    let fake = ApiFake.new([FakeResource { descriptor, plural: "nodes" }])?
+    defer ApiFake.close(move fake)
+    let registry = Finalizers.new<CleanupState>()
+    registry.register("example.org/cleanup", cleanup_success)?
+    let meta = finalizer_meta(["example.org/cleanup"])
+    meta.deleting = .Some("2026-01-01T00:00:00Z")
+    let state = CleanupState {}
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let result = registry.finalize_with(mut meta, mut state) { entry, mut current, mut fields =>
+            let node = Resource { version: "v1", kind: "Node" }
+            let observed: Option<Option<Object>> = try api.get_object(node, "external")
+            match observed {
+                .Some(.None) => entry.run(mut current, mut fields),
+                _ => FinalizerResult { error: .Some(Error { message: "cleanup unconfirmed" }) },
+            }
+        }
+        assert result.updated && result.errors.is_empty() && meta.finalizers.is_empty()
+        assert state.attempts == 1
+    }
+}

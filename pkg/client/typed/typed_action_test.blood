@@ -1,0 +1,125 @@
+namespace mirror.runtime
+
+@derive(std.Json)
+priv struct CheckPermission { spec: PermissionQuery }
+@derive(std.Json)
+priv struct PermissionQuery { verb: str }
+@derive(std.Json)
+priv struct PermissionResult { status: PermissionDecision }
+@derive(std.Json)
+priv struct PermissionDecision { allowed: bool }
+@derive(std.Json)
+priv struct BindingReceipt { status: str }
+
+priv const ACTION_DISCOVERY: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"checks","kind":"Check","namespaced":false,"verbs":["create"]}]}"#
+priv const ACTION_RESPONSE: str = r#"{"kind":"Check","apiVersion":"lab.example/v1","status":{"allowed":false}}"#
+
+priv fn check_action(ns: str) -> TypedAction<CheckPermission, PermissionResult> from {} fails { Error } {
+    let target = Resource { version: "lab.example/v1", kind: "Check", ns: ns.clone() }
+    target.typed_action<CheckPermission, PermissionResult>("checks", !ns.is_empty())?
+}
+
+test "typed actions keep requests separate from decisions and require no object identity" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: ACTION_DISCOVERY },
+        ApiStep { method: "POST", path: "/apis/lab.example/v1/checks?fieldValidation=Strict", status: 201, reply: ACTION_RESPONSE },
+        ApiStep { method: "POST", path: "/apis/lab.example/v1/checks?dryRun=All&fieldManager=worker", reply: ACTION_RESPONSE.replace("false", "true") },
+        ApiStep { method: "POST", path: "/apis/lab.example/v1/checks", status: 403, reply: r#"{"kind":"Status","code":403,"reason":"Forbidden"}"# },
+    ])?
+    defer ApiScript.close(move script)
+    let binding = check_action("")?
+    let req = CheckPermission { spec: PermissionQuery { verb: "delete" } }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let denied = api.submit_typed(binding, req, ActionOptions { field_validation: "Strict" })?
+        assert !denied.status.allowed
+        let yes = api.with_defaults<bool>(ClientDefaults { ns: "dev", field_owner: "worker", dry_run: true }) { mut scoped =>
+            let allow = scoped.submit_typed(binding, req, ActionOptions {})?
+            allow.status.allowed
+        }?
+        assert yes
+        let failure: Option<PermissionResult> = try api.submit_typed(binding, req, ActionOptions {})
+        assert failure.is_none()
+    }
+    let calls = script.verify()?
+    assert calls.len() == 4 && calls[1].media == "application/json"
+    let posted = document(calls[1].body)?
+    assert posted.field("kind")?.as_str()? == "Check"
+    assert posted.field("spec")?.field("verb")?.as_str()? == "delete"
+    assert posted.get_field("status")?.is_none() && posted.get_field("metadata")?.is_none()
+    assert calls[1].body == calls[2].body && calls[2].body == calls[3].body
+}
+
+test "typed actions reject persistent resource paths or incompatible scope before POST" {
+    let req = CheckPermission { spec: PermissionQuery { verb: "get" } }
+    for raw in [
+        ACTION_DISCOVERY.replace("checks", "another"),
+        ACTION_DISCOVERY.replace("false", "true"),
+        ACTION_DISCOVERY.replace(r#"["create"]"#, r#"["create","get","list"]"#),
+        ACTION_DISCOVERY.replace(r#","verbs":["create"]"#, ""),
+        ACTION_DISCOVERY.replace(r#"["create"]"#, r#"["delete"]"#),
+    ] {
+        let script = ApiScript.new([ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: raw.clone() }])?
+        defer ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer ApiClient.close(move api)
+            let binding = check_action("")?
+            let rejected: Option<PermissionResult> = try api.submit_typed(binding, req, ActionOptions {})
+            assert rejected.is_none()
+            let safe = api.with_defaults<bool>(ClientDefaults { ns: "dev" }) { mut scoped =>
+                let result: Option<PermissionResult> = try scoped.submit_typed(binding, req, ActionOptions {})
+                result.is_none()
+            }?
+            assert safe
+        }
+        assert script.verify()?.len() == 1
+    }
+    let target = Resource { version: "v1", kind: "Binding", ns: "" }
+    assert (try target.typed_action<CheckPermission, BindingReceipt>("bindings", true)).is_err()
+    assert (try target.typed_action<CheckPermission, BindingReceipt>("pods/binding", false)).is_err()
+    assert (try check_action("*")).is_err() && (try check_action("dev+qa")).is_err()
+}
+
+test "typed actions validate scope metadata status and exact response kind" {
+    let binding = check_action("dev")?
+    let op = action_operation(binding, ActionOptions {})?
+    let body = action_body(op, "", r#"{"spec":{"verb":"read"}}"#)?
+    assert document(body)?.field("metadata")?.field("namespace")?.as_str()? == "dev"
+    for draft in [
+        r#"{"metadata":{}}"#, r#"{"Status":{}}"#, r#"{"status":{}}"#, r#"{"kind":"Other"}"#,
+        r#"{"spec":{"k":1,"k":2}}"#, r#"{"apiVersion":"lab.example/v2"}"#,
+    ] {
+        let err: Option<str> = try action_body(op, "", draft)
+        assert err.is_none()
+    }
+    for raw in [
+        "{}", "[]", ACTION_RESPONSE.replace("Check", "Other"), ACTION_RESPONSE.replace("v1", "v2"),
+        ACTION_RESPONSE.replace("false", "1"), ACTION_RESPONSE.replace("status", "Status"),
+        ACTION_RESPONSE.replace(r#""status""#, r#""status":{},"status""#),
+        ACTION_RESPONSE.replace(r#""status""#, r#""metadata":{"namespace":"qa"},"status""#),
+        ACTION_RESPONSE.replace(r#""status""#, r#""metadata":{"name":"other"},"status""#),
+        ACTION_RESPONSE.replace(r#""status""#, r#""Kind":"Other","status""#),
+    ] {
+        let rejected: Option<PermissionResult> = try action_response<PermissionResult>(op, "", raw)
+        assert rejected.is_none()
+    }
+}
+
+test "typed actions accept Kubernetes Binding acknowledgement only for a named Binding" {
+    let target = Resource { version: "v1", kind: "Binding", ns: "dev" }
+    let binding = target.typed_action<CheckPermission, BindingReceipt>("bindings", true)?
+    assert (try action_operation(binding, ActionOptions {})).is_err()
+    assert (try action_operation(binding, ActionOptions { name: "../pod" })).is_err()
+    let op = action_operation(binding, ActionOptions { name: "pod" })?
+    let body = action_body(op, "pod", r#"{"target":{"name":"node"}}"#)?
+    let meta = document(body)?.field("metadata")?
+    assert meta.field("name")?.as_str()? == "pod" && meta.field("namespace")?.as_str()? == "dev"
+    let success = r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#
+    assert action_response<BindingReceipt>(op, "pod", success)?.status == "Success"
+    for raw in [success.replace("Success", "Failure"), success.replace("Status", "Binding"), success.replace("v1", "v2")] {
+        let rejected: Option<BindingReceipt> = try action_response<BindingReceipt>(op, "pod", raw)
+        assert rejected.is_none()
+    }
+}

@@ -1,0 +1,229 @@
+namespace mirror.runtime
+
+priv fn collection_fake() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    let rules = FakeApplyLists.new()
+    // Reverse the columns intentionally. The public FieldsV1 selector must
+    // use lexical key order regardless of declaration or input order.
+    rules.merge_list_keys("spec.ports", ["protocol", "port"])?
+    rules.merge_list_keys("spec.containers.ports", ["protocol", "containerPort"])?
+    rules.merge_list("spec.containers", "name")?
+    rules.merge_list_keys("spec.flags", ["enabled", "id"])?
+    rules.set_list("spec.tags")?
+    rules.set_list("spec.flags.values")?
+    rules.set_list("status.observed")?
+    ApiFake.new([FakeResource {
+        descriptor, plural: "widgets", status: true, apply: true, apply_lists: rules, return_managed_fields: true,
+    }])?
+}
+
+priv const TCP_PORTS: str = r#"{"spec":{"ports":[{"name":"web","port":80,"protocol":"TCP"}]}}"#
+priv const UDP_PORTS: str = r#"{"spec":{"ports":[{"name":"other","port":80,"protocol":"UDP"}]}}"#
+priv const BOTH_PORTS: str = r#"{"spec":{"ports":[{"name":"web","port":80,"protocol":"TCP"},{"name":"other","port":80,"protocol":"UDP"}]}}"#
+priv const CHANGED_PORT: str = r#"{"spec":{"ports":[{"protocol":"TCP","port":80,"name":"changed"}]}}"#
+priv const TCP_FIELDS: str = r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":80,\"protocol\":\"TCP\"}":{".":{},"f:name":{},"f:port":{},"f:protocol":{}}}}}"#
+priv const TCP_KEY_FIELDS: str = r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":80,\"protocol\":\"TCP\"}":{".":{},"f:port":{},"f:protocol":{}}}}}"#
+
+test "fake apply collection validates declarations atomically in either order" {
+    let rules = FakeApplyLists.new()
+    assert (try rules.merge_list_keys("spec.ports", [])).is_err()
+    assert (try rules.merge_list_keys("spec.ports", ["port", "port"])).is_err()
+    assert (try rules.merge_list_keys("spec.ports", ["protocol", "bad.key"])).is_err()
+    assert (try rules.set_list("metadata.finalizers")).is_err()
+    assert (try rules.set_list("status")).is_err()
+    rules.set_list("spec.ports.labels")?
+    assert (try rules.set_list("spec.ports")).is_err()
+    assert (try rules.merge_list_keys("spec.ports", ["port", "labels"])).is_err()
+    rules.merge_list_keys("spec.ports", ["port", "protocol"])?
+    assert (try rules.set_list("spec.ports.protocol")).is_err()
+    assert (try rules.set_list("spec.ports.labels.items")).is_err()
+    assert (try rules.merge_list("spec.ports.port", "id")).is_err()
+    assert (try rules.merge_list_keys("spec.ports", ["protocol", "port"])).is_err()
+    assert (try rules.set_list("spec.ports.labels")).is_err()
+    rules.merge_list_keys("spec.ports.endpoints", ["port", "protocol"])?
+}
+
+test "fake apply collection composite siblings conflict preview force coownership and omissions" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let watch = fake.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let tcp = managed_entry("alpha", TCP_FIELDS, false, false)
+    let udp = managed_entry("beta", r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":80,\"protocol\":\"UDP\"}":{".":{},"f:name":{},"f:port":{},"f:protocol":{}}}}}"#, false, false)
+    let left = managed_entry("alpha", TCP_KEY_FIELDS, false, false)
+    let right = managed_entry("beta", TCP_FIELDS, false, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let _ = api.apply_object(apply_widget(), "sample", TCP_PORTS, alpha)?
+        let both = api.apply_object(apply_widget(), "sample", UDP_PORTS, beta)?
+        applied_fields(both, BOTH_PORTS)?
+        expected_owners(both.raw, [tcp.clone(), udp])?
+        let _ = expect_fake_event(watch, "ADDED", "dev", "sample")?
+        let _ = expect_fake_event(watch, "MODIFIED", "dev", "sample")?
+        assert widget_conflict(mut api, CHANGED_PORT, beta)
+        beta.force = true
+        beta.dry_run = true
+        let preview = api.apply_object(apply_widget(), "sample", CHANGED_PORT, beta)?
+        applied_fields(preview, CHANGED_PORT)?
+        expected_owners(preview.raw, [left.clone(), right.clone()])?
+        assert api.get_object(apply_widget(), "sample")? is .Some(saved) && saved.raw == both.raw
+        assert watch.try_next()?.is_none()
+        beta.dry_run = false
+        let forced = api.apply_object(apply_widget(), "sample", CHANGED_PORT, beta)?
+        expected_owners(forced.raw, [left, right.clone()])?
+        let together = api.apply_object(apply_widget(), "sample", CHANGED_PORT, alpha)?
+        expected_owners(together.raw, [tcp, right.clone()])?
+        let one = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(one, CHANGED_PORT)?
+        expected_owners(one.raw, [right])?
+        let gone = api.apply_object(apply_widget(), "sample", r#"{"spec":{"ports":[]}}"#, beta)?
+        applied_fields(gone, r#"{"spec":{}}"#)?
+    }
+}
+
+test "fake apply collection nested composite selectors preserve parents and sibling ports" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let tcp = r#"{"spec":{"containers":[{"name":"web","ports":[{"containerPort":80,"protocol":"TCP"}]}]}}"#
+    let udp = tcp.replace("TCP", "UDP")
+    let both = r#"{"spec":{"containers":[{"name":"web","ports":[{"containerPort":80,"protocol":"TCP"},{"containerPort":80,"protocol":"UDP"}]}]}}"#
+    let fields = r#"{"f:spec":{".":{},"f:containers":{"k:{\"name\":\"web\"}":{".":{},"f:name":{},"f:ports":{"k:{\"containerPort\":80,\"protocol\":\"TCP\"}":{".":{},"f:containerPort":{},"f:protocol":{}}}}}}}"#
+    let a = managed_entry("alpha", fields, false, false)
+    let b = managed_entry("beta", fields.replace("TCP", "UDP"), false, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let _ = api.apply_object(apply_widget(), "sample", tcp, alpha)?
+        let joined = api.apply_object(apply_widget(), "sample", udp, beta)?
+        applied_fields(joined, both)?
+        expected_owners(joined.raw, [a, b.clone()])?
+        let retained = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(retained, udp)?
+        expected_owners(retained.raw, [b])?
+    }
+}
+
+test "fake apply collection scalar values share omission status and escaped fields independently" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let one = r#"{"spec":{"tags":["","10.2.0.0/16","a/~k\""]}}"#
+    let two = r#"{"spec":{"tags":["10.2.0.0/16","10.3.0.0/16"]}}"#
+    let merged = r#"{"spec":{"tags":["","10.2.0.0/16","a/~k\"","10.3.0.0/16"]}}"#
+    let a = managed_entry("alpha", r#"{"f:spec":{".":{},"f:tags":{"v:\"\"":{},"v:\"10.2.0.0/16\"":{},"v:\"a/~k\\\"\"":{}}}}"#, false, false)
+    let b = managed_entry("beta", r#"{"f:spec":{".":{},"f:tags":{"v:\"10.2.0.0/16\"":{},"v:\"10.3.0.0/16\"":{}}}}"#, false, false)
+    let status = managed_entry("beta", r#"{"f:status":{".":{},"f:observed":{"v:true":{},"v:false":{}}}}"#, true, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let _ = api.apply_object(apply_widget(), "sample", one, alpha)?
+        let both = api.apply_object(apply_widget(), "sample", two, beta)?
+        applied_fields(both, merged)?
+        expected_owners(both.raw, [a, b.clone()])?
+        let last = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(last, two)?
+        expected_owners(last.raw, [b.clone()])?
+        let updated = api.apply_status(last, r#"{"observed":[true,false]}"#, beta)?
+        expected_owners(updated.raw, [b, status.clone()])?
+        let gone = api.apply_object(apply_widget(), "sample", "{}", beta)?
+        applied_fields(gone, r#"{"status":{"observed":[true,false]}}"#)?
+        expected_owners(gone.raw, [status])?
+    }
+}
+
+test "fake apply collection ordinary edits preserve all columns while a changed child is owned" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let initial = r#"{"spec":{"ports":[{"name":"web","port":80,"protocol":"TCP"}],"tags":["keep","remove"]}}"#
+    let edited = r#"{"spec":{"ports":[{"name":"changed","port":80,"protocol":"TCP"}],"tags":["keep","new"]}}"#
+    let retained = r#"{"spec":{"ports":[{"name":"changed","port":80,"protocol":"TCP"}],"tags":["new"]}}"#
+    let a = managed_entry("alpha", r#"{"f:spec":{".":{},"f:ports":{"k:{\"port\":80,\"protocol\":\"TCP\"}":{".":{},"f:port":{},"f:protocol":{}}},"f:tags":{"v:\"keep\"":{}}}}"#, false, false)
+    let e = managed_entry("editor", r#"{"f:spec":{"f:ports":{"k:{\"port\":80,\"protocol\":\"TCP\"}":{"f:name":{}}},"f:tags":{"v:\"new\"":{}}}}"#, false, true)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(apply_widget(), "sample", initial, alpha)?
+        let patch = made.operation("patch")
+        patch.manager = "editor"
+        let changed = api.execute(patch, edited)?
+        expected_owners(changed, [a, e.clone()])?
+        assert widget_conflict(mut api, initial, alpha)
+        let released = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(released, retained)?
+        expected_owners(released.raw, [e])?
+    }
+}
+
+test "fake apply collection distinct signed numbers booleans and literal field tokens do not collide" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let one = r#"{"spec":{"flags":[{"id":9007199254740993,"enabled":false,"values":[-9223372036854775808,9223372036854775807]}],"~v:true":true}}"#
+    let two = r#"{"spec":{"flags":[{"id":9007199254740993,"enabled":true,"values":[1]},{"id":9007199254740992,"enabled":false,"values":[2]}]}}"#
+    let together = r#"{"spec":{"flags":[{"id":9007199254740993,"enabled":false,"values":[-9223372036854775808,9223372036854775807]},{"id":9007199254740993,"enabled":true,"values":[1]},{"id":9007199254740992,"enabled":false,"values":[2]}],"~v:true":true}}"#
+    let expected = managed_entry("alpha", r#"{"f:spec":{".":{},"f:~v:true":{},"f:flags":{"k:{\"enabled\":false,\"id\":9007199254740993}":{".":{},"f:id":{},"f:enabled":{},"f:values":{"v:-9223372036854775808":{},"v:9223372036854775807":{}}}}}}"#, false, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(apply_widget(), "sample", one, alpha)?
+        expected_owners(made.raw, [expected])?
+        let merged = api.apply_object(apply_widget(), "sample", two, beta)?
+        applied_fields(merged, together)?
+        let retained = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+        applied_fields(retained, two)?
+    }
+}
+
+test "fake apply collection rejects duplicates partial identities mixed columns and invalid sets atomically" {
+    let fake = collection_fake()?
+    defer ApiFake.close(move fake)
+    let owner = ApplyOptions { field_manager: "alpha", force: true }
+    let widget = apply_widget()
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let made = api.apply_object(widget, "sample", TCP_PORTS, owner)?
+        let stream = fake.watch(widget)?
+        defer FakeWatch.close(move stream)
+        for bad in [
+            r#"{"spec":{"ports":[{"port":80,"protocol":"TCP"},{"protocol":"T\u0043P","port":80}]}}"#,
+            r#"{"spec":{"ports":[{"port":80}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":"UDP"}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":null,"port":80}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":"TCP","port":"80"}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":false,"port":80}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":"UDP","port":80.0}]}}"#,
+            r#"{"spec":{"ports":[{"protocol":"UDP","port":9223372036854775808}]}}"#,
+            r#"{"spec":{"flags":[{"id":1,"enabled":true},{"id":2,"enabled":"true"}]}}"#,
+            r#"{"spec":{"flags":[{"id":1,"enabled":true,"values":[1,1]}]}}"#,
+            r#"{"spec":{"tags":["a","\u0061"]}}"#,
+            r#"{"spec":{"tags":[1,"two"]}}"#,
+            r#"{"spec":{"tags":[{},{}]}}"#,
+            r#"{"spec":{"tags":[[]]}}"#,
+            r#"{"spec":{"tags":[null]}}"#,
+            r#"{"spec":{"tags":[1e1]}}"#,
+            r#"{"spec":{"tags":true}}"#,
+        ] {
+            let refused: Option<Object> = try api.apply_object(widget, "sample", bad, owner)
+            assert refused.is_none()
+        }
+        let patch = made.operation("patch")
+        for bad in [
+            r#"{"spec":{"ports":[{"port":80}]}}"#,
+            r#"{"spec":{"tags":["dup","dup"]}}"#,
+        ] {
+            let denied: Option<str> = try api.execute(patch, bad)
+            assert denied.is_none()
+        }
+        assert stream.try_next()?.is_none()
+        assert api.get_object(widget, "sample")? is .Some(saved) && saved.raw == made.raw
+    }
+}

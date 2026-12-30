@@ -1,0 +1,265 @@
+namespace mirror.runtime
+
+/// Extract optional webhook HTTPS settings. Preserve unrelated flags for
+/// Manager.options and Registration.options.
+pub fn WebhookServer.options(args: Vec<str>, mut remaining: Vec<str>) -> Option<WebhookServer> from {}
+    fails { Error } {
+    let address = ""
+    let drain_ms = 0u64
+    let files = Vec.new<str>()
+    for arg in args {
+        if arg.starts_with("--webhook-drain-ms=") {
+            let pair = std.text.split_once(arg, "=") ?? fail Error { message: "expected webhook drain interval" }
+            let ms = std.num.parse_u64(pair.after) ?? 0
+            if drain_ms != 0 || ms == 0 || ms > 60000 || pair.after.starts_with("+") {
+                fail Error { message: "expected one --webhook-drain-ms between 1 and 60000" }
+            }
+            drain_ms = ms
+        } else if arg.starts_with("--webhook-bind-address=") {
+            let pair = std.text.split_once(arg, "=") ?? fail Error { message: "expected webhook address" }
+            if !address.is_empty() || pair.after.is_empty() { fail Error { message: "empty or duplicate webhook address" } }
+            address = pair.after.clone()
+        } else if arg.starts_with("--tls-cert-file=") || arg.starts_with("--tls-key-file=") ||
+            arg.starts_with("--tls-reload-ms=") || arg.starts_with("--webhook-ca-file=") ||
+            arg.starts_with("--webhook-service-name=") || arg.starts_with("--webhook-client-ca-file=") {
+            files.push(arg.clone())
+        } else { remaining.push(arg.clone()) }
+    }
+    if address.is_empty() && files.is_empty() && drain_ms == 0 { return .None }
+    if address.is_empty() || files.len() < 2 || files.len() > 6 {
+        fail Error { message: "expected --webhook-bind-address, --tls-cert-file and --tls-key-file together" }
+    }
+    let settings: Vec<str> = [address]
+    for flag in files { settings.push(flag.clone()) }
+    let cfg = webhook_config(settings)?
+    cfg.drain_ms = drain_ms
+    .Some(move cfg)
+}
+
+/// Start a manager and an HTTPS admission/conversion server in the same
+/// cancellation scope. Every replica, including a standby, serves reviews.
+/// Bind before discovery so certificate or listener errors prevent writes.
+pub fn Manager.run_application<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Webhooks }
+    fails { Error } {
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoRunnables } { m.run_services(address, .Some(cfg))? }
+}
+
+/// Run controllers, custom probes, named background tasks and an optional
+/// review server under the caller's cancellation scope.
+pub fn Manager.run_services<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Webhooks, Runnables }
+    fails { Error } {
+    require_builtin_lock(m.election)?
+    provide { ForwardWebhooks, NoElectionLocks } { run_local_services(m, try probe_port(address), webhook)? }
+}
+
+// Without a signal watcher only an explicit handle stop can authorize Lease
+// release. The caller must still join the manager before destroying the handle.
+priv fn run_local_services<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    move parsed: Result<u16, Error>, webhook: Option<view WebhookServer>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error } {
+    claim_handle(m.handle)?
+    defer stop_handle(m.handle)
+    if handle_requested_stop(m.handle) { return }
+    let probes = parsed?
+    if m.handle.is_none() { return run_service_group(m, probes, webhook, .None, .None)? }
+    let handoff = std.sync.Mutex.new(LeaseHandoff {})
+    defer close_handoff(move handoff)
+    if m.graceful_shutdown_timeout_ms != 0 || webhook_grace(webhook) != 0 {
+        run_draining_group(m, probes, webhook, handoff, .None)?
+    } else { run_stoppable_group(m, probes, webhook, .Some(handoff))? }
+    if handle_requested_stop(m.handle) && m.election is .Some(e) && e.release_on_cancel {
+        let _ = release_after_join(handoff, e)
+    }
+}
+
+priv fn run_stoppable_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    probes: u16, webhook: Option<view WebhookServer>, release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error } {
+    let .Some(h) = m.handle else { return run_service_group(m, probes, webhook, release, .None)? }
+    race {
+        run_service_group(m, probes, webhook, release, .None)?,
+        wait_manager_stop(h)?,
+    }
+}
+
+priv fn run_service_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    probes: u16, webhook: Option<view WebhookServer>, release: Option<view std.sync.Mutex<LeaseHandoff>>,
+    drain: Option<view WebhookDrain>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error } {
+    if m.entries.is_empty() { fail Error { message: "manager requires at least one controller" } }
+    validate_manager_shutdown(m)?
+    validate_probe_names(probe_names(m))?
+    let .Some(cfg) = webhook else {
+        if m.cli_logs is .Some(logs) && logs.admissions { fail Error { message: "--log-admission requires a webhook" } }
+        return run_service_endpoints(m, probes, release, .None, drain)?
+    }
+    for entry in m.entries {
+        if !entry.config.watching { fail Error { message: "co-hosted webhooks require --watch" } }
+    }
+    if cfg.drain_ms > 60000 { fail Error { message: "webhook drain timeout exceeds 60000ms" } }
+    let paths = if cfg.metric_paths.is_empty() { cfg.mux.paths() } else { cfg.metric_paths.clone() }
+    let metrics = new_webhook_metrics(paths, probe_port(m.metrics_address)? != 0)?
+    metrics.drain = drain
+    defer close_webhook_metrics(move metrics)
+    let BoundWebhook { listener, server } = move bind_webhook(cfg)?
+    defer close_serving_identity(move server)
+    defer std.sys.Net.close_quiet(move listener)
+    // Keep ownership in this scope. The structured group lends the same
+    // identity to all eight HTTPS workers and joins them on any failure.
+    let result = std.tasks.all_n<(), Error>(2, 2) { i =>
+        if i == 0 { try run_managed_webhook(listener, server, metrics, m.graceful_shutdown_timeout_ms) }
+        else { try run_service_endpoints(m, probes, release, .Some(metrics), drain) }
+    }
+    if move result is .Err(err) { fail err }
+}
+
+/// Signal-aware entry point for a mixed application with custom probes.
+pub fn Manager.serve_application<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, Webhooks }
+    fails { Error, std.sys.IoError } {
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoRunnables } { Manager.serve_services(move m, address, .Some(cfg))? }
+}
+
+/// Signal-aware version of run_services.
+pub fn Manager.serve_services<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, Webhooks, Runnables }
+    fails { Error, std.sys.IoError } {
+    serve_service_group(m, address, webhook)?
+}
+
+priv layer NoWebhooks: Webhooks {
+    fn review(path: str, body: str) -> WebhookResponse fails { Error, std.json.Bad } {
+        fail Error { message: "no webhook service configured" }
+    }
+}
+
+priv fn serve_service_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, Webhooks, Runnables }
+    fails { Error, std.sys.IoError } {
+    require_builtin_lock(m.election)?
+    provide { ForwardWebhooks, NoElectionLocks } { serve_http_group(m, address, webhook)? }
+}
+
+priv fn serve_http_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error, std.sys.IoError } {
+    claim_handle(m.handle)?
+    defer stop_handle(m.handle)
+    if handle_requested_stop(m.handle) { return }
+    let probes = probe_port(address)?
+    let handoff = std.sync.Mutex.new(LeaseHandoff {})
+    defer close_handoff(move handoff)
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let signal = std.sys.Signals.poll_fd(watcher) ?? fail Error { message: "signal watcher unavailable" }
+    if m.graceful_shutdown_timeout_ms != 0 || webhook_grace(webhook) != 0 {
+        run_draining_group(m, probes, webhook, handoff, .Some(signal))?
+    } else {
+        race {
+            run_stoppable_group(m, probes, webhook, .Some(handoff))?,
+            wait_shutdown(signal)?,
+        }
+    }
+    // The race has joined every task, including the renewal and webhook
+    // workers. Release only after a signal or deliberate application stop.
+    let signaled = std.sys.Signals.try_recv(watcher)?.is_some()
+    while std.sys.Signals.try_recv(watcher)?.is_some() {}
+    if (signaled || handle_requested_stop(m.handle)) && m.election is .Some(e) && e.release_on_cancel {
+        let _ = release_after_join(handoff, e)
+    }
+}
+
+/// Run controllers and a request-aware HTTP review service in one scope.
+pub fn Manager.run_http_services<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error } {
+    require_builtin_lock(m.election)?
+    provide { NoElectionLocks } { run_local_services(m, try probe_port(address), webhook)? }
+}
+
+/// Signal-aware version of run_http_services.
+pub fn Manager.serve_http_services<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str,
+    webhook: Option<view WebhookServer>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
+    fails { Error, std.sys.IoError } {
+    require_builtin_lock(m.election)?
+    provide { NoElectionLocks } { serve_http_group(m, address, webhook)? }
+}
+
+/// Use built-in probe checks with a mixed set of policies and tasks.
+pub fn Manager.serve_mixed_with_webhooks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>,
+    address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, Webhooks, Runnables }
+    fails { Error, std.sys.IoError } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { Manager.serve_services(move m, address, .Some(cfg))? }
+}
+
+/// Convenience entry point for object operators with built-in checks.
+pub fn Manager.serve_operators_with_webhooks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>,
+    address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Webhooks }
+    fails { Error, std.sys.IoError } {
+    require_object_controllers(m)?
+    require_builtin_checks(m.checks)?
+    provide { NoRequests, BuiltinChecks } { Manager.serve_application(move m, address, cfg)? }
+}
+
+/// Use built-in probe checks with a mixed set of policies and tasks.
+pub fn Manager.serve_mixed_with_webhook_requests<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>,
+    address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, WebhookHTTP, Runnables }
+    fails { Error, std.sys.IoError } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { Manager.serve_http_services(move m, address, .Some(cfg))? }
+}
+
+/// Convenience entry point for object operators with built-in checks.
+pub fn Manager.serve_operators_with_webhook_requests<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>,
+    address: str, cfg: WebhookServer)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, WebhookHTTP }
+    fails { Error, std.sys.IoError } {
+    require_object_controllers(m)?
+    require_builtin_checks(m.checks)?
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoRequests, BuiltinChecks, NoRunnables } { Manager.serve_http_services(move m, address, .Some(cfg))? }
+}
+
+test "co-hosted webhook arguments are removed before parsing manager options" {
+    let remaining = Vec.new<str>()
+    let args: Vec<str> = ["--tls-cert-file=cert", "--watch", "--webhook-bind-address=127.0.0.1:9443",
+                         "--tls-key-file=key=1", "--workers=2"]
+    let .Some(cfg) = WebhookServer.options(args, mut remaining)? else { assert false; return }
+    assert cfg.address == "127.0.0.1:9443" && cfg.cert_file == "cert" && cfg.key_file == "key=1"
+    assert remaining == ["--watch", "--workers=2"]
+    assert (try WebhookServer.options(["--tls-key-file=x"], mut remaining)).is_err()
+    args.push("--webhook-bind-address=127.0.0.1:8443")
+    assert (try WebhookServer.options(args, mut remaining)).is_err()
+}

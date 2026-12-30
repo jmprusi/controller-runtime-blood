@@ -1,0 +1,141 @@
+namespace mirror.runtime
+
+priv fn route_source(endpoint: str) -> Registration from {} {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let source = Registration.new(endpoint, resource, "")
+    source.cached = true
+    source.watching = true
+    source
+}
+
+test "typed route registration failures leave both manager lists untouched" {
+    let m = Manager.requests()
+    let config = TypedController {}
+    assert (try m.register_typed<str>("work", route_source("8001"), config)).is_err()
+    m.share_informers = true
+    let uncached = route_source("8001")
+    uncached.cached = false
+    assert (try m.register_typed<str>("work", move uncached, config)).is_err()
+    let once = route_source("8001")
+    once.watching = false
+    assert (try m.register_typed<str>("work", move once, config)).is_err()
+    assert (try m.register_typed<str>("work", route_source("8001"), TypedController { workers: 0 })).is_err()
+    let invalid = TypedController { reconcile_timeout_ms: 3_600_001 }
+    assert (try m.register_typed<str>("work", route_source("8001"), invalid)).is_err()
+    assert m.entries.is_empty() && m.runnables.is_empty()
+
+    m.add_runnable("background", false)?
+    assert (try m.register_typed<str>("background", route_source("8001"), config)).is_err()
+    assert m.entries.is_empty() && m.runnables.len() == 1
+    let existing = route_source("8001")
+    existing.by_key()
+    m.register_request("existing", move existing)?
+    assert (try m.register_typed<str>("existing", route_source("8002"), config)).is_err()
+    assert m.entries.len() == 1 && m.entries[0].config.endpoint == "8001"
+    assert m.runnables.len() == 1 && m.runnables[0].name == "background"
+}
+
+test "typed route binds each leader runnable to its own endpoint after unrelated registrations" {
+    let m = Manager.requests()
+    m.share_informers = true
+    let first = route_source("8001")
+    first.by_key()
+    m.register_request("unrelated", move first)?
+    let _ = m.register_typed<str>("east", route_source("8002"), TypedController {})?
+    let _ = m.register_typed_with<RequestController, u64>("west", route_source("8003"),
+        RequestController {}, TypedController { workers: 2 })?
+    assert m.entries.len() == 3 && m.runnables.len() == 2
+    for i in 0..2 {
+        let task = m.runnables[i]
+        assert task.needs_leader && task.entry == i + 1 && task.typed_workers == i + 1
+        let entry = m.entries[task.entry]
+        assert entry.name == task.name && entry.config.keyed && entry.config.isolate_errors
+        assert entry.config.endpoint == (if i == 0 { "8002" } else { "8003" })
+    }
+}
+
+priv fn route_identity(req: Request, current: Option<Object>)
+    -> Result<Option<TypedRequest<str>>, Error> from {} {
+    if current is .Some(obj) {
+        if obj.metadata.uid != req.observed_uid { return .Err(Error.terminal("stale projection")) }
+        return .Ok(.Some(TypedRequest { key: req.observed_uid.clone(), priority: 17 }))
+    }
+    if !req.observed_uid.is_empty() { return .Err(Error.terminal("stale deletion")) }
+    .Ok(.Some(TypedRequest { key: "deleted" }))
+}
+
+test "typed route refreshes projection identity on replacement and removal with isolated per-run channels" {
+    let m = Manager.requests()
+    m.share_informers = true
+    let route = m.register_typed<str>("pods", route_source("8001"), TypedController {})?
+    let old = route.input()
+    defer std.sync.Channel.release(move old)
+    let fresh = route.input()
+    defer std.sync.Channel.release(move fresh)
+    let root = reader_item("target", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let req = request_for("pods", root_resource(feeds, 0), "target")?
+    req.observed_uid = root.metadata.uid.clone()
+    req.priority = -100
+    let _ = route.project(old, req, .Some(reader), route_identity)?
+    assert fresh.try_recv().is_err()
+    let replacement = reader_item("target", "2", "null")
+    feeds.stores[0].with { mut store => change_reader(mut store, replacement, false)? }
+    let _ = route.project(fresh, req, .Some(reader), route_identity)?
+    assert fresh.try_recv() is .Ok(updated) && updated.key == "target-2" && updated.priority == 17
+    assert old.try_recv() is .Ok(original) && original.key == "target-1"
+    feeds.stores[0].with { mut store => change_reader(mut store, replacement, true)? }
+    let _ = route.project(fresh, req, .Some(reader), route_identity)?
+    assert fresh.try_recv() is .Ok(removed) && removed.key == "deleted" && removed.priority == -100
+    let _ = route.project(fresh, req, .Some(reader)) { _key, _root =>
+        Result.Ok(Option.Some(TypedRequest { key: "force", override_priority: true }))
+    }?
+    assert fresh.try_recv() is .Ok(forced) && forced.priority == 0
+    assert req.observed_uid == "target-1"
+    assert (try route.project(fresh, req, .None, route_identity)) is .Err(missing) && missing.is_terminal
+    req.controller = "other"
+    assert (try route.project(fresh, req, .Some(reader), route_identity)) is .Err(wrong) && wrong.is_terminal
+    assert fresh.try_recv().is_err()
+    std.sync.Channel.close(old)
+    req.controller = "pods"
+    assert (try route.project(old, req, .Some(reader), route_identity)) is .Err(closed) && !closed.is_terminal
+    assert !fresh.is_closed()
+}
+
+test "typed route rejects a wrong runnable and joins blocked workers during cancellation" {
+    let m = Manager.requests()
+    m.share_informers = true
+    let route = m.register_typed<u64>("pods", route_source("8001"), TypedController {})?
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    let started = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move started)
+    let blocked = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move blocked)
+    let joined = std.sync.Atomic.new<bool>(false)
+    assert input.send(TypedRequest { key: 42u64 }).is_ok()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        let wrong = try route.run(input, "another") { _key => Result.Ok(ReconcileResult {}) }
+        assert wrong.is_err()
+        scope {
+            let runner = fork {
+                let _ = try route.run(input, "pods") { key =>
+                    let _ = started.send(key)
+                    let _ = blocked.recv() ?? ()
+                    joined.store(true, .Release)
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            let key = started.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move runner)
+            assert key == .Ok(42)
+        }
+        assert joined.load(.Acquire) && !input.is_closed()
+        std.sync.Channel.close(input)
+        let closed = try route.run(input, "pods") { _key => Result.Ok(ReconcileResult {}) }
+        assert closed is .Err(err) && err.message == "typed input closed while manager running"
+    }
+}

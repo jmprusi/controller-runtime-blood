@@ -1,0 +1,103 @@
+namespace bloodclient
+
+// The integration suite supplies one complete request and an isolated
+// kubeconfig. This consumer depends only on the public mirror API.
+@derive(std.Json)
+priv struct Intent {
+    version: str,
+    kind: str,
+    ns: str,
+    name: str,
+    manager: str,
+    fields: str,
+    observed: str,
+    dry: bool,
+    force: bool,
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    if args.len() < 1 || args.len() > 2 { fail mirror.runtime.Error { message: "expected a test mode and optional endpoint" } }
+    let bytes = std.sys.Stdio.read_all_bytes(8388608)?
+    let body = std.bytes.Bytes.into_str(move bytes) ?? fail mirror.runtime.Error { message: "expected UTF-8" }
+    if args.len() == 2 {
+        if args[0] == "--typed-merge" { return edit_deployment(args[1], body)? }
+        if args[0] == "--typed-create" { return create_config_map(args[1], body)? }
+        if args[1].starts_with("--kubeconfig=") {
+            if args[0] == "--cluster-link" { return serve_cluster_link(args[1], body)? }
+            if args[0] == "--lock-provider" { return serve_lock_provider(args[1], body)? }
+            if args[0] == "--fleet-enabled" || args[0] == "--fleet-disabled" {
+                return serve_fleet(args[1], body, args[0] == "--fleet-enabled")?
+            }
+            if args[0] == "--scale" { return scale_deployment(args[1], body)? }
+            if args[0] == "--apply-defaults" { return apply_defaults(args[1], body)? }
+            if args[0] == "--apply-collections" { return apply_collections(args[1], body)? }
+            if args[0] == "--patch-hook" { return patch_hook(args[1], body)? }
+            if args[0] == "--typed-update" { return typed_update(args[1], body)? }
+            if args[0] == "--generated-apply" { return generated_apply(args[1], body)? }
+            if args[0] == "--list-mask" { return mask_list(args[1], body)? }
+            if args[0] == "--watch-mask" { return mask_events(args[1], body)? }
+            if args[0] == "--object-delays" { return serve_object_delays(args[1], body)? }
+            if args[0] == "--object-queue" { return serve_object_queue(args[1], body)? }
+            if args[0] == "--typed-driver" { return serve_typed_driver(args[1], body)? }
+            if args[0] == "--typed-builder" { return serve_typed_builder(args[1], body)? }
+            if args[0] == "--external-jobs" { return serve_external_jobs(args[1], body)? }
+            if args[0] == "--late-informer" { return serve_late_informer(args[1], body)? }
+            if args[0] == "--late-source" { return serve_late_source(args[1], body)? }
+            if args[0] == "--sync-source" { return serve_sync_source(args[1], body)? }
+            if args[0] == "--channel" { return serve_channel(args[1], body)? }
+            if args[0] == "--lazy-informer" { return serve_lazy_informer(args[1], body)? }
+            if args[0] == "--dynamic-listener" { return serve_dynamic_listener(args[1], body)? }
+            if args[0] == "--listener" { return serve_listener(args[1], body)? }
+            if args[0] == "--edit-object" { return edit_object(args[1], body)? }
+            if args[0] == "--strategic-merge" || args[0] == "--strategic-openapi" {
+                return patch_deployment(args[1], body, args[0] == "--strategic-openapi")?
+            }
+            if args[0] == "--aggregate" { return aggregate(args[1], body)? }
+            if args[0] == "--mapper-expiry" { return expiry_mapper(args[1], body)? }
+            if args[0] == "--mapper-refresh" { return refresh_mapper(args[1], body)? }
+        }
+        fail mirror.runtime.Error { message: "invalid test mode or endpoint" }
+    }
+    if args[0] == "--fake-generated-apply" { return std.sys.Stdio.write_out(fake_greeting(body)?)? }
+    if args[0] == "--fake-defaults" { return std.sys.Stdio.write_out(std.json.encode(fake_work_plan(body)?))? }
+    if args[0] == "--fake-collections" {
+        let rows = fake_collections(body)?
+        return std.sys.Stdio.write_out(std.json.encode(rows))?
+    }
+    if args[0] == "--offline" { return offline(body)? }
+    if args[0] == "--typed-queue" { return check_queue(body)? }
+    if args[0] == "--typed-controller" { return check_controller(body)? }
+    if !args[0].starts_with("--kubeconfig=") { fail mirror.runtime.Error { message: "expected --kubeconfig=FILE" } }
+    let input = std.json.decode<Intent>(body)?
+    let config = mirror.runtime.Kubeconfig { path: args[0][13..].clone() }
+    let api = mirror.runtime.ApiClient.from_kubeconfig(config)?
+    defer mirror.runtime.ApiClient.close(move api)
+    let options = mirror.runtime.ApplyOptions {
+        field_manager: input.manager.clone(), dry_run: input.dry, force: input.force, field_validation: "Strict",
+    }
+    let result = if input.observed.is_empty() {
+        let target = mirror.runtime.Resource { version: input.version.clone(), kind: input.kind.clone(), ns: input.ns.clone() }
+        api.apply_object(target, input.name, input.fields, options)?
+    } else {
+        let observed = mirror.runtime.Object.from_json(input.observed)?
+        api.apply_status(observed, input.fields, options)?
+    }
+    std.sys.Stdio.write_out(result.raw)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
+              std.sys.SystemProcess, std.sys.Signals.Live } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            mirror.runtime.Error { code, reason, message, .. } => { std.sys.Stdio.eprintln("$code $reason $message"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON"); 1 },
+        }
+    }
+}

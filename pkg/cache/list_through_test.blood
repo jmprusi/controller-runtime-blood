@@ -1,0 +1,79 @@
+namespace mirror.runtime
+
+priv fn cached_collection(reader: CacheReader, resource: Resource, query: CacheQuery, root: Object)
+    -> Option<Vec<Object>> from {} fails { Error } {
+    let .Local { result } = plan_collection(reader, .None, resource, "input", query, root)? else {
+        fail Error { message: "unexpected live collection" }
+    }
+    move result
+}
+
+test "list-through filters membership and moves private slots without losing manual watches" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let pods = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert cached_collection(reader, pods, CacheQuery {}, root)? is .Some(rows) && rows.len() == 1
+    assert dynamic_request(feeds, 0).is_none()
+    assert local_result(reader, cm, "input", "a", root)? is .Pending
+    let events = dynamic_publish(feeds, 0, 1, .Replace { items: [
+        watch_set_item("z", "1", r#""x""#, "west"),
+        watch_set_item("b", "1", r#""x""#, "west"),
+        watch_set_item("a", "1", r#"["x","y"]"#, "west"),
+    ] })?
+    assert events.len() == 1 && dynamic_valid(feeds, events[0])
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "x")
+    query.labels.insert("empty", "")
+    let .Some(matches) = cached_collection(reader, cm, query, root)? else { assert false; return }
+    assert matches.len() == 2 && matches[0].metadata.name == "a" && matches[1].metadata.name == "z"
+    assert !dynamic_valid(feeds, events[0]) && dynamic_current(feeds, 0, 1)
+    assert (try cached_collection(reader, pods, query, root)).is_err()
+    let secret = Resource { version: "v1", kind: "Secret", ns: "dev" }
+    let bad = CacheQuery {}
+    bad.fields.insert("bad[]", "x")
+    assert (try cached_collection(reader, secret, bad, root)).is_err()
+    assert set_event(feeds, "ignored", "2", "null", "west")?.len() == 1
+    assert reader.watch_object_slot(cm, "input", "b", root)?
+    assert cached_collection(reader, pods, CacheQuery {}, root)?.is_some()
+    assert set_event(feeds, "a", "2", "null", "west")?.is_empty()
+    assert set_event(feeds, "b", "2", "null", "west")?.len() == 1
+    assert reader.unwatch_slot(cm, "input", root)?
+    assert dynamic_request(feeds, 0).is_none()
+    assert cached_collection(reader, cm, query, root)?.is_none()
+    assert dynamic_publish(feeds, 0, 2, .Replace { items: [] })?.len() == 1
+    assert cached_collection(reader, cm, query, root)? is .Some(empty) && empty.is_empty()
+    assert local_result(reader, cm, "input", "", root)? is .Missing
+    assert dynamic_request(feeds, 0).is_none()
+}
+
+test "list-through binds a live collection to the registered worker and original UID" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let node = Resource { version: "v1", kind: "Node" }
+    feeds.dynamic.options.push([WatchSource { resource: node.clone(), dynamic: true, options: WatchOptions { cluster: true, bypass: true } }])
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let endpoint = Endpoint { authority: "fixture", token: "same", addresses: [], config: .None }
+    let proxied = Endpoint { authority: "fixture", base_path: "/other", token: "same", addresses: [], config: .None }
+    let worker = ReadWorker { id: 0, endpoint }
+    let other = ReadWorker { id: 0, endpoint: proxied }
+    let query = CacheQuery {}
+    query.fields.insert("metadata.name", "node")
+    assert (try plan_collection(reader, .None, node, "", query, root)).is_err()
+    assert (try plan_collection(reader, .Some(other), node, "", query, root)).is_err()
+    let .Live { key, observed, store } = plan_collection(reader, .Some(worker), node, "", query, root)? else {
+        assert false
+        return
+    }
+    assert store.indexes.len() == 1 && dynamic_request(feeds, 0).is_none()
+    assert finish_collection(feeds, key, observed, []) is .Some(empty) && empty.is_empty()
+    assert (try reader.list(node, query)).is_err()
+    feeds.stores[0].with { mut roots => change_reader(mut roots, reader_item("root", "2", "null"), false)? }
+    assert finish_collection(feeds, key, observed, []).is_none()
+    assert plan_collection(reader, .Some(worker), node, "", query, root)? is .Local { result: .None }
+}

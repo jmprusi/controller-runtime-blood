@@ -1,0 +1,155 @@
+namespace mirror.runtime
+
+/// Own a dedicated connection until the caller closes this stream.
+/// Optional handshake retries end before this stream opens. There is
+/// no controller-specific filtering, recovery or relisting here.
+pub linear struct ApiWatch {
+    priv api: ApiClient,
+    priv fd: Option<std.os.Fd>,
+    priv transfer: Transfer,
+    priv pending: std.bytes.Bytes,
+    priv metadata_scope: Option<Resource>,
+}
+
+pub fn ApiClient.watch(move api: ApiClient, op: Operation) -> ApiWatch from { api }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    open_api_watch(move api, op, .None)?
+}
+
+priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Option<str>) -> ApiWatch from { api }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    errdefer ApiClient.close(move api)
+    validate_op(op)?
+    if op.verb != "watch" { fail Error { message: "expected watch operation" } }
+    let path = resolve(mut api, op)?
+    let metadata_scope: Option<Resource> = .None
+    if op.metadata_only || expected_scope.is_some() {
+        let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+        let scope = resolved_list_scope(api.discovered, resource)?
+        if expected_scope is .Some(ns) && scope.ns != ns {
+            fail Error { message: "discovered resource scope differs from typed watch" }
+        }
+        if op.metadata_only { metadata_scope = .Some(move scope) }
+    }
+    if api.script is .Some(script) {
+        let accept = if op.metadata_only { METADATA_ACCEPT } else { "application/json" }
+        let reply = scripted_reply(script, WireRequest { method: "GET", path, accept })?
+        if reply.http_code < 200 || reply.http_code >= 300 {
+            let err = response_error(reply.http_code, reply.body, reply.retry_after_ms)
+            if op.metadata_only { fail metadata_error(err) }
+            fail err
+        }
+        let pending = std.bytes.Bytes.new()
+        pending.push_str(reply.body)
+        let headers = Headers { code: reply.http_code, length: .Some(0), retry_after_ms: reply.retry_after_ms }
+        let transfer = Transfer { headers, phase: .Done, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
+        return ApiWatch { api, fd: .None, transfer, pending, metadata_scope }
+    }
+    let WatchHandshake { fd, transfer, deadline } = move watch_handshake(mut api.connection, path, op.metadata_only, std.u64.MAX, false)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let pending = std.bytes.Bytes.new()
+    decode_body(mut transfer, mut pending, false)?
+    if transfer.headers.code < 200 || transfer.headers.code >= 300 {
+        while !(transfer.phase is .Done) {
+            let n = receive_transfer(mut api.connection, fd, mut transfer, deadline)?
+            decode_body(mut transfer, mut pending, n == 0)?
+            if pending.len() > MAX_FRAME { fail Error { message: "oversized API error" } }
+        }
+        let err = response_error(transfer.headers.code, pending, transfer.headers.retry_after_ms)
+        if op.metadata_only { fail metadata_error(err) }
+        fail err
+    }
+    ApiWatch { api, fd: .Some(move fd), transfer, pending, metadata_scope }
+}
+
+pub fn ApiWatch.close(move stream: ApiWatch) needs { std.sys.Net, std.sys.Poll } {
+    let ApiWatch { api, fd, .. } = move stream
+    if move fd is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+    ApiClient.close(move api)
+}
+
+priv fn next_event(mut pending: std.bytes.Bytes, eof: bool, metadata_scope: Option<Resource>) -> Option<str> from {} fails { Error, std.json.Bad } {
+    next_api_event(mut pending, eof, metadata_scope, Headers { code: 200 }, false)?
+}
+
+priv fn next_api_event(mut pending: std.bytes.Bytes, eof: bool, metadata_scope: Option<Resource>, headers: Headers, intercepted: bool)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let cursor = std.json.Cursor.new(pending)
+    let doc = try { cursor.next_doc()? } catch {
+        std.json.Bad { found: .End, .. } => {
+            if eof { fail Error { message: "incomplete watch event" } }
+            if pending.len() > MAX_FRAME { fail Error { message: "oversized watch event" } }
+            return .None
+        },
+        err => fail err,
+    }
+    let .Some(event) = doc else { pending.clear(); return .None }
+    if intercepted { unique_patch_keys(event)? }
+    let action = event.field("type")?.as_str()?
+    let obj = event.field("object")?
+    if !(obj.kind()? is .Object) { fail Error { message: "invalid watch object" } }
+    if action == "ERROR" {
+        check_watch_status(obj)?
+        let err = response_error(headers.code, obj.raw()?, headers.retry_after_ms)
+        if metadata_scope.is_some() { fail metadata_error(err) }
+        fail err
+    }
+    if action != "ADDED" && action != "MODIFIED" && action != "DELETED" && action != "BOOKMARK" {
+        if metadata_scope.is_some() { fail Error { message: "unknown watch event" } }
+        fail Error { message: "unknown watch event: $action" }
+    }
+    let raw = event.raw()?
+    if raw.len > MAX_FRAME { fail Error { message: "oversized watch event" } }
+    let text = if metadata_scope is .Some(scope) {
+        let item = metadata_object(obj, scope, false, action == "BOOKMARK")?
+        "{\"type\":\"$action\",\"object\":${item.raw}}"
+    } else {
+        std.bytes.to_str(raw) ?? fail Error { message: "invalid UTF-8 event" }
+    }
+    pending.consume(cursor.offset())
+    .Some(text)
+}
+
+/// Return one complete event immediately, even when the stream stays open.
+pub fn ApiWatch.next(mut stream: ApiWatch) -> Option<str> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError, std.json.Bad } {
+    read_api_watch(mut stream, false)?
+}
+
+priv fn read_api_watch(mut stream: ApiWatch, intercepted: bool) -> Option<str> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError, std.json.Bad } {
+    loop {
+        let eof = stream.transfer.phase is .Done
+        let event = next_api_event(mut stream.pending, eof, stream.metadata_scope, stream.transfer.headers, intercepted)?
+        if event.is_some() || eof { return event }
+        let .Some(fd) = stream.fd else { return .None }
+        let count = receive_transfer(mut stream.api.connection, fd, mut stream.transfer, std.u64.MAX)?
+        decode_body(mut stream.transfer, mut stream.pending, count == 0)?
+    }
+}
+
+test "watch yields unstructured JSON immediately and distinguishes a truncated tail" {
+    let pending = std.bytes.Bytes.new()
+    let event = r#"{"type":"ADDED","object":{"status":{"id":9007199254740993}}}"#
+    pending.push_str(event)
+    pending.push_str(r#"{"type":"MOD"#)
+    let .Some(raw) = next_event(mut pending, false, .None)? else { assert false; return }
+    assert raw == event
+    assert next_event(mut pending, false, .None)?.is_none()
+    let result: Option<Option<str>> = try next_event(mut pending, true, .None)
+    assert result.is_none()
+}
+
+test "watch ERROR exposes the Kubernetes status for relist decisions" {
+    let pending = std.bytes.Bytes.new()
+    pending.push_str(r#"{"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","code":410,"reason":"Expired"}}"#)
+    try {
+        let _ = next_event(mut pending, false, .None)?
+        assert false
+    } catch {
+        Error { code, reason, .. } => { assert code == 410 && reason == "Expired" },
+        err => fail err,
+    }
+}

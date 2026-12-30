@@ -1,0 +1,150 @@
+namespace mirror.runtime
+
+/// A namespaced object cache with a reverse index for a single controller
+/// reference. Only unambiguous and complete references enter the UID index.
+pub struct IndexedStore {
+    priv resource: Resource,
+    priv objects: ObjectStore,
+    priv owners: Map<str, Map<str, bool>>,
+    priv every_owner: bool = false,
+}
+
+pub fn IndexedStore.new(resource: Resource) -> IndexedStore from {} {
+    IndexedStore {
+        resource: resource.clone(), objects: ObjectStore.new(resource.ns, false),
+        owners: Map.new<str, Map<str, bool>>(),
+    }
+}
+
+/// Return the UID of a single complete controlling owner reference.
+pub fn Object.controller_uid(obj: Object) -> Option<str> from {} {
+    let .Some(owner) = owner_of(obj.metadata) else { return .None }
+    .Some(move owner.uid)
+}
+
+priv fn owner_of(meta: Metadata) -> Option<OwnerReference> from {} {
+    let .Some(refs) = meta.owners else { return .None }
+    let found: Option<OwnerReference> = .None
+    for link in refs {
+        if !link.controller { continue }
+        if found.is_some() || link.uid.is_empty() || link.name.is_empty() || link.version.is_empty() || link.kind.is_empty() {
+            return .None
+        }
+        found = .Some(link.clone())
+    }
+    move found
+}
+
+// Keep routing and its reverse index in agreement. Write authorization
+// and public controller lookups always retain the single-controller rule.
+priv fn routing_owners(meta: Metadata, every: bool) -> Vec<OwnerReference> from {} {
+    let links = Vec.new<OwnerReference>()
+    if every {
+        if meta.owners is .Some(refs) {
+            for link in refs {
+                if link.uid.is_empty() || link.name.is_empty() || link.version.is_empty() || link.kind.is_empty() { continue }
+                links.push(link.clone())
+            }
+        }
+    } else if owner_of(meta) is .Some(ref) { links.push(move ref) }
+    move links
+}
+
+pub fn IndexedStore.get_view(index: IndexedStore, name: str) -> Option<view Object> {
+    index.objects.get_view(name)
+}
+
+/// Return the names of all objects controlled by the supplied UID in lexical order.
+pub fn IndexedStore.by_controller_uid(index: IndexedStore, uid: str) -> Vec<str> from {} {
+    let .Some(names) = index.owners.get_view(uid) else { return Vec.new<str>() }
+    let result = Vec.new<str>()
+    for name in names.keys() {
+        if index.every_owner {
+            let .Some(child) = index.get_view(name) else { continue }
+            let .Some(link) = owner_of(child.metadata) else { continue }
+            if link.uid != uid { continue }
+        }
+        result.push(name.clone())
+    }
+    result.sort()
+    move result
+}
+
+pub fn IndexedStore.evict(mut index: IndexedStore, name: str) -> Option<Object> {
+    let old = index.objects.entries.remove(name)
+    if old is .Some(obj) {
+        for link in routing_owners(obj.metadata, index.every_owner) {
+            if index.owners.remove(link.uid) is .Some(names) {
+                let _ = names.remove(name)
+                if !names.is_empty() { index.owners.insert(link.uid.clone(), move names) }
+            }
+        }
+    }
+    move old
+}
+
+/// Validate before touching either index so a malformed update leaves the
+/// last valid object and its reverse lookup intact.
+pub fn IndexedStore.put(mut index: IndexedStore, move obj: Object) -> Option<Object> fails { Error } {
+    check_key(obj.metadata, index.resource.ns, false)?
+    if obj.version != index.resource.version || obj.kind != index.resource.kind || obj.metadata.version.is_empty() {
+        fail Error { message: "invalid informer object or resourceVersion" }
+    }
+    let name = scope_key(index.resource.ns, obj.metadata.ns, obj.metadata.name)
+    let old = index.evict(name)
+    for link in routing_owners(obj.metadata, index.every_owner) {
+        let names = index.owners.remove(link.uid) ?? Map.new<str, bool>()
+        names.insert(name.clone(), true)
+        index.owners.insert(link.uid.clone(), move names)
+    }
+    index.objects.entries.insert(name, move obj)
+    move old
+}
+
+test "reverse UID index stays consistent on invalid updates, reparenting and deletion" {
+    let resource = Resource { version: "apps/v1", kind: "Deployment", ns: "dev" }
+    let store = IndexedStore.new(resource)
+    let link = OwnerReference { version: "lab/v1", kind: "Person", name: "alex", uid: "a", controller: true }
+    let obj = Object {
+        version: "apps/v1", kind: "Deployment", data: .None,
+        metadata: Metadata { name: "z", ns: "dev", version: "1", owners: .Some([link.clone()]),
+            annotations: .None, labels: .None, deleting: .None },
+    }
+    assert store.put(obj.clone())?.is_none()
+    obj.metadata.name = "b"
+    assert store.put(obj.clone())?.is_none()
+    obj.metadata.name = "ambiguous"
+    obj.metadata.owners = .Some([link.clone(), link.clone()])
+    assert store.put(obj.clone())?.is_none()
+    let names = store.by_controller_uid("a")
+    assert names.len() == 2 && names[0] == "b" && names[1] == "z"
+    obj.metadata.name = "b"
+    link.uid = "b"
+    obj.metadata.owners = .Some([link])
+    obj.metadata.ns = "other"
+    assert (try store.put(obj.clone())).is_err()
+    assert store.by_controller_uid("a").len() == 2
+    obj.metadata.ns = "dev"
+    obj.metadata.version = "2"
+    assert store.put(move obj)?.is_some()
+    assert store.by_controller_uid("a").len() == 1
+    assert store.by_controller_uid("b").len() == 1
+    assert store.evict("b").is_some()
+    assert store.get_view("b").is_none() && store.by_controller_uid("b").is_empty()
+}
+
+test "wildcard owner index keeps equal names and revisions distinct" {
+    let store = IndexedStore.new(Resource { version: "v1", kind: "ConfigMap", ns: "*" })
+    let link = OwnerReference { version: "lab/v1", kind: "Person", name: "alex", uid: "parent", controller: true }
+    let item = Object { data: .None }
+    item.metadata.name = "duplicate"
+    item.metadata.version = "1"
+    item.metadata.owners = .Some([link])
+    for ns in ["blue", "green"] {
+        item.metadata.ns = ns.clone()
+        assert store.put(item.clone())?.is_none()
+    }
+    assert store.by_controller_uid("parent") == ["blue/duplicate", "green/duplicate"]
+    assert store.evict("blue/duplicate").is_some()
+    assert store.by_controller_uid("parent") == ["green/duplicate"]
+}

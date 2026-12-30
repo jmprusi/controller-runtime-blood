@@ -1,0 +1,115 @@
+namespace mirror.runtime
+
+// Bound series by configured manager authorities, known methods and HTTP codes.
+// Keep the shared counters portable across timed worker handoffs without
+// sharing sockets or retaining any Kubernetes request, token or response.
+@derive(std.Eq, std.Hash)
+priv struct RestSeries { host: str, method: str, code: u64 }
+
+@derive(Copy)
+priv struct RESTAttempt { size: Option<u64> = .None, retry: bool = false }
+
+priv struct RestCount { total: u64 = 0, retries: u64 = 0 }
+
+priv struct RestRows {
+    counts: Map<RestSeries, RestCount> = Map.new<RestSeries, RestCount>(),
+    histograms: Map<RestHistogramKey, RestHistogram> = Map.new<RestHistogramKey, RestHistogram>(),
+}
+
+priv linear struct RestCounters {
+    options: RESTMetricOptions,
+    shared: std.sync.Shared<std.sync.Mutex<RestRows>>,
+}
+
+priv fn rest_counters(enabled: bool) -> Vec<std.sync.Mutex<RestCounters>> from {} {
+    open_rest_counters(enabled, RESTMetricOptions {})
+}
+
+priv fn open_rest_counters(enabled: bool, options: RESTMetricOptions) -> Vec<std.sync.Mutex<RestCounters>> from {} {
+    let slots = Vec.new_linear<std.sync.Mutex<RestCounters>>()
+    if enabled {
+        let rows = std.sync.Mutex.new(RestRows {})
+        slots.push_linear(std.sync.Mutex.new(RestCounters { options, shared: std.sync.Shared.new(move rows) }))
+    }
+    slots
+}
+
+priv fn close_rest_slot(move metrics: Vec<std.sync.Mutex<RestCounters>>) {
+    for slot in move metrics {
+        close_rest_counters(.Some(std.sync.Mutex.into_inner(move slot)))
+    }
+}
+
+priv fn close_rest_counters(move metrics: Option<RestCounters>) {
+    if move metrics is .Some(m) {
+        let RestCounters { shared, .. } = move m
+        std.sync.Shared.release_with(move shared) { move rows => let _ = std.sync.Mutex.into_inner(move rows) }
+    }
+}
+
+priv fn valid_rest_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 260 { return false }
+    for i in 0..host.len() {
+        let ch = host.byte(i)
+        if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') { continue }
+        if ch != '.' && ch != '-' && ch != '_' && ch != ':' && ch != '[' && ch != ']' { return false }
+    }
+    true
+}
+
+priv fn count_rest(metrics: RestCounters, host: str, method: str, status: u64) {
+    count_rest_headers(metrics, host, method, status, RESTAttempt {})
+}
+
+priv fn valid_rest_labels(host: str, method: str) -> bool {
+    (method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") && valid_rest_host(host)
+}
+
+priv fn count_rest_headers(metrics: RestCounters, host: str, method: str, status: u64, attempt: RESTAttempt) {
+    if !valid_rest_labels(host, method) { return }
+    let code = if status >= 100 && status <= 999 { status } else { 0u64 }
+    let key = RestSeries { host: host.clone(), method: method.clone(), code }
+    metrics.shared.with { store =>
+        store.with { mut rows =>
+            let n = rows.counts.get_cloned(key) ?? RestCount {}
+            n.total += 1
+            if attempt.retry && metrics.options.retries { n.retries += 1 }
+            rows.counts.insert(key.clone(), move n)
+            if metrics.options.request_size && attempt.size is .Some(bytes) { record_rest(mut rows, host, method, 1, bytes) }
+        }
+    }
+}
+
+priv fn rest_result(client: Client, method: str, status: u64) {
+    if client.rest is .Some(m) { count_rest(m, client.endpoint.authority, method, status) }
+}
+
+priv fn rest_headers(client: Client, method: str, status: u64, attempt: RESTAttempt) {
+    if client.rest is .Some(m) { count_rest_headers(m, client.endpoint.authority, method, status, attempt) }
+}
+
+priv fn rest_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
+    let .Some(slot) = state.rest else { return }
+    let snapshot = slot.with { mut m => m.shared.with { store => store.with { mut rows => rows.clone() } } }
+    if !snapshot.counts.is_empty() {
+        out.push_str("# HELP rest_client_requests_total Number of HTTP requests, partitioned by status code, method, and host.\n")
+        out.push_str("# TYPE rest_client_requests_total counter\n")
+        snapshot.counts.for_each { key, count =>
+            let code = if key.code == 0 { "<error>" } else { "${key.code}" }
+            out.push_str("rest_client_requests_total{code=\"$code\",host=\"${key.host}\",method=\"${key.method}\"} ${count.total}\n")
+        }
+        let first = true
+        snapshot.counts.for_each { key, count =>
+            if count.retries > 0 {
+                let code = if key.code == 0 { "<error>" } else { "${key.code}" }
+                if first {
+                    out.push_str("# HELP rest_client_request_retries_total Number of request retries, partitioned by status code, verb, and host.\n")
+                    out.push_str("# TYPE rest_client_request_retries_total counter\n")
+                    first = false
+                }
+                out.push_str("rest_client_request_retries_total{code=\"$code\",host=\"${key.host}\",verb=\"${key.method}\"} ${count.retries}\n")
+            }
+        }
+    }
+    if !snapshot.histograms.is_empty() { write_rest_histograms(mut out, snapshot.histograms) }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "minimal",
+    entry: "minimal.main",
+    caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
+    deps: [Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] }],
+}

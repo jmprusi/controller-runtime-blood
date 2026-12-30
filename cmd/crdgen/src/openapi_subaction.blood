@@ -1,0 +1,49 @@
+namespace crdgen
+
+// Match one JSON route under a named parent. The body GVK is
+// independent of both the parent's type and its group/version.
+priv fn openapi_endpoint(doc: yaml.Doc, paths: yaml.NodeId, models: yaml.NodeId, base: str,
+    parent: Schema, sub: str) -> Schema from {} fails { Problem } {
+    let scope = if parent.namespaced { "namespaces/{namespace}/" } else { "" }
+    let path = "$base$scope${parent.plural}/{name}/$sub"
+    let ops = field(doc, paths, path)?
+    if doc.get(ops, "post").is_none() {
+        return openapi_subobject(doc, models, parent, sub, ops)?
+    }
+    let post = field(doc, ops, "post")?
+    for method in ["get", "put", "patch", "delete"] {
+        if doc.get(ops, method).is_some() { fail bad("expected a create-only subresource") }
+    }
+    let gvk = field(doc, post, "x-kubernetes-group-version-kind")?
+    let group = read(doc, gvk, "group")?
+    let version = read(doc, gvk, "version")?
+    let kind = read(doc, gvk, "kind")?
+    if (!group.is_empty() && !dns(group, true)) || !dns(version, false) || !lower(version.byte(0)) {
+        fail bad("invalid subresource request GVK")
+    }
+    check_kind(kind)?
+    let key = ModelKey { group: group.clone(), version: version.clone(), kind: kind.clone() }
+    if !matches_action(doc, post, key, "post")? { fail bad("invalid subresource action") }
+    let shape = field(doc, models, action_model(doc, post)?)?
+    verify_model(doc, shape, key)?
+    let props = field(doc, shape, "properties")?
+    let input_version = if group.is_empty() { version.clone() } else { "$group/$version" }
+    let is_pod = parent.group.is_empty() && parent.version == "v1" && parent.kind == "Pod" &&
+        parent.plural == "pods" && parent.namespaced
+    // Both endpoints advertise their input GVK for successful POSTs, but
+    // actually return a core Status acknowledgement.
+    if sub == "binding" && is_pod {
+        if input_version != "v1" || kind != "Binding" || doc.get(props, "target").is_none() {
+            fail bad("invalid Pod binding schema")
+        }
+    } else if sub == "eviction" && is_pod {
+        if input_version != "policy/v1" || kind != "Eviction" || doc.get(props, "deleteOptions").is_none() {
+            fail bad("invalid Pod eviction schema")
+        }
+    } else if doc.get(props, "status").is_none() { fail bad("missing subresource status") }
+    Schema {
+        group: parent.group.clone(), version: parent.version.clone(), kind: parent.kind.clone(), list_kind: "",
+        namespaced: parent.namespaced, root: shape, entry: ops, models: .Some(models),
+        action_collection: parent.plural.clone(), subresource: sub.clone(), input_version, input_kind: kind.clone(),
+    }
+}

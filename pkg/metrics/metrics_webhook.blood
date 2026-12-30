@@ -1,0 +1,120 @@
+namespace mirror.runtime
+
+// Only fixed, trusted routes become label values. The untrusted request
+// path is used for exact lookup and never retained.
+priv struct WebhookMetrics {
+    drain: Option<view WebhookDrain> = .None,
+    paths: Vec<str>,
+    samples: Vec<std.sync.Mutex<WebhookSample>>,
+}
+
+priv struct WebhookSample {
+    active: u64 = 0,
+    requests: Map<u64, u64>,
+    latency: mirror.workqueue.QueueDuration = mirror.workqueue.QueueDuration {},
+    observed: bool = false,
+}
+
+priv fn valid_literal_segment(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' && b != '~' { return false }
+    }
+    true
+}
+
+priv fn valid_literal_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let rest = path[1..].clone()
+    for part in rest.split("/") { if !valid_literal_segment(part) { return false } }
+    true
+}
+
+priv fn new_webhook_metrics(paths: Vec<str>, enabled: bool) -> WebhookMetrics from {} fails { Error } {
+    if paths.len() > 32 { fail Error { message: "at most 32 webhook metric paths are supported" } }
+    for i in 0..paths.len() {
+        if !valid_webhook_pattern(paths[i]) { fail Error { message: "expected a webhook metric pattern" } }
+        for j in 0..i {
+            if paths[i] == paths[j] { fail Error { message: "duplicate webhook metric path" } }
+        }
+    }
+    let samples = Vec.new_linear<std.sync.Mutex<WebhookSample>>()
+    if !enabled { return WebhookMetrics { paths: [], samples } }
+    for _ in paths {
+        let requests = Map.new<u64, u64>()
+        requests.insert(200, 0)
+        requests.insert(500, 0)
+        samples.push_linear(std.sync.Mutex.new(WebhookSample { requests }))
+    }
+    WebhookMetrics { paths: paths.clone(), samples }
+}
+
+priv fn close_webhook_metrics(move metrics: WebhookMetrics) {
+    let WebhookMetrics { samples, .. } = move metrics
+    for sample in move samples { let _ = std.sync.Mutex.into_inner(move sample) }
+}
+
+@derive(Copy)
+priv struct WebhookObservation { index: u64, started: u64 }
+
+priv fn begin_webhook(metrics: Option<view WebhookMetrics>, path: str) -> Option<WebhookObservation> {
+    let .Some(m) = metrics else { return .None }
+    for i in 0..m.paths.len() {
+        if path != m.paths[i] { continue }
+        let started = std.sync.wait_clock_ns()
+        m.samples[i].with { mut sample => sample.active += 1 }
+        return .Some(WebhookObservation { index: i, started })
+    }
+    .None
+}
+
+priv fn finish_webhook(metrics: Option<view WebhookMetrics>, obs: Option<WebhookObservation>, code: u64) {
+    let .Some(m) = metrics else { return }
+    let .Some(active) = obs else { return }
+    let elapsed = std.sync.wait_clock_ns().saturating_sub(active.started)
+    let status = if code >= 100 && code <= 599 { code } else { 500 }
+    m.samples[active.index].with { mut sample =>
+        sample.active -= 1
+        let count = sample.requests.get_cloned(status) ?? 0
+        sample.requests.insert(status, count + 1)
+        sample.observed = true
+        mirror.workqueue.duration_observe(mut sample.latency, elapsed)
+    }
+}
+
+priv fn webhook_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
+    let .Some(m) = state.webhooks else { return }
+    if m.paths.is_empty() { return }
+    // Snapshot one route at a time. Never hold a mutex while formatting.
+    let rows = Vec.with_capacity<WebhookSample>(m.paths.len())
+    for i in 0..m.paths.len() {
+        rows.push(m.samples[i].with { mut sample => sample.clone() })
+    }
+    runtime_family(mut out, "webhook_requests_total", "counter", "Total number of admission requests by HTTP status code.")
+    for i in 0..rows.len() {
+        let path = m.paths[i]
+        let counts = rows[i].requests
+        let codes = counts.keys()
+        codes.sort()
+        for code in codes {
+            let n = counts.get_cloned(code) ?? 0
+            out.push_str("controller_runtime_webhook_requests_total{webhook=\"$path\",code=\"$code\"} $n\n")
+        }
+    }
+    runtime_family(mut out, "webhook_requests_in_flight", "gauge", "Current number of admission requests being served.")
+    for i in 0..rows.len() {
+        let path = m.paths[i]
+        out.push_str("controller_runtime_webhook_requests_in_flight{webhook=\"$path\"} ${rows[i].active}\n")
+    }
+    let first = true
+    for i in 0..rows.len() {
+        if !rows[i].observed { continue }
+        if first {
+            runtime_family(mut out, "webhook_latency_seconds", "histogram", "Histogram of the latency of processing admission requests")
+            first = false
+        }
+        let path = m.paths[i]
+        duration_histogram(mut out, "controller_runtime_webhook_latency_seconds", "webhook=\"$path\"", rows[i].latency)
+    }
+}

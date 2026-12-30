@@ -1,0 +1,164 @@
+namespace mirror.runtime
+
+priv const DYNAMIC_BATCH: u64 = 32
+
+// Generations are unique to a registry, revisions to one generation.
+@derive(Copy, Eq, Hash)
+priv struct DynamicTicket { generation: u64, revision: u64 }
+
+priv fn ticket(t: DynamicTrigger) -> DynamicTicket {
+    DynamicTicket { generation: t.generation, revision: t.revision }
+}
+
+// Keep one pending notification per root and source. A sequence number
+// distinguishes a removed queue entry from a later wake on the same root.
+@derive(Copy)
+priv struct DynamicPosition { key: DynamicTicket, sequence: u64 }
+priv struct PendingTrigger { trigger: DynamicTrigger, sequence: u64 }
+
+priv struct DynamicInbox {
+    order: std.VecDeque<DynamicPosition> = std.VecDeque.new<DynamicPosition>(),
+    pending: Map<DynamicTicket, PendingTrigger> = Map.new<DynamicTicket, PendingTrigger>(),
+    notified: bool = false,
+    sequence: u64 = 0,
+}
+
+priv fn DynamicInbox.add(mut box: DynamicInbox, t: DynamicTrigger) {
+    let key = ticket(t)
+    if box.pending.remove(key) is .Some(pending) {
+        if t.slots.is_empty() {
+            if !pending.trigger.slots.is_empty() && !pending.trigger.slots.contains("") {
+                pending.trigger.slots.insert("", t.revision)
+            }
+        } else {
+            if pending.trigger.slots.is_empty() { pending.trigger.slots.insert("", t.revision) }
+            for name in t.slots.keys_view() {
+                let revision = t.slots.lookup(name) ?? 0
+                let current = pending.trigger.slots.lookup(name) ?? 0
+                if revision > current { pending.trigger.slots.insert(name.clone(), revision) }
+            }
+        }
+        box.pending.insert(key, move pending)
+        return
+    }
+    box.sequence += 1
+    box.pending.insert(key, PendingTrigger { trigger: t.clone(), sequence: box.sequence })
+    box.order.push_back(DynamicPosition { key, sequence: box.sequence })
+}
+
+priv fn remove_pending_slot(mut box: DynamicInbox, generation: u64, revision: u64, name: str) {
+    let key = DynamicTicket { generation, revision }
+    let .Some(pending) = box.pending.remove(key) else { return }
+    let keep = if pending.trigger.slots.is_empty() { !name.is_empty() } else {
+        let _ = pending.trigger.slots.remove(name)
+        !pending.trigger.slots.is_empty()
+    }
+    if keep { box.pending.insert(key, move pending) }
+    else { compact_pending(mut box) }
+}
+
+priv fn remove_pending(mut box: DynamicInbox, generation: u64, revision: u64) {
+    let key = DynamicTicket { generation, revision }
+    if box.pending.remove(key).is_some() { compact_pending(mut box) }
+}
+
+priv fn compact_pending(mut box: DynamicInbox) {
+    if box.pending.is_empty() {
+        box.order.clear()
+    } else if box.order.len() > 2 * box.pending.len() + DYNAMIC_BATCH {
+        let count = box.order.len()
+        for i in 0..count {
+            let .Some(pos) = box.order.pop_front() else { break }
+            if box.pending.get_view(pos.key) is .Some(pending) && pending.sequence == pos.sequence {
+                box.order.push_back(pos)
+            }
+        }
+    }
+}
+
+priv fn DynamicInbox.notify(mut box: DynamicInbox, updates: std.sync.Channel<InformerUpdate>) {
+    if box.notified || box.pending.is_empty() { return }
+    // A full channel guarantees an update for the dispatcher, which also
+    // checks for a missed wake while holding this same registry lock.
+    box.notified = updates.try_send(InformerUpdate { level: 0, change: .DynamicWake }).is_ok()
+}
+
+@derive(Copy)
+priv struct TriggerGroup { start: u64, end: u64 }
+
+// Sorted notifications form contiguous controller groups. Interleave them
+// in small chunks before reading the next frame from this source.
+priv fn fanout_dynamic(feeds: SharedFeeds, triggers: Vec<DynamicTrigger>) needs { std.tasks.Tasks } fails { Error } {
+    if triggers.is_empty() { return }
+    if triggers.len() <= DYNAMIC_BATCH && triggers[0].id == triggers[triggers.len() - 1].id {
+        queue_batch(feeds, triggers, 0, triggers.len())
+        return
+    }
+    scope { deliver_groups(feeds, triggers, std.tasks.scope_token())? }
+}
+
+priv fn queue_batch(feeds: SharedFeeds, triggers: Vec<DynamicTrigger>, start: u64, stop: u64) {
+    let id = triggers[start].id
+    feeds.dynamic.state.with { mut state =>
+        for i in start..stop {
+            if valid_trigger(state.sources, triggers[i]) { state.inboxes[id].add(triggers[i]) }
+        }
+        state.inboxes[id].notify(feed_channel(feeds, id))
+    }
+}
+
+priv fn deliver_groups(feeds: SharedFeeds, triggers: Vec<DynamicTrigger>, token: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } fails { Error } {
+    let groups = std.VecDeque.new<TriggerGroup>()
+    let start = 0u64
+    while start < triggers.len() {
+        let low = start + 1
+        let high = triggers.len()
+        while low < high {
+            let mid = low + (high - low) / 2
+            if triggers[mid].id == triggers[start].id { low = mid + 1 } else { high = mid }
+        }
+        groups.push_back(TriggerGroup { start, end: low })
+        start = low
+    }
+    loop {
+        let .Some(group) = groups.pop_front() else { break }
+        if token.is_cancelled() { fail Error { message: "dynamic fanout cancelled" } }
+        let stop = std.num.min(group.end, group.start + DYNAMIC_BATCH)
+        queue_batch(feeds, triggers, group.start, stop)
+        if stop < group.end { groups.push_back(TriggerGroup { start: stop, end: group.end }) }
+    }
+}
+
+// Release pending edges before queueing work. A later update can now wake
+// the same root again while its previous reconciliation is still running.
+priv fn take_batch(mut box: DynamicInbox, sources: Vec<DynamicSource>, updates: std.sync.Channel<InformerUpdate>,
+    wake: bool) -> Vec<DynamicTrigger> from {} {
+    let out = Vec.new<DynamicTrigger>()
+    if !wake && box.notified { return out }
+    box.notified = false
+    for i in 0..DYNAMIC_BATCH {
+        let .Some(pos) = box.order.pop_front() else { break }
+        let .Some(next) = box.pending.get_view(pos.key) else { continue }
+        if next.sequence != pos.sequence { continue }
+        let .Some(pending) = box.pending.remove(pos.key) else { continue }
+        if valid_trigger(sources, pending.trigger) { out.push(move pending.trigger) }
+    }
+    box.notify(updates)
+    out
+}
+
+priv fn drain_dynamic(mut src: Source, reader: CacheReader, updates: std.sync.Channel<InformerUpdate>, wake: bool) {
+    let triggers = reader.feeds.dynamic.state.with { mut state =>
+        take_batch(mut state.inboxes[reader.id], state.sources, updates, wake)
+    }
+    let eligible = src.policy.eligible
+    for t in move triggers {
+        let DynamicTrigger { name, uid, .. } = move t
+        if src.store.get_view(name) is .Some(item) && !uid.is_empty() && item.metadata.uid == uid && eligible(item) {
+            let priority = source_priority(src, item)
+            src.queue.add_priority(name, priority)
+            src.live.insert(move name, move uid)
+        }
+    }
+}

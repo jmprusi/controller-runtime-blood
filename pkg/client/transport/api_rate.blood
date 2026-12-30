@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+priv const MAX_API_RATE: u64 = 100000
+
+priv fn api_rate_value(value: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > MAX_API_RATE || value.starts_with("+") {
+        fail Error { message: "expected API rate from 1 to 100000" }
+    }
+    n
+}
+
+priv fn validate_api_rate(qps: u64, burst: u64) fails { Error } {
+    if qps > MAX_API_RATE || burst > MAX_API_RATE || (burst > 0 && qps == 0) {
+        fail Error { message: "API burst requires API QPS and both must be between 1 and 100000" }
+    }
+}
+
+// One waiter owns the timer, the rest block on a cancellable channel.
+// Only a successful acquisition advances the bucket's virtual refill time.
+@derive(Copy)
+priv struct APITokens { interval: u64, credit: u64, next: u64 = 0 }
+
+priv fn api_tokens(qps: u64, burst: u64) -> APITokens {
+    let interval = (1_000_000_000 + qps - 1) / qps
+    APITokens { interval, credit: interval * burst.saturating_sub(1) }
+}
+
+priv fn take_api_token(mut tokens: APITokens, now: u64) -> u64 {
+    let due = tokens.next.saturating_sub(tokens.credit)
+    if due > now { return due }
+    if now > tokens.next { tokens.next = now }
+    tokens.next += tokens.interval
+    0
+}
+
+priv fn new_api_rate(qps: u64, burst: u64) -> std.sync.Shared<std.sync.Channel<APITokens>> {
+    let turn = std.sync.Channel.new<APITokens>(1)
+    let _ = turn.try_send(api_tokens(qps, burst))
+    std.sync.Shared.new(move turn)
+}
+
+priv fn drop_api_rate(move rate: Option<std.sync.Shared<std.sync.Channel<APITokens>>>) {
+    if move rate is .Some(handle) {
+        std.sync.Shared.release_with(move handle) { move turn => std.sync.Channel.release(move turn) }
+    }
+}
+
+priv fn install_api_rate(mut client: Client, move rate: std.sync.Shared<std.sync.Channel<APITokens>>) {
+    let old = std.mem.replace(mut client.rate, .Some(move rate))
+    drop_api_rate(move old)
+}
+
+/// Enable a token bucket once on a live client. Call before creating a pool
+/// to share it with all sessions. QPS must be positive, burst 0 selects 1.
+/// Manager-owned clients already inherit their run's configured policy.
+pub fn ApiClient.set_api_rate(mut api: ApiClient, qps: u64, burst: u64) fails { Error } {
+    validate_api_rate(qps, burst)?
+    if qps == 0 || api.connection.rate.is_some() || api.script.is_some() || api.observer.is_some() ||
+        api.typed_observer.is_some() || api.runnable_context.is_some() {
+        fail Error { message: "expected an unthrottled standalone live client and positive API QPS" }
+    }
+    install_api_rate(mut api.connection, new_api_rate(qps, burst))
+}
+
+priv fn api_rate_cancelled() -> std.sys.IoError {
+    std.sys.IoError { path: "API rate wait", kind: .Other { code: std.os.ECANCELED } }
+}
+
+// Keep this step outside socket timeouts and HTTP accounting. The enclosing
+// worker deadline and manager cancellation still interrupt every wait.
+priv fn wait_for_api(mut client: Client) needs { std.sys.Poll } fails { std.sys.IoError } {
+    wait_for_api_until(mut client, std.u64.MAX)?
+}
+
+priv fn wait_for_api_until(mut client: Client, deadline: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(rate) = client.rate else { return }
+    let .Some(tokens) = rate.with { gate =>
+        if deadline == std.u64.MAX {
+            let item: Option<APITokens> = try gate.recv()
+            return item
+        }
+        let remaining = deadline.saturating_sub(std.sync.wait_clock_ns())
+        if gate.recv_timeout(remaining) is .Ok(item) { return .Some(item) }
+        .None
+    } else { fail api_rate_cancelled() }
+    defer { rate.with { gate => let _ = gate.try_send(tokens) } }
+    loop {
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline { fail api_rate_cancelled() }
+        let due = take_api_token(mut tokens, now)
+        if due == 0 { return }
+        let _ = try { std.sync.wait_any(mut client.slot, [], .Some(std.num.min<u64>(deadline, due)))? } catch {
+            std.tasks.Cancelled {} => fail api_rate_cancelled(),
+            err => fail err,
+        }
+    }
+}
+
+// Like client-go tryThrottleWithInfo, publish the wait at completion even
+// on cancellation, independently of any later transport result.
+priv fn wait_for_rest(mut client: Client, method: str) needs { std.sys.Poll } fails { std.sys.IoError } {
+    wait_for_rest_until(mut client, method, std.u64.MAX)?
+}
+
+priv fn wait_for_rest_until(mut client: Client, method: str, deadline: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if client.rate.is_none() { return }
+    let observe = if client.rest is .Some(m) { m.options.rate_limiter } else { false }
+    if !observe { return wait_for_api_until(mut client, deadline)? }
+    let start = std.sync.wait_clock_ns()
+    defer finish_api_rate(client, method, start)
+    wait_for_api_until(mut client, deadline)?
+}

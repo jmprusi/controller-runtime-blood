@@ -1,0 +1,84 @@
+namespace mirror.workqueue
+
+test "workqueue metrics preserve cumulative observations on shutdown" {
+    let m = std.sync.Mutex.new(QueueMetrics.new())
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let q = Queue.with_metrics(RetryPolicy {}, "", .None, m)
+    q.add_priority("item", -100)
+    assert q.take(0) == .Some("item")
+    assert q.finish_after("item", 0, 1000)
+    assert q.take(1_000_000_000) == .Some("item")
+    q.add_priority("queued", 10)
+    let before = m.with { mut value => value.snapshot() }
+    assert before.adds == 3 && before.retries == 1 && before.depth[1] == 1
+    m.with { mut value => value.retire() }
+    let after = m.with { mut value => value.snapshot() }
+    assert after.longest == 0 && after.unfinished == 0
+    assert after.depth[0] == 0 && after.depth[1] == 0
+    assert after.adds == before.adds && after.retries == before.retries
+    assert after.classes == before.classes && after.priorities[1] == 10
+    for i in 0..13 {
+        assert after.wait.counts[i] == before.wait.counts[i]
+        assert after.work.counts[i] == before.work.counts[i]
+    }
+}
+
+test "workqueue metrics preserve queue classes across cardinality overflow" {
+    let m = std.sync.Mutex.new(QueueMetrics.new())
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let q = Queue.with_metrics(RetryPolicy {}, "", .None, m)
+    for i in 0..80 { q.add_priority("key-$i", i.to_i32()) }
+    q.add_priority("extra", 5)
+    q.add_priority("extra", 90)
+    let before = m.with { mut value => value.snapshot() }
+    assert before.classes == 26 && before.adds == 81
+    assert before.depth[5] == 1 && before.depth[25] == 56
+    while q.has_ready() {
+        let name = q.take(0) ?? ""
+        assert !name.is_empty() && q.finish(name)
+    }
+    let after = m.with { mut value => value.snapshot() }
+    assert after.longest == 0 && after.unfinished == 0
+    for i in 0..after.classes { assert after.depth[i] == 0 }
+}
+
+test "workqueue metrics track dirty admission and delayed promotion" {
+    let m = std.sync.Mutex.new(QueueMetrics.new())
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let q = Queue.with_metrics(RetryPolicy {}, "", .None, m)
+    q.add("test")
+    q.add("test")
+    assert q.take(0) == .Some("test")
+    q.add("test")
+    let active = m.with { mut value => value.snapshot() }
+    assert active.adds == 1 && active.depth[0] == 0 && active.unfinished == active.longest
+    assert q.finish_after("test", 0, 1000)
+    assert q.take(0) == .Some("test")
+    assert q.finish_after("test", 0, 1000)
+    let delayed = m.with { mut value => value.snapshot() }
+    assert delayed.adds == 2 && delayed.depth[0] == 0 && delayed.retries == 1
+    assert q.take(999_999_999).is_none()
+    q.promote(1_000_000_000)
+    let promoted = m.with { mut value => value.snapshot() }
+    assert promoted.adds == 3 && promoted.depth[0] == 1 && promoted.retries == 1
+    assert promoted.unfinished == 0 && promoted.longest == 0
+}
+
+test "workqueue metrics discard an expired partial snapshot and respect rounded bounds" {
+    let m = std.sync.Mutex.new(QueueMetrics.new())
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let q = Queue.with_metrics(RetryPolicy {}, "", .None, m)
+    q.add_priority("expired", -100)
+    q.discard_snapshot()
+    q.add_priority("fresh", -100)
+    let counts = m.with { mut value => value.snapshot() }
+    assert counts.adds == 2 && counts.depth[0] == 1 && q.pending() == 1
+    assert q.take(0) == .Some("fresh")
+    let h = QueueDuration {}
+    duration_observe(mut h, 9_999)
+    duration_observe(mut h, 10_000)
+    duration_observe(mut h, 100_000)
+    duration_observe(mut h, 1_000_000_000_001)
+    assert h.counts[3] == 1 && h.counts[4] == 1 && h.counts[5] == 1 && h.counts[12] == 1
+    assert h.seconds == 1000 && h.nanos == 120_000
+}

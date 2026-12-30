@@ -1,0 +1,267 @@
+namespace mirror.runtime
+
+/// Explicit offline discovery. Register each version and kind separately.
+/// The optional status endpoint isolates status from regular writes.
+pub struct FakeResource {
+    pub descriptor: SchemeType,
+    pub plural: str,
+    pub status: bool = false,
+    /// Optional built-in endpoints. Register "scale" on a scalable
+    /// workload, "eviction" on a Pod or "token" on a ServiceAccount.
+    pub subresources: Vec<str> = [],
+    /// LIST and collection DELETE accept exact matches on these FieldPaths.
+    /// A multi-valued path matches when any emitted string equals the value.
+    pub index_fields: Vec<str> = [],
+    /// Opt in to strategic merge for this exact GVK and its registered
+    /// keyed or atomic lists. The default rejects this patch type.
+    pub strategic: Option<StrategicSchema> = .None,
+    /// Opt in to apply for this GVK. Maps merge by field, lists default to atomic.
+    pub apply: bool = false,
+    /// Optional per-list row keys or scalar sets. Independent of strategic merge.
+    pub apply_lists: FakeApplyLists = FakeApplyLists {},
+    /// Explicit CRD defaults applied on parent writes only.
+    pub defaults: FakeDefaults = FakeDefaults {},
+    /// Return FieldsV1 for named Apply and Update writers on this GVK.
+    /// Requires apply. Entries are derived from ownership, without timestamps.
+    pub return_managed_fields: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct FakeKey { id: u64, ns: str, name: str }
+priv linear struct FakeStore {
+    resources: Vec<FakeResource> = [],
+    indexes: Vec<Map<str, FieldPath>> = [],
+    rows: Map<FakeKey, str> = Map.new<FakeKey, str>(),
+    owners: Map<FakeKey, Map<str, Vec<FakeFieldOwner>>> = Map.new<FakeKey, Map<str, Vec<FakeFieldOwner>>>(),
+    revision: u64 = 0,
+    watchers: Vec<FakeSubscriber> = Vec.new_linear<FakeSubscriber>(),
+    backend: Vec<FakeBackend> = Vec.new_linear<FakeBackend>(),
+}
+
+/// Test-only object store shared by its clients. Each operation runs under
+/// one lock. No network, admission, GC or conversion. Spec defaults opt in.
+/// Supports GET, CREATE, UPDATE, merge PATCH, JSON Patch, optional strategic
+/// merge PATCH and DELETE.
+/// LIST and collection DELETE share label and indexed field requirements.
+/// Only opt-in apply produces a dry-run preview or tracks field ownership.
+/// Ordinary writes claim changed values independently from apply managers.
+/// Use ApiFake.watch for future writes. Generic HTTP watch options, other
+/// unsupported queries and other patch types fail explicitly.
+pub linear struct ApiFake { priv script: ApiScript }
+
+pub fn ApiFake.new(move resources: Vec<FakeResource>) -> ApiFake fails { Error } {
+    if resources.is_empty() { fail Error { message: "expected a registered fake resource" } }
+    for entry in mut resources {
+        if !entry.apply_lists.rules.is_empty() && !entry.apply {
+            fail Error { message: "apply_lists requires fake apply support" }
+        }
+        if !entry.apply_lists.rules.is_empty() && !entry.defaults.nodes.is_empty() {
+            check_fake_default_lists(entry.defaults, 0, entry.apply_lists, "")?
+        }
+        if entry.return_managed_fields && !entry.apply {
+            fail Error { message: "return_managed_fields requires fake apply support" }
+        }
+        if entry.descriptor.list_kind.is_empty() {
+            entry.descriptor.list_kind = "${entry.descriptor.kind}List"
+        }
+        let t = entry.descriptor.clone()
+        if entry.strategic is .Some(schema) && (schema.version != t.version || schema.kind != t.kind) {
+            fail Error { message: "strategic schema does not match fake resource" }
+        }
+        validate_target(Operation { verb: "list", version: t.version.clone(), kind: t.kind.clone() })?
+        validate_list_kind(t.kind, t.list_kind)?
+        if !resource_name(entry.plural) { fail Error { message: "invalid fake resource plural" } }
+        validate_fake_subresources(entry)?
+    }
+    let indexes = Vec.new<Map<str, FieldPath>>()
+    for i in 0..resources.len() {
+        let fields = Map.new<str, FieldPath>()
+        for path in resources[i].index_fields {
+            if fields.contains(path) { fail Error { message: "duplicate fake index" } }
+            fields.insert(path.clone(), FieldPath.parse(path)?)
+        }
+        indexes.push(move fields)
+        let t = resources[i].descriptor
+        for j in 0..i {
+            let prev = resources[j].descriptor
+            if prev.version == t.version && (resources[i].plural == resources[j].plural ||
+               prev.kind == t.kind || prev.kind == t.list_kind || prev.list_kind == t.kind || prev.list_kind == t.list_kind) {
+                fail Error { message: "duplicate fake object, collection type or plural" }
+            }
+        }
+    }
+    let store = FakeStore { resources, indexes }
+    let state = std.sync.Mutex.new(ScriptState { steps: [], fake: store })
+    ApiFake { script: ApiScript { state } }
+}
+
+pub fn ApiFake.close(move fake: ApiFake) {
+    let ApiFake { script } = move fake
+    ApiScript.close(move script)
+}
+
+/// Each client starts with a fresh discovery cache and observes the same
+/// store. Close each ApiClient before closing its parent ApiFake.
+pub fn ApiFake.client(fake: ApiFake) -> ApiClient from { fake } {
+    fake.script.client()
+}
+
+priv fn fake_failure(code: u64, reason: str) -> Response from {} {
+    let body = std.json.encode(StatusDiagnostic { kind: "Status", code, reason: reason.clone(), message: reason.clone() })
+    api_response(code, move body, 0)
+}
+
+priv fn fake_prefix(version: str) -> str from {} {
+    if version == "v1" { "/api/v1" } else { "/apis/$version" }
+}
+
+priv fn fake_discovery(store: FakeStore, version: str) -> Response from {} {
+    let list = Discovery { kind: "APIResourceList", api_version: "v1", version: version.clone(), resources: [] }
+    for entry in store.resources {
+        let t = entry.descriptor
+        if t.version != version { continue }
+        list.resources.push(APIResource {
+            kind: t.kind.clone(), name: entry.plural.clone(), namespaced: t.namespaced,
+            verbs: .Some(["create", "get", "list", "patch", "update", "delete", "deletecollection"]),
+        })
+        if entry.status {
+            list.resources.push(APIResource {
+                kind: t.kind.clone(), name: "${entry.plural}/status", namespaced: t.namespaced,
+                verbs: .Some(["get", "patch", "update"]),
+            })
+        }
+        for name in entry.subresources { list.resources.push(fake_builtin(entry, name)) }
+    }
+    api_response(200, std.json.encode(list), 0)
+}
+
+priv struct FakeTarget { key: FakeKey, status: bool = false, subresource: str = "", manager: str = "" }
+
+priv fn fake_target(entry: FakeResource, id: u64, suffix: str) -> Option<FakeTarget> from {} {
+    let path = suffix.split("/")
+    let ns = ""
+    let pos = 0u64
+    if entry.descriptor.namespaced && path.len() > 2 && path[0] == "namespaces" {
+        if !valid_name(path[1], false) { return .None }
+        ns = path[1].clone()
+        pos = 2
+    }
+    if path.len() <= pos || path[pos] != entry.plural { return .None }
+    let key = FakeKey { id, ns, name: "" }
+    if path.len() == pos + 1 { return .Some(FakeTarget { key }) }
+    if entry.descriptor.namespaced && key.ns.is_empty() { return .None }
+    if !object_name(path[pos + 1]) { return .None }
+    key.name = path[pos + 1].clone()
+    if path.len() == pos + 2 { return .Some(FakeTarget { key }) }
+    if path.len() == pos + 3 && path[pos + 2] == "status" && entry.status {
+        return .Some(FakeTarget { key, status: true })
+    }
+    if path.len() == pos + 3 && entry.subresources.contains(path[pos + 2]) {
+        return .Some(FakeTarget { key, subresource: path[pos + 2].clone() })
+    }
+    .None
+}
+
+// Snapshot matching keys while holding the store lock. Never mutate the
+// underlying map during iteration or re-evaluate a changed object's labels.
+priv fn fake_keys(store: FakeStore, key: FakeKey, selector: FakeSelector) -> Vec<FakeKey> from {} {
+    let keys = Vec.new<FakeKey>()
+    for candidate in store.rows.keys_view() {
+        if candidate.id != key.id || (!key.ns.is_empty() && candidate.ns != key.ns) { continue }
+        if store.rows.get_view(candidate) is .Some(raw) && fake_matches(selector, raw) { keys.push(candidate.clone()) }
+    }
+    keys.sort_by { a, b => "${a.ns}/${a.name}".cmp("${b.ns}/${b.name}") }
+    keys
+}
+
+priv fn fake_list(store: FakeStore, key: FakeKey, keys: Vec<FakeKey>) -> Response from {} {
+    let t = store.resources[key.id].descriptor
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":\"${t.version}\",\"kind\":\"${t.list_kind}\",\"metadata\":{\"resourceVersion\":\"${store.revision}\"},\"items\":[")
+    let comma = false
+    for item in keys {
+        let .Some(raw) = store.rows.get_view(item) else { return fake_failure(500, "InternalError") }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(raw)
+    }
+    out.push_str("]}")
+    api_response(200, std.text.Builder.finish(move out), 0)
+}
+
+// Match the client's serialized path and media type, including discovery.
+// Unknown or malformed options must never fall back to a plain LIST or a
+// persistent write. Check the entire query before dispatching any mutation.
+priv fn fake_reply(mut store: FakeStore, req: WireRequest) -> Response from {} {
+    if store.backend.is_empty() { return fake_dispatch(mut store, req) }
+    store.backend[0].patch = req.method == "PATCH"
+    let response = fake_dispatch(mut store, req)
+    store.rows.clear()
+    move response
+}
+
+priv fn fake_dispatch(mut store: FakeStore, req: WireRequest) -> Response from {} {
+    let has_query = req.path.contains("?")
+    let strategic = req.method == "PATCH" && req.media == "application/strategic-merge-patch+json"
+    let apply = req.media == "application/apply-patch+yaml"
+    if apply && req.method != "PATCH" { return fake_failure(405, "MethodNotAllowed") }
+    if req.method == "PATCH" && !apply && !strategic && req.media != "application/merge-patch+json" && req.media != "application/json-patch+json" {
+        return fake_failure(405, "MethodNotAllowed")
+    }
+    let parts = std.text.split_once(req.path, "?") ?? std.text.Pair { before: req.path.to_owned(), after: "" }
+    if has_query && parts.after.is_empty() { return fake_failure(400, "BadRequest") }
+    for id in 0..store.resources.len() {
+        let prefix = fake_prefix(store.resources[id].descriptor.version)
+        if parts.before == prefix && req.method == "GET" {
+            if has_query { return fake_failure(405, "MethodNotAllowed") }
+            return fake_discovery(store, store.resources[id].descriptor.version)
+        }
+        if !parts.before.starts_with("$prefix/") { continue }
+        let suffix = parts.before[prefix.len()+1..].clone()
+        let .Some(target) = fake_target(store.resources[id], id, suffix) else { continue }
+        if !target.subresource.is_empty() {
+            let reply: Option<Response> = try fake_subresource(mut store, target, req, parts.after, apply)
+            return move reply ?? fake_failure(422, "Invalid")
+        }
+        if strategic && store.resources[id].strategic.is_none() { return fake_failure(405, "MethodNotAllowed") }
+        let collection = target.key.name.is_empty()
+        if apply {
+            if collection || !store.resources[id].apply { return fake_failure(405, "MethodNotAllowed") }
+            return fake_apply_reply(mut store, target, req.body.to_owned(), parts.after)
+        }
+        if collection && (req.method == "GET" || req.method == "DELETE") {
+            let selector = try { fake_selector(store.indexes[id], parts.after)? } catch {
+                Error { code: 405, .. } => return fake_failure(405, "MethodNotAllowed"),
+                Error { .. } => return fake_failure(400, "BadRequest"),
+            }
+            if req.method == "GET" {
+                if load_tracker_rows(mut store, target.key) is .Some(err) { return move err }
+                return fake_list(store, target.key, fake_keys(store, target.key, selector))
+            }
+            if store.resources[id].descriptor.namespaced && target.key.ns.is_empty() {
+                return fake_failure(405, "MethodNotAllowed")
+            }
+            let reply: Option<Response> = try fake_delete_collection(mut store, target.key, selector, req.body.to_owned())
+            return move reply ?? fake_failure(422, "Invalid")
+        }
+        if has_query {
+            if !((collection && req.method == "POST") ||
+               (!collection && (req.method == "PUT" || req.method == "PATCH"))) {
+                return fake_failure(405, "MethodNotAllowed")
+            }
+            // The upstream fake short-circuits DryRunAll before object
+            // lookup, precondition checks or applying any patch.
+            let options = fake_write_options(parts.after) ?? return fake_failure(405, "MethodNotAllowed")
+            if options.dry { return api_response(204, "", 0) }
+            target.manager = options.manager.clone()
+        }
+        if req.method == "GET" {
+            if load_tracker_rows(mut store, target.key) is .Some(err) { return move err }
+            let .Some(raw) = store.rows.get_cloned(target.key) else { return fake_failure(404, "NotFound") }
+            return api_response(200, move raw, 0)
+        }
+        let response: Option<Response> = try fake_mutate(mut store, target, req)
+        return move response ?? fake_failure(422, "Invalid")
+    }
+    fake_failure(404, "NotFound")
+}

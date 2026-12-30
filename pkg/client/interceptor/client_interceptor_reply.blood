@@ -1,0 +1,70 @@
+namespace mirror.runtime
+
+// Validate the observed wire identity before invoking a replacement, and
+// require it again on output. An interceptor cannot repair an invalid reply
+// or manufacture a successful result for a missing object.
+priv fn checked_get_view(op: Operation, raw: str) fails { Error, std.json.Bad } {
+    let obj = Object.from_json(raw)?
+    if obj.version != op.version || obj.kind != op.kind || obj.metadata.ns != op.ns || obj.metadata.name != op.name {
+        fail Error { message: "unexpected GET transform identity" }
+    }
+    check_transform_names(document(raw)?, false)?
+}
+
+priv fn check_transform_names(doc: std.json.Cursor, page: bool) fails { Error, std.json.Bad } {
+    let fields = doc
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let name = field.key_str()?
+        // Go field matching also folds the Kelvin sign and long s to ASCII.
+        let lower = std.text.lower(name).replace("K", "k").replace("ſ", "s")
+        if page && lower == "items" && name != "items" { fail Error { message: "ambiguous list transformation" } }
+        for reserved in ["metadata", "kind", "apiVersion", "status"] {
+            if name != reserved && lower == std.text.lower(reserved) {
+                fail Error { message: "ambiguous object transform field" }
+            }
+        }
+    }
+}
+
+priv fn check_get_replacement(op: Operation, before: str, replacement: str) fails { Error, std.json.Bad } {
+    checked_get_view(op, replacement)?
+    let a = document(before)?
+    let b = document(replacement)?
+    if !child_matches(a.field("metadata")?, b.field("metadata")?, true)? || !same_edit_status(a, b)? {
+        fail Error { message: "GET transformation cannot change metadata or status" }
+    }
+}
+
+priv fn client_response(api: ApiClient, op: Operation, mut reply: Response) fails { Error, std.json.Bad } {
+    client_response_with_kind(api, op, "", mut reply)?
+}
+
+priv fn client_response_with_kind(api: ApiClient, op: Operation, list_kind: str, mut reply: Response)
+    fails { Error, std.json.Bad } {
+    let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
+    for i in 0..api.interceptors.len() {
+        let hook = api.interceptors[i]
+        if hook.phase == .Request || hook.phase == .Fake ||
+            hook.phase == .WriteTransform || hook.phase == .PatchTransform { continue }
+        if hook.phase == .ListTransform {
+            if op.verb == "list" && !op.metadata_only && !op.status && op.subresource.is_empty() &&
+                wire == 200 && reply.code == 200 && api_status(reply.body).is_none() {
+                transform_list_page(api, hook, op, list_kind, mut reply)?
+            }
+            continue
+        }
+        if hook.phase == .Transform {
+            if op.verb != "get" || op.status || !op.subresource.is_empty() || op.metadata_only ||
+                wire != 200 || reply.code != 200 || api_status(reply.body).is_some() { continue }
+            checked_get_view(op, reply.body)?
+        }
+        let visible = if op.metadata_only { "" } else { reply.body.clone() }
+        let snapshot = ClientReply { http_code: wire, code: reply.code, retry_after_ms: reply.retry_after_ms, body: visible }
+        if move run_interceptor(hook, op, move snapshot)? is .Some(replacement) {
+            if hook.phase != .Transform { fail Error { message: "unexpected response substitution" } }
+            check_get_replacement(op, reply.body, replacement)?
+            reply.body = move replacement
+        }
+    }
+}

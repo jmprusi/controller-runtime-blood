@@ -1,0 +1,11 @@
+namespace mirror.runtime
+
+test "resolve kind validates the complete served list before lookup" {
+    let group = r#"{"name":"lab.example","versions":[{"version":"v1","groupVersion":"lab.example/v1"},{"version":"v2","groupVersion":"lab.example/v2"}],"preferredVersion":{"version":"v2","groupVersion":"lab.example/v2"}}"#
+    let order = group_versions("lab.example", group)?
+    assert order.len() == 2 && order[0] == "lab.example/v2" && order[1] == "lab.example/v1"
+    for malformed in [group.replace("v1", "v2"), group.replace("v1", "../x"), group.replace("lab.example/v1", "other/v1")] {
+        let rejected: Option<Vec<str>> = try group_versions("lab.example", malformed)
+        assert rejected.is_none()
+    }
+}

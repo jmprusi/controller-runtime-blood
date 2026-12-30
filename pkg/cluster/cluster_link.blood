@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+// Keep only the primary authenticated binding of each linked target.
+// It lives for the whole joined manager scope, including the peer workers.
+priv struct ClusterPeer { id: u64, binding: view Binding }
+
+priv fn linked_peers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>)
+    -> Vec<ClusterPeer> from { bindings } {
+    let targets = 0u64
+    for entry in m.entries { targets |= entry.cluster_links }
+    let peers = Vec.new<ClusterPeer>()
+    for i in 0..bindings.len() {
+        if (targets & (1u64 << i)) != 0 { peers.push(ClusterPeer { id: i, binding: bindings[i][0] }) }
+    }
+    move peers
+}
+
+/// A target registration's authenticated API and static informer snapshots.
+/// The manager owns the credentials, watches, cache and shutdown sequence.
+pub struct ManagedCluster {
+    priv binding: view Binding,
+    priv observer: Observer,
+}
+
+/// Grant one registration access to another's live client and static cache.
+/// Grants are directed, explicit and non-transitive. The target's complete
+/// API credentials are available, even outside the watched namespace.
+pub fn Manager.link_cluster<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, controller: str, target: str)
+    fails { Error } {
+    if controller == target { fail Error { message: "expected a distinct target registration" } }
+    let from_id = link_index(m, controller)?
+    let to_id = link_index(m, target)?
+    let mask = 1u64 << to_id
+    if m.entries[from_id].cluster_links & mask != 0 { fail Error { message: "duplicate cluster link" } }
+    for i in [from_id, to_id] {
+        let config = m.entries[i].config
+        if !config.watching || !config.cached || !m.entries[i].reconciler.predicate().with_client {
+            fail Error { message: "cluster links require cached, watched registrations with clients" }
+        }
+    }
+    m.entries[from_id].cluster_links |= mask
+}
+
+priv fn link_index<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, name: str) -> u64 fails { Error } {
+    for i in 0..m.entries.len() { if m.entries[i].name == name { return i } }
+    fail Error { message: "unknown cluster registration" }
+}
+
+// All linked readers must belong to the same set of active caches. In
+// particular, an all-replica worker cannot borrow a leader-only client.
+priv fn linked_members<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> u64 fails { Error } {
+    let groups = election_groups(m)
+    let participants = 0u64
+    for i in 0..m.entries.len() {
+        let members = m.entries[i].cluster_links
+        if members == 0 { continue }
+        if !m.share_informers { fail Error { message: "cluster links require shared informers" } }
+        let bit = 1u64 << i
+        let group = if (groups.late & bit) != 0 { groups.late }
+            else if (groups.warming & bit) != 0 { groups.warming }
+            else { groups.early ^ groups.warming }
+        if (group & members) != members { fail Error { message: "linked registrations must share an election mode" } }
+        participants |= bit | members
+    }
+    // A separate election client makes the location of the lock explicit.
+    if m.election is .Some(e) && e.config.is_some() { return participants }
+    0
+}
+
+priv fn cluster_synced(state: Lifecycle, bit: u64) -> bool {
+    (state.synced.load(.Acquire) & bit) != 0
+}
+
+/// Borrow a linked target from a worker. If its cache is synchronizing,
+/// return a retryable failure rather than exposing an incomplete snapshot.
+pub fn ApiClient.cluster(api: ApiClient, target: str) -> ManagedCluster from { api } fails { Error } {
+    let .Some(owner) = api.observer else { fail unavailable_cluster() }
+    if owner.cluster_links == 0 { fail unavailable_cluster() }
+    let .Some(source) = owner.reader else { fail unavailable_cluster() }
+    for peer in source.feeds.cluster_bindings {
+        let id = peer.id
+        let bit = 1u64 << id
+        if (owner.cluster_links & bit) == 0 || owner.lifecycle.controllers[id].name != target { continue }
+        if !cluster_synced(owner.lifecycle, bit) {
+            fail Error { message: "cluster cache is synchronizing", code: 503, reason: "ClusterNotSynced" }
+        }
+        let reader = CacheReader { feeds: source.feeds, id }
+        let observer = Observer { lifecycle: owner.lifecycle, id, name: target.clone(), reader: .Some(reader) }
+        return ManagedCluster { binding: peer.binding, observer: move observer }
+    }
+    fail unavailable_cluster()
+}
+
+priv fn unavailable_cluster() -> Error { Error.terminal("cluster access was not registered for this worker") }
+
+/// A new live session with target discovery and target read-your-writes
+/// accounting. Close it before returning. No source defaults, interceptors,
+/// event recorder or further cluster grants are copied into this client.
+pub fn ManagedCluster.client(cluster: ManagedCluster) -> ApiClient from { cluster } {
+    let binding = cluster.binding
+    let discovered = Map.new<str, Discovery>()
+    if binding.discovery is .Some(doc) { discovered.insert(doc.version.clone(), doc.clone()) }
+    let api = ApiClient { connection: binding_client(binding), discovered, owner_versions: binding.owner_versions.clone() }
+    api.observer = .Some(cluster.observer)
+    move api
+}
+
+/// Read only what the named registration explicitly watches. A filtered
+/// snapshot is never replaced with an unfiltered live read on a cache miss.
+pub fn ManagedCluster.get(cluster: ManagedCluster, resource: Resource, name: str) -> Option<Object> from {}
+    fails { Error } {
+    let .Some(reader) = cluster.observer.reader else { fail unavailable_cluster() }
+    if reader_slot(reader, resource).is_none() { fail unavailable_cluster() }
+    reader.get(resource, name)?
+}
+
+/// List detached target objects using the target's selectors and indexes.
+pub fn ManagedCluster.list(cluster: ManagedCluster, resource: Resource, query: CacheQuery) -> Vec<Object> from {}
+    fails { Error } {
+    let .Some(reader) = cluster.observer.reader else { fail unavailable_cluster() }
+    if selected_scope(resource.ns) {
+        validate_scope(resource)?
+        let part = resource.clone()
+        for ns in resource.ns.split("+") {
+            part.ns = ns.clone()
+            if reader_slot(reader, part).is_none() { fail unavailable_cluster() }
+        }
+    } else if reader_slot(reader, resource).is_none() { fail unavailable_cluster() }
+    reader.list(resource, query)?
+}

@@ -1,0 +1,82 @@
+namespace mirror.runtime
+
+// Atomically transfer stop supervision after discovery. Either the outer
+// group cancels discovery, or the bound group cancels only application work.
+// No new acquisition is started if shutdown won the race.
+priv fn claim_drain_election(d: WebhookDrain) -> bool {
+    d.gate.with { mut gate =>
+        if gate.stopping || gate.supervised { false } else {
+            gate.supervised = true
+            true
+        }
+    }
+}
+
+priv fn wait_controller_stop(d: WebhookDrain) {
+    if !d.stopping.wait_cancel(.None) { return }
+    let supervised = d.gate.with { mut gate => gate.supervised }
+    if supervised { let _ = d.finished.wait_cancel(.None) }
+}
+
+// A manager with graceful webhooks transfers renewal to a sibling of the
+// application group as soon as the election succeeds. Keep the election
+// branch alive until shutdown, including for a warm standby.
+priv fn maintain_leadership(binding: Binding, e: LeaderElection, acquired: u64,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>, lifecycle: Lifecycle)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if lifecycle.drain is .Some(d) {
+        if d.ordered { let _ = d.finished.wait_cancel(.None) }
+        else { let _ = d.stopping.wait_cancel(.None) }
+        return
+    }
+    renew_lease(binding, e, acquired, release)?
+}
+
+priv fn renew_during_drain(d: WebhookDrain, binding: Binding, e: LeaderElection,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if !d.acquired.wait_cancel(.None) { return }
+    let acquired = d.gate.with { mut gate => gate.acquired_at }
+    try { renew_lease(binding, e, acquired, release)? } catch {
+        err => {
+            // Cancellation of a TLS peer runs its completion defer. Latch
+            // the error first so that peer cannot signal a successful drain.
+            if !std.tasks.scope_cancelled() {
+                d.gate.with { mut gate => gate.failure = .Some(err.clone()) }
+            }
+            fail err
+        },
+    }
+}
+
+priv fn run_until_stop<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lease: Binding, lifecycle: Lifecycle, release: Option<view std.sync.Mutex<LeaseHandoff>>, d: WebhookDrain)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, Runnables }
+    fails { Error } {
+    race {
+        run_bound_work(m, bindings, lease, lifecycle, release)?,
+        stop_ordered_work(m, bindings[0][0], lifecycle, d)?,
+    }
+    if d.stopping.is_set() {
+        controllers_joined(d)
+        let _ = d.finished.wait_cancel(.None)
+    }
+}
+
+// Keep the original binding in scope and a single uninterrupted renewal loop.
+// A lost lock fails the whole group, including a drain which has already begun.
+// The outer timeout also cancels a blocked renewal, then joins before release.
+priv fn run_renewing_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    bindings: Vec<Vec<Binding>>, lease: Binding, e: LeaderElection, lifecycle: Lifecycle,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>, d: WebhookDrain)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, Runnables }
+    fails { Error } {
+    if !claim_drain_election(d) { return }
+    defer set_leader(lifecycle, false)
+    race {
+        renew_during_drain(d, lease, e, release)?,
+        run_until_stop(m, bindings, lease, lifecycle, release, d)?,
+    }
+}

@@ -1,0 +1,110 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct FilteredSecondary {}
+impl Reconciler for FilteredSecondary {}
+impl Managed for FilteredSecondary {
+    fn predicate(r: FilteredSecondary) -> Predicate { Predicate.operator(|_obj| true) }
+    fn watch_predicate(r: FilteredSecondary, resource: Resource) -> Option<fn(ObjectEvent) -> bool> {
+        if resource.version != "v1" || resource.kind != "ConfigMap" { return .None }
+        .Some(secondary_transition)
+    }
+}
+
+priv fn secondary_transition(event: ObjectEvent) -> bool {
+    if event.kind is .Updated {
+        return !event.delete_state_unknown && event.old is .Some(previous) && previous.metadata.version == "2" &&
+            event.current is .Some(next) && next.metadata.version == "3"
+    }
+    event.kind is .Lost && event.delete_state_unknown && event.current.is_none() &&
+        event.old is .Some(old) && old.metadata.version == "3"
+}
+
+test "watch filters compose with a registration-local predicate after validating static secondaries" {
+    let m = Manager.new<FilteredSecondary>()
+    let root = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let config = Registration.new("8001", root, "")
+    config.watching = true
+    config.cached = true
+    m.register("pods", move config, FilteredSecondary {})?
+    assert (try m.watch_filter("pods", "v1", "ConfigMap", "create")).is_err()
+    m.owns("pods", "v1", "ConfigMap")?
+    m.watch_filter("pods", "v1", "ConfigMap", "update")?
+    m.watch_filter("pods", "v1", "ConfigMap", "unknown-delete")?
+    assert (try m.watch_filter("pods", "v1", "ConfigMap", "update")).is_err()
+    assert (try m.watch_filter("pods", "v1", "ConfigMap", "missing")).is_err()
+    assert (try m.watch_filter("pods", "v1", "Pod", "create")).is_err()
+    assert (try m.watch_filter("others", "v1", "ConfigMap", "labels")).is_err()
+    let bindings = Vec.new<Binding>()
+    for r in [root.clone(), cm.clone()] {
+        bindings.push(Binding {
+            resource: r.clone(), collection: "", legacy: false,
+            endpoint: Endpoint { authority: "", addresses: [], token: "", config: .None },
+        })
+    }
+    let maps = empty_mappings()
+    maps.predicates = secondary_predicates(m.entries[0], bindings)
+    let routes = InformerRoutes { maps, parents: [0u64], stores: [IndexedStore.new(cm)] }
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, initial: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    let pod = reader_item("pod", "1", "null")
+    let owner = OwnerReference { version: "v1", kind: "Pod", name: "pod", uid: pod.metadata.uid.clone(), controller: true }
+    let _ = src.store.update(move pod)?
+    let item = dynamic_item("item", "1")
+    item.metadata.owners = .Some([move owner])
+    replace_level(mut src, mut routes, .None, 1, [item.clone()])?
+    src.initial = false
+    item.metadata.version = "2"
+    change_object(mut src, mut routes, .None, 1, item.clone(), false)?
+    assert src.queue.pending() == 0
+    assert routes.stores[0].get_view("item") is .Some(saved) && saved.metadata.version == "2"
+    item.metadata.version = "3"
+    change_object(mut src, mut routes, .None, 1, move item, false)?
+    assert src.queue.take(0) == .Some("pod")
+    assert src.queue.finish("pod")
+    replace_level(mut src, mut routes, .None, 1, [])?
+    assert src.queue.take(0) == .Some("pod")
+    assert src.queue.finish("pod")
+    assert routes.stores[0].get_view("item").is_none()
+}
+
+test "watch filters keep field joins current and remove suppressed associations" {
+    let policy = Predicate.operator(|_obj| true)
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, policy,
+    }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let pair = MappingPair { events: FieldIndex.new(group_keys), roots: FieldIndex.new(object_name_key) }
+    let maps = MappingState {
+        pairs: [move pair], routes: [.Join { pair_level: 1 }],
+        predicates: [SecondaryPredicate { filters: SecondaryFilters { update: true }, custom: .Some(secondary_transition) }],
+    }
+    let routes = InformerRoutes { maps, parents: [], stores: [IndexedStore.new(cm)] }
+    for name in ["red", "blue"] {
+        let pod = reader_item(name, "1", "null")
+        let _ = routes.maps.pairs[0].roots.put(pod)
+        let _ = src.store.update(move pod)?
+    }
+    let child = dynamic_item("side", "1")
+    child.raw = r#"{"spec":{"groups":"red"}}"#
+    change_object(mut src, mut routes, .None, 1, child.clone(), false)?
+    child.metadata.version = "2"
+    child.raw = r#"{"spec":{"groups":"blue"}}"#
+    change_object(mut src, mut routes, .None, 1, child.clone(), false)?
+    assert src.queue.pending() == 0
+    assert routes.maps.pairs[0].events.lookup("red").is_empty()
+    assert routes.maps.pairs[0].events.lookup("blue") == ["side"]
+    child.metadata.version = "3"
+    child.raw = r#"{"spec":{"groups":"red"}}"#
+    change_object(mut src, mut routes, .None, 1, child.clone(), false)?
+    assert src.queue.take(0) == .Some("blue") && src.queue.finish("blue")
+    assert src.queue.take(0) == .Some("red") && src.queue.finish("red")
+    change_object(mut src, mut routes, .None, 1, move child, true)?
+    assert src.queue.pending() == 0
+    assert routes.maps.pairs[0].events.by_name.is_empty()
+}

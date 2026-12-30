@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+priv const MAX_API_READ_RETRIES: u64 = 10
+
+priv fn api_retry_value(raw: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 || n > MAX_API_READ_RETRIES || raw.starts_with("+") {
+        fail Error { message: "expected an API retry limit between 1 and 10" }
+    }
+    n
+}
+
+/// Enable 1..10 extra ordinary GET attempts before creating a pool.
+/// Only HTTP 429 or 5xx with one Retry-After of 0..60 seconds qualifies.
+/// Mutations, streams, scripts and transport errors are never retried here.
+/// Manager-owned clients inherit the policy from their manager instead.
+pub fn ApiClient.set_api_max_retries(mut api: ApiClient, n: u64) fails { Error } {
+    if n == 0 || n > MAX_API_READ_RETRIES || api.connection.max_retries != 0 ||
+        api.script.is_some() || api.observer.is_some() || api.typed_observer.is_some() || api.runnable_context.is_some() {
+        fail Error { message: "expected a standalone live client and a new API retry limit between 1 and 10" }
+    }
+    api.connection.max_retries = n
+}
+
+/// Retry rejected watch handshakes up to 1..10 times on 429/5xx with a
+/// bounded Retry-After header. This policy is independent of ordinary
+/// read retries and cannot reopen or replay an established watch.
+pub fn ApiClient.set_api_watch_retries(mut api: ApiClient, n: u64) fails { Error } {
+    if n == 0 || n > MAX_API_READ_RETRIES || api.connection.watch_retries != 0 ||
+        api.script.is_some() || api.observer.is_some() || api.typed_observer.is_some() || api.runnable_context.is_some() {
+        fail Error { message: "expected a standalone live client and a new watch retry limit between 1 and 10" }
+    }
+    api.connection.watch_retries = n
+}
+
+// Preserve the normal Retry-After floor for queue and watch recovery even
+// if this header is too large or ambiguous for an immediate extra read.
+priv fn read_retry_hint(mut h: Headers, text: str) {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let seconds = parsed ?? 0
+    if !text.starts_with("+") && seconds <= 4294967295 { h.retry_after_ms = seconds * 1000 }
+    h.read_retry_seconds = .None
+    if !h.retry_seen && !text.starts_with("+") && seconds <= 60 {
+        h.read_retry_seconds = parsed
+    }
+    h.retry_seen = true
+}
+
+priv fn read_retry_delay(h: Headers) -> Option<u64> {
+    if h.code != 429 && (h.code < 500 || h.code > 599) { return .None }
+    h.read_retry_seconds
+}
+
+// Even a zero delay checks for cancellation before another attempt. The
+// underlying socket slot has no outstanding reads during this wait.
+priv fn wait_api_retry(mut slot: std.sync.IoSlot, seconds: u64, deadline: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let until = std.num.min<u64>(deadline, std.sync.wait_clock_ns() + seconds * 1000000000)
+    let _ = try { std.sync.wait_any(mut slot, [], .Some(until))? } catch {
+        std.tasks.Cancelled {} => fail std.sys.IoError { path: "API retry wait", kind: .Other { code: std.os.ECANCELED } },
+        err => fail err,
+    }
+}

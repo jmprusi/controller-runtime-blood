@@ -1,0 +1,78 @@
+namespace mirror.runtime
+
+// One rate gate per dispatcher. Advancing virtual time consumes capacity
+// only after prepare has confirmed the object still needs a worker.
+priv struct DispatchGate {
+    next_start: u64 = 0,
+    interval: u64 = 0,
+    allowance: u64 = 0,
+}
+
+priv fn dispatch_gate(config: Registration) -> DispatchGate {
+    let n = config.reconcile_qps
+    if n == 0 { return DispatchGate {} }
+    let interval = (1_000_000_000u64 + n - 1) / n
+    DispatchGate { interval, allowance: config.reconcile_burst.saturating_sub(1) * interval }
+}
+
+priv fn earliest_dispatch(gate: DispatchGate) -> u64 {
+    gate.next_start.saturating_sub(gate.allowance)
+}
+
+priv fn mark_dispatched(mut gate: DispatchGate, now: u64) {
+    if gate.interval != 0 { gate.next_start = std.num.max(now, gate.next_start).saturating_add(gate.interval) }
+}
+
+priv fn dispatch_deadline(src: Source) -> Option<u64> {
+    let gate = earliest_dispatch(src.gate)
+    if src.queue.has_ready() { return .Some(gate) }
+    let .Some(next) = src.queue.next_deadline() else { return .None }
+    .Some(std.num.max(gate, next))
+}
+
+priv fn initial_priority(src: Source) -> i32 {
+    if src.watching && !src.store.legacy && src.priority_annotation.is_empty() && src.policy.priority.is_none() {
+        return -100
+    }
+    0
+}
+
+priv fn source_priority(src: Source, obj: Object) -> i32 {
+    if src.policy.priority is .Some(priority) { return priority(obj) }
+    if src.priority_annotation.is_empty() { return if src.initial { initial_priority(src) } else { 0 } }
+    let raw = lookup(obj.metadata.annotations, src.priority_annotation) ?? return 0
+    if raw.starts_with("+") { return 0 }
+    std.num.parse_i32(raw) ?? 0
+}
+
+test "dispatch gate bounds bursts after idle periods and rounds intervals up" {
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let config = Registration.new("8001", resource, "")
+    config.options(["--reconcile-burst=2", "--reconcile-qps=3", "--priority-annotation=ops.example/level"])?
+    let gate = dispatch_gate(config)
+    mark_dispatched(mut gate, 1000)
+    assert earliest_dispatch(gate) == 1000
+    mark_dispatched(mut gate, 1000)
+    assert earliest_dispatch(gate) == 333_334_334
+    mark_dispatched(mut gate, 9_000_000_000)
+    mark_dispatched(mut gate, 9_000_000_000)
+    assert earliest_dispatch(gate) == 9_333_333_334
+}
+
+test "annotation priorities are signed decimals and can be overridden with a callback" {
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), policy: Predicate.operator(|_obj| true), live: Map.new<str, str>(),
+        priority_annotation: "priority", cached: true, store: ObjectStore.new("dev", false),
+    }
+    let obj = Object { data: .None }
+    assert source_priority(src, obj) == 0
+    for raw in ["bad", "2147483648", "-2147483649", "+5", " 8", "-007"] {
+        let annotations = Map.new<str, str>()
+        annotations.insert("priority", raw.clone())
+        obj.metadata.annotations = .Some(annotations)
+        let expected: i32 = if raw == "-007" { -7 } else { 0 }
+        assert source_priority(src, obj) == expected
+    }
+    src.policy.priority = .Some(|_obj| 42)
+    assert source_priority(src, obj) == 42
+}

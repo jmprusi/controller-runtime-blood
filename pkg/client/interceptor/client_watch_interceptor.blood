@@ -1,0 +1,117 @@
+namespace mirror.runtime
+
+/// Synchronous, per-watch policy. before runs after local option checks
+/// and before discovery, transport, or fake subscription registration.
+/// event sees only data events. It may inspect sensitive object fields.
+pub trait WatchInterceptor {
+    fn before(h: Self, op: Operation) -> ClientDecision from {} { .Proceed }
+    fn event(h: Self, event_type: str, obj: Object) -> WatchDecision from {};
+}
+
+/// Replace accepts a complete full-object document with unchanged type,
+/// metadata and status. Drop discards just this event without synthesizing
+/// a different action when an object later passes the filter.
+pub enum WatchDecision { Keep, Drop, Replace { raw: str }, Reject { error: Error } }
+
+pub linear struct InterceptedWatch<H> {
+    priv stream: ApiWatch,
+    priv hook: H,
+    priv target: Resource,
+    priv failed: Option<Error> = .None,
+}
+
+priv fn watch_preflight<H: WatchInterceptor>(hook: H, op: Operation) fails { Error } {
+    validate_op(op)?
+    if op.verb != "watch" { fail Error { message: "expected watch operation" } }
+    if move hook.before(op) is .Reject { error } { fail error }
+}
+
+/// Like watch, this consumes the client and owns its connection until
+/// close. The consumer drives filtering directly with no task or buffer.
+pub fn ApiClient.watch_with<H: WatchInterceptor>(move api: ApiClient, op: Operation, move hook: H)
+    -> InterceptedWatch<H> from { api, hook }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    open_intercepted_watch(move api, op, .None, move hook)?
+}
+
+priv fn open_intercepted_watch<H: WatchInterceptor>(move api: ApiClient, op: Operation, expected: Option<str>, move hook: H)
+    -> InterceptedWatch<H> from { api, hook }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let allowed = try watch_preflight(hook, op)
+    if move allowed is .Err(err) {
+        ApiClient.close(move api)
+        fail err
+    }
+    let stream = open_api_watch(move api, op, expected)?
+    errdefer ApiWatch.close(move stream)
+    let target = resolved_list_scope(stream.api.discovered,
+        Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() })?
+    InterceptedWatch { stream, hook, target }
+}
+
+pub fn InterceptedWatch.close<H: WatchInterceptor>(move watch: InterceptedWatch<H>) needs { std.sys.Net, std.sys.Poll } {
+    let InterceptedWatch { stream, .. } = move watch
+    ApiWatch.close(move stream)
+}
+
+priv fn decide_watch_event<H: WatchInterceptor>(hook: H, event_type: str, obj: Object, projected: bool)
+    -> WatchDecision from {} fails { Error, std.json.Bad } {
+    let op = obj.operation("get")
+    if !projected { checked_get_view(op, obj.raw)? }
+    let decision = hook.event(event_type, obj)
+    if decision is .Replace { raw } {
+        if projected { fail Error { message: "cannot replace a metadata-only watch event" } }
+        if raw.len() > MAX_FRAME { fail Error { message: "oversized watch replacement" } }
+        check_get_replacement(op, obj.raw, raw)?
+    }
+    move decision
+}
+
+priv fn intercept_frame<H: WatchInterceptor>(hook: H, resource: Resource, projected: bool, move text: str)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let event = document(text)?
+    let action = event.field("type")?.as_str()?
+    if action == "BOOKMARK" { return .Some(move text) }
+    let value = event.field("object")?
+    let obj = if projected { metadata_object(value, resource, false, false)? }
+        else { decode_event(value, resource, false, false)? }
+    match move decide_watch_event(hook, action, obj, projected)? {
+        .Drop => .None,
+        .Keep => .Some(move text),
+        .Reject { error } => fail error,
+        .Replace { raw } => {
+            let replacement = set_review_field(text, "object", raw)?
+            if replacement.len() > MAX_FRAME { fail Error { message: "oversized watch replacement" } }
+            .Some(move replacement)
+        },
+    }
+}
+
+priv fn read_intercepted<H: WatchInterceptor>(mut watch: InterceptedWatch<H>) -> Option<str> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let projected = watch.stream.metadata_scope.is_some()
+    try {
+        loop {
+            let .Some(text) = read_api_watch(mut watch.stream, true)? else { return .None }
+            if move intercept_frame(watch.hook, watch.target, projected, move text)? is .Some(frame) {
+                return .Some(move frame)
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail interrupted_exchange("watch interrupted"),
+        std.json.Bad { .. } => fail Error { message: "invalid intercepted watch event" },
+        err => fail err,
+    }
+}
+
+/// BOOKMARK bypasses the policy. Kubernetes ERROR and any other failure
+/// terminate this stream. Subsequent reads report the same error.
+pub fn InterceptedWatch.next<H: WatchInterceptor>(mut watch: InterceptedWatch<H>) -> Option<str> from {}
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if watch.failed is .Some(err) { fail err.clone() }
+    try { read_intercepted(mut watch)? } catch {
+        err => { watch.failed = .Some(err.clone()); fail err },
+    }
+}

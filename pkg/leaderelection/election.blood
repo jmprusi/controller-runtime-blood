@@ -1,0 +1,166 @@
+namespace mirror.runtime
+
+/// One Lease protects the entire manager. Supply a distinct identity per
+/// replica. All three interval fields count whole seconds.
+pub struct LeaderElection {
+    pub ns: str, pub id: str, pub identity: str,
+    pub duration: u64 = 15, pub deadline: u64 = 10, pub retry: u64 = 2,
+    /// Best-effort early release after a signal and a complete task join.
+    /// Requires a signal-aware Manager.serve* entry point. Low-level run*
+    /// is canceled by its caller and cannot safely start new I/O afterward.
+    pub release_on_cancel: bool = false,
+    /// Start static watches, indexes and queues before acquiring the Lease.
+    /// Reconciliation and periodic work wait for leadership and cache sync.
+    pub warmup: bool = false,
+    /// Set these labels on create, takeover, renewal and voluntary release.
+    /// Existing labels with other keys remain untouched.
+    pub labels: Map<str, str> = Map.new<str, str>(),
+    /// Each participant must select the same lock. No lock migration or fallback.
+    pub lock: ElectionLock = .Lease,
+    /// Dedicated Lease client. None uses the first controller's endpoint.
+    pub config: Option<ElectionClientConfig> = .None,
+}
+
+priv fn validate_election(e: LeaderElection) fails { Error } {
+    if e.lock is .Custom && e.config.is_some() {
+        fail Error { message: "custom election locks own their connection" }
+    }
+    if !valid_name(e.ns, false) || !valid_name(e.id, true) || !valid_name(e.identity, false) {
+        fail Error { message: "leader election requires a namespace, a Lease name and a replica identity" }
+    }
+    if e.duration > 2147483647 || e.duration <= e.deadline || e.deadline <= e.retry || e.retry == 0 {
+        fail Error { message: "expected lease-duration > renew-deadline > retry-period > 0" }
+    }
+    for key in e.labels.keys() {
+        let value = e.labels.get_cloned(key) ?? continue
+        if !valid_label(key, value) { fail Error { message: "invalid leader election label" } }
+    }
+}
+
+priv struct Observation { record: Option<ElectionRecord> = .None, since: u64 = 0 }
+
+// Compare the full observed record, even on a restart with the same identity.
+// The remote wall clock never determines expiry.
+priv fn lease_expired(mut state: Observation, current: ElectionRecord, now: u64) -> bool {
+    if state.record is .Some(old) {
+        if old.version == current.version && old.holder == current.holder && old.renewed == current.renewed &&
+           old.acquired == current.acquired && old.duration == current.duration && old.transitions == current.transitions {
+            return now.saturating_sub(state.since) >= current.duration * 1_000_000_000
+        }
+    }
+    state.record = .Some(current.clone())
+    state.since = now
+    false
+}
+
+// A retry and deadline can wake on the same scheduling turn. A pending
+// cancellation must not permit another GET or PATCH once the Lease expires.
+priv fn check_lease_window(until: Option<u64>, now: u64) fails { Error } {
+    if until is .Some(limit) && now >= limit { fail lost_lease() }
+}
+
+priv fn lease_attempt(binding: Binding, e: LeaderElection, until: Option<u64>, mut state: Observation) -> bool
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    check_lease_window(until, std.sys.Clock.now())?
+    if e.lock is .Custom {
+        let current = custom_lock_read(e)?
+        if !lock_available(e, current, until, mut state)? { return false }
+        let write = lease_body(e, current, until.is_some(), micro_time(std.sys.Clock.wall()))?
+        check_lease_window(until, std.sys.Clock.now())?
+        custom_lock_write(e, write)?
+        return true
+    }
+    let client = unthrottled_client(binding)
+    defer close_client(move client)
+    let current = lease_get(mut client, e)?
+    if !lock_available(e, current, until, mut state)? { return false }
+    check_lease_window(until, std.sys.Clock.now())?
+    let _ = lease_write(mut client, e, current, until.is_some())?
+    true
+}
+
+priv fn lock_available(e: LeaderElection, current: Option<ElectionRecord>, until: Option<u64>, mut state: Observation)
+    -> bool needs { std.sys.Clock } fails { Error } {
+    if until.is_some() {
+        let .Some(record) = current else { fail Error { message: "leadership lost: Lease absent" } }
+        if record.holder != e.identity { fail Error { message: "leadership lost: holder changed" } }
+    } else if current is .Some(held) && !held.holder.is_empty() {
+        if !lease_expired(mut state, held, std.sys.Clock.now()) { return false }
+    } else {
+        state.record = .None
+    }
+    true
+}
+
+priv fn obtain_lease(binding: Binding, e: LeaderElection, until: Option<u64>) -> u64
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let state = Observation {}
+    let wait = until.is_some()
+    loop {
+        if wait {
+            std.tasks.sleep(std.time.seconds(e.retry.to_i64())) ?? fail Error { message: "leader election cancelled" }
+        }
+        wait = true
+        let start = std.sys.Clock.now()
+        let success = try {
+            lease_attempt(binding, e, until, mut state)?
+        } catch {
+            Error { message, code, reason, .. } => {
+                if retryable(code) || (code == 0 && reason == "TransportError") { continue }
+                if e.config.is_some() || !(e.lock is .Lease) { fail Error { message: "leader election request failed", code } }
+                fail Error { message: "leader election: $message", code, reason }
+            },
+            std.sys.IoError { .. } => continue,
+            std.json.Bad { .. } => fail Error { message: "leader election: invalid Lease response" },
+        }
+        if success {
+            if std.sys.Clock.now() - start >= e.deadline * 1_000_000_000 { fail lost_lease() }
+            return start
+        }
+    }
+}
+
+priv fn lost_lease() -> Error { Error { message: "leader election: leadership lost: renewal deadline exceeded" } }
+
+// Bound the entire renewal, including the retry delay and any blocked I/O,
+// from the start of the last successful attempt.
+priv fn renew_lease(binding: Binding, e: LeaderElection, acquired: u64,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let start = acquired
+    loop {
+        let until = start + e.deadline * 1_000_000_000
+        let budget = until.saturating_sub(std.sys.Clock.now())
+        if budget == 0 { fail lost_lease() }
+        start = try {
+            with_timeout(std.time.nanos(budget)) { obtain_lease(binding, e, .Some(until))? }
+        } catch {
+            std.tasks.Timeout { .. } => fail lost_lease(),
+            err => fail err,
+        }
+        if std.sys.Clock.now() >= until { fail lost_lease() }
+        remember_lease(release, binding, e, start)
+    }
+}
+
+test "Lease observation resets on changed record before its local TTL" {
+    let state = Observation {}
+    let record = ElectionRecord { version: "2", holder: "b", transitions: 0, duration: 2,
+        acquired: "", renewed: "2001-01-01T00:00:00.000000Z" }
+    assert !lease_expired(mut state, record, 0)
+    assert !lease_expired(mut state, record, 1_999_999_999)
+    record.renewed = "2099-01-01T00:00:00.000000Z"
+    assert !lease_expired(mut state, record, 2_000_000_000)
+    assert !lease_expired(mut state, record, 3_999_999_999)
+    assert lease_expired(mut state, record, 4_000_000_000)
+    record.version = "3"
+    assert !lease_expired(mut state, record, 4_000_000_000)
+}
+
+test "lease renewal enforces the deadline even before the cancellation alarm runs" {
+    check_lease_window(.None, std.u64.MAX)?
+    check_lease_window(.Some(200), 199)?
+    assert (try check_lease_window(.Some(200), 200)).is_err()
+    assert (try check_lease_window(.Some(200), 205)).is_err()
+}

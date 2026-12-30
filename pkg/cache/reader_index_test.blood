@@ -1,0 +1,60 @@
+namespace mirror.runtime
+
+test "supplemental indexes support pending and pinned sources and reject unrelated registrations" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let peer = CacheReader { feeds, id: 1, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert (try reader.index_field(feeds.sources[0].resource, "spec.groups")).is_err()
+    assert (try reader.index_field(resource, "spec.groups")).is_err()
+    assert !reader.watch_object(resource, "red", root)?
+    assert (try peer.index_field(resource, "spec.groups")).is_err()
+    assert (try reader.index_field(resource, "spec..bad")).is_err()
+    reader.index_field(resource, "spec.groups")?
+    let item = dynamic_item("red", "1")
+    item.raw = r#"{"spec":{"groups":["a","a"]}}"#
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [item] })?
+    assert reader.watch_object(resource, "red", root)?
+    reader.index_field(resource, "spec.groups")?
+    dynamic_forget(feeds, 0, root)
+    reader.index_field(resource, "metadata.name")?
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "a")
+    query.fields.insert("metadata.name", "red")
+    let found = reader.list(resource, query)?
+    assert found.len() == 1 && found[0].metadata.name == "red"
+    unpin_dynamic(reader)
+    assert (try reader.index_field(resource, "metadata.name")).is_err()
+}
+
+test "late field registration survives relist and routes old and new values" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let store = new_reader_store(resource, [])?
+    change_reader(mut store, reader_item("pod", "1", r#"["red","red","blue"]"#), false)?
+    let next = new_reader_store(resource, [])?
+    let second = reader_item("pod", "2", r#"["a","b","a"]"#)
+    change_reader(mut next, second, false)?
+    index_store_field(mut store, "spec.groups")?
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "blue")
+    assert list_reader(store, query)?.len() == 1
+    restore_indexes(store, mut next)?
+    restore_indexes(store, mut next)?
+    assert next.indexes.len() == 1 && list_reader(next, query)?.is_empty()
+    query.fields.insert("spec.groups", "b")
+    assert list_reader(next, query)?.len() == 1
+    let third = reader_item("pod", "3", r#"["c","b"]"#)
+    let .Some(changed) = dynamic_store_change(mut next, third, false)? else { assert false; return }
+    let .Some(keys) = changed.get_view("spec.groups") else { assert false; return }
+    assert keys == ["a","b","c"]
+    assert dynamic_store_change(mut next, third, false)?.is_none()
+    assert dynamic_store_change(mut next, second, true)?.is_none()
+    third.raw = ""
+    let .Some(removed) = dynamic_store_change(mut next, third, true)? else { assert false; return }
+    let .Some(old) = removed.get_view("spec.groups") else { assert false; return }
+    assert old == ["b","c"]
+    assert list_reader(next, query)?.is_empty()
+}

@@ -1,0 +1,63 @@
+#!/bin/sh
+# Exercise the exact SDK that will be shared. Isolate the compiler database
+# and run without dependency fetching or access to the project workspace.
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+compiler="$root/.tools/blood/blood"
+python3 scripts/release.py --check
+mkdir -p .build
+work=$(mktemp -d "$root/.build/package.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+tar -xzf "$root/dist/controller-runtime-blood-sdk.tar.gz"
+tar -xzf "$root/dist/controller-runtime-blood-source.tar.gz"
+src="$work/controller-runtime-blood-source"
+sdk="$work/controller-runtime-blood-sdk"
+for name in scripts/setup-blood.sh scripts/new-operator.sh scripts/test-package.sh; do
+    test -x "$src/$name"
+done
+test -s "$src/examples/greeting/webhooks/server/.gitignore"
+test -s "$src/examples/greeting/webhooks-mtls/client-auth/.gitignore"
+for file in LICENSE THIRD_PARTY_NOTICES.md; do
+    cmp "$root/$file" "$src/$file"
+    cmp "$root/$file" "$sdk/$file"
+done
+test ! -e "$src/.tools"
+test ! -e "$src/.build"
+test -s "$src/test/go.mod"
+test ! -e "$src/go.mod"
+test ! -e "$sdk/go.mod"
+test ! -e "$sdk/test"
+test -z "$(find "$sdk" -name '*.go' -print)"
+test -z "$(find "$src" -name '*.go' ! -path "$src/test/*" -print)"
+test ! -e "$sdk/.tools"
+grep -Fxq '/minimal' "$sdk/.gitignore"
+grep -Fxq '*.key' "$sdk/.gitignore"
+for name in tls http yaml; do
+    test -s "$sdk/$name/LICENSE"
+done
+for name in pkg pkg/ctrl pkg/envtest pkg/workqueue; do
+    cmp "$src/$name/package.blood" "$sdk/$name/package.blood"
+done
+export BLOOD_OFFLINE=1 BLOOD_NO_VERDICT_CACHE=1
+
+# Test the queue as a dependency in a workspace with no client, Kubernetes
+# types, transport libraries or inherited declarations from the SDK.
+mkdir "$work/solo"
+cp -R "$sdk/pkg/workqueue" "$work/solo/workqueue"
+cat > "$work/solo/workspace.blood" <<'WORKSPACE'
+Workspace { members: ["workqueue"], toolchain: "0.0.25" }
+WORKSPACE
+cd "$work/solo/workqueue"
+"$compiler" test --db "$work/queue.db"
+
+cd "$sdk/app"
+"$compiler" check --db "$work/isolated.db"
+"$compiler" test --db "$work/isolated.db" -k "minimal controller" -k "ctrl " -k "native fixture"
+"$compiler" build --db "$work/isolated.db" -o "$work/minimal"
+code=0
+"$work/minimal" 2>"$work/usage" || code=$?
+test "$code" -eq 2
+grep -q 'usage: minimal' "$work/usage"
+echo "Verified source tree and offline SDK"

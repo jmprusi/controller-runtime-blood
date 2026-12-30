@@ -1,0 +1,155 @@
+namespace greeting
+
+priv const INVALID_MESSAGE: str = "spec.message must be a nonblank string of at most 80 characters"
+
+priv fn deny_message() -> mirror.runtime.AdmissionDecision {
+    mirror.runtime.AdmissionDecision {
+        allowed: false,
+        status: .Some(mirror.runtime.AdmissionStatus {
+            code: 422, reason: "Invalid",
+            message: INVALID_MESSAGE,
+        }),
+    }
+}
+
+priv fn default_message(raw: str, missing_spec: bool) -> mirror.runtime.AdmissionDecision from {}
+    fails { std.json.Bad } {
+    let scheme = greeting_scheme() ?? return deny_message()
+    let result = scheme.default_object(raw) ?? return deny_message()
+    let spec = std.json.Cursor.new(result).field("spec")?
+    let path = if missing_spec { "/spec" } else { "/spec/message" }
+    let value = if missing_spec { spec.raw()? } else { spec.field("message")?.raw()? }
+    let encoded = std.bytes.to_str(value) ?? return deny_message()
+    let patch = "[{\"op\":\"add\",\"path\":\"$path\",\"value\":$encoded}]"
+    mirror.runtime.AdmissionDecision { allowed: true, patch, warnings: ["defaulted spec.message to Hello"] }
+}
+
+priv fn admit(req: mirror.runtime.AdmissionRequest, mutate: bool) -> mirror.runtime.AdmissionDecision from {}
+    fails { std.json.Bad } {
+    if req.operation == "DELETE" { return mirror.runtime.AdmissionDecision { allowed: true } }
+    let .Some(raw) = req.object else { return deny_message() }
+    let doc = std.json.Cursor.new(raw)
+    let .Some(spec) = doc.opt_field("spec")? else {
+        return if mutate { default_message(raw, true)? } else { deny_message() }
+    }
+    if !(spec.kind()? is .Object) { return deny_message() }
+    let .Some(value) = spec.opt_field("message")? else {
+        return if mutate { default_message(raw, false)? } else { deny_message() }
+    }
+    let message = value.as_str() ?? return deny_message()
+    if !mutate && (message.trim().is_empty() || std.text.char_count(message) > 80) { return deny_message() }
+    mirror.runtime.AdmissionDecision { allowed: true }
+}
+
+// Change just one spec key. The runtime verifies object identity, sets the
+// requested API version, and keeps arbitrary JSON values in sibling fields.
+priv fn convert_greeting(item: mirror.runtime.ConversionItem) -> str from {}
+    fails { mirror.runtime.Error, std.json.Bad } {
+    let spec = std.json.Cursor.new(item.raw).field("spec")?
+    if item.source != HUB && item.target != HUB {
+        fail mirror.runtime.Error { message: "unknown conversion leg" }
+    }
+    let source = message_field(item.source)
+    let target = message_field(item.target)
+    let message = spec.field(source)?.as_str()?
+    if item.source == item.target { return item.raw.clone() }
+    let raw = std.bytes.to_str(spec.raw()?) ?? fail mirror.runtime.Error { message: "invalid spec" }
+    let edited = mirror.runtime.replace_review_field(raw, source, target, std.json.encode(message))?
+    mirror.runtime.replace_review_field(item.raw, "spec", "spec", edited)?
+}
+
+priv fn convert(item: mirror.runtime.ConversionItem) -> Result<str, mirror.runtime.Error> {
+    try { Result.Ok(convert_greeting(item)?) } catch {
+        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "invalid Greeting spec" }),
+        err => Result.Err(err),
+    }
+}
+
+priv fn subject_class(groups: Vec<str>) -> str from {} {
+    let anonymous = false
+    let authenticated = false
+    for group in groups {
+        if group == "system:serviceaccounts" { return "service-account" }
+        if group == "system:unauthenticated" { anonymous = true }
+        if group == "system:authenticated" { authenticated = true }
+    }
+    if anonymous { "anonymous" } else if authenticated { "authenticated" } else { "unknown" }
+}
+
+// Record bounded categories only. No subject, payload or header value is
+// reflected to the caller or written to the apiserver audit log.
+priv fn audit_greeting(req: mirror.runtime.AdmissionRequest, audit_id: bool) -> mirror.runtime.AdmissionDecision from {}
+    fails { std.json.Bad } {
+    let decision = if admit(req, false)?.allowed { mirror.runtime.AdmissionDecision.allow("") }
+        else { mirror.runtime.AdmissionDecision.deny(INVALID_MESSAGE) }
+    if req.dry_run { decision.warn("dry-run: no changes will be persisted") }
+    let converted = (req.request_kind is .Some(k) && k != req.kind) ||
+        (req.request_resource is .Some(r) && r != req.resource) ||
+        (!req.request_sub_resource.is_empty() && req.request_sub_resource != req.sub_resource)
+    decision.annotate("operation", req.operation)
+    decision.annotate("scope", if req.ns.is_empty() { "cluster" } else { "namespaced" })
+    decision.annotate("target", if req.name.is_empty() { "generated" } else { "named" })
+    decision.annotate("dry-run", if req.dry_run { "true" } else if req.dry_run_set { "false" } else { "unset" })
+    decision.annotate("subject", subject_class(req.user_info.groups))
+    decision.annotate("source", if converted { "converted" } else { "original" })
+    decision.annotate("subresource", if req.sub_resource == "status" { "status" }
+        else if req.sub_resource.is_empty() { "root" } else { "other" })
+    decision.annotate("old-object", if req.old_object.is_some() { "present" } else { "absent" })
+    decision.annotate("options", if req.options.is_some() { "present" } else { "absent" })
+    decision.annotate("audit-id", if audit_id { "present" } else { "absent" })
+    decision
+}
+
+priv fn greeting_review(path: str, body: str, context: Option<view mirror.runtime.WebhookRequest>) -> mirror.runtime.WebhookResponse from {}
+    fails { mirror.runtime.Error, std.json.Bad } {
+    if path == "/convert-greetings" {
+        return greeting_scheme()?.conversion_review(body, HUB, "Greeting")?
+    }
+    if path == "/validate-greetings" || path == "/mutate-greetings" || path == "/audit-greetings" {
+        let req = mirror.runtime.admission_request(body, "lab.example/v1", "Greeting", "greetings")?
+        let decision = if path == "/audit-greetings" {
+            let audit_id = if context is .Some(http) { !http.header("Audit-ID").is_empty() } else { false }
+            audit_greeting(req, audit_id)?
+        } else { admit(req, path == "/mutate-greetings")? }
+        if context is .Some(http) { return req.respond_with_context(decision, http)? }
+        return req.respond(decision)?
+    }
+    mirror.runtime.WebhookResponse { code: 404, body: "" }
+}
+
+pub layer GreetingWebhookHTTP: mirror.runtime.WebhookHTTP {
+    fn review(request: mirror.runtime.WebhookRequest, body: str) -> mirror.runtime.WebhookResponse
+        fails { mirror.runtime.Error, std.json.Bad } {
+        match request.route {
+            "" | "review" => greeting_review(request.path, body, .Some(request))?,
+            "started" => mirror.runtime.WebhookResponse { code: 200, body: r#"{"started":true}"# },
+            "check-message" => check_message(body)?,
+            "item" => item_response(request, body)?,
+            "current" => mirror.runtime.WebhookResponse { code: 200, body: r#"{"current":true}"# },
+            _ => mirror.runtime.WebhookResponse { code: 404, body: "" },
+        }
+    }
+}
+
+pub layer GreetingWebhooks: mirror.runtime.Webhooks {
+    fn review(path: str, body: str) -> mirror.runtime.WebhookResponse fails { mirror.runtime.Error, std.json.Bad } {
+        greeting_review(path, body, .None)?
+    }
+}
+
+test "Greeting review defaults a missing message, validates it and converts the beta spelling" {
+    provide { GreetingWebhooks } {
+        let request = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"123","operation":"CREATE","kind":{"group":"lab.example","version":"v1","kind":"Greeting"},"object":{"apiVersion":"lab.example/v1","kind":"Greeting","spec":{"other":true}}}}"#
+        let allowed = mirror.runtime.Webhooks.review("/mutate-greetings", request)?
+        let mutation = std.json.Cursor.new(allowed.body).field("response")?
+        let patch = std.enc.base64_decode_vec(mutation.field("patch")?.as_str()?, .Standard)?
+        assert std.bytes.to_str(patch)? == r#"[{"op":"add","path":"/spec/message","value":"Hello"}]"#
+        let denied = mirror.runtime.Webhooks.review("/validate-greetings", request)?
+        let refusal = std.json.Cursor.new(denied.body).field("response")?
+        assert !refusal.field("allowed")?.as_bool()?
+        assert refusal.field("status")?.field("code")?.as_u64()? == 422
+        let conversion = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","request":{"uid":"x","desiredAPIVersion":"lab.example/v1","objects":[{"apiVersion":"lab.example/v1beta1","kind":"Greeting","metadata":{"name":"demo"},"spec":{"text":"Hello","id":9007199254740993}}]}}"#
+        let converted = mirror.runtime.Webhooks.review("/convert-greetings", conversion)?
+        assert converted.body.contains(r#""message":"Hello""#) && converted.body.contains("9007199254740993")
+    }
+}

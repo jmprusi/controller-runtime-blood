@@ -1,0 +1,140 @@
+namespace mirror.runtime
+
+/// A create-only endpoint. Q is the input and R the response projection.
+/// Generated bindings do not expose fictitious GET, LIST or UPDATE methods.
+pub struct TypedAction<Q, R> {
+    priv target: Resource,
+    priv collection: str,
+    priv subresource: str = "",
+    priv input_version: str = "",
+    priv input_kind: str = "",
+}
+
+pub struct ActionOptions {
+    /// Required for a named subresource action or a core/v1 Binding.
+    pub name: str = "",
+    pub field_manager: str = "",
+    pub field_validation: str = "",
+    pub dry_run: bool = false,
+}
+
+pub fn Resource.typed_action<Q: std.Json, R: std.Json>(target: Resource, collection: str, namespaced: bool)
+    -> TypedAction<Q, R> from {} fails { Error } {
+    validate_scope(target)?
+    if !resource_name(collection) || multi_scope(target.ns) || namespaced == target.ns.is_empty() {
+        fail Error { message: "expected a concrete action collection and scope" }
+    }
+    TypedAction { target: target.clone(), collection: collection.clone() }
+}
+
+/// Bind a POST under a named parent. The request GVK can use a separate
+/// group. Both the exact parent collection and the subresource must agree
+/// with discovery before the client sends the request body.
+pub fn Resource.typed_subresource_action<Q: std.Json, R: std.Json>(parent: Resource, collection: str,
+    subresource: str, input_version: str, input_kind: str, namespaced: bool)
+    -> TypedAction<Q, R> from {} fails { Error } {
+    let binding = parent.typed_action<Q, R>(collection, namespaced)?
+    if subresource.is_empty() { fail Error { message: "missing action subresource" } }
+    validate_subresource(Operation { verb: "create", version: parent.version.clone(),
+        kind: parent.kind.clone(), subresource: subresource.clone() })?
+    validate_scope(Resource { version: input_version.clone(), kind: input_kind.clone(), ns: parent.ns.clone() })?
+    binding.subresource = subresource.clone()
+    binding.input_version = input_version.clone()
+    binding.input_kind = input_kind.clone()
+    move binding
+}
+
+priv fn binding_action(op: Operation) -> bool {
+    op.version == "v1" && op.kind == "Binding" && op.create_only_collection == "bindings"
+}
+
+priv fn action_operation<Q, R>(binding: TypedAction<Q, R>, options: ActionOptions) -> Operation from {} fails { Error } {
+    let op = collection_create_operation(binding.target, CreateOptions {
+        field_manager: options.field_manager.clone(), field_validation: options.field_validation.clone(), dry_run: options.dry_run,
+    })?
+    op.create_only_collection = binding.collection.clone()
+    if !binding.subresource.is_empty() {
+        op.subresource = binding.subresource.clone()
+        op.name = options.name.clone()
+        validate_op(op)?
+    }
+    // These actions do not yield a storable revision or a watch event.
+    op.disable_read_your_writes = true
+    if (binding_action(op) || !options.name.is_empty()) && !object_name(options.name) {
+        fail Error { message: "missing or invalid action name" }
+    }
+    if binding_action(op) && op.ns.is_empty() { fail Error { message: "expected a namespaced Binding" } }
+    op
+}
+
+// Discovery determines the collection. Binding options provide the name
+// in metadata and, for a subresource, in the parent URL.
+priv fn action_body(op: Operation, name: str, desired: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(desired)?
+    unique_patch_keys(doc)?
+    if doc.get_field("metadata")?.is_some() { fail Error { message: "use action options to set metadata" } }
+    let out = std.text.Builder.new()
+    out.push_str("{\"apiVersion\":")
+    out.push_str(std.json.encode(op.version))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(op.kind))
+    if !name.is_empty() || !op.ns.is_empty() {
+        out.push_str(",\"metadata\":{")
+        if !name.is_empty() {
+            out.push_str("\"name\":")
+            out.push_str(std.json.encode(name))
+        }
+        if !op.ns.is_empty() {
+            if !name.is_empty() { out.push_str(",") }
+            out.push_str("\"namespace\":")
+            out.push_str(std.json.encode(op.ns))
+        }
+        out.push_str("}")
+    }
+    create_payload(mut out, op, doc)?
+    out.push_str("}")
+    std.text.Builder.finish(move out)
+}
+
+priv fn action_response<R: std.Json>(op: Operation, name: str, raw: str) -> R from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    check_created_keys(doc, ["apiVersion", "kind", "metadata", "status"])?
+    let kind = doc.field("kind")?.as_str()?
+    let version = doc.field("apiVersion")?.as_str()?
+    let status = doc.field("status")?
+    if binding_action(op) || (op.subresource == "binding" && op.version == "v1" && op.kind == "Binding") ||
+        (op.subresource == "eviction" && op.version == "policy/v1" && op.kind == "Eviction") {
+        // Both Pod actions return v1.Status despite the documented schema.
+        if kind != "Status" || version != "v1" || status.as_str()? != "Success" {
+            fail Error { message: "expected a successful action status" }
+        }
+    } else {
+        if kind != op.kind || version != op.version || !(status.kind()? is .Object) {
+            fail Error { message: "unexpected action response" }
+        }
+    }
+    if doc.get_field("metadata")? is .Some(meta) {
+        check_created_keys(meta, ["name", "namespace"])?
+        match_identity(meta, "namespace", op.ns)?
+        match_identity(meta, "name", name)?
+    }
+    std.json.decode<R>(raw)?
+}
+
+/// Submit one typed request and decode the response without requiring a
+/// stored UID or revision. A failed POST is never replayed.
+pub fn ApiClient.submit_typed<Q: std.Json, R: std.Json>(mut api: ApiClient, binding: TypedAction<Q, R>,
+    request: Q, options: ActionOptions) -> R from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = action_operation(binding, options)?
+    let input = op.clone()
+    if !binding.subresource.is_empty() {
+        input.version = binding.input_version.clone()
+        input.kind = binding.input_kind.clone()
+    }
+    let body = action_body(input, options.name, std.json.encode(request))?
+    let response = api.execute(op, body)?
+    action_response<R>(input, options.name, response)?
+}

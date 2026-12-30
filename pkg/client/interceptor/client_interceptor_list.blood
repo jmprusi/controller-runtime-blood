@@ -1,0 +1,64 @@
+namespace mirror.runtime
+
+/// Transform each item of a successful full-object LIST in server order.
+/// The operation supplies the effective page request. Some
+/// servers omit kind and apiVersion on list items. Preserve that omission
+/// as well as all metadata and status. No item may be added or dropped.
+/// An error discards the result. Callback side effects cannot be undone.
+///
+/// Requires PoolTasks. As for with_get_transform, enclosing transforms
+/// run first. Each transform processes the complete page before the next.
+pub fn ApiClient.with_list_transform<T>(mut api: ApiClient,
+    transform: (Operation, str) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .ListTransform, ignore_request, ignore_reply, transform, delegate_fake, work)?
+}
+
+// A direct execute("list") has no ListOptions. Its fake registration can
+// declare a custom list kind, just as a typed binding can for a paged LIST.
+priv fn transform_collection_kind(api: ApiClient, op: Operation, expected: str) -> str from {} {
+    if !expected.is_empty() { return expected.clone() }
+    if api.script is .Some(script) {
+        let descriptor = script_state(script).with { mut state => fake_list_descriptor(state.fake, op) }
+        if descriptor is .Some(info) { return info.list_kind.clone() }
+    }
+    "${op.kind}List"
+}
+
+priv fn transform_list_page(api: ApiClient, hook: ClientInterceptor, op: Operation, expected: str, mut reply: Response)
+    fails { Error, std.json.Bad } {
+    // Validate the entire source page first, before exposing even the first
+    // item. The ordinary decoder still enforces cross-page version and key
+    // consistency on the result, including repeated continuation tokens.
+    let doc = document(reply.body)?
+    unique_patch_keys(doc)?
+    check_transform_names(doc, true)?
+    let target = Resource { ns: op.ns.clone(), kind: op.kind.clone(), version: op.version.clone() }
+    let scope = resolved_list_scope(api.discovered, target)?
+    let page = ObjectList { api_version: op.version.clone(), kind: transform_collection_kind(api, op, expected) }
+    let keys = Map.new<str, bool>()
+    append_page(mut page, scope, reply.body, mut keys, ListOptions {})?
+    for row in page.items { check_transform_names(document(row.raw)?, false)? }
+    if page.items.is_empty() { return }
+
+    let values = std.text.Builder.new()
+    values.push_str("[")
+    let changed = false
+    for i in 0..page.items.len() {
+        let raw = page.items[i].raw
+        let payload = ClientReply { http_code: 200, code: 200, retry_after_ms: reply.retry_after_ms, body: raw.clone() }
+        let .Some(item) = move run_interceptor(hook, op, move payload)? else {
+            fail Error { message: "missing list transformation" }
+        }
+        if item != raw {
+            check_object_replacement(raw, item)?
+            changed = true
+        }
+        if i > 0 { values.push_str(",") }
+        values.push_str(item)
+    }
+    if changed {
+        values.push_str("]")
+        reply.body = set_review_field(reply.body, "items", std.text.Builder.finish(move values))?
+    }
+}

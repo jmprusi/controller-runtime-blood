@@ -1,0 +1,24 @@
+namespace mirror.runtime
+
+test "Lease writes include only configured labels across takeover renewal and release" {
+    let e = LeaderElection { ns: "dev", id: "lease", identity: "self" }
+    let stamp = "2026-01-02T03:04:05.000000Z"
+    let raw = r#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"lease","namespace":"dev","resourceVersion":"23","labels":{"example.org/lease":"old","keep":"y"}},"spec":{"holderIdentity":"self","leaseDurationSeconds":10,"leaseTransitions":5}}"#
+    let old = parse_lease(raw, e)?
+    let default_body = std.json.encode(lease_body(e, .None, false, stamp)?)
+    assert document(default_body)?.field("metadata")?.get_field("labels")?.is_none()
+    e.labels.insert("example.org/lease", "new")
+    e.labels.insert("empty", "")
+    validate_election(e)?
+    let .Some(release) = release_patch(raw, e, stamp)? else { fail Error { message: "no release" } }
+    for body in [std.json.encode(lease_body(e, .None, false, stamp)?),
+        std.json.encode(lease_body(e, .Some(old.clone()), false, stamp)?),
+        std.json.encode(lease_body(e, .Some(old), true, stamp)?), release] {
+        let labels = document(body)?.field("metadata")?.field("labels")?
+        assert labels.field("example.org/lease")?.as_str()? == "new"
+        assert labels.field("empty")?.as_str()? == ""
+        assert labels.get_field("keep")?.is_none()
+    }
+    e.labels.insert("bad", "x=y")
+    assert (try validate_election(e)).is_err()
+}

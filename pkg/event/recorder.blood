@@ -1,0 +1,111 @@
+namespace mirror.runtime
+
+// Borrow the counters and optional queue for the lifetime of a single pool.
+priv struct Observer {
+    cluster_links: u64 = 0,
+    name: str = "",
+    lifecycle: view Lifecycle,
+    id: u64,
+    parents: Vec<u64> = Vec.new<u64>(),
+    every_owner: u64 = 0,
+    reader: Option<CacheReader> = .None,
+    events: Option<view std.sync.Channel<RepairEvent>> = .None,
+}
+
+// Queue only a reference and bounded descriptive fields.
+priv struct RepairEvent {
+    name: str,
+    uid: str,
+    version: str,
+    stamp: std.time.Timestamp,
+    observed: u64 = 0,
+    resource: Resource,
+    category: str = "Normal",
+    reason: str = "Reconciled",
+    action: str = "Patch",
+    note: str = "Patched managed annotations",
+}
+
+priv fn record_patch(observer: Observer, obj: Object) needs { std.sys.Clock } {
+    patch_succeeded(observer.lifecycle, observer.id)
+    enqueue_event(observer, obj, "Normal", "Reconciled", "Patch", "Patched managed annotations")
+}
+
+/// Best-effort notification for an observed object. Only active when the
+/// manager enables recording. Never put secrets or raw object data in a note.
+pub fn ApiClient.record_event(api: ApiClient, obj: Object, category: str, reason: str, action: str, note: str)
+    needs { std.sys.Clock } {
+    if api.defaults.dry_run || (!api.defaults.ns.is_empty() && api.defaults.ns != obj.metadata.ns) { return }
+    if api.observer is .Some(observer) { enqueue_event(observer, obj, category, reason, action, note) }
+}
+
+priv fn enqueue_event(observer: Observer, obj: Object, category: str, reason: str, action: str, note: str)
+    needs { std.sys.Clock } {
+    let .Some(events) = observer.events else { return }
+    if (category != "Normal" && category != "Warning") || reason.is_empty() || reason.len() > 128 ||
+       action.is_empty() || action.len() > 128 || note.len() > 1024 {
+        event_result(observer.lifecycle, observer.id, "dropped")
+        return
+    }
+    let meta = obj.metadata
+    let event = RepairEvent {
+        resource: Resource { version: obj.version.clone(), kind: obj.kind.clone(), ns: meta.ns.clone() },
+        category: category.clone(), reason: reason.clone(), action: action.clone(), note: note.clone(),
+        name: meta.name.clone(), uid: meta.uid.clone(), version: meta.version.clone(), stamp: std.sys.Clock.wall(),
+        observed: std.sys.Clock.now(),
+    }
+    if events.try_send(move event).is_err() { event_result(observer.lifecycle, observer.id, "dropped") }
+}
+
+priv fn start_entry<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, bindings: Vec<Binding>, move observer: Observer,
+    feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    observer.name = entry.name.clone()
+    observer.cluster_links = entry.cluster_links
+    observer.parents = entry.parents.clone()
+    observer.every_owner = entry.every_owner
+    let maps = prepare_mappings(entry.mappings, entry.reconciler)?
+    maps.predicates = secondary_predicates(entry, bindings)
+    let policy = entry.reconciler.predicate()
+    let tracked = feeds is .Some(shared) && !shared.progress.is_empty()
+    if policy.use_cache_reader || (policy.with_client && feeds.is_some()) || tracked {
+        let .Some(sources) = feeds else { fail Error { message: "cache readers require --share-informers" } }
+        observer.reader = .Some(CacheReader { feeds: sources, id: observer.id })
+    }
+    run_pool(bindings, entry.config, entry.reconciler, entry.reconciler, policy, observer, move maps, feeds)?
+}
+
+// An independent sender per registration keeps API latency out of the
+// reconciliation path. The sender shares its controller's cancellation.
+priv fn run_entry<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Binding>, lifecycle: Lifecycle,
+    id: u64, feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    let entry = m.entries[id]
+    if !m.record_events {
+        start_entry(entry, bindings, Observer { lifecycle, id }, feeds)?
+        return
+    }
+    let instance = if m.election is .Some(e) { e.identity.clone() } else { entry.name.clone() }
+    let events = std.sync.Channel.new<RepairEvent>(64)
+    defer std.sync.Channel.release(move events)
+    let done = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move done)
+    let result = scope {
+        let sender = fork {
+            let sink = EventSink { binding: bindings[0], lifecycle, id }
+            let series = EventSeriesCache { window_ns: m.event_series_ms * 1_000_000, interval_ns: m.event_batch_ms * 1_000_000 }
+            run_sender(sink, events, entry.name, instance, mut series)
+            let _ = done.send(())
+        }
+        let outcome = try start_entry(entry, bindings, Observer { lifecycle, id, events: .Some(events) }, feeds)
+        std.sync.Channel.close(events)
+        // Give the whole backlog at most a second to drain after success.
+        if outcome.is_err() || done.recv_timeout(1_000_000_000).is_err() {
+            std.tasks.Task.cancel(move sender)
+        } else {
+            std.tasks.Task.join_ok(move sender)
+        }
+        outcome
+    }
+    if move result is .Err(err) { fail err }
+}

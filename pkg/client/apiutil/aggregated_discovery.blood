@@ -1,0 +1,157 @@
+namespace mirror.runtime
+
+// Kubernetes aggregated discovery v2. This is opt-in. The normal client
+// still contacts only the requested group and version.
+priv const AGGREGATED_ACCEPT: str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+
+/// Group versions reported by a validated /api and /apis pair. Stale
+/// versions are absent from the newly installed cache.
+pub struct DiscoveryRefresh {
+    pub current: Vec<str> = [],
+    pub stale: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct AggregatedKind { group: str = "", version: str = "", kind: str = "" }
+
+@derive(std.Json)
+priv struct AggregatedSubresource {
+    subresource: str,
+    @std.Json(rename: "responseKind") response: Option<AggregatedKind> = .None,
+    verbs: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct AggregatedResource {
+    resource: str,
+    scope: str,
+    @std.Json(rename: "singularResource") singular: str = "",
+    @std.Json(rename: "responseKind") response: Option<AggregatedKind> = .None,
+    verbs: Option<Vec<str>> = .None,
+    subresources: Option<Vec<AggregatedSubresource>> = .None,
+}
+
+@derive(std.Json)
+priv struct AggregatedVersion {
+    version: str,
+    freshness: str,
+    resources: Option<Vec<AggregatedResource>> = .None,
+}
+
+@derive(std.Json)
+priv struct AggregatedMetadata { name: str = "" }
+
+@derive(std.Json)
+priv struct AggregatedGroup { metadata: AggregatedMetadata, versions: Vec<AggregatedVersion> }
+
+@derive(std.Json)
+priv struct AggregatedList {
+    kind: str,
+    @std.Json(rename: "apiVersion") version: str,
+    items: Vec<AggregatedGroup>,
+}
+
+priv struct DiscoveryBatch {
+    discovered: Map<str, Discovery> = Map.new<str, Discovery>(),
+    indexes: Map<str, MapperVersion> = Map.new<str, MapperVersion>(),
+    groups: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    report: DiscoveryRefresh = DiscoveryRefresh {},
+}
+
+priv fn aggregate_resource(mut list: Discovery, name: str, singular: str, namespaced: bool,
+    kind: Option<AggregatedKind>, verbs: Option<Vec<str>>) fails { Error } {
+    // A group can advertise a virtual root with a real subresource.
+    let .Some(gvk) = kind else { return }
+    if gvk.kind.is_empty() && gvk.group.is_empty() && gvk.version.is_empty() { return }
+    if !resource_name(std.text.lower(gvk.kind)) ||
+        (!gvk.group.is_empty() && !valid_name(gvk.group, true)) ||
+        (!gvk.version.is_empty() && !valid_name(gvk.version, false)) {
+        fail Error { message: "invalid aggregated response kind" }
+    }
+    list.resources.push(APIResource {
+        name: name.clone(), singular: singular.clone(), namespaced, group: gvk.group.clone(),
+        version: gvk.version.clone(), kind: gvk.kind.clone(), verbs: verbs.clone(),
+    })
+}
+
+priv fn aggregate_version(gv: str, version: AggregatedVersion) -> Discovery from {} fails { Error } {
+    let list = Discovery { kind: "APIResourceList", api_version: "v1", version: gv.clone(), resources: [] }
+    let names = Map.new<str, bool>()
+    if version.resources is .Some(rows) {
+        for entry in rows {
+            let name = entry.resource
+            if !resource_name(name) || names.contains(name) || (entry.scope != "Namespaced" && entry.scope != "Cluster") {
+                fail Error { message: "invalid or duplicate aggregated resource" }
+            }
+            names.insert(name.clone(), true)
+            let scoped = entry.scope == "Namespaced"
+            aggregate_resource(mut list, name, entry.singular, scoped, entry.response, entry.verbs)?
+            if entry.subresources is .Some(subs) {
+                for sub in subs {
+                    let path = "$name/${sub.subresource}"
+                    if !resource_name(sub.subresource) || names.contains(path) {
+                        fail Error { message: "invalid or duplicate aggregated subresource" }
+                    }
+                    names.insert(path.clone(), true)
+                    aggregate_resource(mut list, path, entry.singular, scoped, sub.response, sub.verbs)?
+                }
+            }
+        }
+    }
+    move list
+}
+
+priv fn aggregate_list(mut batch: DiscoveryBatch, data: str, core: bool) fails { Error, std.json.Bad } {
+    unique_patch_keys(document(data)?)?
+    let doc = std.json.decode<AggregatedList>(data)?
+    if doc.kind != "APIGroupDiscoveryList" || doc.version != "apidiscovery.k8s.io/v2" || (core && doc.items.len() != 1) {
+        fail Error { message: "expected aggregated API discovery v2" }
+    }
+    for entry in doc.items {
+        let group = entry.metadata.name
+        if core != group.is_empty() || (!core && !valid_name(group, true)) || batch.groups.contains(group) ||
+            entry.versions.is_empty() || (core && entry.versions.len() != 1) {
+            fail Error { message: "invalid or duplicate discovery group" }
+        }
+        let versions = Vec.new<str>()
+        let seen = Map.new<str, bool>()
+        for item in entry.versions {
+            if !valid_name(item.version, false) || (core && item.version != "v1") || seen.contains(item.version) {
+                fail Error { message: "invalid or duplicate aggregated version" }
+            }
+            seen.insert(item.version.clone(), true)
+            let gv = if core { "v1" } else { "$group/${item.version}" }
+            if item.freshness == "Stale" {
+                batch.report.stale.push(move gv)
+                continue
+            }
+            if item.freshness != "Current" { fail Error { message: "unknown discovery freshness" } }
+            let list = aggregate_version(gv, item)?
+            let index = index_mapper_version(list, versions.is_empty())?
+            batch.discovered.insert(gv.clone(), move list)
+            batch.indexes.insert(gv.clone(), move index)
+            versions.push(gv.clone())
+            batch.report.current.push(move gv)
+        }
+        batch.groups.insert(group.clone(), move versions)
+    }
+}
+
+/// Replace the client's version, resource and reverse lookup caches in
+/// one operation. A failed request or invalid document leaves all prior
+/// entries intact. Existing informer bindings are unchanged.
+pub fn ApiClient.refresh_aggregated_discovery(mut api: ApiClient) -> DiscoveryRefresh from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let batch = DiscoveryBatch {}
+    for path in ["/api", "/apis"] {
+        let reply = api_request(mut api, WireRequest { method: "GET", path, accept: AGGREGATED_ACCEPT })?
+        aggregate_list(mut batch, checked_body(move reply)?, path == "/api")?
+    }
+    let DiscoveryBatch { discovered, indexes, groups, report } = move batch
+    api.discovered = move discovered
+    api.mapper_indexes = move indexes
+    api.groups = move groups
+    if api.discovery_age.ttl_ms > 0 { api.discovery_age.started = .Some(std.sys.Clock.now()) }
+    move report
+}

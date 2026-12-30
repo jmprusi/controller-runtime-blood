@@ -1,0 +1,43 @@
+namespace mirror.runtime
+
+test "service webhook bind is an explicit canonical IPv4 address without changing diagnostics" {
+    // Only parse these addresses. Listener tests use 127.0.0.1 exclusively.
+    let cfg = WebhookServer {
+        address: "10.1.2.3:9443", cert_file: "leaf", key_file: "key",
+        service_name: "admit-2.1team.svc", ca_file: "issuer",
+    }
+    for address in ["127.0.0.1:1", "10.1.2.3:9443", "172.20.0.1:65535"] {
+        cfg.address = address.clone()
+        assert webhook_address(cfg)? is .V4 { .. }
+    }
+    for address in ["", "0", ":443", "0.0.0.0:443", "0.1.2.3:443", "255.255.255.255:443",
+        "224.0.0.1:443", "239.255.255.251:443", "240.0.0.1:443", "localhost:443", "[::1]:443",
+        "[::ffff:127.0.0.1]:443", "127.1:443", "127.0.0.1:0", "127.0.0.1:0443", "127.0.0.1:+443", "127.00.0.1:443"] {
+        cfg.address = address.clone()
+        assert (try webhook_address(cfg)).is_err()
+    }
+    cfg.address = "10.1.2.3:9443"
+    cfg.ca_file = ""
+    cfg.service_name = ""
+    assert (try webhook_address(cfg)).is_err()
+    assert (try probe_port(cfg.address)).is_err()
+}
+
+test "service webhook names and explicit CA are a pair and do not consume controller flags" {
+    let args: Vec<str> = ["--watch", "--webhook-bind-address=127.0.0.1:9443", "--tls-cert-file=cert",
+        "--webhook-service-name=review.dev.svc", "--tls-key-file=key", "--webhook-ca-file=ca=1", "--tls-reload-ms=20"]
+    let rest = Vec.new<str>()
+    let .Some(cfg) = WebhookServer.options(args, mut rest)? else { assert false; return }
+    assert rest == ["--watch"] && cfg.service_name == "review.dev.svc" && cfg.ca_file == "ca=1" && cfg.reload_ms == 20
+    for invalid in ["", "1review.dev.svc", "review.-dev.svc", "review..svc", "review.dev", "review.dev.svc.",
+        "Review.dev.svc", "review.dev.svc.local", "*.dev.svc", "127.0.0.1"] {
+        cfg.service_name = invalid.clone()
+        assert (try validate_webhook_service(cfg)).is_err()
+    }
+    cfg.service_name = "review.dev.svc"
+    cfg.ca_file = ""
+    assert (try validate_webhook_service(cfg)).is_err()
+    let duplicate: Vec<str> = ["127.0.0.1:9443", "--tls-key-file=a", "--tls-cert-file=b", "--webhook-ca-file=c",
+        "--webhook-service-name=review.dev.svc", "--webhook-ca-file=d"]
+    assert (try webhook_config(duplicate)).is_err()
+}

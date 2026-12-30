@@ -1,0 +1,95 @@
+namespace bloodclient
+
+// Application policy: newest shard first. Retain the runtime's tested
+// storage for retry timers, dirty keys, attempt limits and queue metrics.
+priv struct DeliveryStack {
+    queue: mirror.workqueue.TypedQueue<Delivery>,
+    serial: i32 = 0,
+    full: view std.sync.Channel<()>,
+}
+
+priv fn newest_first(policy: mirror.workqueue.RetryPolicy, full: std.sync.Channel<()>)
+    -> mirror.workqueue.QueueDriver<Delivery, DeliveryStack> from { full } {
+    mirror.workqueue.QueueDriver {
+        state: DeliveryStack { queue: mirror.workqueue.TypedQueue.with_policy<Delivery>(policy), full },
+        offer: { mut q, move key, _priority =>
+            q.serial = q.serial.saturating_add(1)
+            q.queue.add_priority(key, q.serial)
+            if key.shard == 3 { let _ = q.full.try_send(()) }
+        },
+        promote: { mut q, now => q.queue.promote(now) },
+        take: { mut q, now => q.queue.take(now) },
+        inspect: { q => q.queue.inspect() },
+        complete: { mut q, move item, now, move outcome => q.queue.complete(item, now, outcome) },
+        shutdown: { mut _q => () },
+    }
+}
+
+priv fn burst(req: mirror.runtime.Request, obj: Option<mirror.runtime.Object>)
+    -> Result<Vec<mirror.runtime.TypedRequest<Delivery>>, mirror.runtime.Error> from {} {
+    if obj.is_none() { return .Ok([]) }
+    if req.name == "hold" { return .Ok([delivery(req.name, 0)]) }
+    if req.name != "batch" { return .Ok([]) }
+    .Ok([delivery(req.name, 1), delivery(req.name, 2), delivery(req.name, 2), delivery(req.name, 3)])
+}
+
+priv layer DeliveryBurst(route: mirror.runtime.TypedRoute<Delivery>,
+    input: std.sync.Channel<mirror.runtime.TypedRequest<Delivery>>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        route.project_many(input, req, reader, burst)?
+    }
+}
+
+priv layer DeliveryDispatch(route: mirror.runtime.TypedRoute<Delivery>,
+    input: std.sync.Channel<mirror.runtime.TypedRequest<Delivery>>, full: std.sync.Channel<()>): mirror.runtime.Runnables
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(name: str, mut api: mirror.runtime.ApiClient) fails { mirror.runtime.Error } {
+        let pool = route.pool(api)?
+        defer mirror.runtime.ApiClientPool.close(move pool)
+        let clients = pool.borrow()
+        let ns = api.context_value("namespace") ?? fail mirror.runtime.Error.terminal("missing manager context")
+        route.run_managed_with_queue(api, input, name, { controller, policy =>
+            if controller != "delivery" { Result.Err(mirror.runtime.Error.terminal("wrong queue name")) }
+            else {
+                let driver = newest_first(policy, full)
+                if route.queue_meter(api) is .Some(meter) { driver.state.queue.set_metrics(meter) }
+                Result.Ok(move driver)
+            }
+        }) { key =>
+            try {
+                let result = clients.with_client<Result<mirror.runtime.ReconcileResult, mirror.runtime.Error>> { mut session =>
+                    observe_delivery(mut session, ns, key)
+                }?
+                // Hold the only worker until all four offers reach the queue.
+                // Cancellation also wakes this receive.
+                if key.name == "hold" && result.is_ok() { let _ = full.recv() ?? () }
+                result
+            } catch {
+                err => Result.Err(err),
+            }
+        }?
+    }
+}
+
+priv fn serve_typed_driver(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.requests()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let builder = mirror.runtime.ControllerBuilder.new(move config)
+    builder.name = "delivery"
+    let route = builder.complete_typed<Delivery>(mut manager, mirror.runtime.TypedController { workers: 1, max_pending: 8 })?
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    let full = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move full)
+    provide { DeliveryBurst(route, input), DeliveryDispatch(route, input, full) } {
+        mirror.runtime.Manager.serve_requests_with_runnables(move manager, "0")?
+    }
+}

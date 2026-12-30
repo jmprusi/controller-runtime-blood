@@ -1,0 +1,74 @@
+namespace greeting
+
+priv fn permission(ns: str, verb: str) -> SelfSubjectAccessReviewV1Request from {} {
+    let attributes = SelfSubjectAccessReviewV1ResourceAttributes {
+        verb: .Some(verb.clone()), resource: .Some("configmaps"), namespace_field: .Some(ns.clone()),
+    }
+    SelfSubjectAccessReviewV1Request { spec: SelfSubjectAccessReviewV1Spec { resource_attributes: .Some(move attributes) } }
+}
+
+priv fn includes(values: Vec<str>, value: str) -> bool {
+    for entry in values { if entry == value { return true } }
+    false
+}
+
+priv fn run_actions(path: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = mirror.runtime.Kubeconfig { path: path.clone(), server_options: true }
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer mirror.runtime.ApiClient.close(move api)
+    let options = mirror.runtime.ActionOptions { field_validation: "Strict" }
+    let who = api.submit_typed(self_subject_review_v1()?, SelfSubjectReviewV1Request {}, options)?
+    let user = "system:serviceaccount:$ns:greeting-worker"
+    if !(who.status.user_info is .Some(info) && info.username == .Some(user.clone())) {
+        fail mirror.runtime.Error { message: "unexpected service account" }
+    }
+    let invalid = TokenReviewV1Request { spec: TokenReviewV1Spec { token: "not-a-real-credential" } }
+    let reviewed = api.submit_typed(token_review_v1()?, invalid, options)?
+    if reviewed.status.authenticated ?? false { fail mirror.runtime.Error { message: "unexpected authentication" } }
+    let check = self_subject_access_review_v1()?
+    let read = api.submit_typed(check, permission(ns, "get"), options)?
+    let remove = api.submit_typed(check, permission(ns, "delete"), options)?
+    if !read.status.allowed || remove.status.allowed { fail mirror.runtime.Error { message: "unexpected access decision" } }
+    let get = SubjectAccessReviewV1ResourceAttributes {
+        verb: .Some("get"), resource: .Some("configmaps"), namespace_field: .Some(ns.clone()),
+    }
+    let spec = SubjectAccessReviewV1Spec { user: .Some(user.clone()), resource_attributes: .Some(move get) }
+    let result = api.submit_typed(subject_access_review_v1()?, SubjectAccessReviewV1Request { spec }, options)?
+    if !result.status.allowed { fail mirror.runtime.Error { message: "missing service account read permission" } }
+    let forbidden = LocalSubjectAccessReviewV1ResourceAttributes {
+        verb: .Some("delete"), resource: .Some("configmaps"), namespace_field: .Some(ns.clone()),
+    }
+    let local = LocalSubjectAccessReviewV1SubjectAccessReviewSpec { user: .Some(user.clone()), resource_attributes: .Some(move forbidden) }
+    let denied = api.submit_typed(local_subject_access_review_v1(ns)?, LocalSubjectAccessReviewV1Request { spec: local }, options)?
+    if denied.status.allowed { fail mirror.runtime.Error { message: "unexpected scoped delete permission" } }
+    let rules = SelfSubjectRulesReviewV1Request { spec: SelfSubjectRulesReviewV1Spec { namespace_field: .Some(ns.clone()) } }
+    let rights = api.submit_typed(self_subject_rules_review_v1()?, rules, options)?
+    let found = false
+    for rule in rights.status.resource_rules {
+        if rule.resources is .Some(resources) && includes(resources, "configmaps") && includes(rule.verbs, "get") { found = true }
+    }
+    if !found { fail mirror.runtime.Error { message: "missing scoped rule" } }
+    let requested = BindingV1Request { target: BindingV1ObjectReference { kind: .Some("Node"), name: .Some("fixture-node") } }
+    let bound = api.submit_typed(binding_v1(ns)?, requested, mirror.runtime.ActionOptions {
+        name: "waiting", field_validation: "Strict",
+    })?
+    if bound.status != "Success" { fail mirror.runtime.Error { message: "missing binding acknowledgement" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        try {
+            run_actions(args[0], args[1])?
+            0
+        } catch {
+            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O failure"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid response"); 1 },
+        }
+    }
+}

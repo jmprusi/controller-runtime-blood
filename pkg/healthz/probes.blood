@@ -1,0 +1,170 @@
+namespace mirror.runtime
+
+/// Local observations for a pure probe callback. No resource data or
+/// upstream error messages are exposed through this interface.
+pub struct ProbeStatus {
+    pub leader: bool,
+    pub caches_synced: bool,
+    pub pending: u64,
+    priv controllers: Vec<ControllerStatus> = Vec.new<ControllerStatus>(),
+}
+
+pub struct ControllerStatus {
+    pub name: str,
+    pub synced: bool,
+    pub active: u64,
+    pub success: u64,
+    pub errors: u64,
+}
+
+pub fn ProbeStatus.controller(s: ProbeStatus, name: str) -> Option<ControllerStatus> from {} {
+    for c in s.controllers {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv struct ProbeChecks {
+    health: Vec<NamedCheck> = Vec.new<NamedCheck>(),
+    ready: Vec<NamedCheck> = Vec.new<NamedCheck>(),
+}
+/// Register built-in checks or supply a HealthChecks layer for Custom.
+pub enum ProbeCheck { Ping, Leader, Cache, Controller { name: str }, Reconciled { name: str }, Custom }
+
+pub shareable service HealthChecks {
+    fn check(name: str, ready: bool, status: ProbeStatus) -> bool;
+}
+
+priv layer BuiltinChecks: HealthChecks {
+    fn check(name: str, ready: bool, status: ProbeStatus) -> bool { false }
+}
+
+priv struct NamedCheck { name: str, check: ProbeCheck }
+
+priv fn append_check(mut list: Vec<NamedCheck>, move c: NamedCheck) fails { Error } {
+    if !valid_name(c.name, false) { fail Error { message: "invalid check name" } }
+    for existing in list {
+        if c.name == existing.name { fail Error { message: "duplicate check ${c.name}" } }
+    }
+    list.push(move c)
+}
+
+/// Register a liveness condition before starting the manager.
+pub fn Manager.add_healthz_check<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move check: ProbeCheck) fails { Error } {
+    append_check(mut m.checks.health, NamedCheck { name: name.clone(), check })?
+}
+
+/// Register an additional readiness condition. The cache synchronization
+/// gate always applies to the aggregate /readyz endpoint.
+pub fn Manager.add_readyz_check<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move check: ProbeCheck) fails { Error } {
+    append_check(mut m.checks.ready, NamedCheck { name: name.clone(), check })?
+}
+
+priv fn add_check_flag(mut checks: ProbeChecks, ready: bool, value: str) fails { Error } {
+    let parts = value.split(",")
+    if parts.len() != 2 && parts.len() != 3 { fail Error { message: "invalid named check" } }
+    let check: ProbeCheck = if parts.len() == 2 {
+        match parts[1] {
+            "ping" => .Ping,
+            "leader" => .Leader,
+            "cache" => .Cache,
+            _ => fail Error { message: "invalid check type" },
+        }
+    } else {
+        let name = parts[2].clone()
+        if !valid_name(name, false) { fail Error { message: "invalid check controller" } }
+        match parts[1] {
+            "controller" => .Controller { name },
+            "reconciled" => .Reconciled { name },
+            _ => fail Error { message: "expected a controller or reconciled check" },
+        }
+    }
+    let c = NamedCheck { name: parts[0].clone(), check }
+    if ready { append_check(mut checks.ready, move c)? }
+    else { append_check(mut checks.health, move c)? }
+}
+
+priv fn validate_checks(checks: Vec<NamedCheck>, state: Lifecycle) fails { Error } {
+    for c in checks {
+        let target = match c.check {
+            .Controller { name } | .Reconciled { name } => name.clone(),
+            _ => continue,
+        }
+        let known = for i in 0..registration_count(state) {
+            if state.controllers[i].name == target { break true }
+        } else { false }
+        if !known { fail Error { message: "unknown controller $target for check ${c.name}" } }
+    }
+}
+
+priv fn probe_status(state: Lifecycle, details: bool) -> ProbeStatus from {} {
+    let mask = ready_mask(state)
+    let pending = state.pending.load(.Acquire)
+    let result = ProbeStatus {
+        leader: state.leader.load(.Acquire) != 0, pending,
+        caches_synced: mask == state.required && pending == 0,
+    }
+    if details {
+        for i in 0..registration_count(state) {
+            let item = state.controllers.get_view(i) ?? continue
+            result.controllers.push(ControllerStatus {
+                name: item.name.clone(), synced: ((mask >> i) & 1) != 0,
+                active: counter_value(item.active), success: counter_value(item.success), errors: counter_value(item.errors),
+            })
+        }
+    }
+    result
+}
+
+priv fn evaluate_check(c: NamedCheck, status: ProbeStatus, ready: bool) -> bool needs { HealthChecks } {
+    match c.check {
+        .Ping => true,
+        .Leader => status.leader,
+        .Cache => status.caches_synced,
+        .Controller { name } => status.controller(name) is .Some(item) && item.synced,
+        .Reconciled { name } => status.controller(name) is .Some(item) && item.success != 0,
+        .Custom => HealthChecks.check(c.name, ready, status),
+    }
+}
+
+priv fn verbose_query(target: str) -> bool {
+    let query = std.text.split_once(target, "?") ?? return false
+    for field in query.after.split("&") {
+        if field == "verbose" || field.starts_with("verbose=") { return true }
+    }
+    false
+}
+
+priv fn probe_result(target: str, state: Lifecycle) -> (str, str) from {} needs { HealthChecks } {
+    let .Some(route) = probe_route(target.split("?")[0], state) else {
+        return ("404 Not Found", "404 page not found\n")
+    }
+    if state.probe_compat { return compat_probe_result(target, state, route) }
+    let checks = if route.ready { state.checks.ready } else { state.checks.health }
+    run_checks(checks, state, route.ready, route.name, verbose_query(target))
+}
+
+priv fn run_checks(checks: Vec<NamedCheck>, state: Lifecycle, ready: bool, name: str, verbose: bool)
+    -> (str, str) from {} needs { HealthChecks } {
+    let named = !name.is_empty()
+    let status = probe_status(state, !checks.is_empty())
+    let ok = named || !ready || status.caches_synced
+    let found = !named
+    let body = ""
+    for c in checks {
+        if named && c.name != name { continue }
+        found = true
+        let pass = evaluate_check(c, status, ready)
+        if !pass { ok = false }
+        if !named && verbose {
+            if pass { body.push("[+]${c.name} ok\n") }
+            else { body.push("[-]${c.name} failed\n") }
+        }
+    }
+    if !found { return ("404 Not Found", "404 page not found\n") }
+    if ok { return ("200 OK", "${body}ok\n") }
+    if ready { return ("503 Service Unavailable", "${body}not ready\n") }
+    ("503 Service Unavailable", "${body}not healthy\n")
+}

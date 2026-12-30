@@ -1,0 +1,105 @@
+namespace mirror.runtime
+
+// Projected service account tokens may change while a connection is idle.
+// Reopen the path so an atomic symlink replacement takes effect immediately.
+priv fn bearer_token(path: str) -> str from {}
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64 * 1024)?
+    parse_bearer_token(bytes.to_str() ?? fail Error { message: "invalid bearer token" })?
+}
+
+priv fn parse_bearer_token(raw: str) -> str from {} fails { Error } {
+    let token = raw.trim()
+    if token.is_empty() { fail Error { message: "empty bearer token" } }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { fail Error { message: "invalid bearer token" } }
+    }
+    token
+}
+
+priv fn https_authority(authority: str) -> (str, u16) from {} fails { Error } {
+    let host = authority.clone()
+    let port: u16 = 443
+    if authority.contains(":") && !authority.ends_with("]") {
+        let split = std.text.rsplit_once(authority, ":") ?? fail Error { message: "invalid HTTPS endpoint" }
+        host = split.before.clone()
+        port = std.num.parse_u16(split.after) ?? 0
+        if port == 0 || split.after.starts_with("+") { fail Error { message: "invalid HTTPS port" } }
+    }
+    if host.starts_with("[") && host.ends_with("]") {
+        host = host[1..host.len() - 1].clone()
+        if !host.contains(":") { fail Error { message: "invalid IPv6 endpoint" } }
+    } else if host.contains(":") {
+        fail Error { message: "expected bracketed IPv6" }
+    }
+    (host, port)
+}
+
+priv fn endpoint_roots(pem: [u8]) -> (tls.TrustStore, str) from {} fails { Error } {
+    let roots = tls.TrustStore.from_pem(pem) ?? fail Error { message: "invalid CA bundle" }
+    if roots.len() == 0 { fail Error { message: "empty CA bundle" } }
+    (roots, std.enc.hex_32(std.crypto.sha256(pem)))
+}
+
+// Bare ports are for the existing localhost fixture. Any other endpoint
+// needs a verified HTTPS connection and an explicit PEM trust bundle.
+priv fn configured_endpoint(settings: ConnectionConfig) -> Endpoint from {}
+    needs { std.sys.Fs, std.sys.Dns } fails { Error, std.sys.IoError } {
+    let secure_proxy = settings.proxy.starts_with("https://")
+    if (!settings.proxy_basic.is_empty() && settings.proxy.is_empty()) || secure_proxy == settings.proxy_ca_file.is_empty() ||
+       (!settings.proxy_server_name.is_empty() && !secure_proxy) { fail invalid_config() }
+    let endpoint = settings.endpoint
+    if !endpoint.starts_with("https://") {
+        if settings.http2 { fail Error { message: "HTTP/2 requires verified HTTPS" } }
+        let port = std.num.parse_u16(endpoint) ?? 0
+        if port == 0 || endpoint.starts_with("+") || !settings.ca_file.is_empty() || !settings.token_file.is_empty() ||
+           !settings.ca_data.is_empty() || !settings.token.is_empty() || !settings.base_path.is_empty() || !settings.server_name.is_empty() || !settings.proxy.is_empty() {
+            fail Error { message: "expected a loopback port or https://HOST[:PORT]" }
+        }
+        return Endpoint { authority: "127.0.0.1:$port", addresses: [std.sys.SocketAddr.localhost(port)],
+            token: "", config: .None }
+    }
+    let authority = endpoint[8..].clone()
+    let (host, port) = https_authority(authority)?
+    // The override controls verification and SNI only. The original authority
+    // supplies the CONNECT target and HTTP Host, even with remote DNS.
+    let peer = if settings.server_name.is_empty() { std.text.lower(host) } else { settings.server_name.clone() }
+    let name = tls.ServerName.parse(peer) ?? fail Error { message: "invalid HTTPS host" }
+    let (roots, ca_identity) = if settings.ca_data.is_empty() {
+        if settings.ca_file.is_empty() { fail Error { message: "--ca-file is required for HTTPS" } }
+        let pem = std.sys.Fs.read_regular_bounded(settings.ca_file, 4 * 1024 * 1024)?
+        endpoint_roots(pem)?
+    } else {
+        endpoint_roots(settings.ca_data)?
+    }
+    let token = if settings.token_file.is_empty() { settings.token.clone() } else { bearer_token(settings.token_file)? }
+    let (dial_host, dial_port) = if settings.proxy.is_empty() { (host.clone(), port) }
+        else if settings.proxy.starts_with("socks5://") { https_authority(settings.proxy[9..].clone())? }
+        else if secure_proxy { https_authority(settings.proxy[8..].clone())? }
+        else { https_authority(settings.proxy)? }
+    let proxy_config: Option<tls.ClientConfig> = .None
+    let proxy_key = proxy_identity(settings.proxy_basic)
+    if secure_proxy {
+        // Never inherit the origin's CA bundle, ALPN or client certificate.
+        let expected = if settings.proxy_server_name.is_empty() { std.text.lower(dial_host) }
+            else { settings.proxy_server_name.clone() }
+        let proxy_name = tls.ServerName.parse(expected) ?? fail invalid_config()
+        let pem = std.sys.Fs.read_regular_bounded(settings.proxy_ca_file, 4 * 1024 * 1024) ?? fail invalid_config()
+        let (trust, digest) = endpoint_roots(pem) ?? fail invalid_config()
+        proxy_key = proxy_tls_identity(expected, digest, proxy_key)
+        proxy_config = .Some(tls.ClientConfig { server_name: proxy_name, roots: trust, alpn: ["http/1.1"] })
+    }
+    let addresses: Vec<std.sys.SocketAddr> = if (try std.sys.SocketAddr.parse_ip(dial_host, dial_port)) is .Ok(addr) {
+        [addr]
+    } else {
+        let ips = std.sys.Dns.resolve(dial_host) ?? fail Error { message: "DNS lookup failed" }
+        std.sys.SocketAddr.from_dns(ips, dial_port) ?? fail Error { message: "invalid DNS result" }
+    }
+    if addresses.is_empty() { fail Error { message: "host has no addresses" } }
+    let alpn: Vec<str> = if settings.http2 { ["h2"] } else { ["http/1.1"] }
+    let config = tls.ClientConfig { server_name: name, roots, alpn }
+    Endpoint { authority, addresses, token, proxy: settings.proxy.clone(),
+        proxy_basic: settings.proxy_basic.clone(), proxy_identity: proxy_key, proxy_config,
+        http2: settings.http2, base_path: settings.base_path.clone(), server_name: peer, token_file: settings.token_file.clone(),
+        ca_file: settings.ca_file.clone(), ca_identity, config: .Some(config) }
+}

@@ -1,0 +1,226 @@
+namespace mirror.runtime
+
+priv const PLAIN_REPLY: str = "text/plain; charset=utf-8"
+
+priv fn webhook_wire(response: WebhookResponse, media: str, head: bool) -> std.bytes.Bytes from {} {
+    let wire = std.bytes.Bytes.new()
+    let code = response.code
+    let reason = match code {
+        200 => "OK", 400 => "Bad Request", 404 => "Not Found",
+        405 => "Method Not Allowed", 413 => "Content Too Large",
+        415 => "Unsupported Media Type", _ => "Response",
+    }
+    wire.push_str("HTTP/1.1 $code $reason\r\nConnection: close\r\nContent-Type: $media\r\nContent-Length: ${response.body.len()}\r\n\r\n")
+    if !head { wire.push_str(response.body) }
+    wire
+}
+
+priv const REVIEW_LIMIT: u64 = 3 * 1024 * 1024
+priv const REVIEW_HEAD_LIMIT: u64 = 16 * 1024
+
+priv struct ReviewHead {
+    method: str = "",
+    path: str = "",
+    pattern: str = "",
+    host: bool = false,
+    authority: str = "",
+    raw_query: str = "",
+    headers: Vec<WebhookField> = [],
+    has_type: bool = false,
+    has_encoding: bool = false,
+    unsupported: bool = false,
+    expect: bool = false,
+    framing: Headers = Headers { code: 200 },
+}
+
+priv fn http_token_char(b: u8) -> bool {
+    if b < 33 || b > 126 { return false }
+    for c in b"()<>@,;:\\\"/[]?={}" { if b == c { return false } }
+    true
+}
+
+priv fn skip_ows(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+// Parse optional MIME parameters without splitting a quoted value on ';'.
+priv fn json_media(value: str) -> bool {
+    let first = value.split(";")[0]
+    if std.text.lower(first.trim()) != "application/json" { return false }
+    let i = first.len()
+    while i < value.len() {
+        if value.byte(i) != ';' { return false }
+        i = skip_ows(value, i + 1)
+        if i == value.len() { return true }
+        let start = i
+        while i < value.len() && http_token_char(value.byte(i)) { i += 1 }
+        if i == start { return false }
+        i = skip_ows(value, i)
+        if i == value.len() || value.byte(i) != '=' { return false }
+        i = skip_ows(value, i + 1)
+        if i == value.len() { return false }
+        if value.byte(i) == '"' {
+            i += 1
+            while i < value.len() && value.byte(i) != '"' {
+                if value.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= value.len() { return false }
+            i += 1
+        } else {
+            let at = i
+            while i < value.len() && http_token_char(value.byte(i)) { i += 1 }
+            if i == at { return false }
+        }
+        i = skip_ows(value, i)
+    }
+    true
+}
+
+priv fn parse_review_line(mut h: ReviewHead, line: str) fails { Error } {
+    if h.method.is_empty() {
+        let parts = line.split(" ")
+        if parts.len() != 3 || parts[0].is_empty() || parts[2] != "HTTP/1.1" || !parts[1].starts_with("/") {
+            fail Error { message: "invalid HTTP request line" }
+        }
+        for i in 0..parts[0].len() {
+            if !http_token_char(parts[0].byte(i)) { fail Error { message: "invalid HTTP method" } }
+        }
+        h.method = parts[0].clone()
+        let target = std.text.split_once(parts[1], "?") ?? std.text.Pair { before: parts[1].clone(), after: "" }
+        h.path = target.before
+        h.raw_query = target.after
+        return
+    }
+    let field = std.text.split_once(line, ":") ?? fail Error { message: "invalid HTTP header" }
+    if field.before.is_empty() { fail Error { message: "empty HTTP header name" } }
+    for i in 0..field.before.len() {
+        if !http_token_char(field.before.byte(i)) { fail Error { message: "invalid HTTP header name" } }
+    }
+    for i in 0..field.after.len() {
+        let b = field.after.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { fail Error { message: "invalid HTTP header value" } }
+    }
+    let value = field.after.trim()
+    let key = std.text.lower(field.before)
+    if key == "accept" || key == "audit-id" || key == "content-type" || key == "user-agent" ||
+        key == "traceparent" || key == "x-request-id" || key == "x-correlation-id" {
+        h.headers.push(WebhookField { key: key.clone(), value: value.clone() })
+    }
+    match key {
+        "host" => {
+            if h.host || value.is_empty() { fail Error { message: "invalid HTTP host" } }
+            h.host = true
+            h.authority = value.clone()
+        },
+        "content-type" => {
+            if h.has_type || !json_media(value) { h.unsupported = true }
+            h.has_type = true
+        },
+        "content-encoding" => {
+            if h.has_encoding || (!value.is_empty() && std.text.lower(value) != "identity") { h.unsupported = true }
+            h.has_encoding = true
+        },
+        "expect" => { h.expect = std.text.lower(value) == "100-continue" },
+        "content-length" => {
+            let n = std.num.parse_u64(value) ?? fail Error { message: "invalid Content-Length" }
+            if value.starts_with("+") || (h.framing.length is .Some(old) && old != n) {
+                fail Error { message: "invalid Content-Length" }
+            }
+            h.framing.length = .Some(n)
+        },
+        "transfer-encoding" => {
+            if h.framing.chunked || std.text.lower(value) != "chunked" {
+                fail Error { message: "invalid Transfer-Encoding" }
+            }
+            h.framing.chunked = true
+        },
+        _ => {},
+    }
+}
+
+// Retain only the parsed request's lifecycle state through the response.
+priv struct WebhookExchange {
+    observation: Option<WebhookObservation> = .None,
+    admitted: bool = false,
+    uploading: bool = false,
+    head: bool = false,
+}
+
+priv fn webhook_request(mut peer: Client, fd: std.os.Fd, deadline: u64,
+    cfg: WebhookServer, logger: Option<AdmissionLogger>, metrics: Option<view WebhookMetrics>, mut request: WebhookExchange) -> (WebhookResponse, str) from {}
+    needs { std.sys.Net, std.sys.Poll, WebhookHTTP } fails { Error, std.sys.IoError, std.json.Bad } {
+    let buf = std.bytes.Bytes.new()
+    let h = ReviewHead {}
+    let start: u64 = 0
+    loop {
+        let .Some(end) = line_end(buf.view_of(), start)? else {
+            if buf.len() >= REVIEW_HEAD_LIMIT || webhook_read(mut peer, fd, mut buf, deadline)? == 0 {
+                fail Error { message: "oversized or truncated request" }
+            }
+            continue
+        }
+        if end >= REVIEW_HEAD_LIMIT { fail Error { message: "oversized HTTP headers" } }
+        let line = std.bytes.to_str(buf.view_of()[start..end - 1]) ?? fail Error { message: "invalid HTTP header" }
+        start = end + 1
+        if line.is_empty() {
+            buf.consume(start)
+            break
+        }
+        parse_review_line(mut h, line)?
+    }
+    if !h.host { fail Error { message: "missing HTTP host" } }
+    if peer_drain(metrics) is .Some(d) {
+        if !admit_webhook(d) { fail Error { message: "webhook stopping" } }
+        request.admitted = true
+    }
+    request.uploading = h.framing.chunked || (h.framing.length ?? 0) > 0
+    request.head = h.method == "HEAD"
+    if h.method == "GET" && h.path == "/healthz" { return (WebhookResponse { code: 200, body: "ok\n" }, PLAIN_REPLY) }
+    let route = ""
+    if !cfg.mux.routes.is_empty() {
+        let found = match_webhook(cfg.mux, h.method, h.path)
+        request.observation = begin_webhook(metrics, found.pattern)
+        if found.status != 0 { return (WebhookResponse { code: found.status, body: "" }, PLAIN_REPLY) }
+        h.pattern = found.pattern
+        route = found.name
+        if h.method == "GET" || h.method == "HEAD" || h.method == "DELETE" {
+            if request.uploading { return (WebhookResponse { code: 400, body: "" }, PLAIN_REPLY) }
+            return dispatch_webhook(cfg, logger, move h, route, "")?
+        }
+    } else {
+        request.observation = begin_webhook(metrics, h.path)
+        if h.method != "POST" { return (WebhookResponse { code: 405, body: "" }, PLAIN_REPLY) }
+    }
+    if !h.has_type || h.unsupported { return (WebhookResponse { code: 415, body: "" }, PLAIN_REPLY) }
+    if (h.framing.length ?? 0) > REVIEW_LIMIT { return (WebhookResponse { code: 413, body: "" }, PLAIN_REPLY) }
+    if h.framing.chunked && h.framing.length.is_some() { fail Error { message: "ambiguous request length" } }
+    let left = h.framing.length ?? 0
+    let phase = if h.framing.chunked { Phase.Size } else if left > 0 { Phase.Length } else { Phase.Done }
+    let transfer = Transfer { headers: h.framing.clone(), phase, left, buf, decoder: new_decoder() }
+    if h.expect {
+        let .Some(session) = move peer.session.take() else { fail Error { message: "TLS session missing" } }
+        send_secure(mut peer, fd, move session, b"HTTP/1.1 100 Continue\r\n\r\n", deadline)?
+    }
+    let body = std.bytes.Bytes.new()
+    loop {
+        decode_body(mut transfer, mut body, false)?
+        if body.len() > REVIEW_LIMIT { return (WebhookResponse { code: 413, body: "" }, PLAIN_REPLY) }
+        if transfer.phase is .Done { break }
+        if webhook_read(mut peer, fd, mut transfer.buf, deadline)? == 0 { fail Error { message: "truncated request body" } }
+    }
+    let text = body.to_str() ?? fail Error { message: "invalid UTF-8 request" }
+    dispatch_webhook(cfg, logger, move h, route, text)?
+}
+
+priv fn dispatch_webhook(cfg: WebhookServer, logger: Option<AdmissionLogger>, move h: ReviewHead, route: str, text: str) -> (WebhookResponse, str) from {}
+    needs { WebhookHTTP } fails { Error, std.json.Bad } {
+    let started = if cfg.started is .Some(status) { status.is_started() } else { true }
+    let request = WebhookRequest {
+        admissions: logger, started, route: route.clone(), pattern: h.pattern, method: h.method,
+        host: h.authority, path: h.path, raw_query: h.raw_query, headers: h.headers,
+    }
+    (WebhookHTTP.review(request, text)?, "application/json")
+}

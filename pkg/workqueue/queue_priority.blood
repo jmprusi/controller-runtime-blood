@@ -1,0 +1,198 @@
+namespace mirror.workqueue
+
+/// Dispatch order is descending priority, then original FIFO sequence.
+/// A uniform burst, including initial work at -100, needs only a FIFO.
+/// Use the heap once priorities diverge, then start fresh after draining.
+priv struct Ranked {
+    name: str,
+    priority: i32,
+    sequence: u64,
+}
+
+priv fn higher(left: Ranked, right: Ranked) -> bool {
+    left.priority > right.priority || (left.priority == right.priority && left.sequence < right.sequence)
+}
+
+priv fn ready_slot(mut q: Queue, pos: u64) {
+    let _ = q.keys.modify(q.ranked[pos].name) { mut state => state.ready_slot = pos + 1 }
+}
+
+priv fn swap_ready(mut q: Queue, i: u64, j: u64) {
+    q.ranked.swap(i, j)
+    ready_slot(mut q, i)
+    ready_slot(mut q, j)
+}
+
+priv fn promote_ready(mut q: Queue, pos: u64) {
+    let i = pos
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !higher(q.ranked[i], q.ranked[parent]) { break }
+        swap_ready(mut q, i, parent)
+        i = parent
+    }
+}
+
+priv fn push_ranked(mut q: Queue, move name: str, priority: i32) {
+    let i = q.ranked.len()
+    q.ranked.push(Ranked { name, priority, sequence: q.sequence })
+    q.sequence += 1
+    ready_slot(mut q, i)
+    promote_ready(mut q, i)
+}
+
+priv fn rank_ready(mut q: Queue) {
+    // All entries have the same prior priority. Insert them in arrival
+    // order before promoting the one raised key or adding a new key.
+    let priority = q.fifo_priority
+    loop {
+        let .Some(name) = q.ready.pop_front() else { break }
+        push_ranked(mut q, move name, priority)
+    }
+    q.ready = std.VecDeque.new<str>()
+}
+
+priv fn put_ready(mut q: Queue, move name: str, priority: i32) {
+    ready_metric(mut q, name, priority, .None)
+    if q.has_driver() { return }
+    if q.custom.is_some() { push_custom(mut q, move name, priority); return }
+    if q.ranked.is_empty() {
+        if q.ready.is_empty() { q.fifo_priority = priority }
+        if q.fifo_priority == priority { q.ready.push_back(move name); return }
+        rank_ready(mut q)
+    }
+    push_ranked(mut q, move name, priority)
+}
+
+priv fn pop_ready(mut q: Queue) -> Option<str> from {} {
+    if q.has_driver() { return driver_take(mut q) }
+    if q.custom.is_some() { return pop_custom(mut q) }
+    if q.ranked.is_empty() { return q.ready.pop_front() }
+    let item = q.ranked.swap_remove(0) ?? return .None
+    if q.ranked.is_empty() {
+        q.ranked = Vec.new<Ranked>()
+        q.sequence = 0
+    } else {
+        ready_slot(mut q, 0)
+        let i: u64 = 0
+        loop {
+            let child = i * 2 + 1
+            if child >= q.ranked.len() { break }
+            if child + 1 < q.ranked.len() && higher(q.ranked[child + 1], q.ranked[child]) { child += 1 }
+            if !higher(q.ranked[child], q.ranked[i]) { break }
+            swap_ready(mut q, i, child)
+            i = child
+        }
+    }
+    .Some(item.name)
+}
+
+/// Increase the priority of pending work without creating work or moving a
+/// deadline. An in-flight key can only be raised if a follow-up is pending.
+pub fn Queue.raise_priority(mut q: Queue, name: str, priority: i32) {
+    if q.has_driver() { return }
+    let .Some(state) = q.keys.lookup(name) else { return }
+    if state.running {
+        if state.dirty && priority > state.followup {
+            let _ = q.keys.modify(name) { mut entry => entry.followup = priority }
+        }
+        return
+    }
+    if priority <= state.priority { return }
+    let _ = q.keys.modify(name) { mut entry => entry.priority = priority }
+    if state.slot != 0 {
+        if q.timers.is_some() {
+            let deadline = q.delayed[state.slot - 1].deadline
+            let _ = put_timer(mut q, name, deadline, priority, true)
+        }
+        return
+    }
+    ready_metric(mut q, name, priority, .Some(state.metric_slot))
+    if q.custom.is_some() { touch_custom(mut q, name, priority); return }
+    if q.ranked.is_empty() {
+        if q.ready.len() == 1 { q.fifo_priority = priority; return }
+        rank_ready(mut q)
+    }
+    let .Some(queued) = q.keys.lookup(name) else { return }
+    let i = queued.ready_slot - 1
+    q.ranked[i].priority = priority
+    promote_ready(mut q, i)
+}
+
+/// Retrieve the priority of a ready, running or delayed key.
+pub fn Queue.priority(q: Queue, name: str) -> Option<i32> {
+    let state = q.keys.lookup(name) ?? return .None
+    .Some(state.priority)
+}
+
+test "priority preserves FIFO on ties, supports decreases after dispatch and coalesces raises" {
+    let q = Queue.new()
+    for name in ["a", "b", "c", "d"] { q.add(name) }
+    q.add_priority("negative", -10)
+    q.add_priority("d", 3)
+    q.add_priority("c", 3)
+    q.add_priority("c", 1)
+    q.raise_priority("idle", 100)
+    assert q.take(0) == .Some("c")
+    assert q.priority("c") == .Some(3)
+    q.add_priority("c", -5)
+    q.raise_priority("c", 8)
+    q.add_priority("c", 2)
+    assert q.retry("c", 0, 0)
+    q.raise_priority("c", 9)
+    assert q.take(0) == .Some("d")
+    assert q.finish_after("d", 0, 3600000)
+    q.add_priority("d", 1)
+    assert q.take(0) == .Some("d") && q.priority("d") == .Some(3)
+    q.add_priority("d", -2)
+    assert q.finish("d")
+    assert q.take(100_000_000) == .Some("c") && q.priority("c") == .Some(9)
+    assert q.take(100_000_000) == .Some("a")
+    assert q.take(100_000_000) == .Some("b")
+    assert q.take(100_000_000) == .Some("d") && q.priority("d") == .Some(-2)
+    assert q.take(100_000_000) == .Some("negative")
+    assert q.take(100_000_000).is_none() && q.next_deadline().is_none()
+}
+
+test "raising an existing FIFO entry creates exactly one ready heap node" {
+    let q = Queue.new()
+    q.add("first")
+    q.add("last")
+    for n in 1..5000 { q.raise_priority("last", n.to_i32()) }
+    assert q.ranked.len() == 2 && q.ready.is_empty()
+    assert q.take(0) == .Some("last")
+    assert q.take(0) == .Some("first")
+    assert q.take(0).is_none()
+}
+
+test "uniform priority FIFO keeps age on promotion and restarts after the heap drains" {
+    let q = TypedQueue.new<str>()
+    for key in ["a", "b", "c", "d", "e"] { q.add_priority(key, -100) }
+    q.add_priority("d", -101)
+    assert q.queue.ranked.is_empty() && q.queue.ready.len() == 5
+    let .Some(first) = q.take(0) else { assert false; return }
+    assert first.key == "a"
+    q.add_priority("a", -100)
+    assert q.finish(first)
+    q.add_priority("d", 0)
+    q.add_priority("b", 0)
+    q.add_priority("new", 0)
+    for key in ["b", "d", "new", "c", "e", "a"] {
+        let .Some(item) = q.take(0) else { assert false; return }
+        assert item.key == key && q.finish(item)
+    }
+    assert q.pending() == 0 && q.queue.ranked.is_empty() && q.queue.sequence == 0
+    q.add_priority("solo", -100)
+    q.add_priority("solo", 9)
+    q.add_priority("peer", 9)
+    let .Some(solo) = q.take(0) else { assert false; return }
+    assert solo.key == "solo" && q.finish_after(solo, 0, 10)
+    q.add_priority("solo", 7)
+    q.add_priority("later", 9)
+    assert q.queue.ranked.is_empty() && q.queue.ready.len() == 3
+    for key in ["peer", "solo", "later"] {
+        let .Some(item) = q.take(0) else { assert false; return }
+        assert item.key == key && q.finish(item)
+    }
+    assert q.pending() == 0 && !q.queue.has_ready() && q.next_deadline().is_none()
+}

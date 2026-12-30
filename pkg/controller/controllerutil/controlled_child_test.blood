@@ -1,0 +1,94 @@
+namespace mirror.runtime
+
+priv fn checked_child_fields(root: Object, resource: Resource, name: str, raw: str)
+    -> bool fails { Error, std.json.Bad } {
+    validate_child(root, resource, name, document(raw)?)?
+    true
+}
+
+test "controlled children reject identity overrides, cross-scope names and null deletions" {
+    let owner = patch_observation()
+    let target = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    for raw in [
+        "bad", "{} {}", "null", "[]", r#"{"metadata":"wrong"}"#, r#"{"metadata":{"ownerReferences":[]}}"#,
+        r#"{"metadata":{"namespace":"dev"}}"#, r#"{"metadata":{"labels":{"a":1}}}"#, r#"{"metadata":{"annotations":null}}"#,
+        r#"{"meta\u0064ata":{"uid":"steal"}}"#, r#"{"apiVersion":"v1"}"#, r#"{"ki\u006ed":"Secret"}"#, r#"{"status":{}}"#,
+        r#"{"Metadata":{}}"#, r#"{"spec":{"data":null}}"#, r#"{"spec":{"items":[{"x":0,"\u0078":1}]}}"#,
+        r#"{"data":{},"\u0064ata":{}}"#,
+    ] {
+        let ok: Option<bool> = try checked_child_fields(owner, target, "data", raw)
+        assert ok.is_none()
+    }
+    let bad_name: Option<bool> = try checked_child_fields(owner, target, "../unsafe", "{}")
+    assert bad_name.is_none()
+    target.ns = "other"
+    let bad_scope: Option<bool> = try checked_child_fields(owner, target, "data", "{}")
+    assert bad_scope.is_none()
+    target.ns = ""
+    let cluster: Option<bool> = try checked_child_fields(owner, target, "data", "{}")
+    assert cluster.is_none()
+    target.ns = "dev"
+    owner.metadata.deleting = .Some("2026-01-02T03:04:05Z")
+    let deleting: Option<bool> = try checked_child_fields(owner, target, "data", "{}")
+    assert deleting.is_none()
+    owner.metadata.deleting = .None
+    owner.metadata.version = ""
+    let unversioned: Option<bool> = try checked_child_fields(owner, target, "data", "{}")
+    assert unversioned.is_none()
+}
+
+test "controlled child comparison matches nested maps and treats arrays as whole values" {
+    let expected = r#"{"spec":{"n":900719925474099312345,"items":[{"a":1.23,"b":null},0],"template":{"name":"x"}}}"#
+    let live = r#"{"spec":{"n":900719925474099312345.000,"items":[{"b":null,"a":123e-2},-0.00],"template":{"name":"x","extra":42},"keep":true}}"#
+    let want = document(expected)?
+    assert child_matches(want, document(live)?, false)?
+    for changed in [
+        live.replace("345.", "344."), live.replace("\"b\":null", "\"other\":null"),
+        live.replace("\"b\":null", "\"b\":null,\"extra\":true"), live.replace("-0.00]", "0,1]"),
+        live.replace("123e-2", "1.23000000000000000000001"),
+    ] {
+        assert !child_matches(want, document(changed)?, false)?
+    }
+    assert equal_child_number("1e10000000000000000000000000", "10e9999999999999999999999999")
+    assert equal_child_number("1.2e-10000000000000000000000000", "12e-10000000000000000000000001")
+    assert equal_child_number("-0E3", "0e+999")
+    assert !equal_child_number("-1", "1")
+}
+
+test "controlled child creation preserves complete fields and omits the cluster namespace" {
+    let owner = patch_observation()
+    owner.metadata.ns = ""
+    let target = Resource { version: "lab.example/v1", kind: "Child" }
+    let raw = r#"{"metadata":{"labels":{"tier":"a"},"annotations":{"team":"blue"}},"spec":{"data":[1,null,{"keep":null}],"number":900719925474099312345}}"#
+    let desired = document(raw)?
+    validate_child(owner, target, "item", desired)?
+    let encoded = create_child_body(owner, target, "item", desired)?
+    let result = document(encoded)?
+    assert child_matches(desired, result, false)?
+    let meta = result.field("metadata")?
+    assert meta.get_field("namespace")?.is_none() && meta.str_or("name", "")? == "item"
+    let refs = meta.field("ownerReferences")?
+    let .Some(link) = refs.next_elem()? else { assert false; return }
+    assert refs.next_elem()?.is_none()
+    assert link.opt_bool("controller")? == .Some(true) && link.str_or("uid", "")? == "original"
+    target.ns = "dev"
+    validate_child(owner, target, "item", desired)?
+    let namespaced = create_child_body(owner, target, "item", desired)?
+    assert document(namespaced)?.field("metadata")?.str_or("namespace", "")? == "dev"
+}
+
+test "controlled child absence requires consistent HTTP and Kubernetes status" {
+    let body = r#"{"kind":"Status","code":404,"status":"Failure","reason":"NotFound"}"#
+    assert object_not_found(Response { http_code: 404, code: 404, body: body.clone() })
+    assert object_not_found(Response { http_code: 404, code: 404, body: "" })
+    assert object_not_found(Response { http_code: 404, code: 404, body: "not found" })
+    assert object_not_found(Response { http_code: 404, code: 404, body: r#"{"code":404}"# })
+    for raw in ["{", "[]", r#"{"kind":"ConfigMap"}"#, r#"{"code":"404"}"#, r#"{"code":0}"#,
+                r#"{"status":"Success"}"#, r#"{"code":403,"c\u006fde":404}"#, r#"{"reason":null}"#] {
+        assert !object_not_found(Response { http_code: 404, code: 404, body: raw.clone() })
+    }
+    assert !object_not_found(Response { http_code: 403, code: 404, body: body.clone() })
+    assert !object_not_found(Response { http_code: 200, code: 404, body: body.clone() })
+    assert !object_not_found(Response { http_code: 404, code: 404, body: body.replace("404", "403") })
+    assert !object_not_found(Response { http_code: 404, code: 404, body: body.replace("NotFound", "Forbidden") })
+}

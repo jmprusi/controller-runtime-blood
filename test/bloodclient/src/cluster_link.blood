@@ -1,0 +1,82 @@
+namespace bloodclient
+
+// The two registrations deliberately use the same namespace and kind.
+// Both watches can drive repairs. Only the replica client may write.
+priv fn setting(obj: mirror.runtime.Object) -> str from {} fails { mirror.runtime.Error, std.json.Bad } {
+    let doc = mirror.runtime.Unstructured.new(obj.raw)?
+    doc.nested_string(["data", "message"])? ?? fail mirror.runtime.Error { message: "no setting" }
+}
+
+@derive(std.Json)
+priv struct ReplicaPatch { data: Map<str, str> }
+
+priv fn replicate(mut api: mirror.runtime.ApiClient, source: mirror.runtime.Object, destination: mirror.runtime.Object)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    if source.metadata.uid == destination.metadata.uid { fail mirror.runtime.Error.terminal("wrong snapshot") }
+    let wanted = setting(source)?
+    if setting(destination)? == wanted { return }
+    let data = Map.new<str, str>()
+    data.insert("message", move wanted)
+    let patch = std.json.encode(ReplicaPatch { data })
+    api.patch_observed(destination, patch)?
+}
+
+priv fn home_snapshot(api: mirror.runtime.ApiClient, target: mirror.runtime.Resource, name: str)
+    -> Option<mirror.runtime.Object> from {} fails { mirror.runtime.Error } {
+    let home = api.cluster("home")?
+    let query = mirror.runtime.CacheQuery {}
+    query.fields.insert("metadata.name", name.clone())
+    let rows = home.list(target, query)?
+    if rows.len() > 1 { fail mirror.runtime.Error.terminal("duplicate source key") }
+    for row in move rows { return .Some(move row) }
+    .None
+}
+
+priv layer Replicate: mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        let done = mirror.runtime.ReconcileResult {}
+        let cache = reader ?? fail mirror.runtime.Error.terminal("missing cache")
+        let .Some(local) = cache.get(req.resource, req.name)? else { return done }
+        if req.controller == "home" {
+            let remote = api.cluster("replica")?
+            let .Some(dst) = remote.get(req.resource, req.name)? else { return done }
+            let session = remote.client()
+            defer mirror.runtime.ApiClient.close(move session)
+            replicate(mut session, local, dst)?
+        } else {
+            let .Some(src) = home_snapshot(api, req.resource, req.name)? else { return done }
+            replicate(mut api, src, local)?
+        }
+        done
+    }
+}
+
+priv fn serve_cluster_link(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let parts = body.split("\n")
+    if parts.len() != 2 { fail mirror.runtime.Error { message: "expected a namespace and a target kubeconfig" } }
+    let manager = mirror.runtime.Manager.requests()
+    manager.share_informers = true
+    manager.read_your_writes = true
+    let ns = parts[0]
+    let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let home = mirror.runtime.Registration.requests("kubeconfig", target, "")
+    home.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let remote = mirror.runtime.Registration.requests("kubeconfig", target, "")
+    remote.options(["--watch", "--http2", "--kubeconfig-server-options", "--kubeconfig=${parts[1]}"])?
+    let lock = mirror.runtime.ElectionClientConfig { endpoint: "kubeconfig", kubeconfig: home.kubeconfig.clone(), http2: true }
+    manager.register_request("home", move home)?
+    manager.register_request("replica", move remote)?
+    manager.index_field("home", target, "metadata.name")?
+    manager.link_cluster("home", "replica")?
+    manager.link_cluster("replica", "home")?
+    manager.elect(mirror.runtime.LeaderElection {
+        ns: ns.clone(), id: "sync", identity: "replicator", config: .Some(move lock),
+        duration: 30, deadline: 15, retry: 1, release_on_cancel: true,
+    })?
+    provide { Replicate } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

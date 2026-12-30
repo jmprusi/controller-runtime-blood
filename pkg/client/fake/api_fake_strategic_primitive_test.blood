@@ -1,0 +1,62 @@
+namespace mirror.runtime
+
+priv fn primitive_fake() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    ApiFake.new([FakeResource { descriptor, plural: "pods", strategic: .Some(primitive_schema()?) }])?
+}
+
+test "fake strategic primitive merge handles concurrent additions and stale optimistic writes" {
+    let fake = primitive_fake()?
+    defer ApiFake.close(move fake)
+    let seed = r#"{"metadata":{"name":"demo"},"spec":{"ids":[2,10,-7,4],"flags":[false],"atomic":[1,2]}}"#
+    let created = fake_exchange(fake, "POST", POD_PATH, seed)?
+    let old = Object.from_json(created.body)?
+    let concurrent = r#"{"spec":{"ids":[2,10,-7,4,5],"atomic":[1,2,4]}}"#
+    assert fake_exchange(fake, "PATCH", FAKE_POD_DEMO, concurrent)?.code == 200
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    let schema = primitive_schema()?
+    let desired = old.raw.replace("[2,10,-7,4]","[9,4,1]").replace("[false]","[true]").replace("[1,2]","[3,2]")
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let stale: Option<bool> = try api.strategic_merge_from(old, desired, schema, true)
+        assert stale.is_none() && watch.try_next()?.is_none()
+        assert api.strategic_merge_from(old, desired, schema, false)?
+        let event = expect_fake_event(watch, "MODIFIED", "dev", "demo")?
+        applied_fields(event, r#"{"spec":{"ids":[9,4,1,5],"flags":[true],"atomic":[3,2]}}"#)?
+        assert api.execute(old.operation("get"), "")? == event.raw
+        assert !api.strategic_merge_from(event, event.raw, schema, true)?
+        assert watch.try_next()?.is_none()
+    }
+}
+
+test "fake strategic primitive directives reject bad scalar types without modifying objects" {
+    let fake = primitive_fake()?
+    defer ApiFake.close(move fake)
+    let seed = r#"{"metadata":{"name":"demo"},"spec":{"ids":[-9223372036854775808,9007199254740992,9007199254740993],"flags":[false,true]}}"#
+    let created = fake_exchange(fake, "POST", POD_PATH, seed)?
+    assert created.code == 201
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    for patch in [
+        r#"{"spec":{"$deleteFromPrimitiveList/ids":["1"]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/ids":[1e0]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/ids":[1,1]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/ids":[1],"ids":[1]}}"#,
+        r#"{"spec":{"$setElementOrder/ids":[9223372036854775808]}}"#,
+        r#"{"spec":{"$setElementOrder/ids":[true]}}"#,
+        r#"{"spec":{"flags":[0]}}"#,
+        r#"{"spec":{"$setElementOrder/flags":[false,false]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/flags":[null]}}"#,
+        r#"{"spec":{"$deleteFromPrimitiveList/atomic":[2]}}"#,
+    ] {
+        assert strategic_request(fake, FAKE_POD_DEMO, patch)?.code == 422
+    }
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == created.body && watch.try_next()?.is_none()
+    let wire = r#"{"spec":{"ids":[9223372036854775807],"$deleteFromPrimitiveList/ids":[-9223372036854775808,9007199254740992],"$setElementOrder/ids":[9223372036854775807,9007199254740993],"$setElementOrder/flags":[true,false]}}"#
+    let patched = strategic_request(fake, FAKE_POD_DEMO, wire)?
+    let fresh = expect_fake_event(watch, "MODIFIED", "dev", "demo")?
+    assert fresh.raw == patched.body
+    applied_fields(fresh, r#"{"spec":{"ids":[9223372036854775807,9007199254740993],"flags":[true,false]}}"#)?
+}

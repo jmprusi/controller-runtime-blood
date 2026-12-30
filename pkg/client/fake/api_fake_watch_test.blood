@@ -1,0 +1,232 @@
+namespace mirror.runtime
+
+priv fn watch_store() -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    ApiFake.new([FakeResource { descriptor, plural: "pods", status: true }, fake_node()])?
+}
+
+priv fn pod_stream(fake: ApiFake, ns: str) -> FakeWatch from { fake } fails { Error } {
+    fake.watch(Resource { version: "v1", kind: "Pod", ns: ns.clone() })?
+}
+
+priv fn expect_fake_event(stream: FakeWatch, event_type: str, ns: str, name: str) -> Object from {} fails { Error } {
+    let .Some(e) = stream.try_next()? else { fail Error { message: "missing fake watch event" } }
+    assert e.event_type == event_type && e.object.metadata.ns == ns && e.object.metadata.name == name
+    e.object.clone()
+}
+
+priv const WATCH_POD: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"dev","name":"a","labels":{"tier":"blue"}}}"#
+priv const POD_PATH: str = "/api/v1/namespaces/dev/pods"
+
+test "fake watch delivers independent future events across clients and namespaces" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    assert fake_exchange(fake, "POST", POD_PATH, r#"{"metadata":{"name":"existing"}}"#)?.code == 201
+    let all = pod_stream(fake, "")?
+    defer FakeWatch.close(move all)
+    let dev = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move dev)
+    let cluster = fake.watch(Resource { version: "v1", kind: "Node" })?
+    defer FakeWatch.close(move cluster)
+    assert all.try_next()?.is_none() && dev.try_next()?.is_none()
+    assert fake_exchange(fake, "POST", "/api/v1/nodes", r#"{"metadata":{"name":"n"}}"#)?.code == 201
+    let _ = expect_fake_event(cluster, "ADDED", "", "n")?
+    assert fake_exchange(fake, "POST", "/api/v1/namespaces/qa/pods", WATCH_POD.replace("dev", "qa"))?.code == 201
+    let _ = expect_fake_event(all, "ADDED", "qa", "a")?
+    assert dev.try_next()?.is_none()
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let other = fake.client()
+        defer ApiClient.close(move other)
+        let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+        let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+        let _ = api.execute(create, WATCH_POD)?
+        let first = expect_fake_event(all, "ADDED", "dev", "a")?
+        let before = first.raw.clone()
+        first.metadata.labels = .None
+        first.raw = ""
+        let second = expect_fake_event(dev, "ADDED", "dev", "a")?
+        assert second.raw == before && lookup(second.metadata.labels, "tier") == .Some("blue")
+        let .Some(read) = other.get_object(resource, "a")? else { assert false; return }
+        assert read.raw == before && !read.metadata.uid.is_empty()
+        dev.stop()
+        dev.stop()
+        other.delete_observed(read)?
+        assert dev.next()?.is_none()
+        let gone = expect_fake_event(all, "DELETED", "dev", "a")?
+        assert gone.raw == read.raw
+        let _ = api.execute(create, WATCH_POD)?
+        let again = expect_fake_event(all, "ADDED", "dev", "a")?
+        assert again.metadata.uid != gone.metadata.uid && dev.try_next()?.is_none()
+        let stale: Option<()> = try other.delete_observed(read)
+        assert stale.is_none() && all.try_next()?.is_none()
+    }
+    assert cluster.try_next()?.is_none()
+}
+
+test "fake watch commits ordered update patch and status images without dry runs or failed writes" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let p = "$POD_PATH/a"
+    assert fake_exchange(fake, "POST", "$POD_PATH?dryRun=All", WATCH_POD)?.code == 204
+    let initial = fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?
+    assert initial.code == 201
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 409
+    let put = set_review_field(initial.body, "spec", r#"{"nodeName":"first","opaque":9007199254740993123}"#)?
+    let updated = fake_exchange(fake, "PUT", p, put)?
+    assert updated.code == 200
+    assert fake_exchange(fake, "PUT", p, put)?.code == 409
+    let patch = r#"{"spec":{"nodeName":"second"}}"#
+    let modified = fake_exchange(fake, "PATCH", p, patch)?
+    assert modified.code == 200
+    let ready = fake_exchange(fake, "PATCH", "$p/status", r#"{"status":{"phase":"Running"},"spec":{"nodeName":"ignored"}}"#)?
+    assert ready.code == 200
+    assert fake_exchange(fake, "PATCH", "$p?dryRun=All", patch)?.code == 204
+    assert fake_exchange(fake, "DELETE", p, r#"{"dryRun":["All"]}"#)?.code == 204
+    assert expect_fake_event(stream, "ADDED", "dev", "a")?.raw == initial.body
+    let first = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+    let second = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+    let last = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+    assert first.raw == updated.body && first.raw.contains("first")
+    assert second.raw == modified.body && second.raw.contains("second") && !second.raw.contains("Running")
+    assert last.raw == ready.body && last.raw.contains("second") && last.raw.contains("Running")
+    assert last.raw.contains("9007199254740993123") && first.metadata.uid == last.metadata.uid
+    assert first.metadata.version != second.metadata.version && second.metadata.version != last.metadata.version
+    let json_patch = WireRequest { method: "PATCH", media: "application/json-patch+json", path: p,
+        body: r#"[{"op":"replace","path":"/spec/nodeName","value":"third"}]"# }
+    assert scripted_reply(fake.script, json_patch)?.code == 200
+    assert expect_fake_event(stream, "MODIFIED", "dev", "a")?.raw.contains("third")
+    assert stream.try_next()?.is_none()
+}
+
+test "fake watch collection deletion and last finalizer deliver the last persisted object" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let held = r#"{"metadata":{"name":"held","labels":{"tier":"blue"},"finalizers":["example.org/hold"]}}"#
+    assert fake_exchange(fake, "POST", POD_PATH, held)?.code == 201
+    assert fake_exchange(fake, "POST", POD_PATH, r#"{"metadata":{"name":"clear","labels":{"tier":"blue"}}}"#)?.code == 201
+    assert fake_exchange(fake, "POST", POD_PATH, r#"{"metadata":{"name":"keep","labels":{"tier":"green"}}}"#)?.code == 201
+    assert fake_exchange(fake, "POST", "/api/v1/namespaces/qa/pods", held)?.code == 201
+    let stream = pod_stream(fake, "")?
+    defer FakeWatch.close(move stream)
+    let collection = "$POD_PATH?labelSelector=tier%3Dblue"
+    assert fake_exchange(fake, "DELETE", collection, r#"{"dryRun":["All"]}"#)?.code == 204
+    assert stream.try_next()?.is_none()
+    assert fake_exchange(fake, "DELETE", collection, "")?.code == 200
+    let _ = expect_fake_event(stream, "DELETED", "dev", "clear")?
+    let waiting = expect_fake_event(stream, "MODIFIED", "dev", "held")?
+    assert waiting.metadata.deleting.is_some() && waiting.metadata.finalizers.len() == 1
+    let path = "$POD_PATH/held"
+    assert fake_exchange(fake, "DELETE", path, r#"{"preconditions":{"resourceVersion":"0"}}"#)?.code == 409
+    assert stream.try_next()?.is_none()
+    assert fake_exchange(fake, "DELETE", path, "")?.code == 200
+    let second = expect_fake_event(stream, "MODIFIED", "dev", "held")?
+    assert waiting.metadata.version != second.metadata.version && waiting.metadata.uid == second.metadata.uid
+    assert fake_exchange(fake, "PATCH", path, r#"{"metadata":{"finalizers":[]}}"#)?.code == 200
+    let gone = expect_fake_event(stream, "DELETED", "dev", "held")?
+    assert gone.raw == second.raw && fake_exchange(fake, "GET", path, "")?.code == 404
+    assert stream.try_next()?.is_none()
+}
+
+priv fn invalid_watch(fake: ApiFake, r: Resource) -> bool {
+    let stream = fake.watch(r) ?? return true
+    FakeWatch.close(move stream)
+    false
+}
+
+priv fn subscribers(fake: ApiFake) -> u64 {
+    fake.script.state.with { mut state => state.fake.watchers.len() }
+}
+
+priv fn abandon_fake_stream(fake: ApiFake) fails { Error } {
+    let abandoned = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move abandoned)
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    assert subscribers(fake) == 1
+}
+
+test "fake watch rejects unsupported scopes and keeps generic wire watches disabled" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    for ns in ["*", "dev+qa", "bad/ns", "INVALID"] {
+        assert invalid_watch(fake, Resource { version: "v1", kind: "Pod", ns: ns.clone() })
+    }
+    assert invalid_watch(fake, Resource { version: "v1", kind: "Node", ns: "dev" })
+    assert invalid_watch(fake, Resource { version: "v1", kind: "PodList" })
+    assert invalid_watch(fake, Resource { version: "apps/v1", kind: "Pod" })
+    assert subscribers(fake) == 0
+    assert fake_exchange(fake, "GET", "$POD_PATH?watch=true", "")?.code == 405
+    abandon_fake_stream(fake)?
+    assert subscribers(fake) == 0
+}
+
+test "fake watch overflow retires only the lagging subscriber and leaves writers unblocked" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let lagging = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move lagging)
+    let healthy = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move healthy)
+    assert subscribers(fake) == 2
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    let _ = expect_fake_event(healthy, "ADDED", "dev", "a")?
+    for i in 1..103 {
+        let reply = fake_exchange(fake, "PATCH", "$POD_PATH/a", "{\"spec\":{\"n\":$i}}")?
+        let event = expect_fake_event(healthy, "MODIFIED", "dev", "a")?
+        assert reply.code == 200 && event.raw == reply.body
+    }
+    assert subscribers(fake) == 1
+    let _ = expect_fake_event(lagging, "ADDED", "dev", "a")?
+    for i in 1..100 {
+        let event = expect_fake_event(lagging, "MODIFIED", "dev", "a")?
+        assert document(event.raw)?.field("spec")?.field("n")?.as_u64()? == i
+    }
+    try {
+        let _ = lagging.try_next()?
+        assert false
+    } catch { Error { reason, .. } => assert reason == "WatchOverflow" }
+    assert healthy.try_next()?.is_none()
+    healthy.stop()
+    assert subscribers(fake) == 0
+}
+
+test "fake watch wakes a blocked receiver on stop and preserves the stream across task cancellation" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    let cancelled = std.sync.Atomic.new<u64>(0)
+    let reader = stream.reader()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let waiting = fork {
+                let _ = started.send(())
+                if (try reader.next()).is_err() { cancelled.store(1, .Release) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move waiting)
+        }
+        assert cancelled.load(.Acquire) == 1 && subscribers(fake) == 1
+        assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+        assert stream.next()? is .Some(added) && added.event_type == "ADDED"
+        scope {
+            let waiting = fork {
+                let _ = started.send(())
+                let _ = done.send((try reader.next()) is .Ok(.None))
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            stream.stop()
+            let ended = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move waiting)
+            assert ended == .Ok(true)
+        }
+    }
+    assert subscribers(fake) == 0
+}

@@ -1,0 +1,54 @@
+namespace greeting
+
+priv const HUB: str = "lab.example/v1"
+
+priv fn message_field(version: str) -> str from {} {
+    match version {
+        "lab.example/v1" => "message",
+        "lab.example/v1beta1" => "text",
+        "lab.example/v1alpha1" => "greeting",
+        _ => "",
+    }
+}
+
+priv fn valid_greeting(raw: str) -> bool {
+    let doc = std.json.Cursor.new(raw)
+    let api = doc.field("apiVersion") ?? return false
+    let version = api.as_str() ?? return false
+    let field = message_field(version)
+    if field.is_empty() { return false }
+    let spec = doc.field("spec") ?? return false
+    let message = spec.field(field) ?? return false
+    let _ = message.as_str() ?? return false
+    true
+}
+
+priv fn greeting_scheme() -> mirror.runtime.Scheme fails { mirror.runtime.Error } {
+    let scheme = mirror.runtime.Scheme.new()
+    let hub = greeting_v1_type()
+    scheme.register_hub(hub, .Some(valid_greeting))?
+    for version in ["lab.example/v1beta1", "lab.example/v1alpha1"] {
+        let spoke = mirror.runtime.SchemeType { version: version.clone(), kind: "Greeting", namespaced: true }
+        scheme.register_spoke(spoke, .Some(valid_greeting), convert, convert)?
+    }
+    scheme.set_default(HUB, "Greeting", default_greeting)?
+    scheme
+}
+
+priv fn with_default(raw: str) -> str from {} fails { mirror.runtime.Error, std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    let .Some(spec) = doc.opt_field("spec")? else {
+        return mirror.runtime.set_review_field(raw, "spec", r#"{"message":"Hello"}"#)?
+    }
+    if spec.opt_field("message")?.is_some() { return raw.clone() }
+    let original = std.bytes.to_str(spec.raw()?) ?? fail mirror.runtime.Error { message: "invalid spec" }
+    let amended = mirror.runtime.set_review_field(original, "message", r#""Hello""#)?
+    mirror.runtime.set_review_field(raw, "spec", amended)?
+}
+
+priv fn default_greeting(item: mirror.runtime.ConversionItem) -> Result<str, mirror.runtime.Error> {
+    try { Result.Ok(with_default(item.raw)?) } catch {
+        std.json.Bad { .. } => Result.Err(mirror.runtime.Error { message: "invalid Greeting spec" }),
+        err => Result.Err(err),
+    }
+}

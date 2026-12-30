@@ -1,0 +1,78 @@
+namespace mirror.runtime
+
+priv const OLD_CONDITION: str = r#"{"type":"Ready","status":"Unknown","lastTransitionTime":"2026-02-01T04:05:06.123456789+01:00","reason":"Pending","message":"","custom":{"number":900719925474099312345}}"#
+priv const FOREIGN_CONDITION: str = r#"{"type":"demo.io/Started","status":"True","lastTransitionTime":"2026-01-01T00:00:00Z","reason":"Running","message":"ok","extension":1.230000000000000000000045}"#
+
+priv fn condition_root(entries: str) -> Object from {} {
+    Object { data: .None, raw: "{\"status\":{\"other\":true,\"conditions\":[$entries]}}" }
+}
+
+test "condition metadata changes retain the transition time and exact unknown values" {
+    let c = conditions_for(condition_root("$FOREIGN_CONDITION,$OLD_CONDITION"))?
+    let .Some(want) = c.find("Ready") else { assert false; return }
+    assert want.status == .Unknown
+    want.last_transition_time = "2026-08-07T01:02:03.123456789Z"
+    provide { std.sys.Clock.Live } {
+        assert !c.set(want)?
+        want.observed_generation = 19
+        want.reason = "Waiting:Storage"
+        want.message = "waiting for \"storage\""
+        assert c.set(want)?
+        let .Some(have) = c.find("Ready") else { assert false; return }
+        assert have.last_transition_time == "2026-02-01T04:05:06.123456789+01:00"
+        assert have.observed_generation == 19 && have.message == want.message && have.reason == want.reason
+        let raw = c.status()
+        assert raw.starts_with("{\"conditions\":[$FOREIGN_CONDITION,")
+        assert raw.contains("900719925474099312345")
+        assert !raw.contains("other")
+        want.status = .False
+        assert c.set(want)?
+        assert c.status().contains(want.last_transition_time)
+        let status = c.status_with(r#"{"revision":123456789123456789123456789}"#)?
+        assert status.contains("123456789123456789123456789")
+        let copied = conditions_for(Object { data: .None, raw: "{\"status\":$status}" })?
+        assert !copied.set(want)?
+        assert c.remove("Ready") && !c.remove("Ready") && c.find("Ready").is_none()
+        assert c.remove("demo.io/Started")
+        assert c.status() == r#"{"conditions":[]}"#
+    }
+}
+
+test "condition insertion uses the clock and rejects invalid updates atomically" {
+    provide { std.sys.Clock.Live } {
+        let c = conditions_for(Object { data: .None, raw: r#"{"status":{"conditions":null}}"# })?
+        let want = Condition { kind: "Ready", status: .True, reason: "OK" }
+        assert c.set(want)? && !c.set(want)?
+        let .Some(have) = c.find("Ready") else { assert false; return }
+        assert have.last_transition_time.ends_with("Z")
+        let wire = c.status()
+        assert c.status_with(" { } ")? == wire
+        let duplicate: Option<str> = try c.status_with(r#"{"conditions":null}"#)
+        let array: Option<str> = try c.status_with("[]")
+        assert duplicate.is_none() && array.is_none()
+        want.reason = "Bad:"
+        assert (try c.set(want)).is_err()
+        assert c.status() == wire
+    }
+}
+
+test "condition input rejects duplicate types, incomplete rows and malformed values" {
+    for entry in ["{}", "null", "$OLD_CONDITION,$OLD_CONDITION",
+        OLD_CONDITION.replace("Unknown", "true"),
+        OLD_CONDITION.replace("2026-02-01", "2026-02-30"),
+        OLD_CONDITION.replace("Pending", "Bad:"),
+        OLD_CONDITION.replace("\"message\":\"\",", ""),
+        OLD_CONDITION.replace("\"message\":\"\"", "\"message\":null"),
+        OLD_CONDITION.replace("\"custom\"", "\"observedGeneration\":null,\"custom\""),
+        OLD_CONDITION.replace("\"custom\"", "\"observedGeneration\":-1,\"custom\""),
+        OLD_CONDITION.replace("\"custom\"", "\"type\":\"Another\",\"custom\""),
+    ] {
+        let parsed: Option<Conditions> = try conditions_for(condition_root(entry))
+        assert parsed.is_none()
+    }
+    for raw in ["null", "[]", r#"{"status":[]}"#, r#"{"status":{"conditions":false}}"#,
+        r#"{"status":null,"status":{"conditions":[]}}"#, r#"{"status":{"conditions":null,"conditions":[]}}"#] {
+        let parsed: Option<Conditions> = try conditions_for(Object { data: .None, raw: raw.clone() })
+        assert parsed.is_none()
+    }
+}

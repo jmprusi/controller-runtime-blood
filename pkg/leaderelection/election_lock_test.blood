@@ -1,0 +1,142 @@
+namespace mirror.runtime
+
+// A small application-owned CAS store exercises the public service. The
+// underlying store belongs to the provider, outside the manager's lifetime.
+priv layer MemoryElectionLock(state: std.sync.Mutex<Option<ElectionRecord>>): ElectionLocks {
+    fn read(ns: str, name: str) -> Option<ElectionRecord> fails { Error } {
+        if ns != "dev" || name != "example" { fail Error { message: "unexpected lock" } }
+        state.with { mut item => item.clone() }
+    }
+
+    fn write(ns: str, name: str, record: ElectionRecord, labels: Map<str, str>) -> ElectionRecord fails { Error } {
+        if ns != "dev" || name != "example" || labels.get_cloned("app") != .Some("mirror") {
+            fail Error { message: "unexpected lock or labels" }
+        }
+        let result = state.with { mut item =>
+            let version = if item is .Some(old) { old.version.clone() } else { "" }
+            let saved = Option.None<ElectionRecord>
+            if record.version == version {
+                let fresh = record.clone()
+                fresh.version = "v$version"
+                item = .Some(fresh.clone())
+                saved = .Some(fresh)
+            }
+            saved
+        }
+        result ?? fail Error { code: 409, reason: "Conflict", message: "stale lock" }
+    }
+}
+
+test "custom election CAS on create, renew, release and new term" {
+    let e = LeaderElection { ns: "dev", id: "example", identity: "replica", lock: .Custom }
+    e.labels.insert("app", "mirror")
+    let state = std.sync.Mutex.new(Option.None<ElectionRecord>)
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let stamp = "2026-01-02T03:04:05.000000Z"
+    provide { std.sys.Clock.Live } { exercise_custom_lock(state, e, stamp)? }
+}
+
+priv fn exercise_custom_lock(state: std.sync.Mutex<Option<ElectionRecord>>, e: LeaderElection, stamp: str)
+    needs { std.sys.Clock } fails { Error } {
+    provide { MemoryElectionLock(state) } {
+        assert custom_lock_read(e)?.is_none()
+        let create = lease_body(e, .None, false, stamp)?
+        custom_lock_write(e, create)?
+        assert (try custom_lock_write(e, create)).is_err()
+        let .Some(first) = custom_lock_read(e)? else { assert false; return }
+        assert first.version == "v" && first.holder == e.identity && first.transitions == 0
+        let renewal = lease_body(e, .Some(first), true, "2026-01-02T03:04:06.000000Z")?
+        custom_lock_write(e, renewal)?
+        assert (try custom_lock_write(e, renewal)).is_err()
+        release_custom_lock(e)?
+        let .Some(free) = custom_lock_read(e)? else { assert false; return }
+        assert free.holder.is_empty() && free.duration == 1 && free.transitions == 0
+        let next = lease_body(e, .Some(free), false, stamp)?
+        custom_lock_write(e, next)?
+        let successor = e.clone()
+        successor.identity = "other"
+        release_custom_lock(successor)?
+        let .Some(active) = custom_lock_read(e)? else { assert false; return }
+        assert active.holder == "replica" && active.transitions == 1
+    }
+}
+
+test "custom election refuses empty versions, conflicting configuration and unconfirmed writes" {
+    let e = LeaderElection { ns: "dev", id: "example", identity: "replica", lock: .Custom }
+    assert (try require_builtin_lock(.Some(e.clone()))).is_err()
+    require_custom_lock(.Some(e.clone()))?
+    e.config = .Some(ElectionClientConfig { endpoint: "kubeconfig" })
+    assert (try validate_election(e)).is_err()
+    e.config = .None
+    let stamp = "2026-01-02T03:04:05.000000Z"
+    let record = ElectionRecord { version: "", holder: "replica", duration: e.duration,
+        transitions: 0, renewed: stamp.clone(), acquired: stamp.clone() }
+    assert (try validate_lock_record(record)).is_err()
+    record.version = "v2"
+    let renewal = lease_body(e, .Some(record.clone()), true, stamp)?
+    assert (try confirm_lease(renewal, record)).is_err()
+    record.version = "v3"
+    confirm_lease(renewal, record)?
+    record.holder = "foreign"
+    assert (try confirm_lease(renewal, record)).is_err()
+    record.renewed = ""
+    assert (try validate_lock_record(record)).is_err()
+}
+
+test "ConfigMap election keeps the complete client-go record in one annotation" {
+    let e = LeaderElection { ns: "dev", id: "example", identity: "replica", lock: .ConfigMap }
+    let stamp = "2026-01-02T03:04:05Z"
+    let body = encode_lock(e, lease_body(e, .None, false, stamp)?)
+    let reply = body.replace(r#""metadata":{"#, r#""metadata":{"resourceVersion":"v1","#)
+    let record = parse_lock(reply, e)?
+    assert record.version == "v1" && record.holder == e.identity
+    assert record.renewed == stamp && record.transitions == 0
+    let .Some(raw) = release_patch(reply, e, stamp)? else { assert false; return }
+    let meta = document(raw)?.field("metadata")?
+    assert meta.field("resourceVersion")?.as_str()? == "v1"
+    let annotation = meta.field("annotations")?.field(ELECTION_ANNOTATION)?.as_str()?
+    assert document(annotation)?.field("holderIdentity")?.as_str()?.is_empty()
+    let duplicate: Option<ElectionRecord> = try parse_lock(reply.replace("replica", r#"replica\",\"holderIdentity\":\""#), e)
+    assert duplicate.is_none()
+}
+
+test "custom election provider ConfigMap codec creates and patches only lock metadata" {
+    let labels = Map.new<str, str>()
+    labels.insert("app.example/role", "lock")
+    let record = ElectionRecord {
+        holder: "replica", duration: 15, transitions: 0, version: "",
+        acquired: "2026-01-02T03:04:05.000000Z", renewed: "2026-01-02T03:04:05.000000Z",
+    }
+    let body = record.configmap_body("dev", "example", labels)?
+    let doc = document(body)?
+    assert doc.field("apiVersion")?.as_str()? == "v1" && doc.field("kind")?.as_str()? == "ConfigMap"
+    let meta = doc.field("metadata")?
+    assert meta.field("name")?.as_str()? == "example" && meta.field("namespace")?.as_str()? == "dev"
+    assert meta.get_field("resourceVersion")?.is_none() && doc.get_field("data")?.is_none()
+    let reply = body.replace(r#""metadata":{"#, r#""metadata":{"resourceVersion":"v1","#)
+    let saved = ElectionRecord.from_configmap(reply, "dev", "example")?
+    assert saved.version == "v1" && saved.holder == "replica"
+    saved.holder = ""
+    saved.duration = 1
+    let patch = saved.configmap_body("dev", "example", labels)?
+    let updated = document(patch)?
+    assert updated.get_field("kind")?.is_none() && updated.get_field("data")?.is_none()
+    let fields = updated.field("metadata")?
+    assert fields.get_field("name")?.is_none() && fields.get_field("namespace")?.is_none()
+    assert fields.field("resourceVersion")?.as_str()? == "v1"
+    assert fields.field("labels")?.field("app.example/role")?.as_str()? == "lock"
+    let annotation = fields.field("annotations")?.field(ELECTION_ANNOTATION)?.as_str()?
+    assert document(annotation)?.field("holderIdentity")?.as_str()?.is_empty()
+    let foreign: Option<ElectionRecord> = try ElectionRecord.from_configmap(reply, "other", "example")
+    let absent: Option<ElectionRecord> = try ElectionRecord.from_configmap(body, "dev", "example")
+    assert foreign.is_none() && absent.is_none()
+    assert (try record.configmap_body("*", "example", labels)).is_err()
+    assert (try record.configmap_body("dev", "../example", labels)).is_err()
+    saved.version = ""
+    assert (try saved.configmap_body("dev", "example", labels)).is_err()
+    record.duration = 0
+    assert (try record.configmap_body("dev", "example", labels)).is_err()
+    record.duration = 5
+    labels.insert("a//b", "invalid")
+    assert (try record.configmap_body("dev", "example", labels)).is_err()
+}

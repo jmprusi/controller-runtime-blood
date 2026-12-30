@@ -1,0 +1,125 @@
+namespace mirror.runtime
+
+/// Detached JSON object for editing unstructured resources. Each path
+/// element is one literal field name, including any dots or slashes.
+/// Arrays can be copied or replaced as values, never indexed in a path.
+pub struct Unstructured { priv json: str }
+
+pub fn Unstructured.new(raw: str) -> Unstructured from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    if !(doc.kind()? is .Object) { fail Error { message: "expected a JSON object" } }
+    unique_patch_keys(doc)?
+    Unstructured { json: review_raw(doc)? }
+}
+
+pub fn Unstructured.raw(obj: Unstructured) -> str from {} { obj.json.clone() }
+
+/// Missing fields and a null ancestor return None. An explicit null at
+/// the requested field returns Some("null"). The empty path reads the root.
+pub fn Unstructured.nested_json(obj: Unstructured, path: Vec<str>) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    let parents = Vec.new<std.json.Cursor>()
+    parents.push(document(obj.json)?)
+    for name in path {
+        let parent = parents[parents.len()-1]
+        if parent.kind()? is .Null { return .None }
+        if !(parent.kind()? is .Object) { fail Error { message: "expected an object along the nested path" } }
+        let .Some(child) = parent.get_field(name)? else { return .None }
+        parents.push(child)
+    }
+    .Some(review_raw(parents[parents.len()-1])?)
+}
+
+/// Typed reads return None only when the field is absent. A null leaf
+/// and a mismatched JSON type are errors.
+pub fn Unstructured.nested_string(obj: Unstructured, path: Vec<str>) -> Option<str> from {}
+    fails { Error, std.json.Bad } {
+    let .Some(raw) = obj.nested_json(path)? else { return .None }
+    .Some(document(raw)?.as_str()?)
+}
+
+pub fn Unstructured.nested_bool(obj: Unstructured, path: Vec<str>) -> Option<bool> from {}
+    fails { Error, std.json.Bad } {
+    let .Some(raw) = obj.nested_json(path)? else { return .None }
+    .Some(document(raw)?.as_bool()?)
+}
+
+/// Accept only JSON integer tokens in the signed 64-bit range. Never
+/// convert a floating-point number or numeric string.
+pub fn Unstructured.nested_i64(obj: Unstructured, path: Vec<str>) -> Option<i64> from {}
+    fails { Error, std.json.Bad } {
+    let .Some(raw) = obj.nested_json(path)? else { return .None }
+    if !(document(raw)?.kind()? is .Number) { fail Error { message: "expected a JSON integer" } }
+    let value = std.num.parse_i64(raw) ?? fail Error { message: "expected a signed 64-bit integer" }
+    .Some(value)
+}
+
+/// Missing parents are created as maps. Null, scalar and array parents
+/// reject the entire edit. A JSON null at the leaf is stored as data.
+pub fn Unstructured.set_nested_json(mut obj: Unstructured, path: Vec<str>, raw: str)
+    fails { Error, std.json.Bad } {
+    let value = document(raw)?
+    unique_patch_keys(value)?
+    let _ = change_nested_json(mut obj, path, .Some(review_raw(value)?))?
+}
+
+/// Remove one field and keep its parent even if now empty. A missing
+/// field or null ancestor returns false. Other non-map parents fail.
+pub fn Unstructured.remove_nested(mut obj: Unstructured, path: Vec<str>) -> bool
+    fails { Error, std.json.Bad } {
+    change_nested_json(mut obj, path, .None)?
+}
+
+// Rebuild only ancestor maps, copying unchanged values as raw fragments.
+// Validate the combined depth and encoding before committing the new root.
+priv fn change_nested_json(mut obj: Unstructured, path: Vec<str>, value: Option<str>)
+    -> bool fails { Error, std.json.Bad } {
+    if path.is_empty() || path.len() > std.json.MAX_DEPTH { fail Error { message: "invalid nested edit depth" } }
+    let out = std.text.Builder.new()
+    if !write_nested_json(mut out, document(obj.json)?, path, 0, value)? { return false }
+    let raw = std.text.Builder.finish(move out)
+    let _ = document(raw)?
+    obj.json = move raw
+    true
+}
+
+priv fn write_nested_json(mut out: std.text.Builder, parent: std.json.Cursor, path: Vec<str>, depth: u64,
+    value: Option<str>) -> bool fails { Error, std.json.Bad } {
+    if value.is_none() && parent.kind()? is .Null { return false }
+    if !(parent.kind()? is .Object) { fail Error { message: "expected an object along the nested path" } }
+    let cursor = parent
+    let comma = false
+    let found = false
+    let last = depth + 1 == path.len()
+    out.push_str("{")
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        let target = key == path[depth]
+        if target {
+            found = true
+            if last && value.is_none() { continue }
+        }
+        if comma { out.push_str(",") }
+        comma = true
+        out.push_str(std.json.encode(key))
+        out.push_str(":")
+        if !target { out.push_str(review_raw(field.value)?) }
+        else if !last {
+            if !write_nested_json(mut out, field.value, path, depth + 1, value)? { return false }
+        } else if value is .Some(raw) { out.push_str(raw) }
+    }
+    if !found {
+        let .Some(raw) = value else { return false }
+        if comma { out.push_str(",") }
+        for i in depth..path.len() {
+            if i != depth { out.push_str("{") }
+            out.push_str(std.json.encode(path[i]))
+            out.push_str(":")
+        }
+        out.push_str(raw)
+        for i in depth+1..path.len() { out.push_str("}") }
+    }
+    out.push_str("}")
+    true
+}

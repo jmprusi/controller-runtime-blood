@@ -1,0 +1,90 @@
+namespace mirror.runtime
+
+// One manager-wide row per operation/result. No resource names, versions
+// or transient feed IDs become labels. The final bucket is +Inf.
+priv const WAIT_BOUNDS: [u64; 13] = [5, 10, 25, 50, 100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000]
+
+priv struct WaitDuration {
+    buckets: [u64; 14] = [0; 14],
+    seconds: u64 = 0,
+    nanos: u64 = 0,
+    seen: bool = false,
+}
+
+priv struct WaitMetrics { rows: Vec<std.sync.Mutex<WaitDuration>> }
+
+priv fn wait_metrics(enabled: bool) -> WaitMetrics from {} {
+    let rows = Vec.new_linear<std.sync.Mutex<WaitDuration>>()
+    if enabled {
+        for _ in 0..6 { rows.push_linear(std.sync.Mutex.new(WaitDuration {})) }
+    }
+    WaitMetrics { rows }
+}
+
+priv fn close_wait_metrics(move metrics: WaitMetrics) {
+    let WaitMetrics { rows } = move metrics
+    for row in move rows { let _ = std.sync.Mutex.into_inner(move row) }
+}
+
+priv fn count_wait(mut row: WaitDuration, elapsed: u64) {
+    let i = 0u64
+    while i < 13 && elapsed > WAIT_BOUNDS[i] * 1_000_000 { i += 1 }
+    row.buckets[i] += 1
+    row.nanos += elapsed % 1_000_000_000
+    row.seconds += elapsed / 1_000_000_000 + row.nanos / 1_000_000_000
+    row.nanos %= 1_000_000_000
+    row.seen = true
+}
+
+// A cooperative cancellation and a deadline interrupt the same WaitFlag.
+// Keep these observations local until the worker knows whether its timeout
+// actually expired. The callback may catch the interruption and continue.
+priv struct InterruptedWaits { get: WaitDuration = WaitDuration {}, list: WaitDuration = WaitDuration {} }
+
+priv fn publish_interrupted(m: WaitMetrics, list: bool, expired: bool, sample: WaitDuration) {
+    if !sample.seen { return }
+    let base = if list { 3u64 } else { 0u64 }
+    let index = if expired { base + 1 } else { base + 2 }
+    m.rows[index].with { mut row =>
+        for i in 0..14 { row.buckets[i] += sample.buckets[i] }
+        row.nanos += sample.nanos
+        row.seconds += sample.seconds + row.nanos / 1_000_000_000
+        row.nanos %= 1_000_000_000
+        row.seen = true
+    }
+}
+
+priv fn flush_interrupted(state: Lifecycle, slot: std.sync.Mutex<InterruptedWaits>, expired: bool) {
+    let .Some(m) = state.consistency else { return }
+    slot.with { mut local =>
+        publish_interrupted(m, false, expired, local.get)
+        publish_interrupted(m, true, expired, local.list)
+        local = InterruptedWaits {}
+    }
+}
+
+priv fn consistency_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
+    let .Some(m) = state.consistency else { return }
+    let metric = "controller_runtime_client_consistency_wait_duration_seconds"
+    let first = true
+    for i in 0..m.rows.len() {
+        let row = m.rows[i].with { mut value => value.clone() }
+        if !row.seen { continue }
+        if first {
+            runtime_family(mut out, "client_consistency_wait_duration_seconds", "histogram",
+                "Length of time waiting for the cache to observe writes before serving reads.")
+            first = false
+        }
+        let op = if i < 3 { "get" } else { "list" }
+        let result = if i % 3 == 0 { "success" } else if i % 3 == 1 { "timeout" } else { "error" }
+        let labels = "operation=\"$op\",result=\"$result\""
+        let count = 0u64
+        for b in 0..14 {
+            count += row.buckets[b]
+            let bound = if b == 13 { "+Inf" } else { seconds_text(WAIT_BOUNDS[b] / 1000, WAIT_BOUNDS[b] % 1000 * 1_000_000) }
+            out.push_str("${metric}_bucket{$labels,le=\"$bound\"} $count\n")
+        }
+        out.push_str("${metric}_sum{$labels} ${seconds_text(row.seconds, row.nanos)}\n")
+        out.push_str("${metric}_count{$labels} $count\n")
+    }
+}

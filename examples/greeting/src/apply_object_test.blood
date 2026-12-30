@@ -1,0 +1,92 @@
+namespace greeting
+
+test "offline Greeting apply preserves conflicts and only takes fields on explicit force" {
+    let path = "/apis/lab.example/v1/namespaces/dev/greetings/hello?fieldManager=test%2Fapp&fieldValidation=Strict"
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), status: 409,
+            reply: r#"{"kind":"Status","reason":"Conflict","code":409}"# },
+        mirror.runtime.ApiStep { method: "PATCH", path: "$path&force=true", status: 201, reply: INPUT_ROOT },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+    let fields = r#"{"metadata":{"labels":{"app":"demo"},"annotations":{"owner":"api"}},"spec":{"ratio":1.2300000000000045,"items":[900719925474099312345,null]}}"#
+    let options = mirror.runtime.ApplyOptions { field_manager: "test/app", field_validation: "Strict" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        try {
+            let _ = api.apply_object(resource, "hello", fields, options)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, reason, .. } => { assert code == 409 && reason == "Conflict" },
+            err => fail err,
+        }
+        options.force = true
+        let applied = api.apply_object(resource, "hello", fields, options)?
+        assert applied.metadata.uid == "owner" && applied.metadata.version == "12" && applied.raw == INPUT_ROOT
+    }
+    let calls = script.verify()?
+    let expected = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev","labels":{"app":"demo"},"annotations":{"owner":"api"}},"spec":{"ratio":1.2300000000000045,"items":[900719925474099312345,null]}}"#
+    assert calls[1].body == expected && calls[2].body == expected
+    assert calls[1].media == "application/apply-patch+yaml" && calls[2].media == calls[1].media
+}
+
+test "offline Greeting apply status uses the observed revision and checks the returned UID" {
+    let path = "$STATUS_PATH?fieldManager=status&fieldValidation=Warn&force=true"
+    let updated = INPUT_ROOT.replace("\"12\"", "\"13\"")
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), reply: updated.clone() },
+        mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), reply: INPUT_ROOT.replace("owner", "replacement") },
+        mirror.runtime.ApiStep { method: "PATCH", path: path.clone(), status: 409,
+            reply: r#"{"kind":"Status","reason":"Conflict","code":409}"# },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let options = mirror.runtime.ApplyOptions { field_manager: "status", force: true, field_validation: "Warn" }
+    let status = r#"{"ready":true}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let result = api.apply_status(root, status, options)?
+        assert result.metadata.version == "13" && result.raw == updated
+        let replacement: Option<mirror.runtime.Object> = try api.apply_status(root, status, options)
+        assert replacement.is_none()
+        try {
+            let _ = api.apply_status(root, status, options)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, reason, .. } => { assert code == 409 && reason == "Conflict" },
+            err => fail err,
+        }
+    }
+    let calls = script.verify()?
+    let expected = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev","resourceVersion":"12"},"status":{"ready":true}}"#
+    for i in 1..calls.len() {
+        assert calls[i].media == "application/apply-patch+yaml" && calls[i].body == expected
+    }
+}
+
+test "offline Greeting apply previews cluster objects without inventing a stored revision" {
+    let discovery = r#"{"groupVersion":"v1","resources":[{"name":"namespaces","kind":"Namespace","namespaced":false}]}"#
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        mirror.runtime.ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev?dryRun=All&fieldManager=preview",
+            reply: r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"dev","uid":"temporary"}}"# },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    let options = mirror.runtime.ApplyOptions { field_manager: "preview", dry_run: true }
+    let resource = mirror.runtime.Resource { version: "v1", kind: "Namespace" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let result = api.apply_object(resource, "dev", "{}", options)?
+        assert result.metadata.ns.is_empty() && result.metadata.version.is_empty() && result.metadata.uid == "temporary"
+        let invalid: Option<mirror.runtime.Object> = try api.apply_status(result, "{}", options)
+        assert invalid.is_none()
+    }
+    let calls = script.verify()?
+    assert calls[1].media == "application/apply-patch+yaml"
+    assert calls[1].body == r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"dev"}}"#
+}

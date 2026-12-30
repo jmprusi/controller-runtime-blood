@@ -1,0 +1,92 @@
+namespace mirror.runtime
+
+test "wildcard readers narrow a shared index and retain equal names across namespaces" {
+    let dev = reader_item("same", "1", r#""red""#)
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let all = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let production = Resource { version: "v1", kind: "Pod", ns: "prod" }
+    let development = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    feeds.stores[0].with { mut store =>
+        index_store_field(mut store, "spec.groups")?
+        index_store_field(mut store, "metadata.name")?
+        replace_reader(mut store, [prod.clone(), dev.clone()])?
+        index_store_field(mut store, "spec.node")?
+    }
+    assert (try reader.get(all, "same")).is_err()
+    assert (try reader.count_matches(all, WatchSet {}, CacheQuery {})).is_err()
+    for ns in ["", "dev/prod", "Bad"] {
+        let invalid = Resource { version: "v1", kind: "Pod", ns: ns.clone() }
+        assert (try reader.list(invalid, CacheQuery {})).is_err()
+    }
+    let query = CacheQuery {}
+    query.fields.insert("metadata.name", "same")
+    query.fields.insert("spec.groups", "red")
+    query.fields.insert("spec.node", "west")
+    let both = reader.list(all, query)?
+    assert both.len() == 2 && both[0].metadata.ns == "dev" && both[1].metadata.ns == "prod"
+    let selected = reader.list(production, query)?
+    assert selected.len() == 1 && selected[0].metadata.uid == prod.metadata.uid
+    let set = WatchSet { names: ["same"] }
+    set.fields.insert("spec.groups", ["red"])
+    assert reader.count_matches(production, set, CacheQuery {})? == 1
+    let replacement = reader_item("same", "2", r#""blue""#)
+    feeds.stores[0].with { mut store =>
+        change_reader(mut store, replacement, false)?
+        change_reader(mut store, dev, true)?
+    }
+    let .Some(item) = reader.get(development, "same")? else { assert false; return }
+    assert item.metadata.uid == replacement.metadata.uid
+    let red = reader.list(all, query)?
+    assert red.len() == 1 && red[0].metadata.uid == prod.metadata.uid
+    feeds.stores[0].with { mut store => replace_reader(mut store, [replacement.clone()])? }
+    assert reader.count_matches(production, set, CacheQuery {})? == 0
+}
+
+test "wildcard dynamic watches isolate root identity, static collisions and callback pins" {
+    let dev = reader_item("same", "1", "null")
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move feeds)
+    feeds.stores[0].with { mut store => change_reader(mut store, prod, false)? }
+    dynamic_observe(feeds, 0, prod, true)
+    let reader = CacheReader { feeds, id: 0, root: .Some(dev) }
+    let peer = CacheReader { feeds, id: 0, root: .Some(prod) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let other = Resource { version: "v1", kind: "ConfigMap", ns: "prod" }
+    let all = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    let registered = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    assert (try reader.watch_object(registered, "one", dev)).is_err()
+    assert (try reader.watch_object(other, "one", dev)).is_err()
+    assert (try reader.watch_object(all, "one", dev)).is_err()
+    let forged = prod.clone()
+    forged.metadata.uid = dev.metadata.uid.clone()
+    assert (try reader.watch_object(other, "one", forged)).is_err()
+    assert !reader.watch_object_slot(resource, "left", "one", dev)?
+    assert !peer.watch_object_slot(other, "left", "one", prod)?
+    let first = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("one", "1")] })?
+    assert !is_ready(lifecycle) && first.len() == 1 && first[0].name == "dev/same"
+    let second = dynamic_publish(feeds, 1, 2, .Replace { items: [] })?
+    assert is_ready(lifecycle) && second.len() == 1 && second[0].name == "prod/same"
+    assert reader.watch_object_slot(resource, "left", "one", dev)?
+    feeds.stores[0].with { mut store => change_reader(mut store, dev, true)? }
+    dynamic_forget(feeds, 0, dev)
+    assert !dynamic_valid(feeds, first[0]) && dynamic_valid(feeds, second[0])
+    assert !dynamic_current(feeds, 0, 1) && dynamic_current(feeds, 1, 2)
+    assert reader.get(resource, "one")?.is_some()
+    reader.index_field(resource, "metadata.name")?
+    assert reader.count_matches(resource, WatchSet { names: ["one"] }, CacheQuery {})? == 1
+    unpin_dynamic(reader)
+    assert (try reader.get(resource, "one")).is_err()
+    assert !reader.watch_object(resource, "one", dev)?
+    assert peer.unwatch_slot(other, "left", prod)?
+    assert dynamic_request(feeds, 0).is_none() && dynamic_request(feeds, 1).is_none() && is_ready(lifecycle)
+}

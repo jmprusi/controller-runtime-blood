@@ -1,0 +1,95 @@
+namespace mirror.runtime
+
+test "REST histogram subsets are explicit, bounded and unique" {
+    let manager = Manager.operators()
+    assert !rest_enabled(manager.rest_metrics)
+    let options = Vec.new<str>()
+    let args: Vec<str> = ["--rest-metrics=response-size,duration", "--metrics-bind-address=127.0.0.1:8080", "--watch"]
+    let _ = manager.options(args, mut options)?
+    assert manager.rest_metrics.duration && manager.rest_metrics.response_size && !manager.rest_metrics.request_size
+    assert options.len() == 1 && options[0] == "--watch"
+    assert (try manager.options(["--rest-metrics=request-size"], mut options)).is_err()
+    for invalid in ["", "duration,", ",duration", "duration,duration", "Duration", "request", "duration, response-size", "rate-limiter,rate-limiter"] {
+        assert (try parse_rest_metrics(invalid)).is_err()
+    }
+}
+
+test "REST histograms record known bytes at headers and preserve per-manager state" {
+    let settings = parse_rest_metrics("duration,request-size,response-size")?
+    let slots = open_rest_counters(true, settings)
+    defer close_rest_slot(move slots)
+    let state = new_lifecycle(0)
+    state.rest = .Some(slots[0])
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let endpoint = Endpoint { authority: "[::1]:7443", config: .None, addresses: [], token: "secret" }
+        let source = connect_observed(move endpoint, .None, state.rest)
+        let client = fresh_connection(source)
+        close_client(move source)
+        defer close_client(move client)
+        rest_headers(client, "GET", 200, RESTAttempt {})
+        assert !metrics_text(state).contains("rest_client_request_")
+        rest_headers(client, "PATCH", 409, RESTAttempt { size: .Some(64) })
+        let headers = metrics_text(state)
+        assert headers.contains("rest_client_request_size_bytes_bucket{host=\"[::1]:7443\",verb=\"PATCH\",le=\"64\"} 1\n")
+        assert !headers.contains("rest_client_response_size_bytes") && !headers.contains("rest_client_request_duration_seconds")
+        finish_rest(client, "PATCH", std.sync.wait_clock_ns(), .Some(257))
+        rest_headers(client, "POST", 204, RESTAttempt { size: .Some(0) })
+        finish_rest(client, "POST", std.sync.wait_clock_ns(), .Some(0))
+        rest_headers(client, "DELETE", 0, RESTAttempt { size: .Some(0) })
+        finish_rest(client, "DELETE", std.sync.wait_clock_ns(), .None)
+    }
+    let text = metrics_text(state)
+    assert text.contains("rest_client_response_size_bytes_bucket{host=\"[::1]:7443\",verb=\"PATCH\",le=\"256\"} 0\n")
+    assert text.contains("rest_client_response_size_bytes_bucket{host=\"[::1]:7443\",verb=\"PATCH\",le=\"512\"} 1\n")
+    assert text.contains("rest_client_response_size_bytes_sum{host=\"[::1]:7443\",verb=\"PATCH\"} 257\n")
+    assert text.contains("rest_client_response_size_bytes_sum{host=\"[::1]:7443\",verb=\"POST\"} 0\n")
+    assert text.contains("rest_client_request_duration_seconds_count{host=\"[::1]:7443\",verb=\"DELETE\"} 1\n")
+    assert !text.contains("rest_client_response_size_bytes_count{host=\"[::1]:7443\",verb=\"DELETE\"}")
+    assert !text.contains("secret")
+}
+
+test "REST duration and size histograms include each exact upper bound" {
+    let rows = RestRows {}
+    for value in REST_NS {
+        record_rest(mut rows, "api", "GET", 0, value)
+        record_rest(mut rows, "api", "GET", 3, value)
+    }
+    for value in REST_BYTES { record_rest(mut rows, "api", "GET", 1, value) }
+    record_rest(mut rows, "api", "GET", 1, 16777217)
+    assert rows.histograms.len() == 3
+    rows.histograms.for_each { _, row =>
+        for i in 0..12 { assert row.buckets[i] == 1 }
+        assert row.buckets[12] == 0
+    }
+}
+
+test "REST rate limiter records completed and failed waits before any HTTP headers" {
+    let settings = parse_rest_metrics("rate-limiter")?
+    assert settings.rate_limiter && rest_enabled(settings)
+    let slots = open_rest_counters(true, settings)
+    defer close_rest_slot(move slots)
+    let state = new_lifecycle(0)
+    state.rest = .Some(slots[0])
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let endpoint = Endpoint { authority: "api:7443", config: .None, addresses: [], token: "secret" }
+        let client = connect_observed(move endpoint, .None, state.rest)
+        defer close_client(move client)
+        wait_for_rest(mut client, "GET")?
+        install_api_rate(mut client, new_api_rate(1, 0))
+        assert !metrics_text(state).contains("rest_client_")
+        wait_for_rest(mut client, "GET")?
+        let first = metrics_text(state)
+        assert first.contains("rest_client_rate_limiter_duration_seconds_count{host=\"api:7443\",verb=\"GET\"} 1\n")
+        assert !first.contains("rest_client_request")
+        if client.rate is .Some(rate) {
+            rate.with { gate =>
+                let _ = gate.try_recv()
+                std.sync.Channel.close(gate)
+            }
+        }
+        assert (try wait_for_rest(mut client, "PATCH")).is_err()
+        let final = metrics_text(state)
+        assert final.contains("rest_client_rate_limiter_duration_seconds_count{host=\"api:7443\",verb=\"PATCH\"} 1\n")
+        assert !final.contains("rest_client_request") && !final.contains("secret")
+    }
+}

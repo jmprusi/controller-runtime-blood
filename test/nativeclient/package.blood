@@ -1,0 +1,7 @@
+Package {
+    name: "nativeclient",
+    entry: "nativeclient.main",
+    caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
+    deps: [Dep { name: "minimal", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+           Dep { name: "ctrl", caps: [.Fs] }, Dep { name: "mirror", caps: [.Fs] }, Dep { name: "mirror.envtest", caps: [.Fs] }],
+}

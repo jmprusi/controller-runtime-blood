@@ -1,0 +1,25 @@
+namespace mirror.runtime
+
+test "create or patch separates optional status without relaxing desired object validation" {
+    let intent = status_intent(r#"{"sta\u0074us":{"phase":"ok"},"spec":{"value":9007199254740993}}"#)?
+    assert intent.has_fields && intent.fields == r#"{"spec":{"value":9007199254740993}}"#
+    assert intent.status is .Some(value) && value == r#"{"phase":"ok"}"#
+    for body in ["{}", "[]", "false", r#"{"status":{}}"#, r#"{"status":{"empty":{}}}"#,
+        r#"{"status":1}"#, r#"{"status":[]}"#, r#"{"Status":null}"#, r#"{"status":null,"sta\u0074us":null}"#,
+        r#"{"status":{"x":1,"\u0078":2}}"#, r#"{"status":null,"metadata":{"name":"other"}}"#,
+        r#"{"status":{"phase":"ok"},"spec":{"key":null}}"#] {
+        let rejected: Option<StatusIntent> = try status_intent(body)
+        assert rejected.is_none()
+    }
+}
+
+test "create or patch preserves exact numbers and arrays and only removes observed status keys" {
+    let live = document(r#"{"status":{"ignored":true,"obsolete":null,"nested":{"same":10000,"array":[42,null,1],"exact":9007199254740992}}}"#)?
+    let desired = r#"{"missing":{"key":null},"obsolete":null,"nested":{"same":1e4,"array":[42,null],"exact":9007199254740993}}"#
+    let delta = status_delta(desired, live)?
+    assert delta is .Some(body) && body == r#"{"obsolete":null,"nested":{"array":[42,null],"exact":9007199254740993}}"#
+    assert status_delta(r#"{"nested":{"same":1e4},"missing":{"key":null}}"#, live)?.is_none()
+    assert status_delta("null", live)? is .Some(removed) && removed == "null"
+    assert status_delta("null", document("{}")?)?.is_none()
+    assert status_delta("null", document(r#"{"status":null}"#)?)?.is_none()
+}

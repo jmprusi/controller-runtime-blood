@@ -1,0 +1,125 @@
+namespace bloodenvtest
+
+// Exchange only a single request on a fresh loopback connection. Cap each
+// attempt independently so a quiet socket cannot block shutdown or startup.
+priv const PROBE_LIMIT: u64 = 250_000_000
+priv const PROBE_DELAY: u64 = 2_000_000
+
+priv fn probe_expired() -> Problem { Problem { message: "readiness probe failed" } }
+
+priv fn probe_fd(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn send(fd: std.os.Fd, tx: std.bytes.Bytes, until: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < tx.len() {
+        if std.sys.Clock.now() >= until { fail probe_expired() }
+        let count = try { std.sys.Net.send_from(fd, tx, offset)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.nanos(PROBE_DELAY))
+                continue
+            },
+            err => fail err,
+        }
+        if count == 0 { fail probe_expired() }
+        offset += count
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    loop {
+        if std.sys.Clock.now() >= until || rx.len() > 262144 { fail probe_expired() }
+        let count = try { std.sys.Net.recv_upto(fd, mut rx, 16384)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.nanos(PROBE_DELAY))
+                continue
+            },
+            err => fail err,
+        }
+        if count == 0 { fail probe_expired() }
+        return
+    }
+}
+
+priv fn successful(reply: [u8]) -> bool {
+    reply.len >= 13 && std.bytes.eq(reply[..13], "HTTP/1.1 200 ")
+}
+
+priv fn etcd_ready(port: u16, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.num.min<u64>(deadline, std.sys.Clock.now() + PROBE_LIMIT)
+    let fd = probe_fd(port) ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    send(fd, tx, until) ?? return false
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 13 { receive(fd, mut rx, until) ?? return false }
+    successful(rx)
+}
+
+priv fn api_ready(port: u16, roots: tls.TrustStore, token: [u8], deadline: u64)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let until = std.num.min<u64>(deadline, std.sys.Clock.now() + PROBE_LIMIT)
+    let fd = probe_fd(port) ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    let server_name = tls.ServerName.parse("127.0.0.1") ?? return false
+    let config = tls.ClientConfig { server_name, roots: roots.clone(), alpn: ["http/1.1"] }
+    let random = std.sys.Random.bytes(32) ?? return false
+    defer random.zeroize()
+    let seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    for i in 0..32 { seed[i] = random[i] }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall())) {
+        let progress = tls.TlsHandshake.step(move hs, mut rx, mut tx) ?? return false
+        match move progress {
+            .Established { session, .. } => {
+                defer tls.Session.abort(move session)
+                send(fd, tx, until) ?? return false
+                return readyz(mut session, fd, mut rx, port, token, until) ?? false
+            },
+            .NeedMore { hs: waiting } => {
+                let sent: Option<()> = try send(fd, tx, until)
+                tx.clear()
+                let received: Option<()> = if sent.is_some() { try receive(fd, mut rx, until) } else { .None }
+                if received.is_none() {
+                    let _ = tls.TlsHandshake.abort(move waiting)
+                    return false
+                }
+                continue(move waiting)
+            },
+        }
+    }
+}
+
+priv fn readyz(mut session: tls.Session, fd: std.os.Fd, mut rx: std.bytes.Bytes, port: u16, token: [u8], until: u64)
+    -> bool needs { std.sys.Net, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    defer request.zeroize()
+    request.push_str("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nAuthorization: Bearer ")
+    request.push_bytes(token)
+    request.push_str("\r\n\r\n")
+    let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(request.len()))
+    if session.seal(request, mut tx).is_err() { return false }
+    send(fd, tx, until)?
+    tx.clear()
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < 13 {
+        let opened = session.open(mut rx, mut reply, mut tx) ?? return false
+        if !tx.is_empty() { send(fd, tx, until)?; tx.clear() }
+        match opened {
+            .NeedMore => receive(fd, mut rx, until)?,
+            .Data => {},
+            .Handled => {},
+            .PeerClosed => return false,
+        }
+    }
+    successful(reply)
+}

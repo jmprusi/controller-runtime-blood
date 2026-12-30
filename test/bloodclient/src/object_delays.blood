@@ -1,0 +1,102 @@
+namespace bloodclient
+
+// Three or fewer outstanding requests in this example. Production drivers
+// can use the positions map for indexed removal on a larger heap.
+priv fn first_timer(s: mirror.workqueue.DelayStorage) -> Option<u64> {
+    let first: Option<u64> = .None
+    for name in s.rows {
+        let at = s.deadlines.lookup(name) ?? return .None
+        first = .Some(std.num.min(first ?? at, at))
+    }
+    first
+}
+
+priv fn remove_timer(mut s: mirror.workqueue.DelayStorage, name: str) {
+    for i in 0..s.rows.len() {
+        if s.rows[i] == name {
+            let _ = try s.rows.remove(i)
+            break
+        }
+    }
+    let _ = s.deadlines.remove(name)
+}
+
+// Apply a 250ms hold and round up to a 10ms boundary. Reprioritizing an
+// already waiting key must never extend the original reservation.
+priv fn held_timers() -> mirror.workqueue.DelayQueue {
+    mirror.workqueue.DelayQueue {
+        start: { mut s, name, ns, _policy =>
+            s.values.insert("controller", name.clone())
+            s.values.insert("namespace", ns.clone())
+        },
+        put: { mut s, key, floor, _priority =>
+            if s.deadlines.lookup(key) is .Some(at) { return at }
+            let held = floor.saturating_add(250_000_000)
+            let rem = held % 10_000_000
+            let at = if rem == 0 { held } else { held.saturating_add(10_000_000 - rem) }
+            s.rows.push(key.clone())
+            s.deadlines.insert(key.clone(), at)
+            at
+        },
+        cancel: remove_timer,
+        pop_due: { mut s, now =>
+            let at = first_timer(s) ?? return .None
+            if at > now { return .None }
+            for i in 0..s.rows.len() {
+                if s.deadlines.lookup(s.rows[i]) == .Some(at) {
+                    let key = s.rows[i].clone()
+                    remove_timer(mut s, key)
+                    return .Some(move key)
+                }
+            }
+            .None
+        },
+        next_deadline: first_timer,
+        len: { s => s.rows.len() },
+    }
+}
+
+@derive(Copy)
+priv struct TimedRequests {}
+
+impl mirror.runtime.Reconciler for TimedRequests {}
+impl mirror.runtime.Managed for TimedRequests {
+    fn predicate(r: TimedRequests) -> mirror.runtime.Predicate {
+        let p = mirror.runtime.Predicate.operator(|_obj| true)
+        p.delay_queue = .Some(held_timers())
+        p
+    }
+
+    fn source(r: TimedRequests, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        let ns = out.resource().ns
+        for key in ["early", "retry"] { out.emit(ns, key, 0)? }
+        out.mark_synced()?
+    }
+}
+
+priv layer TimedReads(requeued: std.sync.Atomic<u64>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        let _ = api.get_object(req.resource, "seen-${req.name}")?
+        if req.name == "retry" && requeued.load(.Acquire) == 0 {
+            requeued.store(1, .Release)
+            return mirror.runtime.ReconcileResult { requeue_after_ms: 70 }
+        }
+        mirror.runtime.ReconcileResult { requeue_after_ms: 3_600_000 }
+    }
+}
+
+priv fn serve_object_delays(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.new<TimedRequests>()
+    manager.share_informers = true
+    let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    config.sync_source = true
+    config.retry.base_ms = 40
+    manager.register("object-delays", move config, TimedRequests {})?
+    provide { TimedReads(std.sync.Atomic.new(0u64)) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

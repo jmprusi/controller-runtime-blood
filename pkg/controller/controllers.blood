@@ -1,0 +1,141 @@
+namespace mirror.runtime
+
+/// Each controller owns a distinct annotation. The dispatcher and the workers
+/// use the same registrations, with a private copy for each side of the pool.
+pub struct Controller { pub name: str, pub annotation: str }
+pub struct Registry { priv controllers: Vec<Controller> }
+
+pub fn Registry.new() -> Registry {
+    Registry { controllers: Vec.new<Controller>() }
+}
+
+pub fn Registry.register(mut registry: Registry, move controller: Controller) fails { Error } {
+    if controller.name.is_empty() || controller.annotation.is_empty() {
+        fail Error { message: "incomplete controller registration" }
+    }
+    for c in registry.controllers {
+        if c.name == controller.name || c.annotation == controller.annotation {
+            fail Error { message: "duplicate controller name or annotation for ${controller.name}" }
+        }
+    }
+    registry.controllers.push(move controller)
+}
+
+pub fn Registry.is_empty(registry: Registry) -> bool { registry.controllers.is_empty() }
+
+pub struct Predicate {
+    /// Opt in only when eligible and desired are deterministic projections
+    /// of their inputs. A cached one-shot LIST may then retain just the
+    /// revision of an idle row, skipping future comparisons with its body.
+    pub compact_seed: bool = false,
+    /// Opt in to the shared CacheReader and reconcile_cached callback. Every
+    /// eligible addition and new root version then goes to the worker.
+    pub use_cache_reader: bool = false,
+    pub with_client: bool = false,
+    pub registry: Registry,
+    pub eligible: fn(Object) -> bool,
+    /// Optional pure callback. Takes precedence over priority_annotation.
+    pub priority: Option<fn(Object) -> i32> = .None,
+    /// Optional pure delay in milliseconds. Receives the queue key and
+    /// consecutive retry number starting at one. Use instead of fast_attempts.
+    pub retry_delay: Option<fn(str, u64) -> u64> = .None,
+    /// Stateful alternative to retry_delay. Callback keys use ns/name for
+    /// namespaced roots, including single-namespace watches, or name for a
+    /// cluster-scoped root. Each dispatcher owns a fresh RetryState.
+    pub rate_limiter: Option<mirror.workqueue.RateLimiter> = .None,
+    /// Replace the complete scheduler for one shared, watched registration.
+    /// This non-priority driver is exclusive with the two storage hooks.
+    pub queue_driver: Option<mirror.workqueue.ObjectQueueDriver> = .None,
+    /// Optional per-dispatcher ready storage. Scheduling, dirty keys, metrics
+    /// and rate limiting remain with the workqueue.
+    pub ready_queue: Option<mirror.workqueue.ReadyQueue> = .None,
+    /// Optional per-dispatcher timer policy, independent of ready ordering.
+    pub delay_queue: Option<mirror.workqueue.DelayQueue> = .None,
+    /// Optional pure root notification predicate. Runs after any configured
+    /// built-in filters. Never gates a retry, timer or secondary route.
+    pub filter: Option<fn(ObjectEvent) -> bool> = .None,
+    pub desired: fn(Controller, Object) -> Result<Option<str>, Error>,
+}
+
+/// Dispatch every eligible initial object and new resource version to the
+/// operator callback. A shared manager provides its scoped cache reader.
+pub fn Predicate.operator(eligible: fn(Object) -> bool) -> Predicate {
+    Predicate {
+        with_client: true, registry: Registry.new(), eligible,
+        desired: |_c, _obj| .Err(Error { message: "operator has no annotation projection" }),
+    }
+}
+
+priv fn reads_cache(p: Predicate) -> bool { p.use_cache_reader || p.with_client }
+
+priv fn projected(result: Result<Option<str>, Error>) -> Option<str> from {} fails { Error } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail err.clone(),
+    }
+}
+
+// A change to any active input awakens the object if any active annotation
+// still needs repair. Do not replay old drift on unrelated metadata changes.
+pub fn Predicate.changed(policy: Predicate, previous: Option<Object>, cm: Object) -> bool fails { Error } {
+    let eligible = policy.eligible
+    let desired = policy.desired
+    if !eligible(cm) { return false }
+    if reads_cache(policy) {
+        if previous is .Some(old) { return old.metadata.version != cm.metadata.version }
+        return true
+    }
+    let changed = true
+    if previous is .Some(old) {
+        changed = !eligible(old) || old.metadata.uid != cm.metadata.uid
+    }
+    let drift = false
+    for c in policy.registry.controllers {
+        let want = projected(desired(c, cm))?
+        let have = lookup(cm.metadata.annotations, c.annotation)
+        if want != have { drift = true }
+        if !changed && previous is .Some(old) {
+            changed = projected(desired(c, old))? != want || lookup(old.metadata.annotations, c.annotation) != have
+        }
+    }
+    changed && drift
+}
+
+pub struct Annotation { pub key: str, pub value: Option<str> }
+
+pub fn Registry.changes(registry: Registry, cm: Object, desired: fn(Controller, Object) -> Result<Option<str>, Error>) -> Vec<Annotation> fails { Error } {
+    let changes = Vec.new<Annotation>()
+    for c in registry.controllers {
+        let value = projected(desired(c, cm))?
+        if value != lookup(cm.metadata.annotations, c.annotation) {
+            changes.push(Annotation { key: c.annotation.clone(), value })
+        }
+    }
+    changes
+}
+
+test "registration rejects duplicate names and overlapping annotation ownership" {
+    let registry = Registry.new()
+    registry.register(Controller { name: "first", annotation: "one" })?
+    assert (try registry.register(Controller { name: "first", annotation: "two" })).is_err()
+    assert (try registry.register(Controller { name: "second", annotation: "one" })).is_err()
+    registry.register(Controller { name: "second", annotation: "two" })?
+}
+
+test "reader predicates queue eligible versions without evaluating desired in the dispatcher" {
+    let registry = Registry.new()
+    registry.register(Controller { name: "test", annotation: "one" })?
+    let policy = Predicate {
+        registry, use_cache_reader: true, eligible: |obj| !obj.metadata.name.is_empty(),
+        desired: |_c, _obj| .Err(Error { message: "unexpected desired evaluation" }),
+    }
+    let obj = Object { data: .None }
+    obj.metadata.version = "1"
+    assert !policy.changed(.None, obj)?
+    obj.metadata.name = "item"
+    assert policy.changed(.None, obj)?
+    assert !policy.changed(.Some(obj.clone()), obj)?
+    let next = obj.clone()
+    next.metadata.version = "2"
+    assert policy.changed(.Some(obj.clone()), next)?
+}

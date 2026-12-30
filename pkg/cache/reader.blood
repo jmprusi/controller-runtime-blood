@@ -1,0 +1,227 @@
+namespace mirror.runtime
+
+/// Each supplied label, selector and field must match. A field may contain
+/// several strings, any one of which can satisfy its equality requirement.
+pub struct CacheQuery {
+    pub labels: Map<str, str> = Map.new<str, str>(),
+    pub fields: Map<str, str> = Map.new<str, str>(),
+    pub selector: Option<LabelSelector> = .None,
+}
+
+/// A registration can read only its own feeds. Results are detached copies.
+@derive(Copy)
+pub struct CacheReader {
+    priv feeds: view SharedFeeds,
+    priv id: u64,
+    priv root: Option<view Object> = .None,
+    priv bypass_writes: bool = false,
+    priv interrupted: Option<view std.sync.Mutex<InterruptedWaits>> = .None,
+}
+
+priv struct CacheIndex {
+    callback: Option<CallbackRef> = .None,
+    path: str,
+    fields: Vec<str>,
+    by_name: Map<str, Vec<str>>,
+    by_key: Map<str, IndexMembers<str>>,
+}
+
+priv struct ReaderStore {
+    resource: Resource,
+    objects: Map<str, Object>,
+    indexes: Vec<CacheIndex>,
+    listener_count: u64 = 0,
+}
+
+priv fn new_reader_store(resource: Resource, paths: Vec<str>) -> ReaderStore from {} fails { Error } {
+    let store = ReaderStore {
+        resource: resource.clone(), objects: Map.new<str, Object>(), indexes: Vec.new<CacheIndex>(),
+    }
+    for path in paths { index_store_field(mut store, path)? }
+    store
+}
+
+priv fn replace_reader(mut store: ReaderStore, items: Vec<Object>) fails { Error } {
+    let paths = Vec.new<str>()
+    for field in store.indexes { paths.push(field.path.clone()) }
+    let next = new_reader_store(store.resource, paths)?
+    for item in items { change_reader(mut next, item, false)? }
+    store = move next
+}
+
+priv fn change_reader(mut store: ReaderStore, obj: Object, deleted: bool) fails { Error } {
+    if !change_reader_object(mut store, obj, deleted)? { return }
+    let key = scope_key(store.resource.ns, obj.metadata.ns, obj.metadata.name)
+    for field in mut store.indexes { change_index(mut field, key, obj, deleted) }
+}
+
+// Both static and dynamic feeds ignore duplicate versions and stale deletes.
+priv fn change_reader_object(mut store: ReaderStore, obj: Object, deleted: bool) -> bool fails { Error } {
+    let resource = store.resource
+    check_key(obj.metadata, resource.ns, false)?
+    if obj.version != resource.version || obj.kind != resource.kind || obj.metadata.version.is_empty() {
+        fail Error { message: "invalid ${resource.kind} informer object or resourceVersion" }
+    }
+    let name = scope_key(resource.ns, obj.metadata.ns, obj.metadata.name)
+    if store.objects.get_view(name) is .Some(old) {
+        if deleted && !obj.metadata.uid.is_empty() && old.metadata.uid != obj.metadata.uid { return false }
+        if !deleted && old.metadata.version == obj.metadata.version { return false }
+    } else if deleted { return false }
+    if deleted { let _ = store.objects.remove(name) }
+    else { store.objects.insert(move name, obj.clone()) }
+    true
+}
+
+priv fn change_index(mut field: CacheIndex, name: str, obj: Object, deleted: bool) {
+    if deleted {
+        remove_keys(mut field.by_name, mut field.by_key, name)
+    } else {
+        let keys = if field.path == "metadata.name" { object_name_key(obj) }
+            else { unique_keys(path_keys(obj, field.fields) ?? Vec.new<str>()) }
+        set_index_keys(mut field, name, move keys)
+    }
+}
+
+priv fn set_index_keys(mut field: CacheIndex, name: str, move keys: Vec<str>) {
+    let _ = put_keys(mut field.by_name, mut field.by_key, name, move keys)
+}
+
+priv fn reader_slot(reader: CacheReader, resource: Resource) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for slot in reader.feeds.slots[reader.id] {
+        let registered = reader.feeds.sources[slot].resource
+        if !same_kind(registered, resource) { continue }
+        if registered.ns == resource.ns { return .Some(slot) }
+        if registered.ns == "*" && scope_accepts(registered.ns, resource.ns) &&
+            !excluded_namespace(reader.feeds.sources[slot].excluded, resource.ns) { fallback = .Some(slot) }
+    }
+    fallback
+}
+
+/// A missing name in a registered source returns None.
+pub fn CacheReader.get(reader: CacheReader, resource: Resource, name: str) -> Option<Object> from {} fails { Error } {
+    if multi_scope(resource.ns) { fail Error { message: "cache get requires a concrete namespace" } }
+    if reader_slot(reader, resource) is .Some(slot) {
+        let key = scope_key(reader.feeds.sources[slot].resource.ns, resource.ns, name)
+        wait_cache(reader, slot, key)?
+        return reader.feeds.stores[slot].with { mut store => store.objects.get_cloned(key) }
+    }
+    let generation = wait_dynamic(reader, resource, name)?
+    dynamic_get(reader.feeds, reader.id, reader.root, resource, generation, name)?
+}
+
+priv fn dynamic_get(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, name: str) -> Option<Object> from {} fails { Error } {
+    let scope = root_resource(feeds, id).ns
+    feeds.dynamic.state.with { mut state =>
+        let store = dynamic_store(state, scope, id, root, resource, generation)?
+        store.objects.get_cloned(name)
+    }
+}
+
+/// Return detached objects ordered by namespace/name. Explicit subsets
+/// can narrow a selection or wildcard. Each feed has its own snapshot.
+pub fn CacheReader.list(reader: CacheReader, resource: Resource, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    if !multi_scope(resource.ns) { return list_source(reader, resource, query)? }
+    validate_scope(resource)?
+    let target = resource.clone()
+    target.ns = "*"
+    if reader_slot(reader, target) is .Some(slot) {
+        let excluded = reader.feeds.sources[slot].excluded
+        if !excluded.is_empty() { return list_partitioned(reader, resource, query, slot, excluded)? }
+        // Narrow the wildcard index in one pass over its matching keys.
+        let id = reader.id
+        wait_cache(reader, slot, "")?
+        return reader.feeds.stores[slot].with { mut store => list_scoped(store, id, resource.ns, query)? }
+    }
+    let namespaces = resource.ns.split("+")
+    namespaces.sort_by { a, b => "$a/".cmp("$b/") }
+    let result = Vec.new<Object>()
+    for ns in move namespaces {
+        target.ns = move ns
+        let rows = list_source(reader, target, query)?
+        for item in move rows { result.push(move item) }
+    }
+    result
+}
+
+priv fn list_source(reader: CacheReader, resource: Resource, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    if reader_slot(reader, resource) is .Some(slot) {
+        let id = reader.id
+        wait_cache(reader, slot, "")?
+        return reader.feeds.stores[slot].with { mut store => list_scoped(store, id, resource.ns, query)? }
+    }
+    let generation = wait_dynamic(reader, resource, "")?
+    dynamic_list(reader.feeds, reader.id, reader.root, resource, generation, query)?
+}
+
+priv fn dynamic_list(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    let scope = root_resource(feeds, id).ns
+    feeds.dynamic.state.with { mut state =>
+        let store = dynamic_store(state, scope, id, root, resource, generation)?
+        list_reader(store, query)?
+    }
+}
+
+priv struct Requirement { pos: u64, value: str }
+
+priv fn list_reader(store: ReaderStore, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    list_scoped(store, 0, store.resource.ns, query)?
+}
+
+priv fn list_scoped(store: ReaderStore, id: u64, ns: str, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    let requirements = resolve_fields(store, id, query)?
+    let names = candidate_names(store, requirements)
+    names.sort()
+    let labels = query.labels.keys()
+    let items = Vec.new<Object>()
+    for name in names {
+        if !matches_fields(store, requirements, name) { continue }
+        let .Some(obj) = store.objects.get_view(name) else { continue }
+        if ns != "*" && !scope_accepts(ns, obj.metadata.ns) { continue }
+        if matches_labels(obj, query, labels) { items.push(obj.to_owned()) }
+    }
+    items
+}
+
+// Resolve every requested index before taking any empty-bucket shortcut.
+priv fn resolve_fields(store: ReaderStore, id: u64, query: CacheQuery) -> Vec<Requirement> from {} fails { Error } {
+    let requirements = Vec.new<Requirement>()
+    for i in 0..store.indexes.len() {
+        if store.indexes[i].callback is .Some(cb) && cb.id != id { continue }
+        let .Some(value) = query.fields.get_cloned(store.indexes[i].path) else { continue }
+        requirements.push(Requirement { pos: i, value })
+    }
+    if requirements.len() != query.fields.len() { fail Error { message: "unregistered cache field index" } }
+    requirements
+}
+
+// Intersections start from the smallest bucket, without scanning the store.
+priv fn candidate_names(store: ReaderStore, requirements: Vec<Requirement>) -> Vec<str> from {} {
+    if requirements.is_empty() { return store.objects.keys() }
+    let best = 0u64
+    let size = store.objects.len()
+    for i in 0..requirements.len() {
+        let req = requirements[i]
+        let .Some(bucket) = store.indexes[req.pos].by_key.get_view(req.value) else { return Vec.new<str>() }
+        if member_len(bucket) < size { best = i; size = member_len(bucket) }
+    }
+    let req = requirements[best]
+    let .Some(bucket) = store.indexes[req.pos].by_key.get_view(req.value) else { return Vec.new<str>() }
+    member_keys(bucket)
+}
+
+priv fn matches_fields(store: ReaderStore, requirements: Vec<Requirement>, name: str) -> bool {
+    for req in requirements {
+        let .Some(bucket) = store.indexes[req.pos].by_key.get_view(req.value) else { return false }
+        if !member_contains(bucket, name) { return false }
+    }
+    true
+}
+
+priv fn matches_labels(obj: Object, query: CacheQuery, keys: Vec<str>) -> bool {
+    for key in keys {
+        if lookup(obj.metadata.labels, key) != query.labels.get_cloned(key) { return false }
+    }
+    if query.selector is .Some(selector) { return selector.matches(obj) }
+    true
+}

@@ -1,0 +1,159 @@
+namespace mirror.runtime
+
+/// Synthetic responses are local to a call. No write, event or revision is
+/// committed. Use an HTTP code for status. Errors may omit the body or
+/// supply a matching Kubernetes Status failure.
+pub struct FakeReply {
+    pub status: u64,
+    pub body: str = "",
+    pub retry_after_ms: u64 = 0,
+}
+
+pub enum FakeDecision {
+    Delegate,
+    Reject { error: Error },
+    Reply { reply: FakeReply },
+}
+
+priv fn delegate_fake(_op: Operation, _body: str) -> FakeDecision from {} { .Delegate }
+
+priv fn fake_result(move decision: FakeDecision) -> HookResult from {} {
+    match move decision {
+        .Delegate => .Proceed,
+        .Reject { error } => .Reject { error },
+        .Reply { reply } => .Reply { reply },
+    }
+}
+
+/// Intercept validated object calls on this ApiFake client only. Receives
+/// the effective Operation and prepared body (including DeleteOptions).
+/// Delegation continues to enclosing fake hooks, then to the tracker. General
+/// preflight and response hooks wrap the chain. Requires PoolTasks. Work may
+/// return a Result. No tracker lock is held while a callback runs.
+///
+/// Not available on a live or ApiScript client. Does not intercept discovery
+/// or streams. Synthetic replies don't consult or alter the stored object.
+pub fn ApiClient.with_fake_interceptor<T>(mut api: ApiClient,
+    check: (Operation, str) -> FakeDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    let .Some(script) = api.script else { fail Error { message: "expected a fake client" } }
+    let fake = script_state(script).with { mut state => !state.fake.resources.is_empty() }
+    if !fake { fail Error { message: "expected a fake client" } }
+    interceptor_scope<T>(mut api, .Fake, ignore_request, ignore_reply, unused_transform, check, work)?
+}
+
+priv fn intercept_fake(api: ApiClient, op: Operation, target: ResourceTarget, body: str)
+    -> Option<Response> from {} fails { Error, std.json.Bad } {
+    let .Some(script) = api.script else { return .None }
+    let i = api.interceptors.len()
+    while i > 0 {
+        i -= 1
+        let gate = api.interceptors[i]
+        if gate.phase != .Fake { continue }
+        if op.verb == "watch" { fail Error { message: "use watch for streaming" } }
+        let data = if has_delete_options(op) { delete_options_body(op) } else { body.clone() }
+        if !data.is_empty() { unique_patch_keys(document(data)?)? }
+        let req = ClientReply { http_code: 0, code: 0, retry_after_ms: 0, body: data }
+        match move hook_exchange(gate, op, move req)? {
+            .Proceed => {},
+            .Reject { error } => fail error,
+            .Replace { .. } => fail Error { message: "unexpected fake transformation" },
+            .Reply { reply } => {
+                validate_fake_reply(script, op, target, body, reply)?
+                return .Some(api_response(reply.status, move reply.body, reply.retry_after_ms))
+            },
+        }
+    }
+    .None
+}
+
+priv fn validate_fake_reply(script: ApiScript, op: Operation, target: ResourceTarget, body: str, reply: FakeReply)
+    fails { Error, std.json.Bad } {
+    let code = reply.status
+    let deleting = op.verb == "delete" || op.verb == "delete-collection"
+    if code == 204 && reply.body.is_empty() && (deleting || (op.dry_run && has_body(op))) { return }
+    if code >= 400 && code <= 599 {
+        if reply.body.is_empty() { return }
+        unique_patch_keys(document(reply.body)?)?
+        let .Some(status) = api_status(reply.body) else { fail Error { message: "expected Kubernetes Status failure" } }
+        if status.status != "Failure" || (status.code != 0 && status.code != code) ||
+            (status.reason == "NotFound" && code != 404) ||
+            (code == 404 && !valid_missing_response(reply.body)?) {
+            fail Error { message: "conflicting synthetic failure" }
+        }
+        return
+    }
+    if code != 200 && !(code == 201 && (op.verb == "create" || op.verb == "apply" || op.verb == "patch")) &&
+       !(code == 202 && deleting) {
+        fail Error { message: "invalid synthetic HTTP status" }
+    }
+    let doc = document(reply.body)?
+    unique_patch_keys(doc)?
+    if api_status(reply.body) is .Some(status) {
+        if !(deleting || op.subresource == "eviction") || status.status != "Success" ||
+           (status.code != 0 && status.code != code) {
+            fail Error { message: "unexpected synthetic Status" }
+        }
+        return
+    }
+    if op.verb == "delete-collection" || op.subresource == "eviction" {
+        fail Error { message: "expected synthetic Status" }
+    }
+    if op.verb == "list" { return validate_fake_page(script, op, reply.body)? }
+    if op.metadata_only {
+        let scope = Resource { ns: op.ns.clone(), version: op.version.clone(), kind: op.kind.clone() }
+        let obj = metadata_object(doc, scope, false, false)?
+        if obj.metadata.name != op.name { fail Error { message: "unexpected synthetic metadata name" } }
+        return
+    }
+    validate_fake_object(op, target, body, reply.body)?
+}
+
+priv fn validate_fake_page(script: ApiScript, op: Operation, raw: str) fails { Error, std.json.Bad } {
+    let descriptor = script_state(script).with { mut state => fake_list_descriptor(state.fake, op) }
+    let .Some(info) = descriptor else { fail Error { message: "missing fake list type" } }
+    let ns = if info.namespaced && op.ns.is_empty() { "*" } else { op.ns.clone() }
+    let scope = Resource { ns, version: op.version.clone(), kind: op.kind.clone() }
+    let result = ObjectList { api_version: op.version.clone(), kind: info.list_kind.clone() }
+    let keys = Map.new<str, bool>()
+    let options = ListOptions { list_kind: info.list_kind.clone(), metadata_only: op.metadata_only }
+    append_page(mut result, scope, raw, mut keys, options)?
+}
+
+priv fn validate_fake_object(op: Operation, target: ResourceTarget, body: str, raw: str)
+    fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let expected = op.clone()
+    if !target.kind.is_empty() {
+        expected.kind = target.kind.clone()
+        expected.version = target.version.clone()
+    }
+    if op.verb == "create" && op.name.is_empty() {
+        expected.name = document(body)?.field("metadata")?.field("name")?.as_str()?
+    }
+    // A TokenRequest is a transient result without an independent UID/RV.
+    if op.subresource == "token" {
+        let _ = doc.field("status")?.field("token")?.as_str()?
+        let _ = doc.field("status")?.field("expirationTimestamp")?.as_str()?
+        if doc.field("kind")?.as_str()? != expected.kind || doc.field("apiVersion")?.as_str()? != expected.version {
+            fail Error { message: "unexpected synthetic token type" }
+        }
+        validate_body(expected, raw)?
+        return
+    }
+    checked_get_view(expected, raw)?
+    let meta = doc.field("metadata")?
+    if !op.precondition_uid.is_empty() { match_identity(meta, "uid", op.precondition_uid)? }
+    if has_body(op) && op.patch_type != "json" && document(body)?.opt_field("metadata")? is .Some(input) {
+        match_identity(input, "uid", meta.field("uid")?.as_str()?)?
+    }
+}
+
+priv fn fake_list_descriptor(store: FakeStore, op: Operation) -> Option<SchemeType> from {} {
+    for entry in store.resources {
+        if entry.descriptor.kind == op.kind && entry.descriptor.version == op.version {
+            return .Some(entry.descriptor.clone())
+        }
+    }
+    .None
+}

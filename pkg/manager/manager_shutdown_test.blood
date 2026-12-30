@@ -1,0 +1,27 @@
+namespace mirror.runtime
+
+test "graceful shutdown requires a bounded watch-only manager option" {
+    let m = Manager.operators()
+    let rest = Vec.new<str>()
+    let name = "--graceful-shutdown-timeout-ms"
+    assert m.graceful_shutdown_timeout_ms == 0
+    for value in ["", "+1", "-1", "1.5", "0", "300001", "18446744073709551616"] {
+        assert (try m.options(["$name=$value"], mut rest)).is_err()
+        assert m.graceful_shutdown_timeout_ms == 0
+    }
+    assert m.options(["$name=300000", "--watch"], mut rest)? == "0"
+    assert rest == ["--watch"] && m.graceful_shutdown_timeout_ms == 300000
+    assert (try m.options(["$name=1"], mut rest)).is_err()
+    let root = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let watch = Registration.new("1234", root, "")
+    watch.watching = true
+    m.register_operator("watched", move watch)?
+    validate_manager_shutdown(m)?
+    let once = Registration.new("1234", root, "")
+    m.register_operator("once", move once)?
+    assert (try validate_manager_shutdown(m)).is_err()
+    m.graceful_shutdown_timeout_ms = 0
+    validate_manager_shutdown(m)?
+    m.graceful_shutdown_timeout_ms = 300001
+    assert (try validate_manager_shutdown(m)).is_err()
+}

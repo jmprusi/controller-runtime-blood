@@ -1,0 +1,123 @@
+namespace mirror.runtime
+
+priv fn dispatch_custom<K: Eq + std.Hash + std.Clone + std.Portable, Q>(config: TypedController, workers: u64,
+    mut custom: CheckedDriver<K, Q>,
+    credits: std.sync.Channel<()>, incoming: std.sync.Channel<Option<TypedRequest<K>>>,
+    jobs: std.sync.Channel<mirror.workqueue.TypedItem<K>>,
+    completions: std.sync.Channel<TypedCompletion<K>>) -> TypedReport
+    needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    check_driver(mut custom)?
+    let report = TypedReport {}
+    // Only channel-owned keys can cross into worker tasks. A custom
+    // scheduler can return a key that borrows storage inside its state.
+    let driver_keys = Map.new<K, K>()
+    let slot = std.sync.IoSlot.new()
+    defer { std.sync.IoSlot.close(move slot) ?? () }
+    let rx = incoming.with_receiver { r => r.share() }
+    let source = slot.chan(rx)
+    std.sync.Receiver.release(move rx)
+    defer { let _ = slot.remove_chan(move source) }
+    let completed = completions.with_receiver { r => r.share() }
+    let results = slot.chan(completed)
+    std.sync.Receiver.release(move completed)
+    defer { let _ = slot.remove_chan(move results) }
+    let closed = false
+    let requested = false
+    loop {
+        let pending = custom.keys.len()
+        if closed && pending == 0 { return report }
+        let now = std.sys.Clock.now()
+        let deadline: Option<u64> = .None
+        if std.tasks.scope_cancelled() { fail Error { message: "typed dispatch cancelled" } }
+        while custom.running < workers {
+            let .Some(item) = take_driver(mut custom, now)? else { break }
+            let .Some(key) = driver_keys.lookup(item.key) else { fail Error.terminal("unknown typed dispatch") }
+            let .Some(work) = item.with_key(move key) else { fail Error.terminal("invalid typed dispatch") }
+            if jobs.send(move work).is_err() { fail Error { message: "typed worker pool stopped" } }
+        }
+        if custom.running < workers { deadline = custom.deadline }
+        if !closed && !requested && pending < config.max_pending {
+            if credits.send(()).is_err() { fail Error { message: "typed source stopped" } }
+            requested = true
+        }
+        let ready = try {
+            if !requested {
+                std.sync.wait_any(mut slot, [results.source()], deadline)?
+            } else {
+                std.sync.wait_any(mut slot, [results.source(), source.source()], deadline)?
+            }
+        } catch {
+            std.tasks.Cancelled {} => fail Error { message: "typed dispatch cancelled" },
+            std.sys.IoError { .. } => fail Error { message: "typed dispatcher wait failed" },
+        }
+        if ready == .Some(0) {
+            if slot.chan_recv(results) is .Ok(done) {
+                let at = std.sys.Clock.now()
+                let key = done.item.key.clone()
+                complete_driver(mut custom, mut report, move done, at)?
+                if !custom.keys.contains(key) { let _ = driver_keys.remove(key) }
+            }
+        } else if ready == .Some(1) {
+            let .Ok(request) = slot.chan_recv(source) else { continue }
+            requested = false
+            if request is .Some(event) {
+                driver_keys.insert(event.key.clone(), event.key.clone())
+                offer_driver(mut custom, move event, std.sys.Clock.now())?
+            } else { closed = true }
+        }
+    }
+}
+
+priv fn run_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
+    config: TypedController, name: str, input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>,
+    factory: (str, mirror.workqueue.RetryPolicy) -> Result<mirror.workqueue.QueueDriver<K, Q>, Error> from { factory },
+    callback: K -> Result<ReconcileResult, Error>) -> TypedReport
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let workers = typed_workers(config)?
+    let driver = factory(name, config.retry)?
+    let custom = CheckedDriver { driver, keys: Map.new<K, DriverKey>(), attempts: config.retry.attempts }
+    let jobs = std.sync.Channel.new<mirror.workqueue.TypedItem<K>>(workers)
+    defer std.sync.Channel.release(move jobs)
+    let completions = std.sync.Channel.new<TypedCompletion<K>>(workers)
+    defer std.sync.Channel.release(move completions)
+    let credits = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move credits)
+    let incoming = std.sync.Channel.new<Option<TypedRequest<K>>>(1)
+    defer std.sync.Channel.release(move incoming)
+    scope {
+        let forwarder = fork { forward_typed(input, credits, incoming) }
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Keep the dispatcher on the owner task. Blood 0.0.25 loses
+        // driver ownership if the fork loop exits before dispatch.
+        let result: Result<TypedReport, Error> = loop {
+            let worker = fork {
+                scope {
+                    let token = std.tasks.scope_token()
+                    loop {
+                        let item = jobs.recv() ?? break
+                        if token.is_cancelled() { break }
+                        let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
+                        let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
+                        let (outcome, expired) = timed_typed(config.reconcile_timeout_ms) {
+                            typed_outcome(callback(item.key))
+                        }
+                        if observer is .Some(o) { report_typed(o, outcome, started, expired, context) }
+                        if completions.send(TypedCompletion { item, outcome }).is_err() { break }
+                    }
+                }
+            }
+            tasks.push_linear(move worker)
+            if tasks.len() == workers {
+                let outcome = try dispatch_custom(config, workers, mut custom, credits, incoming, jobs, completions)
+                std.tasks.Task.cancel(move forwarder)
+                std.sync.Channel.close(jobs)
+                if outcome.is_err() { std.tasks.scope_token().cancel() }
+                for task in move tasks { std.tasks.Task.join_ok(move task) }
+                let stop = custom.driver.shutdown
+                stop(mut custom.driver.state)
+                break move outcome
+            }
+        }
+        result?
+    }
+}

@@ -1,0 +1,111 @@
+namespace mirror.runtime
+
+priv fn only_added_or_lost(event: ObjectEvent) -> bool {
+    (event.kind is .Added && event.current.is_some() && event.old.is_none()) ||
+        (event.kind is .Lost && event.old.is_some() && event.current.is_none())
+}
+
+test "custom root filter leaves owned events routable and can distinguish relist loss from deletion" {
+    let policy = Predicate.operator(|_obj| true)
+    policy.filter = .Some(only_added_or_lost)
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, keyed: true, initial: true, policy,
+    }
+    let child = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let routes = InformerRoutes { stores: [IndexedStore.new(child)], parents: [0u64], maps: empty_mappings() }
+    let pod = reader_item("pod", "1", "null")
+    replace_level(mut src, mut routes, .None, 0, [pod.clone()])?
+    src.initial = false
+    pod.metadata.version = "2"
+    change_object(mut src, mut routes, .None, 0, pod.clone(), false)?
+    assert src.queue.pending() == 0
+    assert src.store.get_view("pod") is .Some(item) && item.metadata.version == "2"
+    let cm = reader_item("cm", "1", "null")
+    cm.kind = "ConfigMap"
+    cm.metadata.owners = .Some([OwnerReference { version: "v1", kind: "Pod", name: "pod", uid: pod.metadata.uid.clone(), controller: true }])
+    change_object(mut src, mut routes, .None, 1, move cm, false)?
+    assert src.queue.take(0) == .Some("pod")
+    assert src.queue.finish("pod")
+    change_object(mut src, mut routes, .None, 0, move pod, true)?
+    assert src.queue.pending() == 0 && src.store.get_view("pod").is_none()
+    change_object(mut src, mut routes, .None, 0, reader_item("other", "3", "null"), false)?
+    assert src.queue.take(0) == .Some("other")
+    assert src.queue.finish("other")
+    replace_level(mut src, mut routes, .None, 0, [])?
+    assert src.queue.take(0) == .Some("other")
+    assert src.queue.finish("other")
+}
+
+test "predicates compose and distinguish missing metadata values from empty strings" {
+    let old = reader_item("pod", "1", "null")
+    let next = old.clone()
+    next.metadata.version = "2"
+    next.metadata.annotations = .Some(Map.new<str, str>())
+    let same = ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) }
+    assert same.resource_version_changed() && !same.annotations_changed() && !same.labels_changed()
+    let fields = Map.new<str, str>()
+    fields.insert("x", "")
+    next.metadata.annotations = .Some(fields)
+    let changed = ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) }
+    assert changed.annotations_changed() && !changed.generation_changed()
+    assert EventFilters { annotations: true, generation: true }.matches(changed)
+}
+
+test "built-in filters reject duplicates and honor lifecycle exceptions" {
+    let filters = EventFilters {}
+    for name in ["generation", "annotations", "labels", "resource-version"] {
+        filters.add(name)?
+        assert (try filters.add(name)).is_err()
+    }
+    assert (try filters.add("unknown")).is_err()
+    let old = reader_item("pod", "1", "null")
+    let next = reader_item("pod", "2", "null")
+    let labels = EventFilters { labels: true }
+    assert labels.matches(ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) })
+    next.metadata.uid = old.metadata.uid.clone()
+    assert !labels.matches(ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) })
+    next.metadata.deleting = .Some("2026-03-01T10:00:00Z")
+    assert labels.matches(ObjectEvent { kind: .Updated, old: .Some(old), current: .Some(next) })
+}
+
+test "a rejected root relink updates joins and later admitted events repair suppressed drift" {
+    let registry = Registry.new()
+    registry.register(Controller { name: "test", annotation: "mirror" })?
+    let policy = Predicate {
+        registry, eligible: |_obj| true,
+        desired: |_c, obj| .Ok(lookup(obj.metadata.annotations, "input")),
+    }
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, policy,
+        event_filters: EventFilters { generation: true },
+    }
+    let child = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let pair = MappingPair { events: FieldIndex.new(object_name_key), roots: FieldIndex.new(group_keys) }
+    let routes = InformerRoutes {
+        stores: [IndexedStore.new(child)], parents: [], maps: MappingState { pairs: [move pair], routes: [.Join { pair_level: 1 }] },
+    }
+    change_object(mut src, mut routes, .None, 0, reader_item("pod", "1", r#""red""#), false)?
+    change_object(mut src, mut routes, .None, 1, dynamic_item("blue", "1"), false)?
+    let updated = reader_item("pod", "2", r#""blue""#)
+    updated.metadata.uid = "pod-1"
+    let annotations = Map.new<str, str>()
+    annotations.insert("input", "repair")
+    updated.metadata.annotations = .Some(move annotations)
+    change_object(mut src, mut routes, .None, 0, updated.clone(), false)?
+    change_object(mut src, mut routes, .None, 1, dynamic_item("red", "1"), false)?
+    assert src.queue.pending() == 0
+    assert src.store.get_view("pod") is .Some(item) && item.metadata.version == "2"
+    change_object(mut src, mut routes, .None, 1, dynamic_item("blue", "2"), false)?
+    assert src.queue.take(0) == .Some("pod")
+    let .Some(job) = prepare(mut src, "pod")? else { assert false; return }
+    assert job.uid == "pod-1" && job.snapshot.is_none()
+    assert src.queue.finish("pod")
+    updated.metadata.version = "3"
+    updated.metadata.generation = 1
+    change_object(mut src, mut routes, .None, 0, move updated, false)?
+    assert src.queue.take(0) == .Some("pod")
+    let .Some(current) = prepare(mut src, "pod")? else { assert false; return }
+    assert current.snapshot is .Some(item) && item.metadata.version == "3"
+}

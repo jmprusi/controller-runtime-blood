@@ -1,0 +1,112 @@
+namespace mirror.runtime
+
+// Like the shared producer, make one physical store per concrete namespace
+// and retain a single logical registration for queue and dynamic identities.
+priv fn selected_reader_fixture(lifecycle: Lifecycle, dev: Object, prod: Object) -> SharedFeeds from { lifecycle } fails { Error } {
+    let scope = Resource { version: "v1", kind: "Pod", ns: "prod+dev+dev-preview" }
+    let sources = Vec.new<Feed>()
+    let pending = Vec.new<ReaderStore>()
+    let preview = dev.clone()
+    preview.metadata.ns = "dev-preview"
+    preview.metadata.uid = "preview"
+    for obj in [prod.clone(), dev.clone(), preview] {
+        let resource = Resource { version: "v1", kind: "Pod", ns: obj.metadata.ns.clone() }
+        let store = new_reader_store(resource, ["spec.groups", "metadata.name"])?
+        change_reader(mut store, obj, false)?
+        pending.push(move store)
+        sources.push(Feed {
+            resource, controller: "test", selector: "", version: "1",
+            subscribers: Vec.new<Subscription>(), readable: true,
+        })
+    }
+    let stores = Vec.new_linear<std.sync.Mutex<ReaderStore>>()
+    for store in move pending { stores.push_linear(std.sync.Mutex.new(move store)) }
+    let credentials: Vec<FeedKey> = [FeedKey {
+        endpoint: "fixture", ca_file: "", token_file: "", token: "same",
+        collection: "/pods", kind: "Pod", selector: "",
+    }]
+    let feeds = SharedFeeds {
+        lifecycle, dynamic: new_dynamic_registry(move credentials),
+        sources, slots: [[0u64, 1u64, 2u64]], roots: [scope], stores,
+        initial: std.sync.Mutex.new(Vec.new<Initial>()), channels: Vec.new_linear<std.sync.Channel<InformerUpdate>>(),
+    }
+    dynamic_observe(feeds, 0, dev, true)
+    dynamic_observe(feeds, 0, prod, true)
+    move feeds
+}
+
+test "selected reader lists only registered namespaces in lexical key order" {
+    let dev = reader_item("same", "1", r#""red""#)
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let selected = Resource { version: "v1", kind: "Pod", ns: "prod+dev" }
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "red")
+    query.fields.insert("metadata.name", "same")
+    let all = reader.list(root_resource(feeds, 0), query)?
+    assert all.len() == 3 && all[0].metadata.ns == "dev-preview" && all[1].metadata.ns == "dev" && all[2].metadata.ns == "prod"
+    let both = reader.list(selected, query)?
+    assert both.len() == 2 && both[0].metadata.uid == dev.metadata.uid && both[1].metadata.uid == prod.metadata.uid
+    assert (try reader.get(selected, "same")).is_err()
+    assert (try reader.count_matches(selected, WatchSet {}, query)).is_err()
+    assert (try reader.revisions(selected, ["same"])).is_err()
+    for ns in ["*", "dev+other", "dev+dev", "dev+", "dev+*", "dev+-", "dev++prod", ""] {
+        let invalid = Resource { version: "v1", kind: "Pod", ns: ns.clone() }
+        assert (try reader.list(invalid, query)).is_err()
+    }
+    feeds.stores[1].with { mut store => replace_reader(mut store, [])? }
+    let rest = reader.list(selected, query)?
+    assert rest.len() == 1 && rest[0].metadata.uid == prod.metadata.uid
+    let wildcard = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move wildcard)
+    wildcard.stores[0].with { mut store => change_reader(mut store, prod, false)? }
+    let wide = CacheReader { feeds: wildcard, id: 0 }
+    let subset = Resource { version: "v1", kind: "Pod", ns: "dev+staging" }
+    let narrow = wide.list(subset, CacheQuery {})?
+    assert narrow.len() == 1 && narrow[0].metadata.ns == "dev"
+}
+
+test "selected namespaces pin logical roots while validating each physical UID" {
+    let dev = reader_item("same", "1", "null")
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let left = CacheReader { feeds, id: 0, root: .Some(dev) }
+    let right = CacheReader { feeds, id: 0, root: .Some(prod) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let other = Resource { version: "v1", kind: "ConfigMap", ns: "prod" }
+    let subset = Resource { version: "v1", kind: "ConfigMap", ns: "prod+dev" }
+    assert (try left.watch_object(subset, "one", dev)).is_err()
+    assert (try left.watch_object(other, "one", dev)).is_err()
+    let forged = prod.clone()
+    forged.metadata.uid = dev.metadata.uid.clone()
+    assert (try left.watch_object(other, "one", forged)).is_err()
+    assert !left.watch_object(resource, "one", dev)?
+    assert !right.watch_object(other, "one", prod)?
+    let first = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("one", "1")] })?
+    let obj = dynamic_item("one", "2")
+    obj.metadata.ns = "prod"
+    let second = dynamic_publish(feeds, 1, 2, .Replace { items: [obj] })?
+    assert first.len() == 1 && first[0].name == "dev/same"
+    assert second.len() == 1 && second[0].name == "prod/same" && is_ready(lifecycle)
+    let both = left.list(subset, CacheQuery {})?
+    assert both.len() == 2 && both[0].metadata.ns == "dev" && both[1].metadata.ns == "prod"
+    let replacement = reader_item("same", "2", "null")
+    replacement.metadata.uid = "replacement"
+    feeds.stores[1].with { mut store => change_reader(mut store, replacement, false)? }
+    assert !left.watch_object(resource, "stale", dev)?
+    dynamic_observe(feeds, 0, replacement, true)
+    assert !dynamic_valid(feeds, first[0]) && dynamic_valid(feeds, second[0])
+    assert !dynamic_current(feeds, 0, 1) && dynamic_current(feeds, 1, 2)
+    assert (try left.list(subset, CacheQuery {})).is_err()
+    assert right.watch_object(other, "", prod)?
+    assert dynamic_request(feeds, 0).is_none() && dynamic_request(feeds, 1).is_none() && is_ready(lifecycle)
+}

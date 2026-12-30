@@ -1,0 +1,84 @@
+namespace mirror.runtime
+
+// Only the timeout child can access a worker's connection while a callback
+// runs. Keep borrowed readers and callback function values out of the mutex.
+// After joining, the worker recovers discovery state and the actual result,
+// even if the callback handled cancellation and completed successfully.
+priv linear struct TimedClient {
+    session: OwnedClient,
+    completed: Option<Outcome>,
+}
+
+priv fn close_timed(move state: TimedClient) needs { std.sys.Net, std.sys.Poll } {
+    let TimedClient { session, .. } = move state
+    close_session(move session)
+}
+
+priv fn timed_callback<R: Reconciler, M: Managed>(owner: std.sync.Mutex<Option<TimedClient>>,
+    binding: Binding, observer: Observer, keyed: bool, job: Job, r: R, managed: M, with_client: bool, context: Option<ReconcileContext>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator, Requests } {
+    let .Some(local) = move owner.with { mut item => item.take() } else { assert false; return }
+    let TimedClient { session, .. } = move local
+    let api = unpark_client(move session)
+    api.log_context = context.clone()
+    if with_client { api.observer = .Some(observer) }
+    let operator: Option<Predicate> = if with_client { Option.Some(managed.predicate()) } else { Option.None }
+    let completed = run_attempt(mut api, binding, observer, keyed, job, r, operator, true)
+    let local = TimedClient { session: park_client(move api), completed: .Some(move completed) }
+    let old = owner.with { mut item => std.mem.replace(mut item, .Some(move local)) }
+    if move old is .Some(stale) { close_timed(move stale); assert false }
+}
+
+// Even cancellation before the callback starts must retain the queued
+// snapshot's UID. A completed callback always gets the final say.
+priv fn deadline_outcome(move completed: Option<Outcome>, job: Job) -> Outcome from {} {
+    if move completed is .Some(outcome) { return move outcome }
+    let expected = if job.snapshot is .Some(obj) { obj.metadata.uid.clone() } else { job.uid.clone() }
+    .Retry { code: 0, floor_ms: 0, expected }
+}
+
+priv fn timed_worker<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(move api: ApiClient,
+    binding: Binding, pool: Pool, r: R, managed: M, with_client: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } {
+    if pool.observer.lifecycle.consistency.is_some() && pool.observer.reader is .Some(reader) {
+        let cancelled = std.sync.Mutex.new(InterruptedWaits {})
+        defer { let _ = std.sync.Mutex.into_inner(move cancelled) }
+        let observer = pool.observer.to_owned()
+        observer.reader = .Some(CacheReader { interrupted: .Some(cancelled), ..reader })
+        timed_loop(move api, binding, pool, observer, r, managed, with_client)
+    } else { timed_loop(move api, binding, pool, pool.observer, r, managed, with_client) }
+}
+
+priv fn timed_loop<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(move api: ApiClient,
+    binding: Binding, pool: Pool, observer: Observer, r: R, managed: M, with_client: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } {
+    let budget = std.time.millis(pool.config.reconcile_timeout_ms.to_i64())
+    let owner = std.sync.Mutex.new(Option.Some(TimedClient { session: park_client(move api), completed: .None }))
+    defer {
+        if move std.sync.Mutex.into_inner(move owner) is .Some(state) { close_timed(move state) }
+    }
+    loop {
+        let job = pool.jobs.recv() ?? break
+        if std.tasks.scope_cancelled() { break }
+        let started = start_attempt(pool.observer)
+        let context = start_log(pool, job.name, started)
+        let expired = try {
+            with_timeout(budget) { timed_callback(owner, binding, observer, pool.config.keyed, job, r, managed, with_client, context) }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        if observer.reader is .Some(reader) && reader.interrupted is .Some(cancelled) {
+            flush_interrupted(observer.lifecycle, cancelled, expired)
+        }
+        let .Some(state) = move owner.with { mut item => item.take() } else { assert false; break }
+        if expired {
+            let replacement = fresh_connection(state.session.connection)
+            let interrupted = std.mem.replace(mut state.session.connection, move replacement)
+            close_client(move interrupted)
+        }
+        let completed = state.completed.take()
+        let old = owner.with { mut item => std.mem.replace(mut item, .Some(move state)) }
+        if move old is .Some(stale) { close_timed(move stale); assert false }
+        let outcome = deadline_outcome(move completed, job)
+        report_attempt(pool, move job, move outcome, started, expired, context)
+    }
+}

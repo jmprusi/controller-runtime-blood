@@ -1,0 +1,57 @@
+namespace mirror.runtime
+
+test "admission responses preserve UID, dry run and apply a validated JSON patch" {
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"opaque/1","operation":"UPDATE","kind":{"version":"v1","kind":"Pod"},"resource":{"version":"v1","resource":"pods"},"dryRun":true,"object":{"apiVersion":"v1","kind":"Pod"},"oldObject":{"apiVersion":"v1","kind":"Pod"}}}"#
+    let req = admission_request(body, "v1", "Pod", "pods")?
+    assert req.dry_run && req.old_object.is_some() && req.object.is_some()
+    let patch = r#"[{"op":"add","path":"/metadata/labels","value":{"test":"yes"}}]"#
+    let answer = req.respond(AdmissionDecision { allowed: true, patch: patch.clone(), warnings: ["test"] })?
+    let envelope = document(answer.body)?
+    assert answer.code == 200 && envelope.get_field("request")?.is_none()
+    let result = envelope.field("response")?
+    assert result.field("uid")?.as_str()? == "opaque/1"
+    assert result.field("allowed")?.as_bool()?
+    assert result.field("patchType")?.as_str()? == "JSONPatch"
+    let bytes = std.enc.base64_decode_vec(result.field("patch")?.as_str()?, .Standard)?
+    assert std.bytes.to_str(bytes)? == patch
+    let invalid: Option<WebhookResponse> = try req.respond(AdmissionDecision { allowed: true, patch: "[{}]" })
+    assert invalid.is_none()
+    let wrong: Option<AdmissionRequest> = try admission_request(body, "v1", "Deployment", "deployments")
+    assert wrong.is_none()
+}
+
+priv fn identity_conversion(item: ConversionItem) -> Result<str, Error> { .Ok(item.raw.clone()) }
+
+priv fn change_identity(item: ConversionItem) -> Result<str, Error> {
+    if item.source == "lab/v2" { return .Ok(item.raw.clone()) }
+    .Ok(r#"{"apiVersion":"lab/v1","kind":"Widget","metadata":{"name":"other"}}"#)
+}
+
+test "conversion is atomic and never reuses a submitted response or loses numeric precision" {
+    let body = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","request":{"uid":"abc","desiredAPIVersion":"lab/v2","objects":[{"apiVersion":"lab/v2","kind":"Widget","metadata":{"name":"first","uid":"a"}},{"apiVersion":"lab/v1","kind":"Widget","metadata":{"name":"second","uid":"b"},"count":12345678901234567890123}]},"response":{"uid":"","convertedObjects":null,"result":{"metadata":{}}}}"#
+    let versions: Vec<str> = ["lab/v1", "lab/v2"]
+    let yes = conversion_review(body, "Widget", versions, identity_conversion)?
+    let success = document(yes.body)?.field("response")?
+    assert yes.code == 200 && success.field("uid")?.as_str()? == "abc"
+    assert success.field("result")?.field("status")?.as_str()? == "Success"
+    assert yes.body.contains("12345678901234567890123")
+    let objects = success.field("convertedObjects")?
+    let .Some(first) = objects.next_elem()? else { assert false; return }
+    let .Some(second) = objects.next_elem()? else { assert false; return }
+    assert first.field("metadata")?.field("name")?.as_str()? == "first"
+    assert second.field("metadata")?.field("name")?.as_str()? == "second"
+    assert second.field("apiVersion")?.as_str()? == "lab/v2" && objects.next_elem()?.is_none()
+    let no = conversion_review(body, "Widget", versions, change_identity)?
+    let failure = document(no.body)?.field("response")?
+    assert no.code == 200 && failure.field("uid")?.as_str()? == "abc"
+    assert failure.field("result")?.field("status")?.as_str()? == "Failure"
+    assert review_raw(failure.field("convertedObjects")?)? == "[]"
+}
+
+test "conversion field edits preserve large sibling values and reject destination collisions" {
+    let original = r#"{"before":"yes","big":9007199254740993}"#
+    let changed = replace_review_field(original, "before", "after", r#""yes""#)?
+    assert changed == r#"{"after":"yes","big":9007199254740993}"#
+    let collision: Option<str> = try replace_review_field(original, "before", "big", "1")
+    assert collision.is_none()
+}

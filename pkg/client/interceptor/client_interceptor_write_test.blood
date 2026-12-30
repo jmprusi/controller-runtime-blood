@@ -1,0 +1,249 @@
+namespace mirror.runtime
+
+priv const WRITE_VIEW: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"original","resourceVersion":"41","labels":{"example.com/a":"blue"}},"spec":{"value":"draft"},"status":{"seen":9007199254740993}}"#
+
+test "client interceptor write composes in request order and leaves fake clients and conflicting input intact" {
+    let store = watch_store()?
+    defer ApiFake.close(move store)
+    let stream = pod_stream(store, "dev")?
+    defer FakeWatch.close(move stream)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = store.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_write_transform<bool>({ op, body =>
+            if !body.contains("prepared") { return .Err(Error { message: "expected inner edit" }) }
+            .Ok(body.replace("prepared", op.verb))
+        }) { mut outer =>
+            let nested = try outer.with_write_transform<bool>({ _op, body => .Ok(body.replace("draft", "prepared")) }) { mut inner =>
+                let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+                let draft = set_review_field(WATCH_POD, "spec", r#"{"nodeName":"draft"}"#) ?? return false
+                let saved = inner.execute(create, draft) ?? return false
+                let update = Operation { version: "v1", kind: "Pod", ns: "dev", name: "a", verb: "update" }
+                let desired = saved.replace(r#""nodeName":"create""#, r#""nodeName":"draft""#)
+                let updated = inner.execute(update, desired) ?? return false
+                let conflict = execute_request(mut inner, update, desired) ?? return false
+                conflict.code == 409 && updated.contains(r#""nodeName":"update""#) && desired.contains("draft")
+            }
+            nested is .Ok(done) && done
+        }?
+        assert ok && api.interceptors.is_empty()
+        let created = expect_fake_event(stream, "ADDED", "dev", "a")?
+        let changed = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+        assert created.raw.contains(r#""nodeName":"create""#) && changed.raw.contains(r#""nodeName":"update""#)
+        assert created.metadata.uid == changed.metadata.uid && created.metadata.version != changed.metadata.version
+        let .Some(stored) = api.get_object(Resource { version: "v1", kind: "Pod", ns: "dev" }, "a")? else { assert false; return }
+        assert stored.raw == changed.raw && stream.try_next()?.is_none()
+    }
+}
+
+test "client interceptor write runs after defaults and before policy even for typed generated creates" {
+    let preview = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"demo-abc","namespace":"dev","uid":"created","generateName":"demo-"},"spec":{"answer":19}}"#
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "POST", path: "$DEFAULTS_PATH?dryRun=All&fieldManager=controller", reply: preview },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x?dryRun=All&fieldManager=controller", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let checks = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move checks) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut bounded =>
+            let ok = bounded.with_write_transform<bool>({ op, body =>
+                if !op.dry_run || op.ns != "dev" || op.manager != "controller" || !body.contains(r#""namespace":"dev""#) {
+                    return .Err(Error { message: "missing defaults" })
+                }
+                .Ok(body.replace("42", "19"))
+            }) { mut outer =>
+                let nested = try outer.with_interceptor<bool>({ op, body =>
+                    let _ = checks.fetch_add(1, .SeqCst)
+                    if !body.contains(r#""answer":19"#) { return reject_call(op, body) }
+                    ClientDecision.Proceed
+                }) { mut scoped =>
+                    let target = edit_resource().typed<ScopedView>() ?? return false
+                    let options = CreateOptions { generate_name: "demo-" }
+                    let desired = ScopedView { spec: ScopedSpec { answer: 42 } }
+                    let made = scoped.create_typed(target, "", desired, options) ?? return false
+                    let raw = r#"{"metadata":{"name":"x","resourceVersion":"2"},"spec":{"answer":42}}"#
+                    let _ = scoped.execute(defaults_op("update"), raw) ?? return false
+                    made.value.spec.answer == 19 && made.observed.metadata.name == "demo-abc" && desired.spec.answer == 42
+                }
+                nested is .Ok(done) && done
+            }?
+            assert ok && checks.load(.SeqCst) == 2
+        }?
+        assert api.interceptors.is_empty()
+    }
+    let calls = script.verify()?
+    assert calls[1].body.contains(r#""generateName":"demo-""#) && calls[1].body.contains(r#""answer":19"#)
+    assert calls[2].body.contains(r#""answer":19"#) && !calls[2].body.contains("apiVersion")
+}
+
+test "client interceptor write ignores status apply patches reads and alternate subresources" {
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$DEFAULTS_PATH/x?fieldManager=actor", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x/status", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x/status", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "POST", path: "$DEFAULTS_PATH/x/eviction", reply: "{}" },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_write_transform<bool>(unused_transform) { mut scoped =>
+            let op = defaults_op("get")
+            op.ns = "dev"
+            let _ = scoped.execute(op, "") ?? return false
+            op.verb = "patch"
+            let _ = scoped.execute(op, DEFAULTS_PATCH) ?? return false
+            op.verb = "apply"
+            op.manager = "actor"
+            let _ = scoped.execute(op, WRITE_VIEW) ?? return false
+            op.manager = ""
+            op.verb = "update"
+            op.status = true
+            let _ = scoped.execute(op, WRITE_VIEW) ?? return false
+            op.status = false
+            op.subresource = "status"
+            let _ = scoped.execute(op, WRITE_VIEW) ?? return false
+            op.verb = "create"
+            op.subresource = "eviction"
+            let _ = scoped.execute(op, r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"x"}}"#) ?? return false
+            true
+        }?
+        assert ok && api.interceptors.is_empty()
+    }
+    assert script.verify()?.len() == 7
+}
+
+test "client interceptor write rejects invalid input before callback and rejected changes before sending" {
+    let bad = [
+        WRITE_VIEW.replace("Greeting", "Other"), WRITE_VIEW.replace("dev", "qa"),
+        WRITE_VIEW.replace(r#""x""#, r#""z""#), WRITE_VIEW.replace(r#""uid":"#, r#""UID":"other","uid":"#),
+        WRITE_VIEW.replace(r#""metadata":"#, r#""metad\u0061ta":{},"metadata":"#),
+        WRITE_VIEW.replace(r#""value":"#, r#""val\u0075e":2,"value":"#),
+        WRITE_VIEW.replace(r#""status":"#, r#""Status":null,"status":"#),
+        "{}", "[]", r#"{"metadata":{}}"#, r#"{"metadata":null}"#,
+    ]
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let blocked = api.with_write_transform<bool>({ _op, _body =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            .Err(Error { message: "pause", code: 429, retry_after_ms: 75, is_terminal: true })
+        }) { mut scoped =>
+            let update = defaults_op("update")
+            update.ns = "dev"
+            for value in bad {
+                let result: Option<str> = try scoped.execute(update, value)
+                if result.is_some() { return false }
+            }
+            let create = defaults_op("create")
+            create.ns = "dev"
+            check_rejection(mut scoped, update, WRITE_VIEW) && check_rejection(mut scoped, create, WRITE_VIEW)
+        }?
+        assert blocked && calls.load(.SeqCst) == 2 && api.interceptors.is_empty()
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "client interceptor write cannot alter type metadata status or inject duplicate object keys" {
+    let v = WRITE_VIEW
+    let bad = [
+        "", "{}", "[]", "$v$v", v.replace("Greeting", "Other"), v.replace("lab.example/v1", "lab.example/v2"),
+        v.replace(r#""kind":"Greeting","#, ""), v.replace("dev", "qa"), v.replace("original", "duplicate"),
+        v.replace(r#""41""#, r#""42""#), v.replace("blue", "green"), v.replace(r#""x""#, r#""z""#),
+        v.replace("9007199254740993", "9007199254740992"), v.replace(r#""status":"#, r#""previous":"#),
+        v.replace(r#""metadata":"#, r#""Metadata":{},"metadata":"#),
+        v.replace(r#""metadata":"#, r#""m\u0065tadata":{},"metadata":"#),
+        v.replace(r#""value":"#, r#""v\u0061lue":2,"value":"#),
+        v.replace(r#""kind":"#, r#""\u212Aind":"Other","kind":"#),
+        v.replace(r#""status":"#, r#""\u017Ftatus":{},"status":"#),
+    ]
+    let script = ApiScript.new([defaults_discovery(), ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x", reply: v.clone() }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = defaults_op("update")
+        op.ns = "dev"
+        for row in bad {
+            let item = row.clone()
+            let denied = api.with_write_transform<bool>({ _op, _body => .Ok(item.clone()) }) { mut scoped =>
+                let value: Option<str> = try scoped.execute(op, WRITE_VIEW)
+                value.is_none()
+            }?
+            assert denied && api.interceptors.is_empty()
+        }
+        let _ = api.execute(op, WRITE_VIEW)?
+    }
+    let calls = script.verify()?
+    assert calls.len() == 2 && calls[1].body == WRITE_VIEW
+}
+
+test "client interceptor write policy can veto the final body with no fake event or persistence" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let denied = api.with_interceptor<bool>({ op, body =>
+            if body.contains("denied") { return reject_call(op, body) }
+            ClientDecision.Proceed
+        }) { mut policy =>
+            let nested = try policy.with_write_transform<bool>({ _op, body => .Ok(body.replace("draft", "denied")) }) { mut scoped =>
+                let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+                let draft = set_review_field(WATCH_POD, "spec", r#"{"nodeName":"draft"}"#) ?? return false
+                check_rejection(mut scoped, create, draft)
+            }
+            nested is .Ok(done) && done
+        }?
+        assert denied && api.interceptors.is_empty()
+        let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+        assert stream.try_next()?.is_none() && api.get_object(resource, "a")?.is_none()
+    }
+}
+
+test "client interceptor write keeps fake dry runs nonpersistent for create and update" {
+    let store = watch_store()?
+    defer ApiFake.close(move store)
+    let stream = pod_stream(store, "dev")?
+    defer FakeWatch.close(move stream)
+    let visits = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move visits) }
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = store.client()
+        defer ApiClient.close(move api)
+        let draft = set_review_field(WATCH_POD, "spec", r#"{"nodeName":"draft"}"#)?
+        let create = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+        let saved = api.execute(create, draft)?
+        let _ = expect_fake_event(stream, "ADDED", "dev", "a")?
+        let ok = api.with_write_transform<bool>({ op, body =>
+            if !op.dry_run { return .Err(Error { message: "missing dry run" }) }
+            let _ = visits.fetch_add(1, .SeqCst)
+            .Ok(body.replace("draft", "preview"))
+        }) { mut scoped =>
+            let op = create.clone()
+            op.dry_run = true
+            let _ = scoped.execute(op, draft.replace(r#""name":"a""#, r#""name":"b""#)) ?? return false
+            op.name = "a"
+            op.verb = "update"
+            let _ = scoped.execute(op, saved) ?? return false
+            true
+        }?
+        let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+        assert ok && visits.load(.SeqCst) == 2 && stream.try_next()?.is_none()
+        assert api.get_object(resource, "b")?.is_none()
+        assert api.get_object(resource, "a")? is .Some(stored) && stored.raw == saved
+    }
+}

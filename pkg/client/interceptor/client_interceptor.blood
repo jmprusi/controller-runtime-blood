@@ -1,0 +1,194 @@
+namespace mirror.runtime
+
+/// A request rejection skips delegation. A response rejection reports an
+/// error after delegation, without undoing an already committed operation.
+pub enum ClientDecision { Proceed, Reject { error: Error } }
+
+/// The effective Kubernetes status, original HTTP code, retry hint and
+/// detached body. Metadata-only requests always omit the response body.
+pub struct ClientReply {
+    pub code: u64,
+    pub http_code: u64,
+    pub retry_after_ms: u64,
+    pub body: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum HookPhase { Request, Response, Transform, ListTransform, WriteTransform, PatchTransform, Fake }
+priv struct ClientCheck { op: Operation, payload: ClientReply }
+priv enum HookResult { Proceed, Reject { error: Error }, Replace { body: str }, Reply { reply: FakeReply } }
+priv linear struct ClientInterceptor {
+    phase: HookPhase,
+    requests: std.sync.Sink<ClientCheck>,
+    decisions: std.sync.Channel<HookResult>,
+}
+
+priv fn release_hook(move hook: ClientInterceptor) {
+    let ClientInterceptor { requests, decisions, .. } = move hook
+    std.sync.Sink.release(move requests)
+    std.sync.Channel.release(move decisions)
+}
+
+priv fn close_interceptors(move gates: Vec<ClientInterceptor>) {
+    for gate in move gates { release_hook(move gate) }
+}
+
+priv fn pop_interceptor(mut api: ApiClient) {
+    let gate = api.interceptors.pop_linear() ?? return
+    release_hook(move gate)
+}
+
+priv fn hook_result(move decision: ClientDecision) -> HookResult from {} {
+    match move decision {
+        .Proceed => .Proceed,
+        .Reject { error } => .Reject { error },
+    }
+}
+
+/// Inspect validated object requests after discovery and client defaults.
+/// The payload is the prepared JSON for create/update/patch/apply. For a
+/// delete, preconditions and dry run are on the operation. LIST visits each
+/// physical page. A callback can see sensitive payloads.
+///
+/// Runs the check in a private scoped task. It may capture shareable state.
+/// Use PoolTasks and handle failures inside work (or return a Result).
+/// The innermost hook runs first. This scope does not include discovery,
+/// CacheReader hits, log streams, event recorders or consuming watches.
+pub fn ApiClient.with_interceptor<T>(mut api: ApiClient,
+    check: (Operation, str) -> ClientDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .Request, check, ignore_reply, unused_transform, delegate_fake, work)?
+}
+
+/// Inspect each delegated object response before the caller decodes it,
+/// including HTTP errors. Outermost scopes see the response first. A
+/// rejection stops the remaining chain. No response is fabricated for
+/// preflight failures, discovery, transport errors or streaming requests.
+/// A rejected write may already have succeeded. Never retry it blindly.
+pub fn ApiClient.with_response_interceptor<T>(mut api: ApiClient,
+    after: (Operation, ClientReply) -> ClientDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .Response, ignore_request, after, unused_transform, delegate_fake, work)?
+}
+
+/// Substitute the result of a successful named, full-object GET only.
+/// The replacement must preserve type, metadata and status. This affects
+/// subsequent callers in this scope, never the stored object itself.
+pub fn ApiClient.with_get_transform<T>(mut api: ApiClient,
+    transform: (Operation, str) -> Result<str, Error> from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    interceptor_scope<T>(mut api, .Transform, ignore_request, ignore_reply, transform, delegate_fake, work)?
+}
+
+// Forward the caller's closures directly into the worker. A local adapter
+// capturing a higher-order parameter would not be a Shareable capture.
+priv fn ignore_request(_op: Operation, _body: str) -> ClientDecision from {} { .Proceed }
+priv fn ignore_reply(_op: Operation, _reply: ClientReply) -> ClientDecision from {} { .Proceed }
+priv fn unused_transform(_op: Operation, _body: str) -> Result<str, Error> from {} {
+    .Err(Error { message: "unexpected object transform" })
+}
+
+priv fn interceptor_scope<T>(mut api: ApiClient, phase: HookPhase,
+    check: (Operation, str) -> ClientDecision from {},
+    after: (Operation, ClientReply) -> ClientDecision from {},
+    transform: (Operation, str) -> Result<str, Error> from {},
+    fake: (Operation, str) -> FakeDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let requests = std.sync.Channel.new<ClientCheck>(1)
+    defer std.sync.Channel.release(move requests)
+    let decisions = std.sync.Channel.new<HookResult>(1)
+    let answers = decisions.sink()
+    defer std.sync.Sink.release(move answers)
+    api.interceptors.push_linear(ClientInterceptor { phase, requests: requests.sink(), decisions })
+    defer pop_interceptor(mut api)
+    scope {
+        let token = std.tasks.scope_token()
+        let worker = fork {
+            defer std.sync.Sink.close(answers)
+            // An inline-only scheduler cannot service a client concurrently.
+            // Bound the startup handshake so it fails closed in that case.
+            if ready.recv_timeout(1_000_000_000).is_ok() {
+                let _ = answers.try_send(.Proceed)
+                loop {
+                    let req = requests.recv() ?? break
+                    if token.is_cancelled() { break }
+                    let decision = match phase {
+                        .Request => hook_result(check(req.op, req.payload.body)),
+                        .Response => hook_result(after(req.op, req.payload)),
+                        .Fake => fake_result(fake(req.op, req.payload.body)),
+                        .Transform | .ListTransform | .WriteTransform | .PatchTransform => match move transform(req.op, req.payload.body) {
+                            .Ok(body) => HookResult.Replace { body },
+                            .Err(error) => HookResult.Reject { error },
+                        },
+                    }
+                    if token.is_cancelled() || answers.send(move decision).is_err() { break }
+                }
+            }
+        }
+        defer {
+            std.sync.Channel.close(requests)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let _ = ready.try_send(())
+        let gate = api.interceptors[api.interceptors.len()-1]
+        if gate.decisions.recv_timeout(2_000_000_000).is_err() {
+            fail Error { message: "expected a concurrent task scheduler" }
+        }
+        work(mut api)
+    }
+}
+
+priv fn hook_exchange(gate: ClientInterceptor, op: Operation, move payload: ClientReply) -> HookResult from {}
+    fails { Error } {
+    let req = ClientCheck { op: op.clone(), payload }
+    if gate.requests.try_send(move req).is_err() { fail Error { message: "client interceptor stopped" } }
+    let reply = try { gate.decisions.recv()? } catch {
+        std.sync.ChannelClosed { .. } => {
+            // A cancelled read must never authorize the next operation.
+            std.sync.Sink.close(gate.requests)
+            fail Error { message: "client interceptor cancelled" }
+        },
+    }
+    move reply
+}
+
+priv fn run_interceptor(gate: ClientInterceptor, op: Operation, move payload: ClientReply) -> Option<str> from {}
+    fails { Error } {
+    match move hook_exchange(gate, op, move payload)? {
+        .Reply { .. } => fail Error { message: "unexpected fake reply" },
+        .Proceed => .None,
+        .Reject { error } => fail error,
+        .Replace { body } => .Some(move body),
+    }
+}
+
+// Both LIST rows and raw writes may omit TypeMeta. Substitutions have to
+// preserve the original presence of each field as well as its value.
+priv fn check_object_replacement(original: str, replacement: str) fails { Error, std.json.Bad } {
+    let before = document(original)?
+    let after = document(replacement)?
+    unique_patch_keys(after)?
+    check_transform_names(after, false)?
+    for key in ["apiVersion", "kind"] {
+        if before.opt_str(key)? != after.opt_str(key)? || before.get_field(key)?.is_some() != after.get_field(key)?.is_some() {
+            fail Error { message: "object transformation cannot change type" }
+        }
+    }
+    let _ = metadata(after)?
+    if !child_matches(before.field("metadata")?, after.field("metadata")?, true)? || !same_edit_status(before, after)? {
+        fail Error { message: "object transformation cannot change metadata or status" }
+    }
+}
+
+priv fn client_preflight(api: ApiClient, op: Operation, body: str) fails { Error } {
+    let i = api.interceptors.len()
+    while i > 0 {
+        i -= 1
+        let gate = api.interceptors[i]
+        if gate.phase != .Request { continue }
+        let req = ClientReply { http_code: 0, code: 0, retry_after_ms: 0, body: body.clone() }
+        let _ = run_interceptor(gate, op, move req)?
+    }
+}

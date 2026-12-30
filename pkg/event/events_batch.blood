@@ -1,0 +1,131 @@
+namespace mirror.runtime
+
+// Only the recorder's sender holds these writes. Pending batches own their
+// previous confirmed record until the PATCH succeeds or is discarded.
+priv struct EventWrite {
+    event: KubernetesEvent, prev: SeriesRecord, count: u64,
+    observed: u64, due: u64 = 0,
+}
+
+priv fn prepare_event(mut cache: EventSeriesCache, move body: KubernetesEvent, observed: u64) -> EventWrite from {} {
+    let latest = observed
+    let prev = SeriesRecord {}
+    if cache.window_ns > 0 && !body.regarding.uid.is_empty() {
+        let key = series_key(body)
+        if cache.interval_ns != 0 && cache.entries.get_view(key) is .Some(old) {
+            latest = std.num.max(latest, old.observed)
+        }
+        prev = take_series(mut cache, key, latest)
+        // UTC event stamps are fixed-width down to microseconds. The wall
+        // clock can move back independently of the monotonic activity clock.
+        if cache.interval_ns != 0 && prev.stamp > body.stamp { body.stamp = prev.stamp.clone() }
+    }
+    EventWrite { count: prev.count + 1, event: body, prev, observed: latest }
+}
+
+priv fn extend_event_batch(mut cache: EventSeriesCache, key: EventSeriesKey, stamp: str, observed: u64) -> bool {
+    let .Some(old) = cache.pending.get_view(key) else { return false }
+    if old.count == 2147483647 || observed.saturating_sub(old.observed) >= cache.window_ns { return false }
+    let _ = cache.pending.modify(key) { mut write =>
+        write.count += 1
+        write.observed = std.num.max(write.observed, observed)
+        if stamp > write.event.stamp { write.event.stamp = stamp.clone() }
+    }
+    true
+}
+
+priv fn add_event_batch(mut cache: EventSeriesCache, move key: EventSeriesKey, move write: EventWrite, now: u64) {
+    // All batches have the same fixed interval. The first repeat sets
+    // the deadline once, so subsequent repeats cannot starve this key.
+    write.due = now.saturating_add(cache.interval_ns)
+    cache.queue.push(key.clone())
+    cache.pending.insert(move key, move write)
+}
+
+priv fn take_event_batch(mut cache: EventSeriesCache, key: EventSeriesKey) -> Option<EventWrite> from {} {
+    for i in 0..cache.queue.len() {
+        if cache.queue[i] == key {
+            let _ = try cache.queue.remove(i)
+            return cache.pending.remove(key)
+        }
+    }
+    .None
+}
+
+priv fn first_event_batch(cache: EventSeriesCache) -> Option<u64> {
+    if cache.queue.is_empty() { return .None }
+    let .Some(write) = cache.pending.get_view(cache.queue[0]) else { return .None }
+    .Some(write.due)
+}
+
+priv struct EventSink { binding: view Binding, lifecycle: view Lifecycle, id: u64 }
+
+priv fn deliver_event(sink: EventSink, mut client: Client, mut cache: EventSeriesCache, write: EventWrite)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // A buffered receive may still succeed after cancellation.
+    if (try std.tasks.sleep(std.time.nanos(0))).is_err() { return }
+    let sent = send_event(mut client, write, mut cache)
+    if !sent {
+        let stale = std.mem.replace(mut client, binding_client(sink.binding))
+        close_client(move stale)
+    }
+    event_result(sink.lifecycle, sink.id, if sent { "sent" } else { "failed" })
+}
+
+priv fn flush_first(sink: EventSink, mut client: Client, mut cache: EventSeriesCache)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let first = cache.queue[0].clone()
+    let .Some(write) = take_event_batch(mut cache, first) else { return }
+    deliver_event(sink, mut client, mut cache, write)
+}
+
+priv fn stage_event(sink: EventSink, mut client: Client, mut cache: EventSeriesCache, move body: KubernetesEvent,
+    observed: u64, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if cache.interval_ns != 0 && !body.regarding.uid.is_empty() {
+        let key = series_key(body)
+        if extend_event_batch(mut cache, key, body.stamp, observed) { return }
+        if cache.pending.contains(key) && take_event_batch(mut cache, key) is .Some(old) {
+            // Flush expired or full series before the next POST for this key.
+            deliver_event(sink, mut client, mut cache, old)
+        }
+    }
+    let write = prepare_event(mut cache, move body, observed)
+    if cache.interval_ns == 0 || write.count <= 2 {
+        deliver_event(sink, mut client, mut cache, write)
+    } else {
+        if cache.queue.len() >= 64 { flush_first(sink, mut client, mut cache) }
+        let key = series_key(write.event)
+        add_event_batch(mut cache, move key, move write, now)
+    }
+}
+
+priv fn next_observation(events: std.sync.Channel<RepairEvent>, cache: EventSeriesCache)
+    -> Result<RepairEvent, std.sync.RecvTimeoutError> from {} needs { std.sys.Clock } {
+    if first_event_batch(cache) is .Some(due) {
+        let left = due.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return .Err(.Timeout) }
+        return events.recv_timeout(left)
+    }
+    let item = events.recv() ?? return .Err(.Closed)
+    .Ok(move item)
+}
+
+priv fn run_sender(sink: EventSink, events: std.sync.Channel<RepairEvent>, name: str, instance: str, mut cache: EventSeriesCache)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let client = binding_client(sink.binding)
+    defer close_client(move client)
+    loop {
+        let received = next_observation(events, cache)
+        if received is .Err(.Closed) { break }
+        let .Ok(event) = move received else { flush_first(sink, mut client, mut cache); continue }
+        if (try std.tasks.sleep(std.time.nanos(0))).is_err() { return }
+        let now = std.sys.Clock.now()
+        // The channel and the deadline can become ready simultaneously.
+        while first_event_batch(cache) is .Some(due) && due <= now { flush_first(sink, mut client, mut cache) }
+        stage_event(sink, mut client, mut cache, event_body(name, instance, event), event.observed, now)
+    }
+    // A clean one-shot run closes the channel before the existing one-second
+    // drain deadline. Do not wait out the rest of the batch interval.
+    while !cache.queue.is_empty() { flush_first(sink, mut client, mut cache) }
+}

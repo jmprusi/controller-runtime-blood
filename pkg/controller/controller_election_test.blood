@@ -1,0 +1,53 @@
+namespace mirror.runtime
+
+test "controller election overrides inherit the manager default and affect only matching typed tasks" {
+    let m = Manager.requests()
+    m.share_informers = true
+    m.add_runnable("unrelated", true)?
+    let _ = m.register_typed<str>("work", route_source("8001"), TypedController {})?
+    let _ = m.register_typed<str>("hot", route_source("8001"), TypedController {})?
+    let _ = m.register_typed<str>("cold", route_source("8001"), TypedController {})?
+    let _ = m.register_typed<str>("default", route_source("8001"), TypedController {})?
+    m.set_controller_election("work", .All)?
+    m.set_controller_election("hot", .Warm)?
+    m.set_controller_election("cold", .Leader)?
+    assert (try m.set_controller_election("missing", .Warm)).is_err()
+    assert (try m.set_controller_election("work", .Leader)).is_err()
+    assert m.runnables[0].needs_leader && !m.runnables[1].needs_leader && m.runnables[2].needs_leader
+    let immediate = election_groups(m)
+    assert immediate.early == 15 && immediate.late == 0 && immediate.warming == 0
+    m.elect(LeaderElection { identity: "test", ns: "locks", id: "worker", warmup: true })?
+    let groups = election_groups(m)
+    assert groups.early == 11 && groups.late == 4 && groups.warming == 10
+    let limits = cache_deadlines(m, 0, groups.late)
+    assert limits.len() == 1 && limits[0].id == 2
+}
+
+test "informer handoff discards stale snapshots and ignores deletes for an older incarnation" {
+    let keys = Map.new<FeedKey, u64>()
+    keys.insert(FeedKey { endpoint: "one", ca_file: "", token_file: "", token: "", collection: "pods",
+        kind: "Pod", selector: "" }, 0)
+    let plan = open_feed_handoffs(move keys)
+    defer close_feed_handoffs(move plan)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    install_handoff(plan, 0, target, [reader_item("retired", "1", "[]")], "2")?
+    let changed = plan.states[0].with { mut state =>
+        try update_handoff(mut state, target, .Expired, "")
+    }
+    assert !changed?
+    assert plan.states[0].with { mut state => state.current.is_none() }
+    install_handoff(plan, 0, target, [reader_item("b", "3", "[]"), reader_item("a", "4", "[]")], "5")?
+    let deleted = plan.states[0].with { mut state =>
+        try update_handoff(mut state, target, .Delete { obj: reader_item("a", "6", "[]") }, "")
+    }
+    assert !deleted?
+    let snapshot = join_handoff(plan, 0)?
+    assert snapshot.items.len() == 2 && snapshot.items[0].metadata.name == "a" && snapshot.items[1].metadata.name == "b"
+    assert snapshot.version == "6" && snapshot.items[0].metadata.version == "4"
+    assert (try join_handoff(plan, 0)).is_err()
+    let after = plan.states[0].with { mut state =>
+        try update_handoff(mut state, target, .Delete { obj: reader_item("a", "7", "[]") }, "")
+    }
+    assert after?
+    assert plan.states[0].with { mut state => state.current.is_none() }
+}

@@ -1,0 +1,64 @@
+namespace bloodclient
+
+// Create a ConfigMap through the typed API. The returned observation
+// includes fields the public consumer does not model.
+@derive(std.Json)
+priv struct CreateMapMetadata {
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(rename: "generateName", omit_empty) prefix: str = "",
+    @std.Json(rename: "namespace", omit_empty) ns: str = "",
+    @std.Json(omit_empty) uid: str = "",
+    @std.Json(rename: "resourceVersion", omit_empty) revision: str = "",
+    @std.Json(omit_empty) labels: Map<str, str> = Map.new<str, str>(),
+    @std.Json(omit_empty) annotations: Map<str, str> = Map.new<str, str>(),
+}
+
+@derive(std.Json)
+priv struct CreateConfigMap {
+    @std.Json(rename: "apiVersion", omit_empty) version: str = "",
+    @std.Json(omit_empty) kind: str = "",
+    @std.Json(omit_empty) metadata: Option<CreateMapMetadata> = .None,
+    @std.Json(omit_empty) data: Map<str, str> = Map.new<str, str>(),
+    @std.Json(omit_empty) status: Map<str, str> = Map.new<str, str>(),
+}
+
+@derive(std.Json)
+priv struct CreateInput {
+    ns: str, name: str, generate: str, desired: str,
+    manager: str, validation: str, dry: bool,
+}
+
+@derive(std.Json)
+priv struct CreatedPair { observed: str, value: str }
+
+priv fn create_config_map(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<CreateInput>(body)?
+    let desired = std.json.decode<CreateConfigMap>(input.desired)?
+    let api = if endpoint.starts_with("--kubeconfig=") {
+        mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig { path: endpoint[13..].clone() })?
+    } else {
+        mirror.runtime.ApiClient.open(endpoint, "", "")?
+    }
+    defer mirror.runtime.ApiClient.close(move api)
+    let result = try {
+        let target = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: input.ns.clone() }
+        let binding = target.typed<CreateConfigMap>()?
+        let options = mirror.runtime.CreateOptions {
+            generate_name: input.generate.clone(), field_manager: input.manager.clone(),
+            field_validation: input.validation.clone(), dry_run: input.dry,
+        }
+        let created = api.create_typed(binding, input.name, desired, options)?
+        std.json.encode(CreatedPair {
+            observed: created.observed.raw.clone(), value: std.json.encode(created.value),
+        })
+    } catch {
+        mirror.runtime.Error { http_code: 409, code: 409, .. } => "conflict",
+        mirror.runtime.Error { http_code: 503, code: 503, .. } => "unavailable",
+        mirror.runtime.Error { http_code: 0, code: 0, .. } => "rejected",
+        std.json.Bad { .. } => "rejected",
+        e => fail e,
+    }
+    std.sys.Stdio.write_out(result)?
+}

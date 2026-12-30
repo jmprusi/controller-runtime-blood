@@ -1,0 +1,83 @@
+namespace mirror.runtime
+
+/// A bare field followed by .field, [*] array steps or ["key"] literal
+/// lookups. Quoted keys are Kubernetes qualified names, without escapes.
+/// Values preserve encounter order and repeated nonempty strings.
+pub struct FieldPath { priv fields: Vec<str> }
+
+pub fn FieldPath.parse(path: str) -> FieldPath from {} fails { Error } {
+    FieldPath { fields: field_path(path)? }
+}
+
+pub fn FieldPath.values(path: FieldPath, obj: Object) -> Vec<str> from {} {
+    if path.fields.len() == 2 && path.fields[0] == "metadata" && path.fields[1] == "name" {
+        return object_name_key(obj)
+    }
+    let keys = path_keys(obj, path.fields) ?? Vec.new<str>()
+    keys.retain { key => !key.is_empty() }
+    keys
+}
+
+priv fn field_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+// Neither a bare field nor a literal key can be "*", so it represents
+// array expansion in the compiled path.
+priv fn field_path(path: str) -> Vec<str> from {} fails { Error } {
+    let fields = Vec.new<str>()
+    let i = 0u64
+    loop {
+        let start = i
+        while i < path.len() && field_byte(path.byte(i)) { i += 1 }
+        if i == start { fail Error { message: "expected a mapping field" } }
+        fields.push(path[start..i].clone())
+        while i < path.len() && path.byte(i) == '[' {
+            i += 1
+            if i + 1 >= path.len() { fail Error { message: "incomplete mapping field step" } }
+            if path.byte(i) == '*' && path.byte(i + 1) == ']' {
+                fields.push("*")
+                i += 2
+                continue
+            }
+            if path.byte(i) != '"' { fail Error { message: "expected [*] or a quoted map key" } }
+            i += 1
+            let key = i
+            while i < path.len() && path.byte(i) != '"' { i += 1 }
+            if i + 1 >= path.len() || path.byte(i + 1) != ']' || !valid_label(path[key..i], "") {
+                fail Error { message: "invalid mapping key" }
+            }
+            fields.push(path[key..i].clone())
+            i += 2
+        }
+        if i == path.len() { return move fields }
+        if path.byte(i) != '.' { fail Error { message: "invalid mapping field" } }
+        i += 1
+    }
+}
+
+// A label's optional DNS prefix follows different rules from its name.
+priv fn label_part(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if i == 0 || i + 1 == s.len() || (b != '-' && b != '_' && b != '.') { return false }
+    }
+    true
+}
+
+pub fn valid_label(key: str, value: str) -> bool {
+    if !value.is_empty() && !label_part(value) { return false }
+    let pair = std.text.split_once(key, "/") ?? return label_part(key)
+    valid_name(pair.before, true) && label_part(pair.after)
+}
+
+test "cache fields preserve document order and skip empty strings" {
+    let path = FieldPath.parse("spec.keys")?
+    let obj = Object { data: .None, raw: r#"{"spec":{"keys":["",4,"z","a","z"]}}"# }
+    assert path.values(obj) == ["z", "a", "z"]
+    assert valid_label("stable.example/Team_1", "")
+    assert !valid_label("invalid_/name", "v")
+    assert !valid_label("team", "-bad")
+}

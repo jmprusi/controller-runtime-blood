@@ -1,0 +1,168 @@
+namespace mirror.runtime
+
+// Only the handle crosses the network call. No mutex is held during I/O.
+@derive(Copy)
+priv struct CacheTicket { slot: u64, id: u64, generation: u64 = 0 }
+
+priv struct WriteAck {
+    key: str,
+    revision: u64 = 0,
+    deleted: str = "",
+}
+
+priv fn reserve_cache_write(mut state: CacheProgress, move write: PendingWrite) -> u64 fails { Error } {
+    if state.active.len() + state.pending.len() + state.deletes.len() >= MAX_CACHE_WRITES {
+        fail Error { message: "too many unobserved writes on this cache feed" }
+    }
+    state.sequence += 1
+    state.active.insert(state.sequence, move write)
+    state.sequence
+}
+
+priv fn write_barrier(reader: CacheReader, target: Resource) -> Option<DynamicBarrier> {
+    let feeds = reader.feeds
+    if reader_slot(reader, target) is .Some(index) {
+        if !feeds.sources[index].consistent { return .None }
+        return .Some(DynamicBarrier { slot: index, generation: 0 })
+    }
+    let registration = reader.id
+    if !dynamic_barrier_enabled(feeds, registration, target) { return .None }
+    feeds.dynamic.state.with { mut state =>
+        dynamic_barrier(state, feeds.sources.len(), registration, target)
+    }
+}
+
+priv fn begin_cache_write(observer: Option<view Observer>, op: Operation, body: str) -> Option<CacheTicket> from {}
+    fails { Error, std.json.Bad } {
+    let .Some(obs) = observer else { return .None }
+    let .Some(reader) = obs.reader else { return .None }
+    if reader.feeds.progress.is_empty() || op.disable_read_your_writes || op.dry_run ||
+        (!op.subresource.is_empty() && op.subresource != "status") ||
+        (!has_body(op) && op.verb != "delete-collection" && (op.verb != "delete" || op.precondition_uid.is_empty())) { return .None }
+    let target = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    let .Some(cut) = write_barrier(reader, target) else { return .None }
+    if op.verb == "delete-collection" { fail Error { message: "read-your-writes requires named deletes on a tracked collection" } }
+    let DynamicBarrier { slot, generation } = cut
+    let feeds = reader.feeds
+    let name = op.name.clone()
+    if op.verb == "create" {
+        if document(body)?.get_field("metadata")? is .Some(meta) { name = meta.str_or("name", "")? }
+    }
+    let key = if generation != 0 || name.is_empty() { name.clone() } else { scope_key(feeds.sources[slot].resource.ns, op.ns, name) }
+    let write = PendingWrite { key, uid: op.precondition_uid.clone(), before: cache_revision(op.precondition_resource_version) }
+    feeds.progress[slot].with { mut state =>
+        if state.generation != generation { return .None }
+        let id = reserve_cache_write(mut state, move write)?
+        .Some(CacheTicket { slot, id, generation })
+    }
+}
+
+priv fn write_ack(scope: str, op: Operation, reply: Response) -> Option<WriteAck> from {} fails { Error, std.json.Bad } {
+    if reply.code < 200 || reply.code >= 300 { return .None }
+    if op.verb == "delete" && (reply.code == 204 || reply.body.is_empty()) {
+        return .Some(WriteAck { key: scope_key(scope, op.ns, op.name), deleted: op.precondition_uid.clone() })
+    }
+    let doc = document(reply.body)?
+    let kind = doc.str_or("kind", "")?
+    if kind == "Status" {
+        // Preserve the normal API error path even for a 2xx failure Status.
+        if doc.str_or("status", "")? == "Failure" { return .None }
+        if op.verb == "delete" {
+            return .Some(WriteAck { key: scope_key(scope, op.ns, op.name), deleted: op.precondition_uid.clone() })
+        }
+    }
+    if !op.subresource.is_empty() && op.subresource != "status" {
+        return .Some(subresource_ack(scope, op, reply.body)?)
+    }
+    let meta = doc.field("metadata")?
+    let name = meta.str_or("name", "")?
+    if doc.str_or("apiVersion", "")? != op.version || kind != op.kind || meta.str_or("namespace", "")? != op.ns ||
+       !object_name(name) || (!op.name.is_empty() && name != op.name) ||
+       (op.verb == "delete" && meta.str_or("uid", "")? != op.precondition_uid) {
+        fail Error { message: "unexpected write acknowledgement identity" }
+    }
+    let key = scope_key(scope, op.ns, name)
+    let rv = meta.str_or("resourceVersion", "")?
+    if op.verb == "delete" && rv.is_empty() {
+        return .Some(WriteAck { key, deleted: op.precondition_uid.clone() })
+    }
+    let revision = cache_revision(rv)
+    if revision == 0 { fail Error { message: "read-your-writes requires a positive numeric resourceVersion" } }
+    .Some(WriteAck { key, revision })
+}
+
+priv fn complete_cache_write(mut state: CacheProgress, id: u64, ack: Option<WriteAck>) fails { Error } {
+    let .Some(write) = state.active.remove(id) else { return }
+    let mismatch = if ack is .Some(result) { !write.key.is_empty() && write.key != result.key } else { false }
+    if !mismatch && ack is .Some(result) {
+        if result.revision > state.observed {
+            let previous = state.pending.get_cloned(result.key) ?? 0
+            if result.revision > previous { state.pending.insert(result.key.clone(), result.revision) }
+        }
+        if !result.deleted.is_empty() && !write.observed_delete {
+            state.deletes.insert(CacheDelete { key: result.key.clone(), uid: result.deleted.clone() }, write.before)
+        }
+    }
+    for i in 0..state.waiters.len() {
+        if id > state.waiters[i].cut.through || !covers_write(state.waiters[i].cut.key, write.key) { continue }
+        state.waiters[i].cut.active -= 1
+        if !mismatch && ack is .Some(result) && covers_write(state.waiters[i].cut.key, result.key) {
+            state.waiters[i].cut.minimum = std.num.max<u64>(state.waiters[i].cut.minimum, result.revision)
+            if !result.deleted.is_empty() && !write.observed_delete {
+                state.waiters[i].cut.deletes.push(CacheDelete { key: result.key.clone(), uid: result.deleted.clone() })
+            }
+        }
+    }
+    wake_cache_waiters(state)
+    if mismatch { fail Error { message: "unexpected write acknowledgement identity" } }
+}
+
+priv fn cancel_cache_write(observer: Option<view Observer>, ticket: CacheTicket) {
+    if observer is .Some(obs) && obs.reader is .Some(reader) {
+        reader.feeds.progress[ticket.slot].with { mut state =>
+            if state.generation == ticket.generation { let _ = try complete_cache_write(mut state, ticket.id, .None) }
+        }
+    }
+}
+
+priv fn finish_cache_write(observer: Option<view Observer>, ticket: CacheTicket, op: Operation, reply: Response)
+    fails { Error, std.json.Bad } {
+    let .Some(obs) = observer else { return }
+    let .Some(reader) = obs.reader else { return }
+    let ack = try {
+        if ticket.generation == 0 { write_ack(reader.feeds.sources[ticket.slot].resource.ns, op, reply)? }
+        else { write_ack(op.ns, op, reply)? }
+    } catch {
+        err => { cancel_cache_write(observer, ticket); fail err },
+    }
+    reader.feeds.progress[ticket.slot].with { mut state =>
+        if state.generation == ticket.generation { complete_cache_write(mut state, ticket.id, ack)? }
+    }
+}
+
+/// Run a write through this worker's normal transport and discovery while
+/// excluding it from cache consistency tracking. The prior policy is restored
+/// on success and on error. Use the reader's separate opt-out for reads.
+pub fn ApiClient.without_read_your_writes<T>(mut api: ApiClient,
+    work: (mut ApiClient) -> T from {} fails E) -> T from {} fails E {
+    let before = api.bypass_writes
+    api.bypass_writes = true
+    defer { api.bypass_writes = before }
+    work(mut api)?
+}
+
+
+priv fn tracked_annotation_patch(binding: Binding, mut client: Client, key: str, body: str, observer: Observer, obj: Object)
+    -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = obj.operation("patch")
+    let ticket = begin_cache_write(.Some(observer), op, body)?
+    let result = try { binding_patch(binding, mut client, key, body)? } catch {
+        err => {
+            if ticket is .Some(write) { cancel_cache_write(.Some(observer), write) }
+            fail err
+        },
+    }
+    if ticket is .Some(write) { finish_cache_write(.Some(observer), write, op, result)? }
+    move result
+}

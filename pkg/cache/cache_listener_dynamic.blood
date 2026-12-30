@@ -1,0 +1,89 @@
+namespace mirror.runtime
+
+// Registry -> listener hub, never the reverse. Removal runs under the same
+// lock as attach and publication. A reused slot cannot inherit old sinks.
+priv fn retire_dynamic_listeners(mut source: DynamicSource, listeners: std.sync.Mutex<ListenerHub>, slot: u64) {
+    let removed = listeners.with { mut hub =>
+        let count = 0u64
+        let i = hub.subscriptions.len()
+        while i > 0 {
+            i -= 1
+            let entry = hub.subscriptions[i]
+            if entry.slot != slot || active_dynamic(source, entry.controller) { continue }
+            let sub = hub.subscriptions.swap_remove(i) ?? continue
+            stop_listener(move sub)
+            count += 1
+        }
+        count
+    }
+    source.store.listener_count -= removed
+}
+
+priv fn stop_dynamic_listener(listener: CacheListener) {
+    let index = listener.slot - listener.feeds.sources.len()
+    listener.feeds.dynamic.state.with { mut state =>
+        if is_current(state, index, listener.generation) {
+            detach_listener(mut state.sources[index].store, listener)
+        }
+    }
+}
+
+priv fn replay_dynamic_listener(task: CacheResync, ns: str) -> bool {
+    let index = task.slot - task.feeds.sources.len()
+    task.feeds.dynamic.state.with { mut state =>
+        if !is_current(state, index, task.generation) { return false }
+        replay_listener(mut state.sources[index].store, task, ns)
+    }
+}
+
+priv fn dynamic_listener_target(state: DynamicState, reader: CacheReader, resource: Resource)
+    -> DynamicBarrier fails { Error } {
+    if reader.root is .Some(root) {
+        let scope = root_resource(reader.feeds, reader.id).ns
+        for source in state.retired {
+            if dynamic_resource(source.store.resource, resource) && dynamic_pin(source, scope, reader.id, root) {
+                fail retired_feed_error()
+            }
+        }
+    }
+    let base = reader.feeds.sources.len()
+    if dynamic_barrier(state, base, reader.id, resource) is .Some(target) &&
+        active_dynamic(state.sources[target.slot - base], reader.id) {
+        return target
+    }
+    fail Error { reason: "DynamicListenerUnavailable", message: "dynamic listener requires an active, synchronized dependency" }
+}
+
+priv fn install_dynamic_listener(mut state: DynamicState, listener: CacheListener, id: u64,
+    ns: str, capacity: u64) fails { Error } {
+    let index = listener.slot - listener.feeds.sources.len()
+    if !is_current(state, index, listener.generation) || !active_dynamic(state.sources[index], id) {
+        fail retired_feed_error()
+    }
+    install_listener(mut state.sources[index].store, listener, id, ns, capacity)?
+}
+
+/// Subscribe to one active, synchronized dependency of this controller.
+/// Like list, notifications cover all rows of that filtered feed, including
+/// those outside an individual root's watch keys. Does not start or pin a
+/// watch. Dropping this controller's last dependency or handle stops it
+/// after buffered events, even when another controller keeps the feed live.
+pub fn CacheReader.listen_dynamic(reader: CacheReader, resource: Resource, capacity: u64)
+    -> CacheListener from { reader } fails { Error } {
+    resource.validate_collection()?
+    if multi_scope(resource.ns) || capacity == 0 || capacity > 16384 {
+        fail Error { message: "listen_dynamic requires one feed and capacity 1..16384" }
+    }
+    let selected = reader.feeds.dynamic.state.with { mut state => try dynamic_listener_target(state, reader, resource) }
+    let target = move selected?
+    if !reader.bypass_writes && dynamic_barrier_enabled(reader.feeds, reader.id, resource) {
+        wait_for_writes(reader, target.slot, "", target.generation)?
+    }
+    let listener = pending_listener(reader.feeds, target.slot, target.generation, capacity)
+    errdefer CacheListener.close(move listener)
+    let result = reader.feeds.dynamic.state.with { mut state =>
+        try install_dynamic_listener(mut state, listener, reader.id, resource.ns, capacity)
+    }
+    if move result is .Err(err) { fail err }
+    move listener
+}

@@ -1,0 +1,100 @@
+namespace greeting
+
+// Exercise the exported application directly. Each run has an independent
+// discovery cache, no endpoint and a finite sequence of permitted requests.
+priv const INPUT_ROOT: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"hello","namespace":"dev","uid":"owner","resourceVersion":"12","generation":2,"finalizers":["lab.example/greeting"]},"spec":{"message":"Hello from Blood"}}"#
+priv const GREETING_API: str = r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true},{"name":"greetings/status","kind":"Greeting","namespaced":true,"verbs":["patch"]}]}"#
+priv const CORE_API: str = r#"{"groupVersion":"v1","resources":[{"name":"configmaps","kind":"ConfigMap","namespaced":true}]}"#
+priv const CM_PATH: str = "/api/v1/namespaces/dev/configmaps"
+priv const STATUS_PATH: str = "/apis/lab.example/v1/namespaces/dev/greetings/hello/status"
+
+priv fn greeting_steps() -> Vec<mirror.runtime.ApiStep> {
+    [
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API },
+        mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH/hello", status: 404,
+            reply: r#"{"kind":"Status","apiVersion":"v1","code":404,"reason":"NotFound","status":"Failure"}"# },
+    ]
+}
+
+test "offline Greeting creates a controlled child and patches the observed status" {
+    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let steps = greeting_steps()
+    steps.push(mirror.runtime.ApiStep { method: "POST", path: CM_PATH, status: 201, reply: "{}" })
+    steps.push(mirror.runtime.ApiStep { method: "PATCH", path: STATUS_PATH, reply: "{}" })
+    let script = mirror.runtime.ApiScript.new(move steps)?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, GreetingOperator(false, false) } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        let result = mirror.runtime.Operator.reconcile("greetings", root, mut api, .None)?
+        assert result.requeue_after_ms == 0
+    }
+    let calls = script.verify()?
+    assert calls[3].media == "application/json"
+    let child = std.json.Cursor.new(calls[3].body)
+    assert child.field("metadata")?.field("name")?.as_str()? == "hello"
+    let owners = child.field("metadata")?.field("ownerReferences")?
+    let .Some(owner) = owners.next_elem()? else { assert false; return }
+    assert owner.field("uid")?.as_str()? == "owner" && owner.field("controller")?.as_bool()?
+    assert owners.next_elem()?.is_none()
+    assert child.field("data")?.field("message")?.as_str()? == "Hello from Blood"
+    assert calls[4].media == "application/merge-patch+json"
+    let patch = std.json.Cursor.new(calls[4].body)
+    assert patch.field("metadata")?.field("resourceVersion")?.as_str()? == "12"
+    assert patch.field("status")?.field("observedGeneration")?.as_u64()? == 2
+    assert patch.field("status")?.field("ready")?.as_bool()?
+}
+
+test "offline Greeting returns a conflict to the queue without declaring readiness" {
+    let root = mirror.runtime.Object.from_json(INPUT_ROOT)?
+    let steps = greeting_steps()
+    steps.push(mirror.runtime.ApiStep { method: "POST", path: CM_PATH, status: 409, reply:
+        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"AlreadyExists","code":409}"# })
+    let script = mirror.runtime.ApiScript.new(move steps)?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, GreetingOperator(false, false) } {
+        let api = script.client()
+        defer mirror.runtime.ApiClient.close(move api)
+        try {
+            let _ = mirror.runtime.Operator.reconcile("greetings", root, mut api, .None)?
+            assert false
+        } catch {
+            mirror.runtime.Error { code, reason, .. } => { assert code == 409 && reason == "AlreadyExists" },
+            err => fail err,
+        }
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "offline Greeting can read a paginated list and a finite metadata watch" {
+    let steps = Vec.new<mirror.runtime.ApiStep>()
+    steps.push(mirror.runtime.ApiStep { method: "GET", path: "/api/v1", reply: CORE_API })
+    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?limit=1",
+        reply: r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"7","continue":"two"},"items":[]}"# })
+    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?continue=two&limit=1",
+        reply: r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"7"},"items":[{"metadata":{"namespace":"dev","name":"one","uid":"i","resourceVersion":"6"}}]}"# })
+    steps.push(mirror.runtime.ApiStep { method: "GET", path: "$CM_PATH?resourceVersion=7&watch=true",
+        reply: r#"{"type":"MODIFIED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"one","namespace":"dev","uid":"i","resourceVersion":"8"},"data":{"irrelevant":"omit"}}}"# })
+    let script = mirror.runtime.ApiScript.new(move steps)?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+        let list = try { api.list_objects(resource, mirror.runtime.ListOptions { limit: 1 })? } catch {
+            err => { mirror.runtime.ApiClient.close(move api); fail err },
+        }
+        assert list.items.len() == 1 && list.items[0].metadata.name == "one"
+        let stream = mirror.runtime.ApiClient.watch(move api, mirror.runtime.Operation {
+            verb: "watch", version: "v1", kind: "ConfigMap", ns: "dev", version_cursor: list.resource_version, metadata_only: true,
+        })?
+        defer mirror.runtime.ApiWatch.close(move stream)
+        let .Some(event) = stream.next()? else { assert false; return }
+        assert event.contains("PartialObjectMetadata") && !event.contains("irrelevant")
+        assert stream.next()?.is_none()
+    }
+    let calls = script.verify()?
+    assert calls[3].accept.contains("PartialObjectMetadata")
+}

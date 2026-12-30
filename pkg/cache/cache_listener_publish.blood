@@ -1,0 +1,69 @@
+namespace mirror.runtime
+
+// Called only with the store locked. try_send never waits for a consumer,
+// and no application code executes here. Overflow drops just that sink.
+priv fn notify_listeners(mut hub: ListenerHub, slot: u64, ns: str, notice: CacheNotice) -> u64 {
+    let removed = 0u64
+    let i = hub.subscriptions.len()
+    while i > 0 {
+        i -= 1
+        let entry = hub.subscriptions[i]
+        if entry.slot != slot || !scope_accepts(entry.ns, ns) { continue }
+        if entry.events.try_send(notice.clone()).is_err() {
+            let stale = hub.subscriptions.swap_remove(i) ?? continue
+            release_listener(move stale)
+            removed += 1
+        }
+    }
+    removed
+}
+
+priv fn publish_notice(mut store: ReaderStore, listeners: std.sync.Mutex<ListenerHub>, slot: u64, ns: str, move event: CacheNotice) {
+    let removed = listeners.with { mut hub => notify_listeners(mut hub, slot, ns, event) }
+    store.listener_count -= removed
+}
+
+priv fn publish_live_notice(mut store: ReaderStore, listeners: std.sync.Mutex<ListenerHub>, slot: u64, key: str,
+    move previous: Option<Object>, obj: Object, deleted: bool) {
+    // change_static_reader has already checked identity, resourceVersion,
+    // and deletion UID. Infer acceptance from its committed post-image.
+    if deleted {
+        if previous.is_none() || store.objects.contains(key) { return }
+        let event = CacheNotice { event_type: "DELETED", previous: .Some(obj.clone()) }
+        publish_notice(mut store, listeners, slot, obj.metadata.ns, move event)
+        return
+    }
+    if previous is .Some(old) && old.metadata.version == obj.metadata.version { return }
+    let kind = if previous.is_none() { "ADDED" } else { "MODIFIED" }
+    let event = CacheNotice { event_type: kind, previous, current: .Some(obj.clone()) }
+    publish_notice(mut store, listeners, slot, obj.metadata.ns, move event)
+}
+
+// An authoritative replacement reports missing keys using their last
+// cached image. Like client-go's late handler, it replays retained keys
+// as updates even if their resourceVersion did not change.
+priv fn publish_relist_notices(mut store: ReaderStore, listeners: std.sync.Mutex<ListenerHub>, slot: u64, previous: ReaderStore) {
+    if previous.listener_count == 0 { return }
+    store.listener_count = previous.listener_count
+    let old_keys = previous.objects.keys()
+    old_keys.sort()
+    for key in old_keys {
+        if store.listener_count == 0 { return }
+        if store.objects.contains(key) { continue }
+        let .Some(old) = previous.objects.get_cloned(key) else { continue }
+        let ns = old.metadata.ns.clone()
+        let event = CacheNotice { event_type: "DELETED", tombstone: true, previous: .Some(move old) }
+        publish_notice(mut store, listeners, slot, ns, move event)
+    }
+    let keys = store.objects.keys()
+    keys.sort()
+    for key in keys {
+        if store.listener_count == 0 { return }
+        let .Some(obj) = store.objects.get_cloned(key) else { continue }
+        let ns = obj.metadata.ns.clone()
+        let old = previous.objects.get_cloned(key)
+        let kind = if old.is_none() { "ADDED" } else { "MODIFIED" }
+        let event = CacheNotice { event_type: kind, previous: old, current: .Some(move obj) }
+        publish_notice(mut store, listeners, slot, ns, move event)
+    }
+}

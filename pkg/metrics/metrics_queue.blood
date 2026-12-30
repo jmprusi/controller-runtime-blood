@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+priv fn retire_queue(lifecycle: Lifecycle, id: u64) {
+    if lifecycle.queues is .Some(meters) {
+        meters[id].with { mut q => q.retire() }
+    }
+}
+
+priv fn close_queue_measures(move items: Vec<std.sync.Mutex<mirror.workqueue.QueueMetrics>>) {
+    for slot in move items { let _ = std.sync.Mutex.into_inner(move slot) }
+}
+
+priv fn controller_queue(pool: Pool, binding: Binding, policy: Predicate) -> mirror.workqueue.Queue from { pool } fails { Error } {
+    let q = if pool.observer.lifecycle.queues is .Some(queues) {
+        mirror.workqueue.Queue.with_metrics(pool.config.retry, binding.resource.ns, policy.rate_limiter, queues[pool.observer.id])
+    } else { mirror.workqueue.Queue.with_limiter(pool.config.retry, binding.resource.ns, policy.rate_limiter) }
+    if policy.ready_queue is .Some(factory) {
+        if !q.use_ready_queue(pool.observer.name, binding.resource.ns, factory) {
+            fail Error.terminal("ready queue must start empty")
+        }
+    }
+    if policy.delay_queue is .Some(factory) {
+        if !q.use_delay_queue(pool.observer.name, binding.resource.ns, factory) {
+            fail Error.terminal("delay queue must start empty")
+        }
+    }
+    if policy.queue_driver is .Some(hooks) && !q.use_driver(pool.observer.name, binding.resource.ns, hooks) {
+        fail Error.terminal("workqueue rejected work or returned invalid state")
+    }
+    q
+}
+
+priv fn check_workqueue(q: mirror.workqueue.Queue) fails { Error } {
+    if q.valid() { return }
+    if q.has_driver() { fail Error.terminal("workqueue rejected work or returned invalid state") }
+    fail Error.terminal("workqueue returned inconsistent storage")
+}
+
+priv fn queue_family(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP workqueue_$name $help\n# TYPE workqueue_$name $kind\n")
+}
+
+// The same bounds as prometheus.ExponentialBuckets(10e-9, 10, 12).
+priv fn queue_histogram(mut out: std.bytes.Bytes, controller: str, name: str, h: mirror.workqueue.QueueDuration) {
+    let labels = "controller=\"$controller\",name=\"$controller\""
+    duration_histogram(mut out, "workqueue_$name", labels, h)
+}
+
+priv fn duration_histogram(mut out: std.bytes.Bytes, name: str, labels: str, h: mirror.workqueue.QueueDuration) {
+    let count = 0u64
+    for i in 0..13 {
+        let le = match i {
+            0 => "1e-08", 1 => "1e-07", 2 => "1e-06",
+            3 => "9.999999999999999e-06", 4 => "9.999999999999999e-05",
+            5 => "0.001", 6 => "0.01", 7 => "0.1",
+            8 => "1", 9 => "10", 10 => "100", 11 => "1000",
+            _ => "+Inf",
+        }
+        count += h.counts[i]
+        out.push_str("${name}_bucket{$labels,le=\"$le\"} $count\n")
+    }
+    out.push_str("${name}_sum{$labels} ${seconds_text(h.seconds, h.nanos)}\n")
+    out.push_str("${name}_count{$labels} $count\n")
+}
+
+priv fn workqueue_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
+    let .Some(meters) = state.queues else { return }
+    // One coherent snapshot per registration. Hold no queue locks while
+    // serializing or sending the response to a slow Prometheus client.
+    let samples = Vec.with_capacity<mirror.workqueue.QueueSnapshot>(meters.len())
+    for i in 0..meters.len() {
+        samples.push(meters[i].with { mut counts => counts.snapshot() })
+    }
+    queue_family(mut out, "depth", "gauge", "Current depth of workqueue by workqueue and priority")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        let v = samples[i]
+        for j in 0..v.classes {
+            let priority = if j == 25 { "exceeded_cardinality_limit" } else { "${v.priorities[j]}" }
+            out.push_str("workqueue_depth{controller=\"$name\",name=\"$name\",priority=\"$priority\"} ${v.depth[j]}\n")
+        }
+    }
+    queue_family(mut out, "adds_total", "counter", "Total number of adds handled by workqueue")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        out.push_str("workqueue_adds_total{controller=\"$name\",name=\"$name\"} ${samples[i].adds}\n")
+    }
+    queue_family(mut out, "retries_total", "counter", "Total number of items added to the workqueue with a non-zero delay (rate-limited requeues, explicit RequeueAfter or AddAfter calls)")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        out.push_str("workqueue_retries_total{controller=\"$name\",name=\"$name\"} ${samples[i].retries}\n")
+    }
+    queue_family(mut out, "unfinished_work_seconds", "gauge", "Seconds of work in progress that have not yet been observed by work_duration.")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        let age = samples[i].unfinished
+        out.push_str("workqueue_unfinished_work_seconds{controller=\"$name\",name=\"$name\"} ${seconds_text(age / 1_000_000_000, age % 1_000_000_000)}\n")
+    }
+    queue_family(mut out, "longest_running_processor_seconds", "gauge", "How many seconds has the longest running processor for workqueue been running.")
+    for i in 0..samples.len() {
+        let name = state.controllers[i].name
+        let age = samples[i].longest
+        out.push_str("workqueue_longest_running_processor_seconds{controller=\"$name\",name=\"$name\"} ${seconds_text(age / 1_000_000_000, age % 1_000_000_000)}\n")
+    }
+    queue_family(mut out, "queue_duration_seconds", "histogram", "How long in seconds an item stays in workqueue before being requested")
+    for i in 0..samples.len() {
+        queue_histogram(mut out, state.controllers[i].name, "queue_duration_seconds", samples[i].wait)
+    }
+    queue_family(mut out, "work_duration_seconds", "histogram", "How long in seconds processing an item from workqueue takes.")
+    for i in 0..samples.len() {
+        queue_histogram(mut out, state.controllers[i].name, "work_duration_seconds", samples[i].work)
+    }
+}

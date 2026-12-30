@@ -1,0 +1,92 @@
+namespace mirror.runtime
+
+/// A borrowed, registration-scoped handle passed to Managed.source. Its
+/// bounded channel is also the destination of the controller's watch events.
+@derive(Copy)
+pub struct RequestEmitter {
+    priv sync_source: bool = false,
+    priv watch_registry: u64 = 0,
+    priv watch_run: u64 = 0,
+    priv watch_slot: u64 = 0,
+    priv attachment: Option<view LateAttachment> = .None,
+    priv paired: Option<view std.sync.Mutex<SourceSlots>> = .None,
+    priv context_values: Option<view Map<str, str>> = .None,
+    priv name: view str,
+    priv target: view Resource,
+    priv updates: view std.sync.Channel<InformerUpdate>,
+    priv reader: Option<CacheReader> = .None,
+}
+
+pub fn RequestEmitter.controller(emitter: RequestEmitter) -> str from {} { emitter.name.clone() }
+pub fn RequestEmitter.resource(emitter: RequestEmitter) -> Resource from {} { emitter.target.to_owned() }
+
+/// Borrow the manager cache in Managed.source. A source may acquire an
+/// informer directly. Only a worker can bind a dependency to a root.
+pub fn RequestEmitter.cache_reader(emitter: RequestEmitter) -> Option<CacheReader> from { emitter } {
+    emitter.reader
+}
+
+/// Emit a concrete key without requiring a current cache entry. A full
+/// dispatcher channel waits for space or for cancellation of this source.
+pub fn RequestEmitter.emit(emitter: RequestEmitter, ns: str, name: str, priority: i32) fails { Error } {
+    if !scope_accepts(emitter.target.ns, ns) || !object_name(name) { fail Error { message: "invalid source key" } }
+    let key = scope_key(emitter.target.ns, ns, name)
+    deliver_change(emitter.updates, 0, .Request { key, priority })?
+}
+
+/// Mark a syncing source's initial prefix complete. Earlier emits are
+/// enqueued before dispatch begins. Further marks are harmless. The source
+/// may exit or continue emitting after this call. No worker waits for the
+/// handler to return. This is only valid with Registration.sync_source.
+pub fn RequestEmitter.mark_synced(emitter: RequestEmitter) fails { Error } {
+    if !emitter.sync_source { fail Error { message: "source sync is not enabled" } }
+    publish_source_sync(emitter)?
+}
+
+priv fn publish_source_sync(emitter: RequestEmitter) fails { Error } {
+    if emitter.paired is .Some(pair) {
+        let bit = if emitter.watch_slot == 0 { 1u64 } else { 2u64 }
+        let ready = pair.with { mut slots =>
+            let before = slots.paired_ready
+            slots.paired_ready = before | bit
+            !slots.stopped && before != 3 && slots.paired_ready == 3
+        }
+        if !ready { return }
+    }
+    deliver_change(emitter.updates, 0, .SourceSync { finished: false })?
+}
+
+/// Wait on a cancellable timer without blocking the watch dispatcher.
+/// Channel receives from an application-owned channel are cancellable too.
+pub fn RequestEmitter.wait_ms(emitter: RequestEmitter, delay: u64) fails { Error } {
+    if delay == 0 { return }
+    let timer = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move timer)
+    if timer.recv_timeout(delay.saturating_mul(1_000_000)) is .Err(.Closed) {
+        fail Error { message: "request source cancelled" }
+    }
+}
+
+pub struct RequestKey { pub ns: str, pub name: str }
+
+/// Parse an unqualified key, or ns/name for a multi-namespace resource. Validate
+/// configured injections before discovery, independently of live emission.
+pub fn Resource.request_key(resource: Resource, key: str) -> RequestKey from {} fails { Error } {
+    let ns = resource.ns.clone()
+    let name = if multi_scope(resource.ns) {
+        let pair = std.text.split_once(key, "/") ?? fail Error { message: "missing namespace in request" }
+        ns = pair.before.clone()
+        pair.after.clone()
+    } else { key.clone() }
+    if !scope_accepts(resource.ns, ns) || !object_name(name) { fail Error { message: "invalid request key" } }
+    RequestKey { ns, name }
+}
+
+priv fn run_request_source<R: Managed>(r: R, emitter: RequestEmitter) {
+    let result = try r.source(emitter)
+    if move result is .Err(error) {
+        let _ = emitter.updates.send(InformerUpdate { level: 0, change: .Failed { error } })
+    } else if emitter.sync_source && !std.tasks.scope_cancelled() {
+        let _ = emitter.updates.send(InformerUpdate { level: 0, change: .SourceSync { finished: true } })
+    }
+}

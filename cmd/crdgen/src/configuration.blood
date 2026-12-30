@@ -1,0 +1,126 @@
+namespace crdgen
+
+priv fn status_endpoint(doc: yaml.Doc, entry: yaml.NodeId) -> bool {
+    let .Some(sub) = doc.get(entry, "subresources") else { return false }
+    let .Some(status) = doc.get(sub, "status") else { return false }
+    doc.kind(status) == .Map
+}
+
+priv fn implementation(factory: str, name: str, trait_name: str, method: str) -> str from {} {
+    "\nimpl mirror.runtime.$trait_name for $name {\n    fn $method(_intent: $name) -> mirror.runtime.SchemeType { ${factory}_type() }\n}\n"
+}
+
+// FakeApplyLists uses dotted paths. A key containing a dot may still be a
+// valid wire field in a typed projection, but must never become two steps.
+priv fn path_component(name: str) -> bool {
+    if name.is_empty() || (!lower(name.byte(0)) && !upper(name.byte(0))) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !word(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn scalar_policy(doc: yaml.Doc, node: yaml.NodeId) -> bool fails { Problem } {
+    let typ = read(doc, node, "type")?
+    (typ == "string" || typ == "integer" || typ == "boolean") && doc.get(node, "default").is_none() &&
+        !flag(doc, node, "nullable")? && !flag(doc, node, "x-kubernetes-int-or-string")?
+}
+
+priv fn associative_keys(doc: yaml.Doc, node: yaml.NodeId, items: yaml.NodeId, path: str)
+    -> Vec<str> from {} fails { Problem } {
+    let keys = field(doc, node, "x-kubernetes-list-map-keys")?
+    if doc.kind(keys) != .Seq { fail bad("expected a sequence of list keys for $path") }
+    if read(doc, items, "type")? != "object" || flag(doc, items, "nullable")? {
+        fail bad("expected object rows for $path")
+    }
+    let required = required_keys(doc, items)?
+    let props = field(doc, items, "properties")?
+    let next = doc.first_child(keys)
+    let result = Vec.new<str>()
+    while next is .Some(id) {
+        next = doc.next_child(keys, id)
+        let key = text(doc, id)?
+        if !path_component(key) || required.remove(key).is_none() || !scalar_policy(doc, field(doc, props, key)?)? {
+            fail bad("expected distinct required nonnullable scalar list keys without defaults at $path")
+        }
+        result.push(move key)
+    }
+    if result.is_empty() { fail bad("missing list key for $path") }
+    result
+}
+
+priv struct ListRules {
+    rows: Vec<str> = [],
+    bytes: u64 = 0,
+}
+
+priv fn collect_lists(doc: yaml.Doc, node: yaml.NodeId, path: str, supported: bool,
+    mut rules: ListRules) fails { Problem } {
+    if path.len() > 4096 { fail bad("fake resource field path too long") }
+    if doc.get(node, "x-kubernetes-map-type") is .Some(mode) && text(doc, mode)? != "granular" {
+        fail bad("unsupported object ownership at $path")
+    }
+    if doc.get(node, "x-kubernetes-list-type") is .Some(mode) {
+        let typ = text(doc, mode)?
+        if read(doc, node, "type")? != "array" { fail bad("expected an array at $path") }
+        if typ != "map" && doc.get(node, "x-kubernetes-list-map-keys").is_some() {
+            fail bad("list keys without map type at $path")
+        }
+        if typ == "atomic" { return }
+        if !supported { fail bad("unsupported fake list path $path") }
+        let items = field(doc, node, "items")?
+        let row = if typ == "set" {
+            if !scalar_policy(doc, items)? { fail bad("expected nonnullable scalar set members without defaults at $path") }
+            "    rules.set_list(${std.json.encode(path)})?\n"
+        } else if typ == "map" {
+            let keys = associative_keys(doc, node, items, path)?
+            if keys.len() == 1 { "    rules.merge_list(${std.json.encode(path)}, ${std.json.encode(keys[0])})?\n" }
+            else { "    rules.merge_list_keys(${std.json.encode(path)}, ${std.json.encode(keys)})?\n" }
+        } else { fail bad("unsupported fake list policy $typ") }
+        rules.bytes += row.len()
+        if rules.bytes > 8388608 { fail bad("too many fake list rules") }
+        rules.rows.push(move row)
+        if typ == "map" { collect_lists(doc, items, path, true, mut rules)? }
+        return
+    }
+    if doc.get(node, "x-kubernetes-list-map-keys").is_some() { fail bad("list keys without map type at $path") }
+    // A dynamic string key cannot be encoded as a fixed list-policy path.
+    if doc.get(node, "additionalProperties") is .Some(value) && doc.kind(value) == .Map {
+        collect_lists(doc, value, path, false, mut rules)?
+    }
+    let .Some(props) = doc.get(node, "properties") else { return }
+    let next = doc.first_child(props)
+    while next is .Some(id) {
+        let name = text(doc, id)?
+        let child = doc.next_child(props, id) ?? fail bad("expected a property schema")
+        next = doc.next_child(props, child)
+        if path.is_empty() && (name == "metadata" || name == "apiVersion" || name == "kind") { continue }
+        let field_path = if path.is_empty() { name.clone() } else { "$path.$name" }
+        collect_lists(doc, child, field_path, supported && path_component(name), mut rules)?
+    }
+}
+
+priv fn fake_registration(doc: yaml.Doc, root: yaml.NodeId, target: Schema, name: str, with_status: bool)
+    -> str from {} fails { Problem } {
+    let names = field(doc, field(doc, root, "spec")?, "names")?
+    let plural = read(doc, names, "plural")?
+    if !dns(plural, false) || !lower(plural.byte(0)) { fail bad("invalid plural for fake registration") }
+    let rules = ListRules {}
+    collect_lists(doc, target.root, "", true, mut rules)?
+    let defaults = DefaultRules {}
+    collect_defaults(doc, target.root, [], true, mut defaults)?
+    let code = std.text.Builder.new()
+    code.push_str("\npub fn ${name}_fake_resource() -> mirror.runtime.FakeResource fails { mirror.runtime.Error } {\n")
+    code.push_str("    let rules = mirror.runtime.FakeApplyLists.new()\n")
+    for row in rules.rows { code.push_str(row) }
+    if !defaults.rows.is_empty() {
+        code.push_str("    let defaults = mirror.runtime.FakeDefaults.new()\n")
+        for row in defaults.rows { code.push_str(row) }
+    }
+    let status = if with_status { "true" } else { "false" }
+    code.push_str("    mirror.runtime.FakeResource {\n        descriptor: ${name}_type(), plural: \"$plural\", status: $status,\n")
+    if !defaults.rows.is_empty() { code.push_str("        defaults,\n") }
+    code.push_str("        apply: true, apply_lists: rules, return_managed_fields: true,\n    }\n}\n")
+    std.text.Builder.finish(move code)
+}

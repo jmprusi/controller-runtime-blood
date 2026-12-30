@@ -1,0 +1,61 @@
+namespace mirror.runtime
+
+test "batches keep the first deadline and never regress either clock" {
+    let cache = EventSeriesCache { window_ns: 100, interval_ns: 30 }
+    let body = series_sample()
+    let key = series_key(body)
+    let stamp = "2026-01-02T03:04:05.200000Z"
+    put_series(mut cache, key.clone(), SeriesRecord {
+        count: 2, name: "record", uid: "u", version: "rv2", observed: 15, stamp: stamp.clone(),
+    })
+    let third = prepare_event(mut cache, body.clone(), 10)
+    assert third.count == 3 && third.observed == 15 && third.event.stamp == stamp
+    add_event_batch(mut cache, key.clone(), move third, 35)
+    assert cache.entries.is_empty() && first_event_batch(cache) == .Some(65)
+    let latest = "2026-01-02T03:04:05.900000Z"
+    assert extend_event_batch(mut cache, key, latest, 25)
+    assert extend_event_batch(mut cache, key, stamp, 22)
+    assert first_event_batch(cache) == .Some(65)
+    assert !extend_event_batch(mut cache, key, stamp, 125)
+    let .Some(write) = take_event_batch(mut cache, key) else { assert false; return }
+    assert write.count == 5 && write.observed == 25 && write.event.stamp == latest
+    assert cache.pending.is_empty() && cache.queue.is_empty()
+    let reply = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"record","namespace":"dev","uid":"u","resourceVersion":"rv3"},"series":{"count":5}}"#
+    accept_series(mut cache, write.event, write.prev, write.observed, write.count, reply)?
+    let sixth = prepare_event(mut cache, body.clone(), 40)
+    assert sixth.prev.version == "rv3" && sixth.count == 6 && sixth.event.stamp == latest
+}
+
+test "batch pressure counts active and acknowledged series together without evicting pending writes" {
+    let cache = EventSeriesCache { window_ns: 100, interval_ns: 30 }
+    let body = series_sample()
+    for i in 0..280 {
+        body.note = "key-$i"
+        let key = series_key(body)
+        let count = if i == 0 { 2147483646u64 } else { 2u64 }
+        put_series(mut cache, key.clone(), SeriesRecord { count, observed: 10 })
+        if i < 64 {
+            let item = prepare_event(mut cache, body.clone(), 11)
+            add_event_batch(mut cache, move key, move item, i)
+        }
+    }
+    assert cache.pending.len() == 64 && cache.entries.len() == 192
+    assert first_event_batch(cache) == .Some(30)
+    body.note = "key-0"
+    let first = series_key(body)
+    assert !extend_event_batch(mut cache, first, body.stamp, 12)
+    let .Some(full) = take_event_batch(mut cache, first) else { assert false; return }
+    assert full.count == 2147483647 && first_event_batch(cache) == .Some(31)
+    body.note = "key-10"
+    assert take_event_batch(mut cache, series_key(body)).is_some()
+    assert first_event_batch(cache) == .Some(31) && cache.pending.len() == cache.queue.len()
+}
+
+test "batching requires a positive series window at least as large as the batch" {
+    assert (try validate_event_series(false, 10, 5)).is_err()
+    assert (try validate_event_series(true, 0, 5)).is_err()
+    assert (try validate_event_series(true, 10, 11)).is_err()
+    validate_event_series(true, 86400000, 86400000)?
+    validate_event_series(true, 15, 0)?
+    validate_event_series(false, 0, 0)?
+}

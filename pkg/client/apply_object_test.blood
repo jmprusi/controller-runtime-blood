@@ -1,0 +1,41 @@
+namespace mirror.runtime
+
+test "apply object protects identity and ownership before discovery" {
+    let op = patch_observation().operation("apply")
+    configure_apply(mut op, ApplyOptions { field_manager: "test/app", field_validation: "Strict" })?
+    assert query_for(op) == "?fieldManager=test%2Fapp&fieldValidation=Strict"
+    for raw in ["", "null", "[]", "{} {}", r#"{"status":{}}"#, r#"{"ki\u006ed":"Deployment"}"#, r#"{"apiVersion":"apps/v1"}"#,
+        r#"{"metadata":null}"#, r#"{"metadata":{"name":"app"}}"#, r#"{"metadata":{"namespace":"dev"}}"#,
+        r#"{"metadata":{"resourceVersion":"14"}}"#, r#"{"metadata":{"u\u0069d":"original"}}"#,
+        r#"{"metadata":{"managedFields":[]}}"#, r#"{"metadata":{"labels":{"a":1}}}"#,
+        r#"{"spec":{"id":1,"\u0069d":2}}"#, r#"{"Metadata":{"name":"other"}}"#] {
+        let invalid: Option<str> = try apply_body(op, raw, "")
+        assert invalid.is_none()
+    }
+    for manager in ["", "  ", "x\ny", "123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"] {
+        assert (try configure_apply(mut op, ApplyOptions { field_manager: manager.clone() })).is_err()
+    }
+    assert (try configure_apply(mut op, ApplyOptions { field_manager: "manager", field_validation: "strict" })).is_err()
+    op.status = true
+    for raw in ["[]", "null", r#"{"field":1,"field":2}"#] {
+        let invalid: Option<str> = try apply_body(op, raw, "14")
+        assert invalid.is_none()
+    }
+}
+
+test "apply requires the acknowledged object key and revision" {
+    let op = patch_observation().operation("apply")
+    let valid = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"app","namespace":"dev","uid":"original","resourceVersion":"14"}}"#
+    assert applied_object(op, valid, "")?.metadata.version == "14"
+    for raw in ["", "[]", "{}", r#"{"kind":"Status","status":"Success"}"#, valid.replace("dev", "prod"),
+        valid.replace("\"app\"", "\"other\""), valid.replace("apps/v1", "apps/v2"), valid.replace("Deployment", "Job"),
+        valid.replace("original", ""), valid.replace("14", ""), valid.replace("\"uid\"", r#""u\u0069d":"other","uid""#)] {
+        let invalid: Option<Object> = try applied_object(op, raw, "")
+        assert invalid.is_none()
+    }
+    op.status = true
+    let replacement: Option<Object> = try applied_object(op, valid, "another")
+    assert replacement.is_none()
+    let wanted = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"app","namespace":"dev","resourceVersion":"rv/\"\\3"},"status":{"readyReplicas":1}}"#
+    assert apply_body(op, r#"{"readyReplicas":1}"#, patch_observation().metadata.version)? == wanted
+}

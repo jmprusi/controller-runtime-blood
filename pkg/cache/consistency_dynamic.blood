@@ -1,0 +1,85 @@
+namespace mirror.runtime
+
+// The registry lock protects slot assignment. A generation travels with
+// every reservation and read, so no registry lock crosses network I/O or
+// a wait. The progress cell outlives every producer that uses its slot.
+@derive(Copy)
+priv struct DynamicBarrier { slot: u64, generation: u64 }
+
+priv fn retired_feed_error() -> Error {
+    Error { code: 503, reason: "DynamicFeedRetired", message: "dynamic cache retired before write confirmation" }
+}
+
+priv fn dynamic_barrier_enabled(feeds: SharedFeeds, id: u64, resource: Resource) -> bool {
+    if feeds.progress.len() <= feeds.sources.len() { return false }
+    if dynamic_options(feeds.dynamic, id, resource) is .Some(opts) {
+        // Filtered feeds can permanently hide a successful write.
+        return opts.selectors.label.is_empty() && opts.selectors.field.is_empty()
+    }
+    true
+}
+
+priv fn dynamic_barrier(state: DynamicState, base: u64, id: u64, resource: Resource) -> Option<DynamicBarrier> {
+    for index in 0..state.sources.len() {
+        if state.sources[index].ready && can_read_dynamic(state.sources[index], id) &&
+            dynamic_resource(state.sources[index].store.resource, resource) {
+            return .Some(DynamicBarrier { slot: base + index, generation: state.sources[index].generation })
+        }
+    }
+    .None
+}
+
+// Retire even an in-flight call. Readers hold their own reference to the
+// signal. A detached pin may still serve snapshots, but cannot prove a
+// write which had not reached the old generation before retirement.
+priv fn retire_dynamic_progress(mut state: CacheProgress, pinned: bool) -> Map<str, bool> from {} {
+    let blocked = Map.new<str, bool>()
+    if pinned {
+        state.active.for_each { _, write => blocked.insert(write.key.clone(), true) }
+        for key in state.pending.keys_view() { blocked.insert(key.clone(), true) }
+        for target in state.deletes.keys_view() { blocked.insert(target.key.clone(), true) }
+    }
+    let CacheProgress { waiters, .. } = move std.mem.replace(mut state, CacheProgress {})
+    std.Vec.drain_with(move waiters) { move waiter =>
+        waiter.signal.with { flag => flag.notify_all() }
+        release_waiter(move waiter)
+    }
+    blocked
+}
+
+priv fn dynamic_pin(source: DynamicSource, scope: str, id: u64, root: Object) -> bool {
+    let key = DynamicRoot { id, name: scope_key(scope, root.metadata.ns, root.metadata.name) }
+    source.pins.get_view(key) is .Some(uid) && uid == root.metadata.uid
+}
+
+priv fn dynamic_read_barrier(reader: CacheReader, resource: Resource, key: str)
+    -> Option<DynamicBarrier> fails { Error } {
+    let feeds = reader.feeds
+    let id = reader.id
+    if reader.bypass_writes || !dynamic_barrier_enabled(feeds, id, resource) { return .None }
+    let scope = root_resource(feeds, id).ns
+    let base = feeds.sources.len()
+    let bound = reader.root
+    feeds.dynamic.state.with { mut state =>
+        if bound is .Some(root) {
+            for source in state.retired {
+                if !dynamic_resource(source.store.resource, resource) || !dynamic_pin(source, scope, id, root) { continue }
+                if !source.blocked.is_empty() &&
+                    (key.is_empty() || source.blocked.contains("") || source.blocked.contains(key)) {
+                    fail retired_feed_error()
+                }
+                return .None
+            }
+        }
+        let .Some(cut) = dynamic_barrier(state, base, id, resource) else {
+            fail Error { message: "unregistered dynamic cache resource" }
+        }
+        .Some(cut)
+    }
+}
+
+priv fn wait_dynamic(reader: CacheReader, resource: Resource, key: str) -> u64 fails { Error } {
+    let .Some(cut) = dynamic_read_barrier(reader, resource, key)? else { return 0 }
+    wait_for_writes(reader, cut.slot, key, cut.generation)?
+    cut.generation
+}

@@ -1,0 +1,90 @@
+namespace mirror.runtime
+
+priv fn reader_item(name: str, rv: str, groups: str) -> Object from {} {
+    let labels = Map.new<str, str>()
+    labels.insert("app", "worker")
+    if name != "b" { labels.insert("empty", "") }
+    let obj = Object { kind: "Pod", data: .None, raw: "{\"spec\":{\"groups\":$groups,\"node\":\"west\"}}" }
+    obj.metadata.name = name.clone()
+    obj.metadata.ns = "dev"
+    obj.metadata.uid = "$name-$rv"
+    obj.metadata.version = rv.clone()
+    obj.metadata.labels = .Some(move labels)
+    obj
+}
+
+test "cache reader scopes slots and intersects indexed fields and exact labels" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let other = Resource { version: "v1", kind: "Pod", ns: "other" }
+    let store = new_reader_store(resource, ["spec.groups", "spec.node", "metadata.name"])?
+    let hidden = new_reader_store(other, [])?
+    let items: Vec<Object> = [reader_item("b", "1", r#""red""#), reader_item("a", "1", r#"["red","red","blue","",true]"#)]
+    replace_reader(mut store, items)?
+    items[0].metadata.name = "changed"
+    let sources = Vec.new<Feed>()
+    for r in [resource.clone(), other.clone()] {
+        sources.push(Feed {
+            resource: r.clone(), controller: "test", selector: "", version: "1",
+            subscribers: Vec.new<Subscription>(), readable: true,
+        })
+    }
+    let stores = Vec.new_linear<std.sync.Mutex<ReaderStore>>()
+    stores.push_linear(std.sync.Mutex.new(move store))
+    stores.push_linear(std.sync.Mutex.new(move hidden))
+    let lifecycle = new_lifecycle(0)
+    let feeds = SharedFeeds {
+        lifecycle, dynamic: new_dynamic_registry(Vec.new<FeedKey>()),
+        sources, slots: [[0u64], [1u64]], stores,
+        initial: std.sync.Mutex.new(Vec.new<Initial>()), channels: Vec.new_linear<std.sync.Channel<InformerUpdate>>(),
+    }
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let query = CacheQuery {}
+    assert (try reader.get(other, "a")).is_err()
+    assert (try reader.list(other, query)).is_err()
+    assert reader.get(resource, "missing")?.is_none()
+    assert reader.list(resource, query)?.len() == 2
+    query.fields.insert("spec.groups", "red")
+    query.fields.insert("spec.node", "west")
+    let matches = reader.list(resource, query)?
+    assert matches.len() == 2 && matches[0].metadata.name == "a" && matches[1].metadata.name == "b"
+    matches[0].metadata.name = "changed"
+    let .Some(item) = reader.get(resource, "a")? else { assert false; return }
+    assert item.metadata.name == "a"
+    item.metadata.name = "changed"
+    query.labels.insert("app", "worker")
+    query.labels.insert("empty", "")
+    let filtered = reader.list(resource, query)?
+    assert filtered.len() == 1 && filtered[0].metadata.name == "a"
+    query.fields.insert("metadata.name", "b")
+    assert reader.list(resource, query)?.is_empty()
+    query.fields.insert("unknown", "bad")
+    assert (try reader.list(resource, query)).is_err()
+}
+
+test "cache reader changes remove stale keys and reject partial replacements" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    assert (try new_reader_store(resource, ["spec..bad"])).is_err()
+    let store = new_reader_store(resource, ["spec.groups"])?
+    let old = reader_item("a", "1", r#""blue""#)
+    let newer = reader_item("a", "2", r#""red""#)
+    change_reader(mut store, old, false)?
+    change_reader(mut store, newer, false)?
+    change_reader(mut store, reader_item("a", "2", r#""blue""#), false)?
+    change_reader(mut store, old, true)?
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "blue")
+    assert list_reader(store, query)?.is_empty()
+    query.fields.insert("spec.groups", "red")
+    assert list_reader(store, query)?.len() == 1
+    let bad = reader_item("b", "1", r#""red""#)
+    bad.metadata.ns = "other"
+    assert (try replace_reader(mut store, [reader_item("c", "1", r#""red""#), bad])).is_err()
+    let kept = list_reader(store, query)?
+    assert kept.len() == 1 && kept[0].metadata.name == "a"
+    change_reader(mut store, newer, true)?
+    assert list_reader(store, query)?.is_empty() && store.objects.is_empty()
+    replace_reader(mut store, [reader_item("c", "1", r#""red""#)])?
+    let replaced = list_reader(store, query)?
+    assert replaced.len() == 1 && replaced[0].metadata.name == "c"
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "mirrorcli",
+    entry: "mirrorcli.main",
+    caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
+    deps: [
+        Dep { name: "mirror.workqueue", caps: [] },
+        Dep { name: "mirror", caps: [.Fs] },
+        Dep { name: "greeting", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+        Dep { name: "rollout", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+        Dep { name: "stream", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+        Dep { name: "requests", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+    ],
+}

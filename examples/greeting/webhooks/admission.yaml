@@ -1,0 +1,55 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: greeting-lab-defaults
+webhooks:
+  - name: default-greetings.lab.example
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 3
+    matchPolicy: Exact
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: greeting-lab
+    clientConfig:
+      caBundle: ""
+      service:
+        name: greeting-webhook
+        namespace: greeting-lab
+        port: 443
+        path: /mutate-greetings
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["lab.example"]
+        apiVersions: ["v1"]
+        resources: ["greetings"]
+        scope: Namespaced
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: greeting-lab-checks
+webhooks:
+  - name: check-greetings.lab.example
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 3
+    matchPolicy: Exact
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: greeting-lab
+    clientConfig:
+      caBundle: ""
+      service:
+        name: greeting-webhook
+        namespace: greeting-lab
+        port: 443
+        path: /validate-greetings
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["lab.example"]
+        apiVersions: ["v1"]
+        resources: ["greetings"]
+        scope: Namespaced

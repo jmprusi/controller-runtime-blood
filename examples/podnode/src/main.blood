@@ -1,0 +1,103 @@
+namespace podnode
+
+// This application owns its selector, source field and annotation. All API
+// paths, cache state, retry scheduling and writes belong to mirror.runtime.
+priv fn selected(pod: mirror.runtime.Object) -> bool {
+    pod.metadata.deleting.is_none() &&
+        mirror.runtime.lookup(pod.metadata.labels, "mirror.blood.dev/enabled") == .Some("true")
+}
+
+priv fn node_name(c: mirror.runtime.Controller, pod: mirror.runtime.Object) -> Result<Option<str>, mirror.runtime.Error> {
+    let root = std.json.Cursor.new(pod.raw)
+    try {
+        let spec = root.field("spec")?
+        .Ok(spec.opt_str(c.name)?)
+    } catch {
+        // Retrying the same malformed field cannot fix it. Other Pods
+        // should continue, and a later update can correct this Pod.
+        std.json.Bad { .. } => .Err(mirror.runtime.Error.terminal("invalid Pod spec.nodeName")),
+    }
+}
+
+priv struct PodNode { registry: mirror.runtime.Registry }
+
+// Unlike a simple dotted field, a Pod's ConfigMap names are nested in
+// volume entries. One Pod can match several ConfigMaps and vice versa.
+priv fn config_name(cm: mirror.runtime.Object) -> Vec<str> from {} {
+    [cm.metadata.name.clone()]
+}
+
+priv fn mounted_configs(pod: mirror.runtime.Object) -> Vec<str> from {} {
+    let names = Vec.new<str>()
+    let spec = std.json.Cursor.new(pod.raw).field("spec") ?? return names
+    let volumes = spec.field("volumes") ?? return names
+    loop {
+        let entry = volumes.next_elem() ?? break
+        let .Some(volume) = entry else { break }
+        let config = volume.field("configMap") ?? continue
+        let name = config.field("name") ?? continue
+        let key = name.as_str() ?? continue
+        names.push(key.clone())
+    }
+    names
+}
+
+impl mirror.runtime.Managed for PodNode {
+    fn predicate(r: PodNode) -> mirror.runtime.Predicate {
+        mirror.runtime.Predicate { registry: r.registry.clone(), eligible: selected, desired: node_name }
+    }
+    fn mapping(r: PodNode, resource: mirror.runtime.Resource) -> Option<mirror.runtime.EventMapper> {
+        if resource.version != "v1" || resource.kind != "ConfigMap" { return .None }
+        .Some(mirror.runtime.EventMapper { event_keys: config_name, root_keys: mounted_configs })
+    }
+}
+
+impl mirror.runtime.Reconciler for PodNode {
+    fn reconcile(r: PodNode, pod: mirror.runtime.Object) -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error } {
+        let changes = if selected(pod) { r.registry.changes(pod, node_name)? }
+                      else { Vec.new<mirror.runtime.Annotation>() }
+        mirror.runtime.ReconcileResult { changes }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
+              std.sys.SystemProcess, std.sys.Signals.Live } {
+        try {
+            let args = mirror.runtime.cluster_args(std.os.args(), 0)?
+            if args.len() < 2 || args[1].is_empty() {
+                fail mirror.runtime.Error { message: "usage: podnode ENDPOINT NAMESPACE [--watch-configmaps] [--event-filter=labels]" }
+            }
+            let pods = mirror.runtime.Resource { version: "v1", kind: "Pod", ns: args[1].clone() }
+            let config = mirror.runtime.Registration.new(args[0], pods, "mirror.blood.dev/enabled=true")
+            let watch_configs = false
+            let flags = Vec.new<str>()
+            for i in 2..args.len() {
+                let arg = args[i]
+                if arg == "--watch-configmaps" {
+                    if watch_configs { fail mirror.runtime.Error { message: "duplicate --watch-configmaps" } }
+                    watch_configs = true
+                } else if arg.starts_with("--event-filter=") {
+                    config.event_filters.add(arg[15..].clone())?
+                } else { flags.push(arg.clone()) }
+            }
+            let manager = mirror.runtime.Manager.new<PodNode>()
+            let options = Vec.new<str>()
+            let address = manager.options(flags, mut options)?
+            config.options(options)?
+            config.cached = true
+            if watch_configs { config.watching = true }
+            if config.watching { manager.share_informers = true }
+            let registry = mirror.runtime.Registry.new()
+            registry.register(mirror.runtime.Controller { name: "nodeName", annotation: "mirror.blood.dev/node" })?
+            manager.register("podnode", move config, PodNode { registry })?
+            if watch_configs { manager.map_events("podnode", "v1", "ConfigMap")? }
+            mirror.runtime.Manager.serve(move manager, address)?
+            0
+        } catch {
+            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+        }
+    }
+}

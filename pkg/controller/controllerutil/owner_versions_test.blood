@@ -1,0 +1,59 @@
+namespace mirror.runtime
+
+test "verified owner versions belong to one controller and require the live parent identity" {
+    let manager = Manager.operators()
+    let kind = "Greeting"
+    let stable = "lab.example/v1"
+    let beta = "lab.example/v1beta1"
+    let resource = Resource { version: stable.clone(), kind: kind.clone(), ns: "dev+qa" }
+    manager.register_operator("messages", Registration.new("8001", resource, ""))?
+    for bad in ["", "v1", "other.example/v1", "lab.example/v1", "lab.example/v1/other", "lab.example/.."] {
+        assert (try manager.allow_owner_version("messages", stable, kind, bad)).is_err()
+    }
+    assert (try manager.allow_owner_version("other", stable, kind, beta)).is_err()
+    assert (try manager.allow_owner_version("messages", stable, "Other", beta)).is_err()
+    manager.allow_owner_version("messages", stable, kind, beta)?
+    assert (try manager.allow_owner_version("messages", stable, kind, beta)).is_err()
+    let aliases = manager.entries[0].owner_versions
+    let parent = test_owner()
+    let link = parent.controller_reference()?
+    assert matches_owner_version([], parent, link)
+    link.version = beta
+    assert !matches_owner_version([], parent, link)
+    assert matches_owner_version(aliases, parent, link)
+    parent.metadata.ns = "qa"
+    assert matches_owner_version(aliases, parent, link)
+    parent.metadata.ns = "prod"
+    assert !matches_owner_version(aliases, parent, link)
+    parent.metadata.ns = "dev"
+    link.name = "other"
+    assert !matches_owner_version(aliases, parent, link)
+    link.name = parent.metadata.name.clone()
+    link.kind = "Other"
+    assert !matches_owner_version(aliases, parent, link)
+    link.kind = kind
+    link.uid = "stale"
+    assert !matches_owner_version(aliases, parent, link)
+}
+
+test "operator client requires matching namespace and verified version for a controlled child" {
+    let aliases = Vec.new<OwnerVersion>()
+    let root = test_owner()
+    let link = root.controller_reference()?
+    link.version = "lab.example/v1beta1"
+    let child = Object { data: .None }
+    child.metadata.ns = "dev"
+    child.metadata.owners = .Some([link.clone()])
+    assert !child.controlled_by(root) && !controlled_with_versions(aliases, child, root)
+    let resource = Resource { version: root.version.clone(), kind: root.kind.clone(), ns: "dev+qa" }
+    aliases.push(OwnerVersion { resource, reference: link.version.clone(), level: 0 })
+    assert controlled_with_versions(aliases, child, root) && !child.controlled_by(root)
+    child.metadata.ns = "qa"
+    assert !controlled_with_versions(aliases, child, root)
+    child.metadata.ns = "dev"
+    child.metadata.owners = .Some([link.clone(), link.clone()])
+    assert !controlled_with_versions(aliases, child, root)
+    link.controller = false
+    child.metadata.owners = .Some([link.clone()])
+    assert !controlled_with_versions(aliases, child, root)
+}

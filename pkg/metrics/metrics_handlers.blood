@@ -1,0 +1,121 @@
+namespace mirror.runtime
+
+/// A callback sees only its registered target, the presence of the literal
+/// verbose parameter and the same local snapshot available to probe checks.
+pub struct MetricsRequest {
+    pub method: str,
+    pub path: str,
+    pub verbose: bool,
+    pub status: ProbeStatus,
+}
+
+/// Public UTF-8 text or a complete JSON object, up to 64 KiB. Supported
+/// response codes are 200, 400, 404, 500 and 503. The server owns headers.
+pub struct MetricsResponse {
+    pub code: u64 = 200,
+    pub body: str,
+    pub json: bool = false,
+}
+
+priv struct MetricsTarget { path: str, entry: Option<u64> }
+priv struct MetricsHandler { path: str, handle: fn(MetricsRequest) -> MetricsResponse }
+
+priv fn metrics_overlap(path: str, root: str) -> bool {
+    probe_prefix(path, root) || probe_prefix(root, path)
+}
+
+priv fn check_metrics_target(path: str, endpoints: ProbeEndpoints) fails { Error } {
+    if path.len() > 255 || !valid_literal_path(path) || metrics_overlap(path, "/metrics") ||
+        metrics_overlap(path, "/healthz") || metrics_overlap(path, "/readyz") ||
+        metrics_overlap(path, endpoints.live) || metrics_overlap(path, endpoints.ready) {
+        fail Error { message: "invalid or reserved metrics path" }
+    }
+}
+
+priv fn add_metrics_target<R>(mut m: Manager<R>, path: str, entry: Option<u64>) fails { Error } {
+    if m.metrics_targets.len() >= 32 { fail Error { message: "at most 32 metrics handlers" } }
+    check_metrics_target(path, probe_names(m))?
+    for target in m.metrics_targets {
+        if metrics_overlap(path, target.path) { fail Error { message: "overlapping metrics paths" } }
+    }
+    m.metrics_targets.push(MetricsTarget { path: path.clone(), entry })
+}
+
+/// Bind an exact GET path to the named registration's Managed.metrics_handler.
+/// TLS and per-path authorization apply exactly as on the Prometheus endpoint.
+pub fn Manager.add_metrics_handler<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, path: str,
+    controller: str) fails { Error } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != controller { continue }
+        if m.entries[i].reconciler.metrics_handler(path).is_none() {
+            fail Error { message: "no metrics handler for that path" }
+        }
+        return add_metrics_target(mut m, path, .Some(i))?
+    }
+    fail Error { message: "unknown metrics handler controller" }
+}
+
+priv fn validate_metrics_targets<R>(m: Manager<R>, port: u16) fails { Error } {
+    if m.metrics_targets.is_empty() { return }
+    if port == 0 { fail Error { message: "metrics handlers require an active metrics listener" } }
+    let endpoints = probe_names(m)
+    for target in m.metrics_targets { check_metrics_target(target.path, endpoints)? }
+}
+
+// Keep callbacks local to each serving task. No function pointer or mutable
+// application state is shared by the diagnostics listeners.
+priv fn metrics_handlers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> Vec<MetricsHandler> from {} fails { Error } {
+    let handlers = Vec.new<MetricsHandler>()
+    for target in m.metrics_targets {
+        let handle: fn(MetricsRequest) -> MetricsResponse = if target.entry is .Some(i) {
+            let .Some(handler) = m.entries[i].reconciler.metrics_handler(target.path) else {
+                fail Error { message: "missing registered metrics handler" }
+            }
+            handler
+        } else { metrics_info }
+        handlers.push(MetricsHandler { path: target.path.clone(), handle })
+    }
+    handlers
+}
+
+priv fn metrics_info(request: MetricsRequest) -> MetricsResponse from {} {
+    MetricsResponse { json: true, body: "{\"runtime\":\"controller\",\"status\":\"ok\"}" }
+}
+
+priv fn metrics_target(path: str, handlers: Vec<MetricsHandler>) -> bool {
+    if path == "/metrics" { return true }
+    for handler in handlers {
+        if handler.path == path { return true }
+    }
+    false
+}
+
+priv fn metrics_reply(reply: MetricsResponse) -> (str, str, str) from {} fails { Error, std.json.Bad } {
+    if reply.body.len() > 65536 { fail Error { message: "oversized metrics response" } }
+    let code = match reply.code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        500 => "500 Internal Server Error",
+        503 => "503 Service Unavailable",
+        _ => fail Error { message: "unsupported metrics status" },
+    }
+    if reply.json {
+        let doc = document(reply.body)?
+        if !(doc.kind()? is .Object) { fail Error { message: "expected a JSON object" } }
+        unique_patch_keys(doc)?
+        return (code, "application/json", reply.body.clone())
+    }
+    (code, "text/plain; charset=utf-8", reply.body.clone())
+}
+
+priv fn metrics_dispatch(path: str, target: str, handlers: Vec<MetricsHandler>, state: Lifecycle) -> (str, str, str) from {} {
+    for handler in handlers {
+        if handler.path != path { continue }
+        let request = MetricsRequest { method: "GET", path: handler.path.clone(), verbose: verbose_query(target),
+            status: probe_status(state, true) }
+        let handle = handler.handle
+        return metrics_reply(handle(request)) ?? ("500 Internal Server Error", "text/plain; charset=utf-8", "Internal Server Error\n")
+    }
+    ("404 Not Found", "text/plain; charset=utf-8", "404 page not found\n")
+}

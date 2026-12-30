@@ -1,0 +1,328 @@
+namespace mirror.runtime
+
+// One bit per registration. A probe reads all 64 possible states in one load.
+priv struct Lifecycle {
+    rest: Option<view std.sync.Mutex<RestCounters>> = .None,
+    context_values: Map<str, str> = Map.new<str, str>(),
+    log_sink: Option<ReconcileSink> = .None,
+    log_fields: Map<str, str> = Map.new<str, str>(),
+    log_sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    webhooks: Option<view WebhookMetrics> = .None,
+    drain: Option<view WebhookDrain> = .None,
+    consistency: Option<view WaitMetrics> = .None,
+    activation: Option<view std.sync.Channel<()>> = .None,
+    warming: u64 = 0,
+    queues: Option<view Vec<std.sync.Mutex<mirror.workqueue.QueueMetrics>>> = .None,
+    measures: Option<view Vec<std.sync.Mutex<AttemptMetrics>>> = .None,
+    checks: ProbeChecks = ProbeChecks {},
+    probe_compat: bool = false,
+    endpoints: ProbeEndpoints = ProbeEndpoints {},
+    synced: std.sync.Atomic<u64>,
+    // These registrations also wait for their own external source before
+    // completing the initial cache deadline, even when feeds are shared.
+    sync_sources: u64 = 0,
+    // The first activation of each registration releases only its own
+    // typed runnable. Relists lower readiness but never re-arm this gate.
+    typed_activation: Vec<std.sync.WaitFlag> = Vec.new<std.sync.WaitFlag>(),
+    initialized: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    all_initial: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+    pending: std.sync.Atomic<u64>,
+    required: u64,
+    leader: std.sync.Atomic<u64>,
+    election_id: str = "",
+    controllers: Vec<ControllerMetrics>,
+    // Extra target stages have worker and queue metrics but no cache or probe bit.
+    typed_stages: u64 = 0,
+}
+
+priv fn registration_count(state: Lifecycle) -> u64 {
+    state.controllers.len() - state.typed_stages
+}
+
+priv fn new_lifecycle(count: u64) -> Lifecycle {
+    let required = if count == 64 { std.u64.MAX } else { (1u64 << count) - 1 }
+    Lifecycle {
+        pending: std.sync.Atomic.new(0u64),
+        synced: std.sync.Atomic.new(0u64), required, leader: std.sync.Atomic.new(0u64),
+        controllers: Vec.with_capacity<ControllerMetrics>(count),
+    }
+}
+
+priv fn set_ready(lifecycle: Lifecycle, controller_id: u64, ready: bool) {
+    if lifecycle.required == 0 { return }
+    let bit = 1u64 << controller_id
+    if ready {
+        first_cache_sync(lifecycle, controller_id)
+        let _ = lifecycle.synced.fetch_or(bit, .Release)
+        if !lifecycle.typed_activation.is_empty() { lifecycle.typed_activation[controller_id].notify_all() }
+    }
+    else { let _ = lifecycle.synced.fetch_and(std.u64.MAX ^ bit, .Release) }
+}
+
+priv fn ready_mask(state: Lifecycle) -> u64 {
+    if state.drain is .Some(d) && d.stopping.is_set() { return 0 }
+    state.synced.load(.Acquire)
+}
+
+priv fn is_ready(lifecycle: Lifecycle) -> bool {
+    ready_mask(lifecycle) == lifecycle.required && lifecycle.pending.load(.Acquire) == 0
+}
+
+priv fn probe_port(address: str) -> u16 fails { Error } {
+    if address == "0" { return 0 }
+    if address.starts_with("127.0.0.1:") {
+        let value = address[10..]
+        let port = std.num.parse_u16(value) ?? 0
+        if port > 0 && !value.starts_with("+") { return port }
+    }
+    fail Error { message: "expected 127.0.0.1:PORT or 0 for diagnostics" }
+}
+
+test "readiness tracks the last registration and a relist independently" {
+    let state = new_lifecycle(64)
+    for i in 0..63 { set_ready(state, i, true) }
+    assert !is_ready(state)
+    set_ready(state, 63, true)
+    assert is_ready(state)
+    set_ready(state, 0, false)
+    set_ready(state, 63, true)
+    assert !is_ready(state)
+    set_ready(state, 0, true)
+    assert is_ready(state)
+    let _ = state.pending.fetch_add(2, .Release)
+    let _ = state.pending.fetch_sub(1, .Release)
+    assert !is_ready(state)
+    let _ = state.pending.fetch_sub(1, .Release)
+    assert is_ready(state)
+}
+
+// The owning thread opens and drains the watcher. Workers only wait for
+// readability, so they never need a process-global signal provider.
+priv fn wait_shutdown(signal: std.os.BorrowedFd)
+    needs { std.sys.Poll } fails { Error } {
+    let slot = std.sync.IoSlot.new()
+    defer { std.sync.IoSlot.close(move slot) ?? () }
+    try {
+        let source = slot.io(signal, std.sys.Interest.of(.Readable))?
+        let _ = std.sync.wait_any(mut slot, [source], .None)?
+    } catch {
+        std.tasks.Cancelled {} => return,
+        std.sys.IoError { kind, .. } => fail Error { message: "signal wait: $kind" },
+    }
+}
+
+/// Run until completion, the first failure or a process shutdown signal.
+/// Bind before discovery. The race cancels and joins all other tasks before
+/// releasing the listener or restoring signal handlers.
+pub fn Manager.serve<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { Error, std.sys.IoError } {
+    require_annotations(m)?
+    provide { NoOperator } { Manager.serve_operators(move m, address)? }
+}
+
+/// Run registrations that use Predicate.operator with the provided Operator layer.
+pub fn Manager.serve_operators<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Operator }
+    fails { Error, std.sys.IoError } {
+    require_object_controllers(m)?
+    provide { NoRequests } { serve_controllers(m, address)? }
+}
+
+priv fn serve_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Operator, Requests }
+    fails { Error, std.sys.IoError } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { serve_checked_controllers(m, address)? }
+}
+
+priv fn serve_checked_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Operator, Requests, HealthChecks }
+    fails { Error, std.sys.IoError } {
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoRunnables } { serve_checked_runnables(m, address)? }
+}
+
+priv fn serve_checked_runnables<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks, Runnables }
+    fails { Error, std.sys.IoError } {
+    provide { NoWebhooks } { serve_service_group(m, address, .None)? }
+}
+
+priv fn listen_local(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { Error } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        move listener
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "diagnostics on 127.0.0.1:$port: $kind" },
+    }
+}
+
+// Bind both listeners before discovery. Equal ports share a single socket
+// and handler, while distinct ports expose only their own routes.
+priv fn run_endpoints<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, probes: u16)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests }
+    fails { Error } {
+    require_builtin_checks(m.checks)?
+    provide { BuiltinChecks } { run_checked_endpoints(m, probes)? }
+}
+
+priv fn run_checked_endpoints<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, probes: u16)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests, HealthChecks }
+    fails { Error } {
+    require_no_runnables(m.runnables, handle_limit(m.handle))?
+    provide { NoRunnables } { run_checked_runnables(m, probes)? }
+}
+
+priv fn run_checked_runnables<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, probes: u16)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Runnables }
+    fails { Error } {
+    require_builtin_lock(m.election)?
+    if m.handle.is_none() {
+        validate_manager_shutdown(m)?
+        validate_probe_names(probe_names(m))?
+        provide { NoElectionLocks } { run_service_endpoints(m, probes, .None, .None, .None)? }
+        return
+    }
+    provide { NoWebhooks } {
+        provide { ForwardWebhooks, NoElectionLocks } { run_local_services(m, .Ok(probes), .None)? }
+    }
+}
+
+priv fn run_service_endpoints<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    probes: u16, release: Option<view std.sync.Mutex<LeaseHandoff>>, webhooks: Option<view WebhookMetrics>,
+    drain: Option<view WebhookDrain>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Runnables }
+    fails { Error } {
+    if m.election.is_some() && election_groups(m).early != 0 {
+        // Closing this channel releases every standby dispatcher at once.
+        let gate = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move gate)
+        serve_manager_endpoints(m, probes, release, webhooks, drain, .Some(gate))?
+    } else {
+        serve_manager_endpoints(m, probes, release, webhooks, drain, .None)?
+    }
+}
+
+priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
+    probes: u16, release: Option<view std.sync.Mutex<LeaseHandoff>>, webhooks: Option<view WebhookMetrics>,
+    drain: Option<view WebhookDrain>, activation: Option<view std.sync.Channel<()>>)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Runnables }
+    fails { Error } {
+    let metrics = probe_port(m.metrics_address)?
+    validate_metrics_targets(m, metrics)?
+    let config = metrics_tls_config(m.metrics_tls, probes, metrics)?
+    if m.metrics_auth_filter && (config.is_none() || m.entries.is_empty()) {
+        fail Error { message: "metrics authorization requires TLS metrics and a controller" }
+    }
+    let queues = Vec.new_linear<std.sync.Mutex<mirror.workqueue.QueueMetrics>>()
+    defer close_queue_measures(move queues)
+    let measures = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
+    defer close_measures(move measures)
+    let waits = wait_metrics(metrics != 0 && m.read_your_writes)
+    defer close_wait_metrics(move waits)
+    if metrics == 0 && rest_enabled(m.rest_metrics) { fail Error { message: "REST metrics require a metrics listener" } }
+    let rest = open_rest_counters(metrics != 0, m.rest_metrics)
+    defer close_rest_slot(move rest)
+    let lifecycle = managed_lifecycle(m)
+    if !rest.is_empty() { lifecycle.rest = .Some(rest[0]) }
+    if !waits.rows.is_empty() { lifecycle.consistency = .Some(waits) }
+    if !valid_log_fields(m.log_fields) || (m.log_sink.is_none() && !m.log_fields.is_empty()) {
+        fail Error { message: "expected bounded public log fields and a reconcile log sink" }
+    }
+    if m.cli_logs is .Some(logs) {
+        if m.log_sink.is_some() || m.watch_errors.is_some() || !m.log_fields.is_empty() {
+            fail Error { message: "expected one destination for manager logs" }
+        }
+        if logs.reconciles {
+            lifecycle.log_sink = .Some(.Combined { sink: logs.sink })
+            lifecycle.log_fields = logs.fields.clone()
+        }
+    } else if m.log_sink is .Some(sink) {
+        lifecycle.log_sink = .Some(.Direct { sink })
+        lifecycle.log_fields = m.log_fields.clone()
+    }
+    lifecycle.activation = activation
+    lifecycle.webhooks = webhooks
+    lifecycle.drain = drain
+    if metrics != 0 {
+        for entry in m.entries {
+            queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+            measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: entry.config.workers }))
+        }
+    }
+    if metrics != 0 || lifecycle.log_sink.is_some() {
+        for task in m.runnables {
+            if task.typed_workers == 0 { continue }
+            lifecycle.controllers.push(controller_metrics("${task.name}/typed"))
+            lifecycle.typed_stages += 1
+            if metrics == 0 { continue }
+            queues.push_linear(std.sync.Mutex.new(mirror.workqueue.QueueMetrics.new()))
+            measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: task.typed_workers }))
+        }
+    }
+    if metrics != 0 {
+        lifecycle.queues = .Some(queues)
+        lifecycle.measures = .Some(measures)
+    }
+    validate_checks(lifecycle.checks.health, lifecycle)?
+    validate_checks(lifecycle.checks.ready, lifecycle)?
+    if probes == 0 && metrics == 0 { return run_service_controllers(m, lifecycle, release)? }
+    if config is .Some(cfg) {
+        let reviewers = Vec.new_linear<PreparedEndpoint>()
+        defer drop_endpoints(move reviewers)
+        if m.metrics_auth_filter { reviewers.push_linear(review_endpoint(m.entries[0].config)?) }
+        let bound = bind_webhook(cfg) ?? fail Error { message: "unable to configure metrics TLS" }
+        let BoundWebhook { listener, server } = move bound
+        defer close_serving_identity(move server)
+        defer std.sys.Net.close_quiet(move listener)
+        // Keep the TLS identity on the stack of its owning scope. All workers
+        // join before the identity, listener and lifecycle leave this scope.
+        let result = std.tasks.all_n<(), Option<Error>>(2, 2) { i =>
+            let done = if i == 0 {
+                let review: Option<view PreparedEndpoint> = if reviewers.is_empty() { .None } else { .Some(reviewers[0]) }
+                try serve_probes(m, listener, lifecycle, Routes { probes: false, metrics: true }, .Some(server), review)
+            }
+                else { try run_plain_endpoints(m, lifecycle, release, probes, 0) }
+            // Normal completion (one-shot manager) must also stop the listener.
+            if move done is .Err(err) { Result.Err(.Some(err)) } else { Result.Err(.None) }
+        }
+        if move result is .Err(failure) {
+            if move failure is .Some(err) { fail err }
+        }
+        return
+    }
+    run_plain_endpoints(m, lifecycle, release, probes, metrics)?
+}
+
+priv fn run_plain_endpoints<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, lifecycle: Lifecycle,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>, probes: u16, metrics: u16)
+    needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            Operator, Requests, HealthChecks, Runnables }
+    fails { Error } {
+    if probes == 0 && metrics == 0 { return run_service_controllers(m, lifecycle, release)? }
+    let port = if probes == 0 { metrics } else { probes }
+    let first = listen_local(port)?
+    defer std.sys.Net.close_quiet(move first)
+    let routes = Routes { probes: port == probes, metrics: port == metrics }
+    if metrics != 0 && metrics != port {
+        let second = listen_local(metrics)?
+        defer std.sys.Net.close_quiet(move second)
+        race {
+            run_service_controllers(m, lifecycle, release)?,
+            serve_probes(m, first, lifecycle, routes, .None, .None)?,
+            serve_probes(m, second, lifecycle, Routes { probes: false, metrics: true }, .None, .None)?,
+        }
+    } else {
+        race {
+            run_service_controllers(m, lifecycle, release)?,
+            serve_probes(m, first, lifecycle, routes, .None, .None)?,
+        }
+    }
+}

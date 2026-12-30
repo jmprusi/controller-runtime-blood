@@ -1,0 +1,169 @@
+namespace mirror.runtime
+
+// One independent barrier per eligible, physical informer. The manager
+// reserves capacity before I/O, so a stopped watch cannot grow this state
+// without bound or force a successful acknowledgement to be discarded.
+priv const MAX_CACHE_WRITES: u64 = 4096
+
+@derive(std.Eq, std.Hash)
+priv struct CacheDelete { key: str, uid: str }
+
+priv struct PendingWrite {
+    key: str,
+    uid: str,
+    before: u64,
+    observed_delete: bool = false,
+}
+
+// A reader captures only writes that had begun by 'through'. A new write
+// is free to begin while this reader sleeps, even to the very same key.
+priv struct ReadCut {
+    through: u64,
+    key: str,
+    active: u64 = 0,
+    minimum: u64 = 0,
+    deletes: Vec<CacheDelete> = [],
+}
+
+priv linear struct CacheWaiter {
+    id: u64,
+    cut: ReadCut,
+    signal: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv linear struct CacheWait {
+    generation: u64,
+    id: u64,
+    signal: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv linear struct CacheProgress {
+    generation: u64 = 0,
+    sequence: u64 = 0,
+    observed: u64 = 0,
+    active: Map<u64, PendingWrite> = Map.new<u64, PendingWrite>(),
+    pending: Map<str, u64> = Map.new<str, u64>(),
+    deletes: Map<CacheDelete, u64> = Map.new<CacheDelete, u64>(),
+    waiters: Vec<CacheWaiter> = Vec.new_linear<CacheWaiter>(),
+}
+
+priv fn release_signal(move signal: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move signal) { move flag => std.sync.WaitFlag.close(move flag) }
+}
+
+priv fn release_waiter(move waiter: CacheWaiter) {
+    let CacheWaiter { signal, .. } = move waiter
+    release_signal(move signal)
+}
+
+priv fn close_cache_progress(move progress: std.sync.Mutex<CacheProgress>) {
+    let CacheProgress { waiters, .. } = std.sync.Mutex.into_inner(move progress)
+    std.Vec.drain_with(move waiters) { move waiter => release_waiter(move waiter) }
+}
+
+priv fn cache_revision(rv: str) -> u64 {
+    if rv.is_empty() || rv.byte(0) < '0' || rv.byte(0) > '9' { return 0 }
+    let n = std.num.parse_u64(rv) ?? 0
+    if n > 9223372036854775807 { return 0 }
+    n
+}
+
+priv fn covers_write(selection: str, key: str) -> bool {
+    // The empty selection is List. GenerateName has no key until POST returns.
+    selection.is_empty() || key.is_empty() || selection == key
+}
+
+priv fn waiting_for_cache(cut: ReadCut, observed: u64, deletes: Map<CacheDelete, u64>) -> bool {
+    if cut.active > 0 || cut.minimum > observed { return true }
+    for target in cut.deletes {
+        if deletes.contains(target) { return true }
+    }
+    false
+}
+
+priv fn wake_cache_waiters(state: CacheProgress) {
+    for i in 0..state.waiters.len() {
+        if !waiting_for_cache(state.waiters[i].cut, state.observed, state.deletes) {
+            state.waiters[i].signal.with { flag => flag.notify_all() }
+        }
+    }
+}
+
+priv fn seal_cache_read(mut state: CacheProgress, key: str) -> Option<CacheWait> from {} {
+    let cut = ReadCut { through: state.sequence, key: key.clone() }
+    state.active.for_each { _, write =>
+        if covers_write(key, write.key) { cut.active += 1 }
+    }
+    if key.is_empty() {
+        state.pending.for_each { _, rv => cut.minimum = std.num.max<u64>(cut.minimum, rv) }
+    } else { cut.minimum = state.pending.get_cloned(key) ?? 0 }
+    state.deletes.for_each { target, _ =>
+        if covers_write(key, target.key) { cut.deletes.push(target.clone()) }
+    }
+    if !waiting_for_cache(cut, state.observed, state.deletes) { return .None }
+    state.sequence += 1
+    let id = state.sequence
+    let signal = std.sync.Shared.new(std.sync.WaitFlag.new())
+    state.waiters.push_linear(CacheWaiter { id, cut, signal: signal.share() })
+    .Some(CacheWait { id, signal, generation: state.generation })
+}
+
+// Registration and progress checks are atomic. Parking happens outside
+// both mutexes and task cancellation wakes only the affected reader.
+priv fn await_cache_read(progress: std.sync.Mutex<CacheProgress>, move wait: CacheWait) fails { Error } {
+    let CacheWait { id, signal, generation } = move wait
+    let ok = signal.with { flag => flag.wait_cancel(.None) }
+    release_signal(move signal)
+    let current = progress.with { mut state =>
+        if state.generation != generation { return false }
+        for i in 0..state.waiters.len() {
+            if state.waiters[i].id == id {
+                let prior = state.waiters.swap_remove(i) ?? break
+                release_waiter(move prior)
+                break
+            }
+        }
+        true
+    }
+    if !ok { fail Error { reason: "CacheWaitCancelled", message: "cache read cancelled" } }
+    if !current { fail retired_feed_error() }
+}
+
+priv fn wait_cache(reader: CacheReader, slot: u64, key: str) fails { Error } {
+    if reader.bypass_writes || !reader.feeds.sources[slot].consistent { return }
+    wait_for_writes(reader, slot, key, 0)?
+}
+
+priv fn wait_for_writes(reader: CacheReader, slot: u64, key: str, generation: u64) fails { Error } {
+    let .Some(m) = reader.feeds.lifecycle.consistency else { return await_writes(reader.feeds.progress[slot], key, generation)? }
+    let started = std.sync.wait_clock_ns()
+    let base = if key.is_empty() { 3u64 } else { 0u64 }
+    try { await_writes(reader.feeds.progress[slot], key, generation)? } catch {
+        err => {
+            let elapsed = std.sync.wait_clock_ns().saturating_sub(started)
+            if err.reason == "CacheWaitCancelled" && reader.interrupted is .Some(local) {
+                local.with { mut value =>
+                    if key.is_empty() { count_wait(mut value.list, elapsed) }
+                    else { count_wait(mut value.get, elapsed) }
+                }
+            } else { m.rows[base + 2].with { mut row => count_wait(mut row, elapsed) } }
+            fail err
+        },
+    }
+    let elapsed = std.sync.wait_clock_ns().saturating_sub(started)
+    m.rows[base].with { mut row => count_wait(mut row, elapsed) }
+}
+
+priv fn await_writes(gate: std.sync.Mutex<CacheProgress>, key: str, generation: u64) fails { Error } {
+    let waiting = gate.with { mut state =>
+        if state.generation != generation { fail retired_feed_error() }
+        seal_cache_read(mut state, key)
+    }
+    if move waiting is .Some(wait) { await_cache_read(gate, move wait)? }
+}
+
+/// Return a read view that skips consistency waits. It still uses the
+/// same local, scoped store and indexes. Existing waits stay in force.
+pub fn CacheReader.without_read_your_writes(reader: CacheReader) -> CacheReader from { reader } {
+    CacheReader { feeds: reader.feeds, id: reader.id, root: reader.root, bypass_writes: true }
+}

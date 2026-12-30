@@ -1,0 +1,46 @@
+namespace mirror.runtime
+
+/// Add a keyed registration to the default operator manager. The two
+/// handlers can share feeds, leadership, probes and metrics. Each has a
+/// distinct queue and keeps its own retry and worker configuration.
+pub fn Manager.register_keyed(mut m: Manager<OperatorController>, name: str, move config: Registration)
+    fails { Error } {
+    if !config.keyed { fail Error { message: "expected Registration.requests" } }
+    m.register(name, move config, OperatorController {})?
+}
+
+/// Run with both application layers installed. The registration determines
+/// which layer handles a dispatch. Annotation policies can coexist too.
+pub fn Manager.run_mixed<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests }
+    fails { Error } {
+    run_endpoints(m, 0)?
+}
+
+/// Like run_mixed, with signal handling and an optional probe endpoint.
+pub fn Manager.serve_mixed<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests }
+    fails { Error, std.sys.IoError } {
+    serve_controllers(m, address)?
+}
+
+pub fn Manager.serve_mixed_with_checks<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+            std.sys.Signals, Operator, Requests, HealthChecks }
+    fails { Error, std.sys.IoError } {
+    serve_checked_controllers(m, address)?
+}
+
+test "object and keyed callbacks coexist without sharing policy state" {
+    let m = Manager.operators()
+    let job = Resource { version: "batch/v1", kind: "Job", ns: "dev" }
+    m.register_operator("writer", Registration.new("8001", job, ""))?
+    m.register_keyed("keys", Registration.requests("8001", job, ""))?
+    assert (try m.register_keyed("other", Registration.new("8001", job, ""))).is_err()
+    m.watch_metadata("keys", "batch/v1", "Job")?
+    assert m.entries[0].sources.is_empty()
+    assert m.entries[1].config.keyed && m.entries[1].config.retry.attempts == 0
+    assert (try require_object_controllers(m)).is_err()
+    assert (try require_requests(m)).is_err()
+}

@@ -1,0 +1,383 @@
+namespace mirror.runtime
+
+priv struct DynamicRequest { index: u64, id: u64, generation: u64, resource: Resource }
+priv struct DynamicTrigger {
+    id: u64, name: str, uid: str, index: u64, generation: u64, revision: u64,
+    slots: Map<str, u64> = Map.new<str, u64>(),
+}
+
+@derive(Eq, Hash)
+priv struct DynamicRoot { id: u64, name: str }
+
+// Use the same key as the root store, including the namespace for a
+// wildcard or selected registration. Retired callback pins use that identity too.
+priv fn dynamic_root(feeds: SharedFeeds, id: u64, obj: Object) -> DynamicRoot from {} {
+    let scope = root_resource(feeds, id).ns
+    DynamicRoot { id, name: scope_key(scope, obj.metadata.ns, obj.metadata.name) }
+}
+
+// An empty path denotes a name watch. Validated field paths are nonempty.
+@derive(Eq, Hash)
+priv struct DynamicMatch { path: str, value: str }
+
+/// Match any listed object name or indexed field value.
+pub struct WatchSet {
+    pub names: Vec<str> = Vec.new<str>(),
+    pub fields: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+@derive(Eq)
+priv struct WatchKeys { path: str, values: Vec<str>, collection: bool = false }
+priv struct Dependency {
+    uid: str, revision: u64,
+    primary: DynamicSlot = DynamicSlot {},
+    named: Map<str, DynamicSlot> = Map.new<str, DynamicSlot>(),
+}
+
+priv struct DynamicSource {
+    owner: u64,
+    generation: u64,
+    store: ReaderStore,
+    pins: Map<DynamicRoot, str> = Map.new<DynamicRoot, str>(),
+    blocked: Map<str, bool> = Map.new<str, bool>(),
+    requested: u64 = 0,
+    // requested may outlive individual dependencies for in-flight reads.
+    // A listener needs a current root or a live explicit informer handle.
+    holders: Map<u64, u64> = Map.new<u64, u64>(),
+    active_roots: Map<u64, u64> = Map.new<u64, u64>(),
+    ready: bool = false,
+    syncing: bool = true,
+    by_root: Map<DynamicRoot, Dependency> = Map.new<DynamicRoot, Dependency>(),
+    by_match: Map<DynamicMatch, IndexMembers<DynamicEdge>> = Map.new<DynamicMatch, IndexMembers<DynamicEdge>>(),
+    // Collection membership has its own reverse index, never a magic
+    // object name or field value.
+    members: Map<DynamicEdge, bool> = Map.new<DynamicEdge, bool>(),
+    revision: u64 = 0,
+}
+
+priv linear struct DynamicState {
+    signals: Vec<InformerSync> = Vec.new_linear<InformerSync>(),
+    inboxes: Vec<DynamicInbox>,
+    generation: u64 = 0,
+    sources: Vec<DynamicSource> = Vec.new<DynamicSource>(),
+    retired: Vec<DynamicSource> = Vec.new<DynamicSource>(),
+    eligible: Map<DynamicRoot, str> = Map.new<DynamicRoot, str>(),
+}
+
+priv struct DynamicRegistry {
+    default_strip: bool = false,
+    default_bookmarks: bool = true,
+    keys: Vec<FeedKey>,
+    options: Vec<Vec<WatchSource>> = Vec.new<Vec<WatchSource>>(),
+    started: std.sync.Channel<()>,
+    wakes: Vec<std.sync.Channel<()>>,
+    state: std.sync.Mutex<DynamicState>,
+}
+
+priv fn new_dynamic_registry(move keys: Vec<FeedKey>) -> DynamicRegistry from {} {
+    let inboxes = Vec.new<DynamicInbox>()
+    for i in 0..keys.len() { inboxes.push(DynamicInbox {}) }
+    let wakes = Vec.new_linear<std.sync.Channel<()>>()
+    for i in 0..32 { wakes.push_linear(std.sync.Channel.new<()>(1)) }
+    DynamicRegistry {
+        keys, wakes, started: std.sync.Channel.new<()>(1),
+        state: std.sync.Mutex.new(DynamicState { inboxes }),
+    }
+}
+
+priv fn close_dynamic_registry(move registry: DynamicRegistry) {
+    let DynamicRegistry { started, wakes, state, .. } = move registry
+    std.sync.Channel.release(move started)
+    std.Vec.drain_with(move wakes) { move wake => std.sync.Channel.release(move wake) }
+    let DynamicState { signals, .. } = std.sync.Mutex.into_inner(move state)
+    std.Vec.drain_with(move signals) { move entry => finish_informer_signal(move entry) }
+}
+
+// A wake carries no request payload. A slot worker always resolves the
+// current generation under the lock, so repeated retirements can coalesce.
+priv fn dynamic_request(feeds: SharedFeeds, index: u64) -> Option<DynamicRequest> from {} {
+    feeds.dynamic.state.with { mut state =>
+        if index >= state.sources.len() || state.sources[index].generation == 0 { return .None }
+        let source = state.sources[index]
+        .Some(DynamicRequest {
+            index, id: source.owner, generation: source.generation, resource: source.store.resource.clone(),
+        })
+    }
+}
+
+priv fn is_current(state: DynamicState, index: u64, generation: u64) -> bool {
+    generation != 0 && index < state.sources.len() && state.sources[index].generation == generation
+}
+
+priv fn dynamic_current(feeds: SharedFeeds, index: u64, generation: u64) -> bool {
+    feeds.dynamic.state.with { mut state => is_current(state, index, generation) }
+}
+
+priv fn dynamic_valid(feeds: SharedFeeds, trigger: DynamicTrigger) -> bool {
+    feeds.dynamic.state.with { mut state => valid_trigger(state.sources, trigger) }
+}
+
+priv fn valid_trigger(sources: Vec<DynamicSource>, trigger: DynamicTrigger) -> bool {
+    if trigger.index >= sources.len() || sources[trigger.index].generation != trigger.generation { return false }
+    let key = DynamicRoot { id: trigger.id, name: trigger.name.clone() }
+    let .Some(dep) = sources[trigger.index].by_root.get_view(key) else { return false }
+    dep.uid == trigger.uid && dep.revision == trigger.revision && active_slot(dep, trigger)
+}
+
+priv fn dynamic_observe(feeds: SharedFeeds, id: u64, obj: Object, eligible: bool) {
+    prune_dynamic(feeds, id, obj, eligible, false)
+}
+
+priv fn dynamic_forget(feeds: SharedFeeds, id: u64, obj: Object) {
+    prune_dynamic(feeds, id, obj, false, true)
+}
+
+priv fn prune_dynamic(feeds: SharedFeeds, id: u64, obj: Object, eligible: bool, deleted: bool) {
+    feeds.dynamic.state.with { mut state => prune_state(mut state, feeds, id, obj, eligible, deleted) }
+}
+
+priv fn prune_state(mut state: DynamicState, feeds: SharedFeeds, id: u64, obj: Object, eligible: bool, deleted: bool) {
+    let root = dynamic_root(feeds, id, obj)
+    if eligible && !obj.metadata.uid.is_empty() { state.eligible.insert(root.clone(), obj.metadata.uid.clone()) }
+    else if state.eligible.get_view(root) is .Some(uid) {
+        if !deleted || obj.metadata.uid.is_empty() || uid == obj.metadata.uid { let _ = state.eligible.remove(root) }
+    }
+    for i in 0..state.sources.len() {
+        let .Some(dep) = state.sources[i].by_root.get_view(root) else { continue }
+        if deleted && !obj.metadata.uid.is_empty() && dep.uid != obj.metadata.uid { continue }
+        if eligible && dep.uid == obj.metadata.uid { continue }
+        detach(mut state.sources[i], mut state.inboxes[id], root)
+        retire_unused(mut state, feeds, i)
+    }
+}
+
+priv fn vacant_dynamic() -> DynamicSource {
+    let store = ReaderStore {
+        resource: Resource { version: "", kind: "" }, objects: Map.new<str, Object>(), indexes: Vec.new<CacheIndex>(),
+    }
+    DynamicSource { owner: 0, generation: 0, store, syncing: false }
+}
+
+priv fn retire_unused(mut state: DynamicState, feeds: SharedFeeds, index: u64) {
+    if state.sources[index].store.listener_count != 0 {
+        retire_dynamic_listeners(mut state.sources[index], feeds.listeners, feeds.sources.len() + index)
+    }
+    if !state.sources[index].by_root.is_empty() || !state.sources[index].holders.is_empty() { return }
+    let old = std.mem.replace(mut state.sources[index], vacant_dynamic())
+    if !old.ready { wake_informer(mut state, old.generation) }
+    if old.syncing { sub_pending(feeds.lifecycle) }
+    if feeds.progress.len() > feeds.sources.len() {
+        let pinned = !old.pins.is_empty()
+        old.blocked = feeds.progress[feeds.sources.len() + index].with { mut progress =>
+            retire_dynamic_progress(mut progress, pinned)
+        }
+    }
+    if !old.pins.is_empty() { state.retired.push(move old) }
+    let _ = feeds.dynamic.wakes[index].try_send(())
+}
+
+priv fn dynamic_resource(a: Resource, b: Resource) -> bool {
+    a.version == b.version && a.kind == b.kind && a.ns == b.ns
+}
+
+priv fn same_credentials(a: FeedKey, b: FeedKey) -> bool {
+    a.client_files == b.client_files && a.client_identity == b.client_identity && a.http2 == b.http2 && a.endpoint == b.endpoint && a.proxy == b.proxy &&
+        a.proxy_identity == b.proxy_identity && a.base_path == b.base_path && a.server_name == b.server_name &&
+        a.ca_file == b.ca_file && a.ca_identity == b.ca_identity &&
+        a.token_file == b.token_file && a.token == b.token && a.list_page_size == b.list_page_size
+}
+
+// A root may use different filters and projections. Only options on
+// this secondary matter when deciding whether to reuse its cache.
+priv fn dynamic_options(registry: DynamicRegistry, id: u64, resource: Resource)
+    -> Option<view WatchOptions> from { registry } {
+    if id >= registry.options.len() { return .None }
+    watch_options(registry.options[id], resource)
+}
+
+priv fn same_watch_options(registry: DynamicRegistry, a: u64, b: u64, resource: Resource) -> bool {
+    let left = dynamic_options(registry, a, resource)
+    let right = dynamic_options(registry, b, resource)
+    if left.is_none() && right.is_none() { return true }
+    let defaults = WatchOptions {}
+    let x = left ?? defaults
+    let y = right ?? defaults
+    x.cluster == y.cluster && x.metadata_only == y.metadata_only &&
+        (x.bookmarks ?? registry.default_bookmarks) == (y.bookmarks ?? registry.default_bookmarks) &&
+        effective_strip(x, registry.default_strip) == effective_strip(y, registry.default_strip) &&
+        x.selectors == y.selectors && transform_identity(x.transform, a) == transform_identity(y.transform, b)
+}
+
+// Pin only for a successful watch on the current invocation. Retiring
+// the last edge immediately frees its producer slot, while the callback may
+// still read the old store until reconcile_cached returns.
+priv fn dynamic_store(state: DynamicState, scope: str, id: u64, bound: Option<view Object>, resource: Resource, generation: u64)
+    -> view ReaderStore from { state } fails { Error } {
+    if bound is .Some(obj) {
+        for source in state.retired {
+            if dynamic_resource(source.store.resource, resource) && dynamic_pin(source, scope, id, obj) {
+                if generation != 0 { fail retired_feed_error() }
+                return source.store
+            }
+        }
+    }
+    for source in state.sources {
+        if source.ready && can_read_dynamic(source, id) && dynamic_resource(source.store.resource, resource) {
+            if generation != 0 && source.generation != generation { fail retired_feed_error() }
+            return source.store
+        }
+    }
+    if generation != 0 { fail retired_feed_error() }
+    fail Error { message: "unregistered cache resource ${resource.version} ${resource.kind} in namespace ${resource.ns}" }
+}
+
+priv fn unpin_dynamic(reader: CacheReader) {
+    let .Some(obj) = reader.root else { return }
+    let root = dynamic_root(reader.feeds, reader.id, obj)
+    release_dynamic(reader.feeds, root, obj.metadata.uid)
+}
+
+priv fn release_dynamic(feeds: SharedFeeds, root: DynamicRoot, uid: str) {
+    feeds.dynamic.state.with { mut state =>
+        for source in mut state.sources { remove_pin(mut source, root, uid) }
+        for source in mut state.retired { remove_pin(mut source, root, uid) }
+        state.retired.retain { source => !source.pins.is_empty() }
+    }
+}
+
+priv fn remove_pin(mut source: DynamicSource, root: DynamicRoot, uid: str) {
+    if source.pins.get_view(root) is .Some(current) {
+        if current == uid { let _ = source.pins.remove(root) }
+    }
+}
+
+/// Replace this root's dependency on one name in its own namespace or in
+/// a cluster-scoped resource authorized by Manager.allow_dynamic_cluster.
+/// Empty names detach. A false result defers the worker until initial sync
+/// or indicates that the root is no longer current.
+pub fn CacheReader.watch_object(reader: CacheReader, resource: Resource, name: str, root: Object) -> bool fails { Error } {
+    reader.watch_set(resource, WatchSet { names: [name.clone()] }, root)?
+}
+
+/// Replace a name or field watch on this resource. Any matching value wakes
+/// the root. Empty values are ignored, and an empty set detaches the watch.
+pub fn CacheReader.watch_field(reader: CacheReader, resource: Resource, path: str, values: Vec<str>, root: Object) -> bool fails { Error } {
+    let set = WatchSet {}
+    set.fields.insert(path.clone(), values.clone())
+    reader.watch_set(resource, set, root)?
+}
+
+// Validate the entire input before changing indexes or dependencies. Sorting
+// both levels preserves queued notifications when only input order changes.
+priv fn watch_keys(set: WatchSet) -> Vec<WatchKeys> from {} fails { Error } {
+    let keys = Vec.new<WatchKeys>()
+    let names = unique_keys(set.names.clone())
+    for name in names {
+        if !object_name(name) { fail Error { message: "invalid dependency name" } }
+    }
+    if !names.is_empty() { keys.push(WatchKeys { path: "", values: move names }) }
+    let paths = set.fields.keys()
+    paths.sort()
+    for path in move paths {
+        let _ = field_path(path)?
+        let .Some(raw) = set.fields.get_cloned(path) else { continue }
+        let values = unique_keys(move raw)
+        if !values.is_empty() { keys.push(WatchKeys { path, values }) }
+    }
+    keys
+}
+
+/// Atomically replace the unnamed slot for this root and resource. Empty
+/// values are ignored, and an empty set detaches. A false result defers the
+/// worker until initial sync or indicates that the root is no longer current.
+pub fn CacheReader.watch_set(reader: CacheReader, resource: Resource, set: WatchSet, root: Object) -> bool fails { Error } {
+    watch_slot(reader, resource, "", set, root)?
+}
+
+priv fn watch_slot(reader: CacheReader, resource: Resource, slot_name: str, set: WatchSet, root: Object) -> bool fails { Error } {
+    let keys = watch_keys(set)?
+    watch_groups(reader, resource, slot_name, keys, [], root)?
+}
+
+priv fn watch_groups(reader: CacheReader, resource: Resource, slot_name: str, keys: Vec<WatchKeys>,
+    indexes: Vec<str>, root: Object) -> bool fails { Error } {
+    let observed = observed_worker(reader, root)?
+    validate_dependency(reader, resource, root)?
+    let key = dynamic_root(reader.feeds, reader.id, root)
+    request_dynamic(reader.feeds, resource, key, observed, slot_name, keys, indexes)?
+}
+
+priv struct ObservedRoot { slot: u64, name: str, uid: str }
+
+priv fn request_dynamic(feeds: SharedFeeds, resource: Resource, key: DynamicRoot, observed: ObservedRoot,
+    slot_name: str, keys: Vec<WatchKeys>, indexes: Vec<str>) -> bool fails { Error } {
+    let result = feeds.dynamic.state.with { mut state =>
+        try subscribe_dynamic(mut state, feeds, resource, key, observed, slot_name, keys, indexes)
+    }
+    match move result {
+        .Ok(ready) => ready,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn subscribe_dynamic(mut state: DynamicState, feeds: SharedFeeds, resource: Resource, key: DynamicRoot,
+    observed: ObservedRoot, slot_name: str, keys: Vec<WatchKeys>, indexes: Vec<str>) -> bool fails { Error } {
+    let uid = observed.uid
+    if !worker_current(state, feeds, key, observed) { return false }
+    if slot_name.starts_with("@") { detach_other_reads(mut state, feeds, key, uid, slot_name, resource)? }
+    let (i, found) = locate_dynamic(state, feeds.dynamic, resource, key.id)
+    if found {
+        for path in indexes { index_store_field(mut state.sources[i].store, path)? }
+        let ready = attach(mut state.sources[i], mut state.inboxes[key.id], key, uid, slot_name, keys)?
+        if keys.is_empty() {
+            if !state.sources[i].by_root.contains(key) {
+                remove_pin(mut state.sources[i], key, uid)
+                retire_unused(mut state, feeds, i)
+            }
+        } else if ready { state.sources[i].pins.insert(key.clone(), uid.clone()) }
+        return ready
+    }
+    let index = i
+    if keys.is_empty() { return true }
+    if index >= 32 { fail Error { message: "manager supports at most 32 dynamic sources" } }
+    let store = new_reader_store(resource, indexes)?
+    let source = DynamicSource { owner: key.id, store, generation: state.generation + 1 }
+    let _ = attach(mut source, mut state.inboxes[key.id], key, uid, slot_name, keys)?
+    start_dynamic(mut state, feeds, index, move source)
+    false
+}
+
+// Both root subscriptions and explicit handles use this exact identity.
+// Return the first free slot when this would be a new physical feed.
+priv fn locate_dynamic(state: DynamicState, registry: DynamicRegistry, resource: Resource, id: u64) -> (u64, bool) {
+    let index = state.sources.len()
+    for i in 0..state.sources.len() {
+        if state.sources[i].generation == 0 {
+            if index == state.sources.len() { index = i }
+            continue
+        }
+        if dynamic_resource(state.sources[i].store.resource, resource) &&
+            same_watch_options(registry, state.sources[i].owner, id, resource) &&
+            same_credentials(registry.keys[state.sources[i].owner], registry.keys[id]) {
+            return (i, true)
+        }
+    }
+    (index, false)
+}
+
+priv fn start_dynamic(mut state: DynamicState, feeds: SharedFeeds, index: u64, move source: DynamicSource) {
+    state.generation = source.generation
+    if dynamic_barrier_enabled(feeds, source.owner, source.store.resource) {
+        let generation = state.generation
+        feeds.progress[feeds.sources.len() + index].with { mut progress => progress.generation = generation }
+    }
+    add_pending(feeds.lifecycle)
+    if index == state.sources.len() { state.sources.push(move source) }
+    else { state.sources[index] = move source }
+    if state.generation == 1 { let _ = feeds.dynamic.started.try_send(()) }
+    let _ = feeds.dynamic.wakes[index].try_send(())
+}
+
+priv fn add_pending(lifecycle: Lifecycle) { let _ = lifecycle.pending.fetch_add(1, .Release) }
+
+priv fn sub_pending(lifecycle: Lifecycle) { let _ = lifecycle.pending.fetch_sub(1, .Release) }

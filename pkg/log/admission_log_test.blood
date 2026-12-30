@@ -1,0 +1,51 @@
+namespace mirror.runtime
+
+test "admission logs sanitize UIDs and exclude object and response content" {
+    let sink = std.sync.Channel.new<AdmissionLog>(1)
+    defer std.sync.Channel.release(move sink)
+    let next = std.sync.Atomic.new(0u64)
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "" }
+    assert admission_logger(cfg, next).is_none()
+    cfg.admission_logs = .Some(sink)
+    let http = WebhookRequest {
+        method: "POST", path: "/private", host: "private", raw_query: "private",
+        admissions: admission_logger(cfg, next),
+    }
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"private","operation":"DELETE","kind":{"version":"v1","kind":"Pod"},"name":"private"}}"#
+    let req = admission_request(body, "v1", "Pod", "pods")?
+    let deny = AdmissionDecision { allowed: false, warnings: ["private"] }
+    let reply = req.respond_with_context(deny, http)?
+    assert reply.code == 200 && reply.body.contains("private")
+    assert req.respond_with_context(deny, http)?.code == 200
+    let .Ok(first) = sink.try_recv() else { assert false; return }
+    assert first.event == "admission" && first.uid == "" && first.admission_id == "a-1"
+    assert first.operation == "DELETE" && first.kind == "Pod" && first.version == "v1"
+    assert !first.allowed && !first.patched && !std.json.encode(first).contains("private")
+    assert sink.try_recv().is_err()
+    req.uid = "01234567-89AB-CDEF-abcd-000000000001"
+    let patch = AdmissionDecision { allowed: true, patch: r#"[{"op":"add","path":"/private","value":"private"}]"# }
+    assert req.respond_with_context(patch, http)?.code == 200
+    let .Ok(second) = sink.try_recv() else { assert false; return }
+    assert second.uid == req.uid && first.admission_id != second.admission_id && second.allowed && second.patched
+    assert !std.json.encode(second).contains("private")
+    let invalid = AdmissionDecision { allowed: false, patch: "[]" }
+    let bad: Option<WebhookResponse> = try req.respond_with_context(invalid, http)
+    assert bad.is_none() && sink.try_recv().is_err()
+    std.sync.Channel.close(sink)
+    assert req.respond_with_context(deny, http)?.code == 200
+}
+
+test "admission CLI logs share the bounded manager writer independently of log fields" {
+    let records = std.sync.Channel.new<ManagerLog>(2)
+    defer std.sync.Channel.release(move records)
+    let flags = Vec.new<str>()
+    let args: Vec<str> = ["--log-admission", "--log-watch-errors", "--watch", "--log-reconciles", "--log-field=pool=jobs"]
+    let opts = manager_log_options(args, mut flags, records)?
+    assert opts.admissions && opts.watches && opts.reconciles && flags == ["--watch"]
+    let next = std.sync.Atomic.new(0u64)
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "", cli_logs: .Some(opts) }
+    assert admission_logger(cfg, next) is .Some(AdmissionLogger { sink: .Combined { .. }, .. })
+    for bad in ["--log-admission", "--log-admission=true", "--log-field=job=x"] {
+        assert (try manager_log_options(["--log-admission", bad.clone()], mut flags, records)).is_err()
+    }
+}

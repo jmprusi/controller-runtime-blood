@@ -1,0 +1,22 @@
+namespace mirror.runtime
+
+test "count a union once and filter named and indexed matches alike" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let store = new_reader_store(resource, ["spec.groups", "spec.node", "metadata.name"])?
+    replace_reader(mut store, [reader_item("a", "1", r#"["blue","red"]"#),
+        reader_item("b", "1", r#""red""#), reader_item("c", "1", r#""green""#)])?
+    let set = WatchSet { names: ["a", "c", "missing", ""] }
+    set.fields.insert("spec.groups", ["red", "red", "blue", ""])
+    set.fields.insert("metadata.name", ["b"])
+    let filters = CacheQuery {}
+    assert count_reader(store, set, filters)? == 3
+    filters.labels.insert("empty", "")
+    filters.fields.insert("spec.node", "west")
+    assert count_reader(store, set, filters)? == 2
+    filters.fields.insert("spec.node", "east")
+    assert count_reader(store, set, filters)? == 0
+    set.fields.insert("unknown", ["blue"])
+    assert (try count_reader(store, set, filters)).is_err()
+    filters.fields.insert("unknown", "blue")
+    assert (try count_reader(store, WatchSet {}, filters)).is_err()
+}

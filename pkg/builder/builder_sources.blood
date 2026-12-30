@@ -1,0 +1,114 @@
+namespace mirror.runtime
+
+/// Application event selection and routing. A handler can own configuration
+/// or borrow shared state. Its predicate is independent of root predicates.
+pub trait InformerHandler<T> {
+    fn accept(h: Self, event: InformerEvent<T>) -> bool { true }
+    fn handle(h: Self, event: InformerEvent<T>, out: RequestEmitter) fails { Error };
+}
+
+/// The application retains the informer. The registration owns the handler.
+pub struct InformerBinding<I, H> { pub source: view I, pub handler: H }
+
+/// A request policy with a borrowed external informer. Keep its owner alive
+/// until the manager returns. Use plain for a peer without a source.
+pub struct InformerController<T, I, H> {
+    priv binding: Option<InformerBinding<I, H>> = .None,
+}
+
+pub fn InformerController.plain<T, I: ?Discard, H>() -> InformerController<T, I, H> from {} {
+    InformerController {}
+}
+
+impl<T, I: ?Discard, H> Reconciler for InformerController<T, I, H> {}
+impl<T, I: ?Discard + Informer<T>, H: InformerHandler<T>> Managed for InformerController<T, I, H> {
+    fn predicate(r: InformerController<T, I, H>) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: InformerController<T, I, H>, out: RequestEmitter) fails { Error } {
+        if out.watch_registry != 0 { fail Error { message: "informer cannot serve a late source registry" } }
+        if r.binding is .Some(b) {
+            out.listen_informer<T, I>(b.source, |event| b.handler.accept(event)) { event, emitter =>
+                try b.handler.handle(event, emitter)
+            }?
+        }
+    }
+}
+
+priv fn check_source_plan(b: ControllerBuilder, shared: bool) fails { Error } {
+    let c = b.config
+    if !shared || !c.watching || !c.cached || !c.keyed || c.watch_slots != 0 {
+        fail Error { message: "sources require a shared watched request cache without a source registry" }
+    }
+}
+
+/// Install one external informer. Registration never attaches to the
+/// informer. Managed startup handles attachment, optional initial prefix
+/// sync (config.sync_source), failures, and removal on exit.
+pub fn ControllerBuilder.complete_informer<T, I: ?Discard + Informer<T> + std.Shareable,
+    H: InformerHandler<T> + std.Shareable>(b: ControllerBuilder, mut m: Manager<InformerController<T, I, H>>,
+    move binding: InformerBinding<I, H>) fails { Error } {
+    check_source_plan(b, m.share_informers)?
+    b.complete(mut m, InformerController { binding: .Some(move binding) })?
+}
+
+/// The same attachment for a two-stage controller. A concrete emitted
+/// request goes through Requests.reconcile before any typed worker sees it.
+pub fn ControllerBuilder.complete_typed_informer<T, I: ?Discard + Informer<T> + std.Shareable,
+    H: InformerHandler<T> + std.Shareable, K: Eq + std.Hash + std.Clone + std.Portable>(
+    b: ControllerBuilder, mut m: Manager<InformerController<T, I, H>>,
+    move binding: InformerBinding<I, H>, controller: TypedController) -> TypedRoute<K> from {} fails { Error } {
+    check_source_plan(b, m.share_informers)?
+    b.complete_typed_with(mut m, InformerController { binding: .Some(move binding) }, controller)?
+}
+
+/// Borrow the late registry and preserve any shared captures in handler.
+pub struct SourceBinding<T, H> { pub registry: view WatchSources<T>, pub handler: H }
+
+/// Request policy for late WatchSources.watch calls. The caller retains
+/// the registry and releases it after the manager and callers have exited.
+pub struct SourceController<T, H> {
+    priv binding: Option<SourceBinding<T, H>> = .None,
+}
+
+pub fn SourceController.plain<T, H>() -> SourceController<T, H> from {} { SourceController {} }
+
+impl<T, H> Reconciler for SourceController<T, H> {}
+impl<T: std.Portable, H: SourceHandler<T> + std.Shareable> Managed for SourceController<T, H> {
+    fn predicate(r: SourceController<T, H>) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(r: SourceController<T, H>, out: RequestEmitter) fails { Error } {
+        if r.binding is .Some(b) { b.registry.serve(out, b.handler)? }
+        else if out.watch_registry != 0 { fail Error { message: "source registry has no handler" } }
+    }
+}
+
+priv fn late_source_plan<T: std.Portable>(b: ControllerBuilder, shared: bool, registry: WatchSources<T>)
+    -> ControllerBuilder from { b } fails { Error } {
+    check_source_plan(b, shared)?
+    let plan = b.clone()
+    registry.configure(mut plan.config)?
+    move plan
+}
+
+/// Configure and install a late source registry atomically. Readiness
+/// waits for registry startup. Each watch waits only for handler.start.
+pub fn ControllerBuilder.complete_sources<T: std.Portable, H: SourceHandler<T> + std.Shareable>(
+    b: ControllerBuilder, mut m: Manager<SourceController<T, H>>, registry: WatchSources<T>, move handler: H)
+    fails { Error } {
+    b.complete_source_binding(mut m, SourceBinding { registry, handler })?
+}
+
+/// Binding form for handlers with borrowed state and multiple peer registrations.
+pub fn ControllerBuilder.complete_source_binding<T: std.Portable, H: SourceHandler<T> + std.Shareable>(
+    b: ControllerBuilder, mut m: Manager<SourceController<T, H>>, move binding: SourceBinding<T, H>)
+    fails { Error } {
+    let plan = late_source_plan(b, m.share_informers, binding.registry)?
+    plan.complete(mut m, SourceController { binding: .Some(move binding) })?
+}
+
+/// Install a late source registry and a typed projection stage together.
+pub fn ControllerBuilder.complete_typed_sources<T: std.Portable, H: SourceHandler<T> + std.Shareable,
+    K: Eq + std.Hash + std.Clone + std.Portable>(b: ControllerBuilder, mut m: Manager<SourceController<T, H>>,
+    registry: WatchSources<T>, move handler: H, controller: TypedController) -> TypedRoute<K> from {} fails { Error } {
+    let plan = late_source_plan(b, m.share_informers, registry)?
+    let policy: SourceController<T, H> = SourceController { binding: .Some(SourceBinding { registry, handler }) }
+    plan.complete_typed_with(mut m, move policy, controller)?
+}

@@ -1,0 +1,76 @@
+namespace mirror.runtime
+
+// A selected scope belongs only to a shared manager registration. The
+// order determines the order of its physical informer subscriptions.
+priv fn selected_scope(scope: str) -> bool { scope.contains("+") }
+
+priv fn multi_scope(scope: str) -> bool { scope == "*" || selected_scope(scope) }
+
+priv fn validate_scope(resource: Resource) fails { Error } {
+    if selected_scope(resource.ns) {
+        if resource.ns.len() > 32 * 64 - 1 { fail Error { message: "namespace selection too long" } }
+        let seen = Map.new<str, bool>()
+        for ns in resource.ns.split("+") {
+            if seen.len() == 32 || !valid_name(ns, false) || seen.contains(ns) {
+                fail Error { message: "expected 2..32 unique namespace labels separated by +" }
+            }
+            seen.insert(ns.clone(), true)
+        }
+    }
+    let ns = if multi_scope(resource.ns) { "" } else { resource.ns.clone() }
+    validate_target(Operation { verb: "reconcile", version: resource.version.clone(), kind: resource.kind.clone(), ns })?
+}
+
+// The registration has already been validated. Avoid allocating a new
+// vector of namespaces on every event or object lookup.
+priv fn scope_accepts(scope: str, ns: str) -> bool {
+    if scope == "*" { return valid_name(ns, false) }
+    if !selected_scope(scope) { return ns == scope }
+    let start = 0u64
+    for i in 0..scope.len() {
+        if scope.byte(i) != '+' { continue }
+        if scope[start..i] == ns { return true }
+        start = i + 1
+    }
+    scope[start..] == ns
+}
+
+/// Compare two validated controller scopes. A cluster-scoped registration
+/// uses the empty string and does not intersect namespaced scopes.
+pub fn scopes_overlap(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return a == b }
+    if a == "*" || b == "*" { return true }
+    for ns in b.split("+") { if scope_accepts(a, ns) { return true } }
+    false
+}
+
+priv fn scope_key(scope: str, ns: str, name: str) -> str from {} {
+    if multi_scope(scope) { "$ns/$name" } else { name.clone() }
+}
+
+// A discovery check on the original scope has already rejected cluster-scoped
+// resources. A selected scope is expanded before LIST and WATCH.
+priv fn scope_collection(resource: Resource, path: str) -> str from {} fails { Error } {
+    if !multi_scope(resource.ns) { return path.clone() }
+    let parts = std.text.split_once(path, "/namespaces/${resource.ns}/") ?? fail Error { message: "expected a namespaced collection" }
+    "${parts.before}/${parts.after}"
+}
+
+priv fn scope_object_path(resource: Resource, collection: str, key: str) -> str from {} fails { Error } {
+    if !multi_scope(resource.ns) {
+        if !object_name(key) { fail Error { message: "invalid object name" } }
+        return "$collection/$key"
+    }
+    let pair = std.text.split_once(key, "/") ?? fail Error { message: "missing namespace in object key" }
+    if !scope_accepts(resource.ns, pair.before) || !object_name(pair.after) { fail Error { message: "invalid object key" } }
+    let parts = std.text.rsplit_once(collection, "/") ?? fail Error { message: "invalid collection path" }
+    let prefix = if resource.version == "v1" { "/api/v1" } else { "/apis/${resource.version}" }
+    if parts.before != prefix || !resource_name(parts.after) { fail Error { message: "invalid collection path" } }
+    "$prefix/namespaces/${pair.before}/${parts.after}/${pair.after}"
+}
+
+priv fn check_get_key(scope: str, key: str, meta: Metadata) fails { Error } {
+    if !scope_accepts(scope, meta.ns) || !object_name(meta.name) || scope_key(scope, meta.ns, meta.name) != key {
+        fail Error { message: "unexpected object identity for $key" }
+    }
+}

@@ -1,0 +1,186 @@
+namespace mirror.runtime
+
+priv fn timer_installed(task: CacheResync) -> bool {
+    task.feeds.listeners.with { mut hub =>
+        for sub in hub.subscriptions {
+            if sub.id == task.id { break sub.timer.is_some() }
+        } else { false }
+    }
+}
+
+priv fn wait_resync_timer(task: CacheResync) -> bool needs { std.tasks.Tasks } {
+    for i in 0..200 {
+        if timer_installed(task) { return true }
+        if (try std.tasks.sleep(std.time.millis(5))).is_err() { return false }
+    }
+    false
+}
+
+priv fn same_image(event: CacheNotice, name: str, rv: str) -> bool {
+    event.event_type == "MODIFIED" && !event.initial && !event.tombstone &&
+        event.previous is .Some(before) && event.current is .Some(after) &&
+        before.metadata.name == name && before.metadata.version == rv &&
+        after.metadata.name == name && after.metadata.version == rv && before.raw == after.raw
+}
+
+priv fn two_real_ticks(feeds: SharedFeeds, plain: CacheListener, periodic: CacheListener)
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let timer = periodic.resync_task()
+    scope {
+        let start = std.sys.Clock.now()
+        let runner = fork { try timer.run(1) }
+        let first = periodic.stream.recv_timeout(3_000_000_000)
+        assert first is .Ok(event) && same_image(event, "a", "1")
+        assert std.sys.Clock.now() - start >= 1_000_000_000
+        assert (try plain.try_next()) is .Ok(.None)
+        assert (try publish_cache_event(feeds, 0, [], listener_row("a", "2"), false)).is_ok()
+        assert (try notice(plain, "MODIFIED", "a", "1", "2")).is_ok()
+        assert (try notice(periodic, "MODIFIED", "a", "1", "2")).is_ok()
+        let second = periodic.stream.recv_timeout(3_000_000_000)
+        assert second is .Ok(event) && same_image(event, "a", "2")
+        periodic.stop()
+        assert std.tasks.Task.join_ok(move runner).is_ok()
+    }
+}
+
+test "cache listener resync periodically sends only the selected listener the latest local images" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, listener_row("a", "1"), "*")?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let prod = listener_row("prod-row", "1")
+    prod.metadata.ns = "prod"
+    publish_cache_event(feeds, 0, [], prod, false)?
+    let plain = reader.listen(listener_pods("dev"), 5)?
+    defer CacheListener.close(move plain)
+    let periodic = reader.listen(listener_pods("dev"), 5)?
+    defer CacheListener.close(move periodic)
+    let _ = notice(plain, "ADDED", "a", "", "1")?
+    let _ = notice(periodic, "ADDED", "a", "", "1")?
+    plain.resync_task().run(0)?
+    assert !timer_installed(plain.resync_task())
+    assert resync_interval_ns(1) == 1_000_000_000 && resync_interval_ns(1250) == 1_250_000_000
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } { two_real_ticks(feeds, plain, periodic) }
+    assert plain.try_next()?.is_none()
+    publish_cache_event(feeds, 0, [], listener_row("a", "3"), true)?
+    let _ = notice(plain, "DELETED", "a", "3", "")?
+    assert periodic.next()?.is_none()
+}
+
+test "cache listener resync idle timer cancellation permits restart and stop wakes it" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    listener_snapshot(feeds, "2", [])?
+    let reader = CacheReader { feeds, id: 0 }
+    let sub = reader.listen(listener_pods("dev"), 1)?
+    defer CacheListener.close(move sub)
+    let timer = sub.resync_task()
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let idle = fork { let _ = try timer.run(60_000) }
+            assert wait_resync_timer(timer)
+            assert (try timer.run(1)).is_err()
+            std.tasks.Task.cancel(move idle)
+        }
+        assert !timer_installed(timer) && listener_count(feeds) == 1
+        scope {
+            let idle = fork { let _ = done.send((try timer.run(60_000)).is_ok()) }
+            assert wait_resync_timer(timer)
+            sub.stop()
+            let success = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move idle)
+            assert success == .Ok(true)
+        }
+    }
+    assert listener_count(feeds) == 0
+    timer.run(60_000)?
+}
+
+test "cache listener resync overflow closes the timer but preserves the initial event and overflow error" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let sub = reader.listen(listener_pods("dev"), 1)?
+    defer CacheListener.close(move sub)
+    let timer = sub.resync_task()
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let runner = fork { let _ = done.send((try timer.run(1000)).is_ok()) }
+            let success = done.recv_timeout(3_000_000_000)
+            std.tasks.Task.cancel(move runner)
+            assert success == .Ok(true)
+        }
+    }
+    assert listener_count(feeds) == 0 && !timer_installed(timer)
+    assert notice(sub, "ADDED", "a", "", "1")?.initial
+    try {
+        let _ = sub.next()?
+        assert false
+    } catch { Error { reason, .. } => assert reason == "ListenerOverflow" }
+    assert feeds.stores[0].with { mut store => store.listener_count == 0 }
+}
+
+test "cache listener resync orders a concurrent replay and live change around the same revision" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "0"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let stream = reader.listen(listener_pods("dev"), 2)?
+    defer CacheListener.close(move stream)
+    let _ = notice(stream, "ADDED", "a", "", "0")?
+    let timer = stream.resync_task()
+    provide { std.tasks.PoolTasks } {
+        for i in 1..33 {
+            let previous = std.text.show(i - 1)
+            let current = "$i"
+            scope {
+                let writer = fork {
+                    (try publish_cache_event(reader.feeds, 0, [], listener_row("a", current), false)).is_ok()
+                }
+                assert feeds.stores[0].with { mut store => replay_listener(mut store, timer, "dev") }
+                assert std.tasks.Task.join_ok(move writer)
+                let .Some(first) = stream.try_next()? else { assert false; return }
+                if same_image(first, "a", previous) {
+                    let _ = notice(stream, "MODIFIED", "a", previous, current)?
+                } else {
+                    assert first.previous is .Some(before) && before.metadata.version == previous
+                    assert first.current is .Some(after) && after.metadata.version == current
+                    let .Some(second) = stream.try_next()? else { assert false; return }
+                    assert same_image(second, "a", current)
+                }
+                assert stream.try_next()?.is_none()
+            }
+        }
+    }
+}
+
+test "cache listener resync wakes an idle timer on live event overflow" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let sub = reader.listen(listener_pods("dev"), 1)?
+    defer CacheListener.close(move sub)
+    let timer = sub.resync_task()
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let idle = fork { let _ = done.send((try timer.run(60_000)).is_ok()) }
+            assert wait_resync_timer(timer)
+            assert (try publish_cache_event(feeds, 0, [], listener_row("a", "2"), false)).is_ok()
+            let success = done.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move idle)
+            assert success == .Ok(true)
+        }
+    }
+    assert listener_count(feeds) == 0 && !timer_installed(timer)
+    let _ = notice(sub, "ADDED", "a", "", "1")?
+    assert (try sub.try_next()).is_err()
+}

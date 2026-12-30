@@ -1,0 +1,84 @@
+namespace mirror.runtime
+
+test "consistent named delete pins the cached UID without changing options or consuming an extra GET" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let path = "/api/v1/namespaces/dev/pods/a"
+    let script = ApiScript.new([
+        ApiStep { method: "DELETE", path: path.clone(), reply: r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"# },
+        ApiStep { method: "DELETE", path: path.clone(), status: 204 },
+        ApiStep { method: "DELETE", path: "/api/v1/namespaces/dev/pods", status: 204 },
+        ApiStep { method: "DELETE", path, status: 204 },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", Discovery { version: "v1", resources: [APIResource { kind: "Pod", name: "pods", namespaced: true }] })
+        let op = root.operation("delete")
+        op.precondition_resource_version = "1"
+        op.propagation_policy = "Foreground"
+        op.grace_period_seconds = .Some(0)
+        let _ = api.execute(op, "")?
+        assert op.precondition_uid.is_empty()
+        assert feeds.progress[0].with { mut p => p.active.is_empty() && p.deletes.contains(CacheDelete { key: "dev/a", uid: "a-1" }) }
+        publish_cache_event(feeds, 0, [], root, true)?
+        assert feeds.progress[0].with { mut p => p.deletes.is_empty() }
+        let missing: Option<str> = try api.execute(op, "")
+        assert missing.is_none()
+        let plain = root.operation("delete")
+        let all = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "delete-collection" }
+        let denied: Option<str> = try api.execute(all, "")
+        assert denied.is_none()
+        let _ = api.without_read_your_writes<str> { mut scoped => scoped.execute(plain, "")? }?
+        all.disable_read_your_writes = true
+        let _ = api.execute(all, "")?
+        plain.dry_run = true
+        let _ = api.execute(plain, "")?
+        assert feeds.progress[0].with { mut p => p.deletes.is_empty() && p.active.is_empty() }
+    }
+    let calls = script.verify()?
+    assert calls[0].media == "application/json"
+    let opts = document(calls[0].body)?
+    assert opts.field("preconditions")?.field("uid")?.as_str()? == "a-1"
+    assert opts.field("preconditions")?.field("resourceVersion")?.as_str()? == "1"
+    assert opts.field("propagationPolicy")?.as_str()? == "Foreground"
+    assert calls[0].body.contains("\"gracePeriodSeconds\":0")
+    assert calls[1].body.is_empty() && calls[2].body.contains("DeleteOptions")
+    assert calls[3].body.contains("\"dryRun\":[\"All\"]")
+}
+
+test "consistent named delete respects dynamic generation, rejects absent UID and clears conflicts" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(1)
+    let feeds = consistent_dynamic_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object(resource, "red", root)?
+    let broken = dynamic_item("blue", "3")
+    broken.metadata.uid = ""
+    let _ = dynamic_publish_at(feeds, 0, 1, .Replace { items: [dynamic_item("red", "2"), broken] }, "4")?
+    let script = ApiScript.new([ApiStep { method: "DELETE", path: "/api/v1/namespaces/dev/configmaps/red", status: 409 }])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", Discovery { version: "v1", resources: [APIResource { kind: "ConfigMap", name: "configmaps", namespaced: true }] })
+        let op = dynamic_item("blue", "3").operation("delete")
+        let absent: Option<str> = try api.execute(op, "")
+        assert absent.is_none()
+        op.name = "red"
+        let conflict: Option<str> = try api.execute(op, "")
+        assert conflict.is_none()
+        assert feeds.progress[1].with { mut p => p.deletes.is_empty() && p.active.is_empty() }
+    }
+    let calls = script.verify()?
+    assert calls[0].body.contains("\"uid\":\"red-2\"") && !calls[0].body.contains("resourceVersion")
+}

@@ -1,0 +1,95 @@
+namespace mirror.runtime
+
+priv const METADATA_VERSION: str = "meta.k8s.io/v1"
+priv const METADATA_KIND: str = "PartialObjectMetadata"
+priv const METADATA_LIST_KIND: str = "PartialObjectMetadataList"
+priv const METADATA_ACCEPT: str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json"
+priv const METADATA_LIST_ACCEPT: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
+
+// Status messages and arbitrary server-supplied reasons can echo the
+// original object. Keep only a recognized reason, status code and retry hint.
+priv fn metadata_error(err: Error) -> Error from {} {
+    let reason = match err.reason {
+        "Unauthorized" | "Forbidden" | "NotFound" | "AlreadyExists" | "Conflict" | "Gone" | "Invalid" |
+        "ServerTimeout" | "StorageReadError" | "Timeout" | "TooManyRequests" | "BadRequest" |
+        "MethodNotAllowed" | "NotAcceptable" | "RequestEntityTooLarge" | "UnsupportedMediaType" |
+        "InternalError" | "Expired" | "ServiceUnavailable" => err.reason.clone(),
+        _ => "",
+    }
+    let code = err.code
+    let safe = Error { message: "API error $code $reason: metadata request failed", http_code: err.http_code,
+        code, reason, retry_after_ms: err.retry_after_ms }
+    if err.status_message.is_some() { safe.status_message = .Some("metadata request failed") }
+    if err.details is .Some(details) && (details.retry_after_seconds ?? 0) > 0 {
+        safe.details = .Some(StatusDetails { retry_after_seconds: details.retry_after_seconds })
+    }
+    safe
+}
+
+priv fn checked_metadata_body(move reply: Response) -> str from {} fails { Error, std.json.Bad } {
+    try { checked_body(move reply)? } catch {
+        Error { code, reason, http_code, retry_after_ms, details, status_message, .. } =>
+            fail metadata_error(Error { message: "", code, reason, http_code, retry_after_ms, details, status_message }),
+        err => fail err,
+    }
+}
+
+priv fn metadata_list_type(resource: Resource, list_kind: str, version: str, kind: str) -> bool {
+    if version == METADATA_VERSION && kind == METADATA_LIST_KIND { return true }
+    let expected = if list_kind.is_empty() { "${resource.kind}List" } else { list_kind.clone() }
+    version == resource.version && kind == expected
+}
+
+// kube-apiserver encodes an empty metadata projection as "items":null.
+// The field must still exist, and a full-object fallback needs an array.
+priv fn empty_metadata_items(version: str, kind: str, rows: std.json.Cursor) -> bool fails { std.json.Bad } {
+    version == METADATA_VERSION && kind == METADATA_LIST_KIND && rows.kind()? is .Null
+}
+
+// A full fallback and a claimed partial object both pass through exactly the
+// same projection. Keep the original kind for owner references and writes.
+priv fn metadata_object(doc: std.json.Cursor, resource: Resource, list_item: bool, bookmark: bool)
+    -> Object from {} fails { Error, std.json.Bad } {
+    let v = doc.get_field("apiVersion")?
+    let k = doc.get_field("kind")?
+    let optional = list_item || (bookmark && v.is_none() && k.is_none())
+    let version = if v is .Some(field) { field.as_str()? } else { "" }
+    let kind = if k is .Some(field) { field.as_str()? } else { "" }
+    let omit_version = optional && v.is_none()
+    let omit_kind = optional && k.is_none()
+    let full = (omit_version || version == resource.version) && (omit_kind || kind == resource.kind)
+    let partial = (omit_version || version == METADATA_VERSION) && (omit_kind || kind == METADATA_KIND)
+    if !full && !partial { fail Error { message: "unexpected metadata type" } }
+    let meta = metadata(doc)?
+    if meta.version.is_empty() || (!bookmark && meta.uid.is_empty()) ||
+        ((!bookmark || !meta.name.is_empty()) && !object_name(meta.name)) ||
+        ((!bookmark || !meta.ns.is_empty()) && !scope_accepts(resource.ns, meta.ns)) {
+        fail Error { message: "invalid metadata identity or revision" }
+    }
+    let fields = std.bytes.to_str(doc.field("metadata")?.raw()?) ?? fail Error { message: "invalid UTF-8 metadata" }
+    let raw = "{\"apiVersion\":\"$METADATA_VERSION\",\"kind\":\"$METADATA_KIND\",\"metadata\":$fields}"
+    Object { version: resource.version.clone(), kind: resource.kind.clone(), metadata: meta, data: .None, raw }
+}
+
+priv fn checked_metadata_get(move reply: Response, op: Operation) -> Object from {} fails { Error, std.json.Bad } {
+    let body = checked_metadata_body(move reply)?
+    let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    let obj = metadata_object(document(body)?, resource, false, false)?
+    if obj.metadata.name != op.name { fail Error { message: "unexpected object name" } }
+    move obj
+}
+
+/// Return only metadata with the original kind and API version for references.
+/// None indicates a missing named object. Discovery failures remain errors.
+pub fn ApiClient.get_metadata(mut api: ApiClient, resource: Resource, name: str) -> Option<Object> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = Operation {
+        verb: "get", version: resource.version.clone(), kind: resource.kind.clone(),
+        ns: resource.ns.clone(), name: name.clone(), metadata_only: true,
+    }
+    let reply = execute_request(mut api, op, "")?
+    if object_not_found(reply) { return .None }
+    apply_response_defaults(api, mut op)?
+    .Some(checked_metadata_get(move reply, op)?)
+}

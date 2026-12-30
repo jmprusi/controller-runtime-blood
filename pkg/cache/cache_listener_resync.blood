@@ -1,0 +1,102 @@
+namespace mirror.runtime
+
+/// Borrow this handle into a scoped task to replay the current cache to
+/// just this listener. The task must finish before closing the listener.
+@derive(Copy)
+pub struct CacheResync {
+    priv feeds: view SharedFeeds,
+    priv slot: u64,
+    priv id: u64,
+    priv generation: u64,
+    priv stream: view std.sync.Channel<CacheNotice>,
+}
+
+pub fn CacheListener.resync_task(listener: CacheListener) -> CacheResync from { listener } {
+    CacheResync { feeds: listener.feeds, slot: listener.slot, id: listener.id, generation: listener.generation, stream: listener.stream }
+}
+
+// The timer channel has no messages. Removing a subscription releases
+// its only producer, interrupting a timed wait even for a long period.
+priv fn install_resync(mut hub: ListenerHub, id: u64, timer: std.sync.Channel<()>) -> Option<str> from {} fails { Error } {
+    for i in 0..hub.subscriptions.len() {
+        if hub.subscriptions[i].id != id { continue }
+        if hub.subscriptions[i].timer.is_some() { fail Error { message: "informer listener already runs a resync timer" } }
+        let sub = hub.subscriptions.swap_remove(i) ?? break
+        let ns = sub.ns.clone()
+        let prior = std.mem.replace(mut sub.timer, .Some(timer.sink()))
+        if move prior is .Some(old) { std.sync.Sink.release(move old) }
+        hub.subscriptions.push_linear(move sub)
+        return .Some(move ns)
+    }
+    .None
+}
+
+priv fn uninstall_resync(task: CacheResync) {
+    task.feeds.listeners.with { mut hub =>
+        for i in 0..hub.subscriptions.len() {
+            if hub.subscriptions[i].id != task.id { continue }
+            let sub = hub.subscriptions.swap_remove(i) ?? break
+            if move sub.timer.take() is .Some(timer) { std.sync.Sink.release(move timer) }
+            hub.subscriptions.push_linear(move sub)
+            break
+        }
+    }
+}
+
+priv fn overflow_resync(mut hub: ListenerHub, id: u64) -> bool {
+    for i in 0..hub.subscriptions.len() {
+        if hub.subscriptions[i].id != id { continue }
+        let old = hub.subscriptions.swap_remove(i) ?? break
+        release_listener(move old)
+        return true
+    }
+    false
+}
+
+// A tick and a real update must be ordered against one another. Keep the
+// physical store locked only while reading and trying nonblocking sends.
+// Do not take the shared hub lock unless this listener actually overflows.
+priv fn replay_listener(mut store: ReaderStore, task: CacheResync, ns: str) -> bool {
+    if task.stream.is_closed() { return false }
+    for key in store.objects.keys_view() {
+        let .Some(obj) = store.objects.get_view(key) else { continue }
+        if !scope_accepts(ns, obj.metadata.ns) { continue }
+        let event = CacheNotice {
+            event_type: "MODIFIED", previous: .Some(obj.to_owned()), current: .Some(obj.to_owned()),
+        }
+        if task.stream.try_send(move event).is_err() {
+            let removed = task.feeds.listeners.with { mut hub => overflow_resync(mut hub, task.id) }
+            if removed { store.listener_count -= 1 }
+            return false
+        }
+    }
+    true
+}
+
+priv fn resync_interval_ns(ms: u64) -> u64 {
+    if ms == 0 { return 0 }
+    if ms < 1000 { return 1_000_000_000 }
+    ms.saturating_mul(1_000_000)
+}
+
+/// Run until cancellation, stop or overflow. Zero disables replay, and
+/// positive periods round up to at least one second, like client-go. Each
+/// tick enqueues one non-initial MODIFIED with equal before/after images
+/// per matching row. No I/O, no second event queue and no catch-up bursts.
+/// Overflow is reported to the consumer by next/try_next after draining.
+pub fn CacheResync.run(task: CacheResync, period_ms: u64) fails { Error } {
+    let delay = resync_interval_ns(period_ms)
+    if delay == 0 { return }
+    let timer = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move timer)
+    let result = task.feeds.listeners.with { mut hub => try install_resync(mut hub, task.id, timer) }
+    let selected = match move result { .Ok(value) => move value, .Err(err) => fail err }
+    let .Some(ns) = selected else { return }
+    defer uninstall_resync(task)
+    loop {
+        if timer.recv_timeout(delay) is .Err(.Closed) { return }
+        let more = if task.generation != 0 { replay_dynamic_listener(task, ns) }
+            else { task.feeds.stores[task.slot].with { mut store => replay_listener(mut store, task, ns) } }
+        if !more { return }
+    }
+}

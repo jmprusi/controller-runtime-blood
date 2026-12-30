@@ -1,0 +1,167 @@
+namespace mirror.runtime
+
+priv fn dynamic_fixture(lifecycle: Lifecycle, root: Object) -> SharedFeeds from { lifecycle } fails { Error } {
+    scoped_dynamic_fixture(lifecycle, root, "dev")?
+}
+
+priv fn scoped_dynamic_fixture(lifecycle: Lifecycle, root: Object, ns: str) -> SharedFeeds from { lifecycle } fails { Error } {
+    let scope = Resource { version: "v1", kind: "Pod", ns: ns.clone() }
+    let store = new_reader_store(scope, [])?
+    change_reader(mut store, root, false)?
+    let credentials = Vec.new<FeedKey>()
+    for token in ["same", "same", "other"] {
+        credentials.push(FeedKey {
+            endpoint: "fixture", ca_file: "", token_file: "", token: token.clone(),
+            collection: "/pods", kind: "Pod", selector: "",
+        })
+    }
+    let sources = Vec.new<Feed>()
+    sources.push(Feed {
+        resource: scope, controller: "test", selector: "", version: "1",
+        subscribers: Vec.new<Subscription>(), readable: true,
+    })
+    let stores = Vec.new_linear<std.sync.Mutex<ReaderStore>>()
+    stores.push_linear(std.sync.Mutex.new(move store))
+    let feeds = SharedFeeds {
+        lifecycle, dynamic: new_dynamic_registry(move credentials),
+        sources, slots: [[0u64], [0u64], [0u64]], stores,
+        initial: std.sync.Mutex.new(Vec.new<Initial>()), channels: Vec.new_linear<std.sync.Channel<InformerUpdate>>(),
+    }
+    for i in 0..3 { dynamic_observe(feeds, i, root, true) }
+    move feeds
+}
+
+priv fn dynamic_item(name: str, rv: str) -> Object from {} {
+    let obj = reader_item(name, rv, "null")
+    obj.kind = "ConfigMap"
+    obj
+}
+
+test "dynamic registry shares authenticated streams and routes only matching changes" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let second = CacheReader { feeds, id: 1, root: .Some(root) }
+    let other = CacheReader { feeds, id: 2, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert reader.watch_object(resource, "", root)?
+    assert is_ready(lifecycle)
+    assert !reader.watch_object(resource, "red", root)?
+    assert !is_ready(lifecycle)
+    assert (try reader.get(resource, "red")).is_err()
+    let red = dynamic_item("red", "1")
+    let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [red.clone()] })?
+    assert initial.len() == 1 && initial[0].id == 0 && initial[0].uid == root.metadata.uid
+    assert is_ready(lifecycle)
+    assert (try second.list(resource, CacheQuery {})).is_err()
+    assert second.watch_object(resource, "missing", root)?
+    assert second.get(resource, "missing")?.is_none()
+    assert reader.list(resource, CacheQuery {})?.len() == 1
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: red.clone() })?.is_empty()
+    let changed = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("red", "2") })?
+    assert changed.len() == 1 && changed[0].id == 0
+    assert dynamic_publish(feeds, 0, 1, .Delete { obj: red })?.is_empty()
+    assert reader.watch_object(resource, "missing", root)?
+    assert dynamic_publish(feeds, 0, 1, .Delete { obj: dynamic_item("red", "2") })?.is_empty()
+    let both = dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("missing", "3") })?
+    assert both.len() == 2 && both[0].id == 0 && both[1].id == 1
+    assert reader.watch_object(resource, "", root)?
+    assert reader.get(resource, "missing")?.is_some()
+    let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+    let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+    assert lifecycle.pending.load(.Acquire) == 1 && second.get(resource, "missing")?.is_some()
+    let misses = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert misses.len() == 1 && misses[0].id == 1
+    assert is_ready(lifecycle)
+    assert !other.watch_object(resource, "red", root)?
+    assert !is_ready(lifecycle)
+}
+
+test "dynamic registry rejects stale workers invalid scopes and excess reservations" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert (try reader.watch_object(resource, "a", reader_item("root", "2", "null"))).is_err()
+    assert (try reader.watch_object(resource, "../bad", root)).is_err()
+    assert (try reader.watch_object(feeds.sources[0].resource, "red", root)).is_err()
+    assert (try reader.watch_object(Resource { version: "v1", kind: "Pod", ns: "other" }, "red", root)).is_err()
+    assert !reader.watch_object(resource, "red", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    dynamic_observe(feeds, 0, root, false)
+    assert !reader.watch_object(resource, "red", root)?
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.is_empty()
+    dynamic_observe(feeds, 0, root, true)
+    assert !reader.watch_object(resource, "red", root)?
+    dynamic_forget(feeds, 0, reader_item("root", "2", "null"))
+    assert dynamic_publish(feeds, 0, 2, .Replace { items: [] })?.len() == 1
+    dynamic_forget(feeds, 0, root)
+    assert !reader.watch_object(resource, "red", root)?
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.is_empty()
+    dynamic_observe(feeds, 0, root, true)
+    for i in 0..32 {
+        assert !reader.watch_object(Resource { version: "v1", kind: "Resource$i", ns: "dev" }, "red", root)?
+    }
+    assert (try reader.watch_object(Resource { version: "v1", kind: "Extra", ns: "dev" }, "red", root)).is_err()
+    assert lifecycle.pending.load(.Acquire) == 32
+}
+
+test "dynamic registry retires the final edge without disrupting in-flight reads" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let observer = CacheReader { feeds, id: 0 }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object(resource, "red", root)?
+    let wakes = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("red", "1")] })?
+    assert wakes.len() == 1 && dynamic_valid(feeds, wakes[0])
+    assert reader.watch_object(resource, "blue", root)?
+    assert !dynamic_valid(feeds, wakes[0]) && dynamic_current(feeds, 0, 1)
+    assert reader.watch_object(resource, "red", root)?
+    let _ = dynamic_publish(feeds, 0, 1, .Expired)?
+    assert !is_ready(lifecycle)
+    dynamic_forget(feeds, 0, root)
+    assert is_ready(lifecycle) && !dynamic_valid(feeds, wakes[0])
+    assert dynamic_request(feeds, 0).is_none()
+    assert (try observer.get(resource, "red")).is_err()
+    assert reader.get(resource, "red")?.is_some()
+    assert reader.list(resource, CacheQuery {})?.len() == 1
+    unpin_dynamic(reader)
+    assert (try reader.get(resource, "red")).is_err()
+    dynamic_observe(feeds, 0, root, true)
+    assert !reader.watch_object(resource, "red", root)?
+    assert dynamic_current(feeds, 0, 2)
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("red", "late")] })?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("red", "late") })?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Expired)?.is_empty()
+    assert lifecycle.pending.load(.Acquire) == 1
+    assert dynamic_publish(feeds, 0, 2, .Replace { items: [dynamic_item("red", "2")] })?.len() == 1
+    let .Some(item) = reader.get(resource, "red")? else { assert false; return }
+    assert item.metadata.version == "2" && is_ready(lifecycle)
+}
+
+test "dynamic registry coalesces unconsumed wakes and reuses released slots" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    for i in 0..96 {
+        let resource = Resource { version: "v1", kind: "Resource$i", ns: "dev" }
+        assert !reader.watch_object(resource, "red", root)?
+        assert reader.watch_object(resource, "", root)?
+    }
+    assert is_ready(lifecycle) && dynamic_request(feeds, 0).is_none()
+    let resource = Resource { version: "v1", kind: "Last", ns: "dev" }
+    assert !reader.watch_object(resource, "red", root)?
+    let .Some(request) = dynamic_request(feeds, 0) else { assert false; return }
+    assert request.generation == 97 && request.resource.kind == "Last"
+    assert feeds.dynamic.wakes[0].try_recv().is_ok()
+    assert feeds.dynamic.wakes[0].try_recv().is_err()
+}

@@ -1,0 +1,169 @@
+namespace mirror.runtime
+
+// Allocate once at startup. The registration list is immutable while
+// workers update counters and the HTTP tasks take snapshots.
+priv struct ControllerMetrics {
+    name: str,
+    active: std.sync.Atomic<u64>,
+    success: std.sync.Atomic<u64>,
+    errors: std.sync.Atomic<u64>,
+    retries: std.sync.Atomic<u64>,
+    patches: std.sync.Atomic<u64>,
+    sent: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<u64>,
+    dropped: std.sync.Atomic<u64>,
+}
+
+priv fn controller_metrics(name: str) -> ControllerMetrics from {} {
+    ControllerMetrics {
+        name: name.clone(),
+        active: std.sync.Atomic.new(0u64), success: std.sync.Atomic.new(0u64),
+        errors: std.sync.Atomic.new(0u64), retries: std.sync.Atomic.new(0u64),
+        patches: std.sync.Atomic.new(0u64), sent: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(0u64), dropped: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn managed_lifecycle<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> Lifecycle from {} {
+    let state = new_lifecycle(m.entries.len())
+    if !m.context_values.is_empty() { state.context_values = m.context_values.clone() }
+    state.checks = m.checks.clone()
+    state.warming = election_groups(m).warming
+    state.probe_compat = m.probe_compat
+    state.endpoints = probe_names(m)
+    if state.probe_compat {
+        state.checks.health.sort_by(|a, b| std.Ord.cmp(a.name, b.name))
+        state.checks.ready.sort_by(|a, b| std.Ord.cmp(a.name, b.name))
+    }
+    set_leader(state, m.election.is_none())
+    if m.election is .Some(e) { state.election_id = e.id.clone() }
+    let typed = for task in m.runnables { if task.typed_workers > 0 { break true } } else { false }
+    for entry in m.entries {
+        if typed { state.typed_activation.push(std.sync.WaitFlag.new()) }
+        if entry.config.sync_source { state.sync_sources |= 1u64 << state.controllers.len() }
+        state.controllers.push(controller_metrics(entry.name))
+    }
+    state
+}
+
+priv fn set_leader(state: Lifecycle, leader: bool) {
+    state.leader.store(if leader { 1u64 } else { 0u64 }, .Release)
+}
+
+priv fn increment(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .Relaxed) }
+priv fn decrement(n: std.sync.Atomic<u64>) { let _ = n.fetch_sub(1, .Relaxed) }
+priv fn counter_value(n: std.sync.Atomic<u64>) -> u64 { n.load(.Relaxed) }
+
+priv fn worker_started(state: Lifecycle, id: u64) {
+    let c = state.controllers.get_view(id) ?? return
+    increment(c.active)
+}
+
+priv fn worker_finished(state: Lifecycle, id: u64, success: bool) {
+    let c = state.controllers.get_view(id) ?? return
+    if success { increment(c.success) }
+    else { increment(c.errors) }
+    decrement(c.active)
+}
+
+priv fn retry_scheduled(state: Lifecycle, id: u64) {
+    let c = state.controllers.get_view(id) ?? return
+    increment(c.retries)
+}
+
+priv fn patch_succeeded(state: Lifecycle, id: u64) {
+    let c = state.controllers.get_view(id) ?? return
+    increment(c.patches)
+}
+
+priv fn event_result(state: Lifecycle, id: u64, result: str) {
+    let c = state.controllers.get_view(id) ?? return
+    match result {
+        "sent" => { increment(c.sent) },
+        "failed" => { increment(c.failed) },
+        _ => { increment(c.dropped) },
+    }
+}
+
+priv fn metric_family(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP mirror_$name $help\n# TYPE mirror_$name $kind\n")
+}
+
+// Only validated DNS labels and fixed outcome strings appear in labels.
+priv fn metric(mut out: std.bytes.Bytes, name: str, controller: str, result: str, value: u64) {
+    out.push_str("mirror_$name{controller=\"$controller\"")
+    if !result.is_empty() { out.push_str(",result=\"$result\"") }
+    out.push_str("} $value\n")
+}
+
+priv fn metrics_text(state: Lifecycle) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(800 + state.controllers.len() * 10500)
+    let samples = attempt_snapshots(state)
+    metric_family(mut out, "manager_leader", "gauge", "Whether the manager can run controllers.")
+    let leader = state.leader.load(.Acquire)
+    out.push_str("mirror_manager_leader $leader\n")
+    // controller-runtime passes the Lease ID alone to client-go's elector.
+    if !state.election_id.is_empty() {
+        out.push_str("# HELP leader_election_master_status Gauge of if the reporting system is master of the relevant lease, 0 indicates backup, 1 indicates master. 'name' is the string used to identify the lease. Please make sure to group by name.\n")
+        out.push_str("# TYPE leader_election_master_status gauge\n")
+        out.push_str("leader_election_master_status{name=\"${state.election_id}\"} $leader\n")
+    }
+    metric_family(mut out, "controller_ready", "gauge", "Whether the controller has synced its initial list.")
+    let ready = ready_mask(state)
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        metric(mut out, "controller_ready", c.name, "", (ready >> i) & 1)
+    }
+    metric_family(mut out, "reconcile_total", "counter", "Completed reconciliation attempts.")
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        let counts = samples[i]
+        metric(mut out, "reconcile_total", c.name, "success", counts.success + counts.after + counts.requeue)
+        metric(mut out, "reconcile_total", c.name, "error", counts.errors)
+    }
+    metric_family(mut out, "active_workers", "gauge", "Workers currently reconciling objects.")
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        metric(mut out, "active_workers", c.name, "", samples[i].active)
+    }
+    metric_family(mut out, "retries_total", "counter", "Scheduled reconciliation retries.")
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        metric(mut out, "retries_total", c.name, "", counter_value(c.retries))
+    }
+    metric_family(mut out, "patches_total", "counter", "Successful object patches.")
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        metric(mut out, "patches_total", c.name, "", counter_value(c.patches))
+    }
+    metric_family(mut out, "events_total", "counter", "Kubernetes Event recording outcomes.")
+    for i in 0..registration_count(state) {
+        let c = state.controllers.get_view(i) ?? continue
+        metric(mut out, "events_total", c.name, "sent", counter_value(c.sent))
+        metric(mut out, "events_total", c.name, "failed", counter_value(c.failed))
+        metric(mut out, "events_total", c.name, "dropped", counter_value(c.dropped))
+    }
+    runtime_metrics(mut out, state, samples)
+    workqueue_metrics(mut out, state)
+    webhook_metrics(mut out, state)
+    consistency_metrics(mut out, state)
+    rest_metrics(mut out, state)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "relist resets readiness without resetting controller counters" {
+    let state = new_lifecycle(2)
+    state.controllers.push(controller_metrics("dev"))
+    state.controllers.push(controller_metrics("prod"))
+    set_ready(state, 1, true)
+    worker_started(state, 1)
+    worker_finished(state, 1, false)
+    retry_scheduled(state, 1)
+    set_ready(state, 1, false)
+    let text = metrics_text(state)
+    assert text.contains("mirror_controller_ready{controller=\"prod\"} 0\n")
+    assert text.contains("mirror_reconcile_total{controller=\"prod\",result=\"error\"} 1\n")
+    assert text.contains("mirror_retries_total{controller=\"prod\"} 1\n")
+    assert text.contains("mirror_retries_total{controller=\"dev\"} 0\n")
+    assert text.contains("mirror_active_workers{controller=\"prod\"} 0\n")
+}

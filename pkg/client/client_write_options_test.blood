@@ -1,0 +1,60 @@
+namespace mirror.runtime
+
+test "dry-run and field validation use query options only for document writes" {
+    for verb in ["create", "patch", "apply", "update"] {
+        let op = Operation {
+            version: "v1", kind: "Pod", ns: "dev", verb: verb.clone(), dry_run: true,
+            manager: "operator", name: if verb == "create" { "" } else { "demo" },
+        }
+        for mode in ["Ignore", "Warn", "Strict"] {
+            op.field_validation = mode.clone()
+            validate_op(op)?
+            assert query_for(op) == "?dryRun=All&fieldManager=operator&fieldValidation=$mode"
+            assert !has_delete_options(op)
+        }
+        op.field_validation = "strict"
+        assert (try validate_op(op)).is_err()
+    }
+    for verb in ["list", "get", "watch"] {
+        let op = Operation {
+            version: "v1", kind: "Pod", verb: verb.clone(), dry_run: true,
+            name: if verb == "get" { "demo" } else { "" },
+        }
+        assert (try validate_op(op)).is_err()
+        op.dry_run = false
+        op.field_validation = "Warn"
+        assert (try validate_op(op)).is_err()
+    }
+}
+
+test "collection deletion keeps filters on the URL and sends options in the body" {
+    let resource = APIResource { kind: "ConfigMap", name: "configmaps", namespaced: true }
+    let discovery = Discovery { version: "v1", resources: [resource] }
+    let op = Operation {
+        version: "v1", kind: "ConfigMap", verb: "delete-collection",
+        field_selector: "metadata.name=demo", label_selector: "suite=yes", dry_run: true,
+        propagation_policy: "Foreground", grace_period_seconds: .Some(0),
+    }
+    validate_op(op)?
+    assert (try resource_path(discovery, "/api/v1", op)).is_err()
+    op.ns = "dev"
+    let path = resource_path(discovery, "/api/v1", op)?
+    assert path == "/api/v1/namespaces/dev/configmaps?fieldSelector=metadata.name%3Ddemo&labelSelector=suite%3Dyes"
+    let body = delete_options_body(op)
+    let doc = document(body)?
+    assert doc.field("propagationPolicy")?.as_str()? == "Foreground"
+    assert doc.field("gracePeriodSeconds")?.as_u64()? == 0
+    assert std.bytes.to_str(doc.field("dryRun")?.raw()?)? == r#"["All"]"#
+    assert doc.get_field("preconditions")?.is_none()
+    op.precondition_uid = "u"
+    assert (try validate_op(op)).is_err()
+    op.precondition_uid = ""
+    op.precondition_resource_version = "rv"
+    assert (try validate_op(op)).is_err()
+    op.precondition_resource_version = ""
+    op.field_validation = "Warn"
+    assert (try validate_op(op)).is_err()
+    op.field_validation = ""
+    op.name = "demo"
+    assert (try validate_op(op)).is_err()
+}

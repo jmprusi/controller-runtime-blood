@@ -1,0 +1,205 @@
+namespace mirror.runtime
+
+// Manager entries cross task boundaries. They store only the source and
+// paths. Custom callbacks are resolved by Managed inside the dispatcher.
+pub struct FieldMapping {
+    pub resource: Resource,
+    priv event_path: Vec<str>,
+    priv root_path: Vec<str>,
+    priv root_scope: str,
+    priv explicit_scope: bool,
+    priv direct: bool = false,
+    priv handler: bool = false,
+    priv rules: Vec<RequestRule> = [],
+}
+
+/// Object fields to equate when routing a secondary event to roots.
+@derive(Copy)
+pub struct FieldPaths { pub event: view str, pub root: view str }
+
+/// Inherit the root scope, joining only within the same namespace.
+pub fn Manager.map_fields<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, paths: FieldPaths) fails { Error } {
+    let source = Resource { version: version.clone(), kind: kind.clone() }
+    add_mapping(mut m, name, move source, false, .Some(paths))?
+}
+
+/// Select an explicit source scope. Equal field values join across namespaces.
+/// Use an empty namespace for a cluster-scoped source, or "*" for all namespaces.
+pub fn Manager.map_fields_from<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource, paths: FieldPaths) fails { Error } {
+    add_mapping(mut m, name, resource.clone(), true, .Some(paths))?
+}
+
+/// Use the callbacks supplied by Managed.mapping for this resource.
+pub fn Manager.map_events<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    let source = Resource { version: version.clone(), kind: kind.clone() }
+    add_mapping(mut m, name, move source, false, .None)?
+}
+
+/// The mapper supplies literal join keys, including any namespace qualifiers
+/// required by the policy. Object identities retain their original scope.
+pub fn Manager.map_events_from<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    resource: Resource) fails { Error } {
+    add_mapping(mut m, name, resource.clone(), true, .None)?
+}
+
+priv fn add_mapping<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move resource: Resource, explicit_scope: bool, paths: Option<FieldPaths>) fails { Error } {
+    let event_path = Vec.new<str>()
+    let root_path = Vec.new<str>()
+    if paths is .Some(fields) {
+        event_path = field_path(fields.event.to_owned())?
+        root_path = field_path(fields.root.to_owned())?
+    }
+    register_mapping(mut m, name, FieldMapping { resource, event_path, root_path, root_scope: "", explicit_scope })?
+}
+
+priv fn register_mapping<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    move mapping: FieldMapping) fails { Error } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        let config = m.entries[i].config
+        let root = config.resource
+        if !config.watching || !config.cached || config.legacy {
+            fail Error { message: "mapping requires a discovery target with --watch and --cache" }
+        }
+        if mapping.direct && (!config.keyed || root.ns != mapping.resource.ns) {
+            fail Error { message: "request mapping requires a keyed controller with the same scope" }
+        }
+        if !mapping.explicit_scope {
+            if root.ns.is_empty() { fail Error { message: "--map requires a namespaced root" } }
+            mapping.resource.ns = root.ns.clone()
+        }
+        let resource = mapping.resource
+        if m.entries[i].children.len() + m.entries[i].mappings.len() >= 63 {
+            fail Error { message: "at most 63 secondary sources per controller" }
+        }
+        validate_scope(resource)?
+        if same_kind(resource, root) { fail Error { message: "controller $name repeats its root" } }
+        for child in m.entries[i].children {
+            if same_kind(resource, child) { fail Error { message: "controller $name repeats a child" } }
+        }
+        for other in m.entries[i].mappings {
+            if same_kind(resource, other.resource) {
+                fail Error { message: "controller $name repeats a mapping source" }
+            }
+        }
+        if mapping.event_path.is_empty() && mapping.rules.is_empty() {
+            let present = if mapping.handler { m.entries[i].reconciler.request_handler(resource).is_some() }
+                else if mapping.direct { m.entries[i].reconciler.request_mapping(resource).is_some() }
+                else { m.entries[i].reconciler.mapping(resource).is_some() }
+            if !present { fail Error { message: "controller $name has no mapper for ${resource.kind}" } }
+        }
+        mapping.root_scope = root.ns.clone()
+        m.entries[i].mappings.push(move mapping)
+        return
+    }
+    fail Error { message: "unknown controller $name" }
+}
+
+priv struct MappingPair { events: FieldIndex, roots: FieldIndex }
+// Source order follows discovery. Only joins allocate per-object indexes.
+priv enum MappingRoute {
+    Join { pair_level: u64 },
+    Requests { mapper: RequestMapping },
+    Handler { handler: RequestHandler },
+}
+priv struct MappingState {
+    pairs: Vec<MappingPair>,
+    routes: Vec<MappingRoute>,
+    predicates: Vec<SecondaryPredicate> = [],
+}
+
+priv fn empty_mappings() -> MappingState { MappingState { pairs: [], routes: [] } }
+
+priv fn prepare_mappings<R: Managed>(mappings: Vec<FieldMapping>, r: R) -> MappingState from {} fails { Error } {
+    let state = empty_mappings()
+    for m in mappings {
+        if m.handler {
+            let handler = request_handler(m, r)?
+            state.routes.push(.Handler { handler })
+            continue
+        }
+        if m.direct {
+            let mapper = request_mapper(m, r)?
+            state.routes.push(.Requests { mapper })
+            continue
+        }
+        let pair = if m.event_path.is_empty() {
+            let .Some(mapper) = r.mapping(m.resource) else { fail Error { message: "missing event mapper" } }
+            MappingPair {
+                events: field_index(.Callback { extract: mapper.event_keys }),
+                roots: field_index(.Callback { extract: mapper.root_keys }),
+            }
+        } else {
+            MappingPair {
+                events: path_index(m.event_path),
+                roots: path_index(m.root_path),
+            }
+        }
+        pair.roots.scope = m.root_scope.clone()
+        pair.roots.explicit_scope = m.explicit_scope
+        pair.events.explicit_scope = m.explicit_scope
+        pair.events.scope = m.resource.ns.clone()
+        state.pairs.push(move pair)
+        state.routes.push(.Join { pair_level: state.pairs.len() })
+    }
+    state
+}
+
+priv fn collect_matches(roots: FieldIndex, keys: Vec<str>, mut names: Map<str, bool>) {
+    for key in keys {
+        for name in move roots.lookup(key) { names.insert(move name, true) }
+    }
+}
+
+// Level zero denotes roots. Positive levels are relative to the first
+// mapped source, independent of how many ownership links precede it.
+priv fn mapped_names(mut state: MappingState, level: u64, old: Option<view Object>, current: Option<view Object>,
+                     newly_eligible: bool) -> Vec<str> from {} fails { Error } {
+    let names = Map.new<str, bool>()
+    if level == 0 {
+        for pair in mut state.pairs {
+            if current is .Some(root) {
+                let changed = pair.roots.put(root)
+                if !newly_eligible && !changed { continue }
+                let name = field_object_key(pair.roots, root)
+                if pair.roots.by_name.get_view(name) is .Some(keys) {
+                    for key in keys {
+                        if pair.events.by_key.contains(key) { names.insert(name.clone(), true); break }
+                    }
+                }
+            } else if old is .Some(item) {
+                let name = field_object_key(pair.roots, item)
+                pair.roots.delete(name)
+            }
+        }
+    } else {
+        if level > state.pairs.len() { fail Error { message: "unknown mapping level" } }
+        let i = level - 1
+        if old is .Some(item) {
+            let name = field_object_key(state.pairs[i].events, item)
+            if state.pairs[i].events.by_name.get_view(name) is .Some(keys) {
+                collect_matches(state.pairs[i].roots, keys, mut names)
+            } else if current.is_none() {
+                let keys = extract_keys(state.pairs[i].events, item)
+                collect_matches(state.pairs[i].roots, keys, mut names)
+            }
+        }
+        if current is .Some(item) {
+            let _ = state.pairs[i].events.put(item)
+            let name = field_object_key(state.pairs[i].events, item)
+            if state.pairs[i].events.by_name.get_view(name) is .Some(keys) {
+                collect_matches(state.pairs[i].roots, keys, mut names)
+            }
+        } else if old is .Some(item) {
+            let name = field_object_key(state.pairs[i].events, item)
+            state.pairs[i].events.delete(name)
+        }
+    }
+    let out = names.keys()
+    out.sort()
+    out
+}

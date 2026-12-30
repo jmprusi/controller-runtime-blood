@@ -1,0 +1,41 @@
+namespace bloodclient
+
+priv fn mask_list_item(op: mirror.runtime.Operation, raw: str) -> Result<str, mirror.runtime.Error> from {} {
+    let bad = mirror.runtime.Error { message: "invalid ConfigMap list item or query" }
+    if op.verb != "list" || op.kind != "ConfigMap" || op.label_selector != "mask=yes" || op.limit != 2 {
+        return .Err(bad)
+    }
+    let item = mirror.runtime.Unstructured.new(raw) ?? return .Err(bad)
+    let _ = item.set_nested_json(["data", "secret"], r#""masked""#) ?? return .Err(bad)
+    .Ok(item.raw())
+}
+
+priv fn mask_list(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let config = mirror.runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true }
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(config)?
+    defer mirror.runtime.ApiClient.close(move api)
+    let resource = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let binding = resource.typed<CreateConfigMap>()?
+    let result = api.with_list_transform<Option<mirror.runtime.TypedList<CreateConfigMap>>>(mask_list_item) { mut scoped =>
+        let options = mirror.runtime.ListOptions { limit: 2, label_selector: "mask=yes" }
+        let items: Option<mirror.runtime.TypedList<CreateConfigMap>> = try scoped.list_typed(binding, options)
+        move items
+    }?
+    let .Some(page) = move result else { fail mirror.runtime.Error { message: "failed to transform list" } }
+    if page.resource_version.is_empty() || !page.continuation.is_empty() {
+        fail mirror.runtime.Error { message: "incomplete paginated snapshot" }
+    }
+    let output = Vec.new<MaskedEvent>()
+    for item in page.items { output.push(describe_masked("LIST", item)?) }
+    let after = api.list_typed(binding, mirror.runtime.ListOptions { label_selector: "mask=yes" })?
+    for item in after.items {
+        let meta = item.observed.metadata
+        output.push(MaskedEvent {
+            action: "AFTER", name: meta.name.clone(), uid: meta.uid.clone(), revision: meta.version.clone(),
+            stage: item.value.data.get_cloned("stage") ?? "", secret: item.value.data.get_cloned("secret") ?? "",
+        })
+    }
+    std.sys.Stdio.write_out(std.json.encode(output))?
+}

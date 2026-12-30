@@ -1,0 +1,118 @@
+namespace mirror.runtime
+
+/// A snapshot of autoscaling/v1 Scale. The parent determines the actual
+/// HTTP path and may be any discovered resource with this subresource.
+pub struct Scale {
+    pub parent: Resource,
+    pub name: str,
+    pub uid: str,
+    pub version: str,
+    pub desired: u64,
+    pub current: u64,
+    pub selector: str,
+}
+
+priv fn scale_operation(verb: str, parent: Resource, name: str) -> Operation from {} {
+    Operation {
+        verb: verb.clone(), version: parent.version.clone(), kind: parent.kind.clone(),
+        ns: parent.ns.clone(), name: name.clone(), subresource: "scale",
+    }
+}
+
+priv fn scale_replicas(value: u64) -> u64 fails { Error } {
+    if value > 2147483647 { fail Error { message: "replicas must fit a nonnegative int32" } }
+    value
+}
+
+priv fn scale_count(section: std.json.Cursor, fallback: u64) -> u64 fails { Error, std.json.Bad } {
+    let .Some(count) = section.get_field("replicas")? else { return fallback }
+    scale_replicas(count.as_u64()?)?
+}
+
+priv fn decode_scale(op: Operation, raw: str, observed_uid: str) -> Scale from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    if doc.field("apiVersion")?.as_str()? != "autoscaling/v1" || doc.field("kind")?.as_str()? != "Scale" {
+        fail Error { message: "unexpected scale response type" }
+    }
+    let meta = doc.field("metadata")?
+    let uid = meta.field("uid")?.as_str()?
+    let version = meta.field("resourceVersion")?.as_str()?
+    if meta.field("name")?.as_str()? != op.name || meta.str_or("namespace", "")? != op.ns ||
+       uid.is_empty() || version.is_empty() || (!observed_uid.is_empty() && observed_uid != uid) {
+        fail Error { message: "unexpected scale response identity" }
+    }
+    // ScaleSpec omits zero replicas. Never substitute the workload's
+    // default of one for a response representing a scaled-down workload.
+    let desired = scale_count(doc.field("spec")?, 0)?
+    let status = doc.field("status")?
+    let current = scale_replicas(status.field("replicas")?.as_u64()?)?
+    Scale {
+        parent: Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() },
+        name: op.name.clone(), uid, version, desired, current, selector: status.str_or("selector", "")?,
+    }
+}
+
+priv fn scale_body(op: Operation, replicas: u64, observed: Option<view Scale>) -> str from {} fails { Error } {
+    let _ = scale_replicas(replicas)?
+    let name = std.json.encode(op.name)
+    let ns = if op.ns.is_empty() { "" } else { ",\"namespace\":${std.json.encode(op.ns)}" }
+    let guard = if observed is .Some(before) {
+        if before.uid.is_empty() || before.version.is_empty() { fail Error { message: "missing scale identity" } }
+        ",\"uid\":${std.json.encode(before.uid)},\"resourceVersion\":${std.json.encode(before.version)}"
+    } else { "" }
+    "{\"apiVersion\":\"autoscaling/v1\",\"kind\":\"Scale\",\"metadata\":{\"name\":$name$ns$guard},\"spec\":{\"replicas\":$replicas}}"
+}
+
+/// Get only the scale endpoint. A missing object returns None. Discovery
+/// failures and malformed responses remain errors.
+pub fn ApiClient.get_scale(mut api: ApiClient, parent: Resource, name: str) -> Option<Scale> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = scale_operation("get", parent, name)
+    let reply = execute_request(mut api, op, "")?
+    if object_not_found(reply) { return .None }
+    let body = checked_body(move reply)?
+    apply_response_defaults(api, mut op)?
+    .Some(decode_scale(op, body, "")?)
+}
+
+/// Update only spec.replicas using the observed UID and resourceVersion.
+/// Re-read on conflict. A preview is validated without persisting it.
+pub fn ApiClient.update_scale(mut api: ApiClient, observed: Scale, replicas: u64, dry_run: bool) -> Scale from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    write_scale(mut api, observed, replicas, dry_run, "update")?
+}
+
+/// Guard a merge patch with the same UID and resourceVersion as Update.
+/// Useful on CRDs or with credentials restricted to the patch verb.
+pub fn ApiClient.patch_scale(mut api: ApiClient, observed: Scale, replicas: u64, dry_run: bool) -> Scale from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    write_scale(mut api, observed, replicas, dry_run, "patch")?
+}
+
+priv fn write_scale(mut api: ApiClient, observed: Scale, replicas: u64, dry_run: bool, verb: str) -> Scale from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = scale_operation(verb, observed.parent, observed.name)
+    op.dry_run = dry_run
+    let body = scale_body(op, replicas, .Some(observed))?
+    let raw = api.execute(op, body)?
+    apply_response_defaults(api, mut op)?
+    decode_scale(op, raw, observed.uid)?
+}
+
+/// Apply replicas on the scale endpoint with an explicit field owner.
+/// The API server decides conflicts and ownership, including forced apply.
+pub fn ApiClient.apply_scale(mut api: ApiClient, parent: Resource, name: str, replicas: u64, options: ApplyOptions)
+    -> Scale from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = scale_operation("apply", parent, name)
+    configure_apply(mut op, scoped_apply_options(api.defaults, options))?
+    let body = scale_body(op, replicas, .None)?
+    let raw = api.execute(op, body)?
+    apply_response_defaults(api, mut op)?
+    decode_scale(op, raw, "")?
+}

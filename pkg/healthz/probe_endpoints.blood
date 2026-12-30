@@ -1,0 +1,38 @@
+namespace mirror.runtime
+
+priv struct ProbeEndpoints { live: str = "/healthz", ready: str = "/readyz" }
+priv struct ProbeRoute { ready: bool, name: str = "" }
+
+priv fn probe_names<R>(m: Manager<R>) -> ProbeEndpoints from {} {
+    let endpoints = ProbeEndpoints {}
+    if !m.liveness_endpoint_name.is_empty() { endpoints.live = m.liveness_endpoint_name.clone() }
+    if !m.readiness_endpoint_name.is_empty() { endpoints.ready = m.readiness_endpoint_name.clone() }
+    endpoints
+}
+
+priv fn probe_prefix(path: str, root: str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == '/')
+}
+
+priv fn validate_probe_names(endpoints: ProbeEndpoints) fails { Error } {
+    for name in [endpoints.live.clone(), endpoints.ready.clone()] {
+        if name.len() > 255 || !valid_literal_path(name) || probe_prefix(name, "/metrics") {
+            fail Error { message: "invalid or reserved probe endpoint" }
+        }
+    }
+    if probe_prefix(endpoints.live, endpoints.ready) || probe_prefix(endpoints.ready, endpoints.live) {
+        fail Error { message: "overlapping probe endpoints" }
+    }
+}
+
+// Probe paths are literal. Never clean dot segments or let percent-encoded
+// aliases reach a check. Compatibility mode accepts one trailing slash.
+priv fn probe_route(path: str, state: Lifecycle) -> Option<ProbeRoute> from {} {
+    let ready = probe_prefix(path, state.endpoints.ready)
+    if !ready && !probe_prefix(path, state.endpoints.live) { return .None }
+    let prefix = if ready { state.endpoints.ready.len() } else { state.endpoints.live.len() }
+    let end = if state.probe_compat && path.ends_with("/") { path.len() - 1 } else { path.len() }
+    if end == prefix { return .Some(ProbeRoute { ready }) }
+    if end <= prefix + 1 || path[prefix + 1..end].contains("/") { return .None }
+    .Some(ProbeRoute { ready, name: path[prefix + 1..end].clone() })
+}

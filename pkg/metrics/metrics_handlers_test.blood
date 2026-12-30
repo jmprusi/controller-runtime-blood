@@ -1,0 +1,77 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct DiagnosticPolicy {}
+impl Reconciler for DiagnosticPolicy {}
+impl Managed for DiagnosticPolicy {
+    fn predicate(r: DiagnosticPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn metrics_handler(r: DiagnosticPolicy, path: str) -> Option<fn(MetricsRequest) -> MetricsResponse> {
+        if path == "/debug/task" { return .Some(task_diagnostic) }
+        .None
+    }
+}
+
+priv fn task_diagnostic(req: MetricsRequest) -> MetricsResponse from {} {
+    if req.path != "/debug/task" || req.method != "GET" || req.status.controller("work").is_none() {
+        return MetricsResponse { code: 400, body: "bad context" }
+    }
+    if !req.status.caches_synced { return MetricsResponse { code: 503, body: "waiting" } }
+    if req.verbose { return MetricsResponse { body: "{\"ready\":true}", json: true } }
+    MetricsResponse { body: "up" }
+}
+
+test "metrics handler registration requires an active listener and an unambiguous callback" {
+    let m = Manager.new<DiagnosticPolicy>()
+    let config = Registration.new("1234", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    m.register("work", move config, DiagnosticPolicy {})?
+    assert (try m.add_metrics_handler("/debug/task", "missing")).is_err()
+    assert (try m.add_metrics_handler("/no-callback", "work")).is_err()
+    m.add_metrics_handler("/debug/task", "work")?
+    assert (try m.add_metrics_handler("/debug/task", "work")).is_err()
+    assert (try validate_metrics_targets(m, 0)).is_err()
+    validate_metrics_targets(m, 8001)?
+    m.readiness_endpoint_name = "/debug"
+    assert (try validate_metrics_targets(m, 8001)).is_err()
+    assert m.metrics_targets.len() == 1
+}
+
+test "metrics handler snapshots and query are scoped to an authorized GET on the metrics listener" {
+    let m = Manager.new<DiagnosticPolicy>()
+    m.probe_compat = true
+    let config = Registration.new("1234", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    m.register("work", move config, DiagnosticPolicy {})?
+    m.add_metrics_handler("/debug/task", "work")?
+    let handlers = metrics_handlers(m)?
+    let lifecycle = managed_lifecycle(m)
+    let routes = Routes { probes: true, metrics: true }
+    let probes = Routes { probes: true, metrics: false }
+    let request = "GET /debug/task?verbose=secret&token=private HTTP/1.1"
+    provide { BuiltinChecks } {
+        assert checked_probe_reply(request, lifecycle, probes, .None, 0, handlers).starts_with("HTTP/1.1 404 ")
+        assert checked_probe_reply(request, lifecycle, routes, .Some(403), 0, handlers).starts_with("HTTP/1.1 403 ")
+        assert checked_probe_reply("POST /debug/task HTTP/1.1", lifecycle, routes, .None, 0, handlers).contains("Allow: GET")
+        assert checked_probe_reply(request, lifecycle, routes, .Some(200), 0, handlers).ends_with("\r\n\r\nwaiting")
+        set_ready(lifecycle, 0, true)
+        let reply = checked_probe_reply(request, lifecycle, routes, .Some(200), 0, handlers)
+        assert reply.contains("Content-Type: application/json\r\n")
+        assert reply.ends_with("\r\n\r\n{\"ready\":true}") && !reply.contains("secret") && !reply.contains("private")
+        assert checked_probe_reply("GET /debug/task?other=verbose HTTP/1.1", lifecycle, routes, .None, 0, handlers).ends_with("\r\n\r\nup")
+    }
+}
+
+priv fn valid_metrics_reply(response: MetricsResponse) -> bool {
+    let checked: Option<(str, str, str)> = try metrics_reply(response)
+    checked.is_some()
+}
+
+test "metrics handler response validation accepts bounded text and unique JSON objects" {
+    assert !valid_metrics_reply(MetricsResponse { code: 302, body: "cannot redirect" })
+    for bad in ["null", "[]", "{\"a\":1,\"a\":2}", "{\"nested\":{\"x\":0,\"x\":1}}", "{"] {
+        assert !valid_metrics_reply(MetricsResponse { body: bad.clone(), json: true })
+    }
+    let text = ""
+    for i in 0..4096 { text.push("abcdefghijklmnop") }
+    assert valid_metrics_reply(MetricsResponse { body: text.clone() })
+    text.push("!")
+    assert !valid_metrics_reply(MetricsResponse { body: text.clone() })
+}

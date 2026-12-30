@@ -1,0 +1,52 @@
+namespace mirror.runtime
+
+test "watch collection options apply initial bookmark defaults only when requested" {
+    let op = Operation { verb: "watch", version: "v1", kind: "Pod" }
+    validate_op(op)?
+    assert query_for(op) == "?watch=true"
+    op.allow_watch_bookmarks = true
+    op.timeout_seconds = 2147483647
+    validate_op(op)?
+    assert query_for(op) == "?timeoutSeconds=2147483647&watch=true&allowWatchBookmarks=true"
+    op.allow_watch_bookmarks = false
+    op.send_initial_events = true
+    validate_op(op)?
+    let expected = "?resourceVersionMatch=NotOlderThan&timeoutSeconds=2147483647&watch=true&allowWatchBookmarks=true&sendInitialEvents=true"
+    assert query_for(op) == expected
+    op.resource_version_match = "NotOlderThan"
+    op.allow_watch_bookmarks = true
+    validate_op(op)?
+    assert query_for(op) == expected
+    op.resource_version_match = "Exact"
+    assert (try validate_op(op)).is_err()
+    op.send_initial_events = false
+    op.resource_version_match = "NotOlderThan"
+    assert (try validate_op(op)).is_err()
+    op.resource_version_match = ""
+    op.timeout_seconds = 2147483648
+    assert (try validate_op(op)).is_err()
+}
+
+test "list collection options require a compatible version before resolving a target" {
+    let op = Operation { verb: "list", version: "v1", kind: "Pod", resource_version_match: "NotOlderThan" }
+    assert (try validate_op(op)).is_err()
+    op.version_cursor = "0"
+    validate_op(op)?
+    op.resource_version_match = "Exact"
+    assert (try validate_op(op)).is_err()
+    op.version_cursor = "rv+/="
+    op.timeout_seconds = 15
+    validate_op(op)?
+    assert query_for(op) == "?resourceVersion=rv%2B%2F%3D&resourceVersionMatch=Exact&timeoutSeconds=15"
+    op.continuation = "next"
+    assert (try validate_op(op)).is_err()
+    op.continuation = ""
+    op.resource_version_match = "exact"
+    assert (try validate_op(op)).is_err()
+    op.resource_version_match = ""
+    op.send_initial_events = true
+    assert (try validate_op(op)).is_err()
+    op.send_initial_events = false
+    op.allow_watch_bookmarks = true
+    assert (try validate_op(op)).is_err()
+}

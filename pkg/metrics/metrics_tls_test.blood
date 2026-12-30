@@ -1,0 +1,25 @@
+namespace mirror.runtime
+
+test "metrics TLS requires a dedicated loopback listener and both serving files" {
+    assert metrics_tls_config(MetricsTLS {}, 8080, 8080)?.is_none()
+    let m = Manager.operators()
+    let rest = Vec.new<str>()
+    let args: Vec<str> = [
+        "--metrics-bind-address=127.0.0.1:8080", "--metrics-tls-cert-file=test-cert",
+        "--metrics-tls-key-file=test-key=private", "--metrics-client-ca-file=test-clients",
+        "--metrics-tls-reload-ms=86400000", "--watch",
+    ]
+    assert m.options(args, mut rest)? == "0"
+    assert rest.len() == 1 && rest[0] == "--watch"
+    let .Some(cfg) = metrics_tls_config(m.metrics_tls, 8081, probe_port(m.metrics_address)?)? else { assert false; return }
+    assert cfg.address == "127.0.0.1:8080" && cfg.service_name.is_empty()
+    assert cfg.key_file == "test-key=private" && cfg.cert_file == "test-cert"
+    assert cfg.client_ca_file == "test-clients" && cfg.reload_ms == 86_400_000
+    assert (try metrics_tls_config(m.metrics_tls, 8080, 8080)).is_err()
+    assert (try metrics_tls_config(m.metrics_tls, 8080, 0)).is_err()
+    m.metrics_tls.reload_ms += 1
+    assert (try metrics_tls_config(m.metrics_tls, 8081, 8080)).is_err()
+    assert (try metrics_tls_config(MetricsTLS { client_ca_file: "test-ca" }, 0, 8080)).is_err()
+    assert (try metrics_tls_config(MetricsTLS { cert_file: "test-cert" }, 0, 8080)).is_err()
+    assert (try metrics_tls_config(MetricsTLS { key_file: "test-key" }, 0, 8080)).is_err()
+}

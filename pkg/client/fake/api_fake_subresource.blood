@@ -1,0 +1,73 @@
+namespace mirror.runtime
+
+priv fn validate_fake_subresources(entry: FakeResource) fails { Error } {
+    let t = entry.descriptor
+    let seen = Map.new<str, bool>()
+    for name in entry.subresources {
+        let supported = match name {
+            "scale" => (t.version == "apps/v1" && (t.kind == "Deployment" || t.kind == "ReplicaSet" || t.kind == "StatefulSet")) ||
+                (t.version == "v1" && t.kind == "ReplicationController"),
+            "eviction" => t.version == "v1" && t.kind == "Pod",
+            "token" => t.version == "v1" && t.kind == "ServiceAccount",
+            _ => false,
+        }
+        if !t.namespaced || !supported || seen.contains(name) {
+            fail Error { message: "unsupported or duplicate fake subresource" }
+        }
+        seen.insert(name.clone(), true)
+    }
+}
+
+priv fn fake_builtin(entry: FakeResource, name: str) -> APIResource from {} {
+    let path = "${entry.plural}/$name"
+    if name == "scale" {
+        return APIResource { name: path, namespaced: true, group: "autoscaling", version: "v1", kind: "Scale",
+            verbs: .Some(["get", "update", "patch"]) }
+    }
+    let token = name == "token"
+    APIResource { name: path, namespaced: true, version: "v1", verbs: .Some(["create"]),
+        group: if token { "authentication.k8s.io" } else { "policy" },
+        kind: if token { "TokenRequest" } else { "Eviction" },
+    }
+}
+
+// Use the existing object store for all commits, watches and finalizers.
+// No JWT is minted and no disruption budget controller is simulated.
+priv fn fake_subresource(mut store: FakeStore, target: FakeTarget, req: WireRequest, query: str, apply: bool)
+    -> Response from {} fails { Error, std.json.Bad } {
+    let scale = target.subresource == "scale"
+    if scale {
+        if req.method != "GET" && req.method != "PUT" &&
+            !(req.method == "PATCH" && (apply || req.media == "application/merge-patch+json" || req.media == "application/json-patch+json")) {
+            return fake_failure(405, "MethodNotAllowed")
+        }
+    } else if req.method != "POST" { return fake_failure(405, "MethodNotAllowed") }
+    let dry = if apply {
+        let opts = fake_apply_options(query) ?? return fake_failure(400, "BadRequest")
+        opts.dry
+    } else if !query.is_empty() {
+        if req.method == "GET" { return fake_failure(405, "MethodNotAllowed") }
+        fake_write_dry_run(query) ?? return fake_failure(405, "MethodNotAllowed")
+    } else { false }
+    let .Some(raw) = store.rows.get_cloned(target.key) else { return fake_failure(404, "NotFound") }
+    let old = Object.from_json(raw)?
+    let body = req.body.to_owned()
+    if !body.is_empty() { unique_patch_keys(document(body)?)? }
+    if scale {
+        return fake_scale(mut store, target, old, req.method, req.media, body, dry)?
+    }
+    if target.subresource == "token" {
+        let fields = fake_fields(body)?
+        fields.insert("kind", std.json.encode("TokenRequest"))
+        fields.insert("apiVersion", std.json.encode("authentication.k8s.io/v1"))
+        fields.insert("status", r#"{"token":"fake-token","expirationTimestamp":"6041-01-01T00:00:00Z"}"#)
+        return api_response(201, fake_object(fields), 0)
+    }
+    let options = if document(body)?.opt_field("deleteOptions")? is .Some(opts) { review_raw(opts)? } else { "" }
+    if fake_delete_options(options, false)? is .Some(reply) { return move reply }
+    if !dry {
+        let deleted = fake_delete(mut store, target.key, old, options)?
+        if deleted.code != 200 { return move deleted }
+    }
+    api_response(201, r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"#, 0)
+}

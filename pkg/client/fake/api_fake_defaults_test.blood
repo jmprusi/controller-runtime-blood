@@ -1,0 +1,232 @@
+namespace mirror.runtime
+
+priv fn widget_defaults(root: bool) -> FakeDefaults from {} fails { Error } {
+    let rules = FakeDefaults.new()
+    rules.set(["spec", "replicas"], "3")?
+    rules.set(["spec", "description"], r#""ready""#)?
+    rules.set_nullable(["spec", "optional"], "false")?
+    rules.set(["spec", "numbers"], "[9007199254740993]")?
+    for path in ["nested", "other"] {
+        rules.set(["spec", path.clone(), "enabled"], "true")?
+        rules.set(["spec", path.clone(), "a.b/c"], r#""default""#)?
+    }
+    rules.set(["spec", "nested"], "{}")?
+    rules.set(["spec", "rows", "[]"], "{}")?
+    rules.set(["spec", "rows", "[]", "enabled"], "true")?
+    rules.set(["spec", "rows", "[]", "a.b/c"], r#""default""#)?
+    if root { rules.set(["spec"], "{}")? }
+    rules
+}
+
+priv fn defaulted_widget(move rules: FakeDefaults, move lists: FakeApplyLists) -> ApiFake fails { Error } {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    ApiFake.new([FakeResource {
+        descriptor, plural: "widgets", status: true, apply: true, return_managed_fields: true,
+        defaults: rules, apply_lists: lists,
+    }])?
+}
+
+priv const DEFAULT_WIDGETS: str = "/apis/lab.example/v1/namespaces/dev/widgets"
+priv const DEFAULT_WIDGET_DRAFT: str = r#"{"metadata":{"name":"sample"}}"#
+priv const DEFAULT_WIDGET_SPEC: str = r#"{"replicas":3,"description":"ready","optional":false,"nested":{"enabled":true,"a.b/c":"default"},"numbers":[9007199254740993]}"#
+
+priv fn expect_default_spec(raw: str, expected: str) fails { Error, std.json.Bad } {
+    assert child_matches(document(expected)?, document(raw)?.field("spec")?, true)?
+}
+
+test "fake defaults preserve missing parents and supply independent nested values on create" {
+    let missing = defaulted_widget(widget_defaults(false)?, FakeApplyLists.new())?
+    defer ApiFake.close(move missing)
+    let bare = fake_exchange(missing, "POST", DEFAULT_WIDGETS, DEFAULT_WIDGET_DRAFT)?
+    assert bare.code == 201 && document(bare.body)?.get_field("spec")?.is_none()
+    let store = defaulted_widget(widget_defaults(true)?, FakeApplyLists.new())?
+    defer ApiFake.close(move store)
+    let watch = store.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let created = fake_exchange(store, "POST", "$DEFAULT_WIDGETS?fieldManager=writer", DEFAULT_WIDGET_DRAFT)?
+    assert created.code == 201
+    expect_default_spec(created.body, DEFAULT_WIDGET_SPEC)?
+    expected_owners(created.body, [])?
+    assert document(created.body)?.field("metadata")?.field("generation")?.as_u64()? == 1
+    assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == created.body
+    let changed = fake_exchange(store, "PATCH", "$DEFAULT_WIDGETS/sample", r#"{"spec":{"nested":{"enabled":false},"numbers":[4]}}"#)?
+    assert changed.code == 200
+    let other = fake_exchange(store, "POST", DEFAULT_WIDGETS, DEFAULT_WIDGET_DRAFT.replace("sample", "other"))?
+    expect_default_spec(other.body, DEFAULT_WIDGET_SPEC)?
+    let saved = fake_exchange(store, "GET", "$DEFAULT_WIDGETS/sample", "")?
+    assert saved.body == changed.body && saved.body.contains(r#""numbers":[4]"#)
+}
+
+test "fake defaults keep explicit empty false zero nullable and undeclared null values and fill array members" {
+    let store = defaulted_widget(widget_defaults(true)?, FakeApplyLists.new())?
+    defer ApiFake.close(move store)
+    let first = r#"{"replicas":0,"description":"","optional":null,"numbers":[],"nested":{"enabled":false},"other":{"a.b/c":"literal"}}"#
+    let expected = r#"{"replicas":0,"description":"","optional":null,"numbers":[],"nested":{"enabled":false,"a.b/c":"default"},"other":{"enabled":true,"a.b/c":"literal"}}"#
+    let draft = set_review_field(DEFAULT_WIDGET_DRAFT, "spec", first)?
+    let created = fake_exchange(store, "POST", DEFAULT_WIDGETS, draft)?
+    expect_default_spec(created.body, expected)?
+    let next = r#"{"replicas":null,"nested":null,"unregistered":null,"rows":[null,{"enabled":false},{"a.b/c":"keep","unknown":7}]}"#
+    let updated = fake_exchange(store, "PUT", "$DEFAULT_WIDGETS/sample", set_review_field(created.body, "spec", next)?)?
+    assert updated.code == 200
+    let rows = r#"[{"enabled":true,"a.b/c":"default"},{"enabled":false,"a.b/c":"default"},{"enabled":true,"a.b/c":"keep","unknown":7}]"#
+    expect_default_spec(updated.body, set_review_field(set_review_field(DEFAULT_WIDGET_SPEC, "unregistered", "null")?, "rows", rows)?)?
+    let patch = r#"{"spec":{"replicas":null,"nested":{"enabled":null},"optional":null}}"#
+    let again = fake_exchange(store, "PATCH", "$DEFAULT_WIDGETS/sample", patch)?
+    assert again.code == 200
+    expect_default_spec(again.body, review_raw(document(updated.body)?.field("spec")?)?)?
+    let old = Object.from_json(updated.body)?
+    let current = Object.from_json(again.body)?
+    assert current.metadata.generation == old.metadata.generation
+}
+
+test "fake defaults registration rejects duplicates invalid JSON and ambiguous parent shapes without retaining partial paths" {
+    let rules = FakeDefaults.new()
+    for path in [Vec.new<str>(), ["metadata"], ["status", "code"], ["spec", ""], ["spec", "[]"]] {
+        assert (try rules.set(path, "{}")).is_err()
+    }
+    for raw in ["null", r#"{"key":1,"k\u0065y":2}"#, "1 false", "", "[1,]"] {
+        assert (try rules.set(["spec", "attempt"], raw)).is_err()
+    }
+    rules.set(["spec", "attempt"], "false")?
+    assert (try rules.set_nullable(["spec", "attempt"], "1")).is_err()
+    assert (try rules.set(["spec", "attempt", "child"], "1")).is_err()
+    rules.set(["spec", "rows", "[]", "name"], r#""default""#)?
+    assert (try rules.set(["spec", "rows", "other"], "0")).is_err()
+    assert (try rules.set(["spec", "rows"], "{}")).is_err()
+    rules.set(["spec", "rows"], "[{}]")?
+    assert rules.count == 3
+}
+
+test "fake defaults do not claim apply ownership and reappear after omission" {
+    let store = defaulted_widget(widget_defaults(true)?, FakeApplyLists.new())?
+    defer ApiFake.close(move store)
+    let watch = store.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    let empty = r#"{"spec":{}}"#
+    let override = r#"{"spec":{"replicas":7}}"#
+    let a = managed_entry("alpha", r#"{"f:spec":{}}"#, false, false)
+    let b = managed_entry("beta", r#"{"f:spec":{".":{},"f:replicas":{}}}"#, false, false)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = store.client()
+        defer ApiClient.close(move api)
+        let preview = api.apply_object(apply_widget(), "sample", empty, ApplyOptions { field_manager: "alpha", dry_run: true })?
+        assert preview.metadata.version.is_empty() && watch.try_next()?.is_none()
+        expect_default_spec(preview.raw, DEFAULT_WIDGET_SPEC)?
+        expected_owners(preview.raw, [a.clone()])?
+        let made = api.apply_object(apply_widget(), "sample", empty, alpha)?
+        assert expect_fake_event(watch, "ADDED", "dev", "sample")?.raw == made.raw
+        expect_default_spec(made.raw, DEFAULT_WIDGET_SPEC)?
+        expected_owners(made.raw, [a.clone()])?
+        let same = api.apply_object(apply_widget(), "sample", empty, alpha)?
+        assert same.raw == made.raw && watch.try_next()?.is_none()
+        let other = api.apply_object(apply_widget(), "sample", override, beta)?
+        expected_owners(other.raw, [a.clone(), b.clone()])?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == other.raw
+        assert widget_conflict(mut api, r#"{"spec":{"replicas":9}}"#, alpha)
+        let dropped = api.apply_object(apply_widget(), "sample", "{}", beta)?
+        assert expect_fake_event(watch, "MODIFIED", "dev", "sample")?.raw == dropped.raw
+        expect_default_spec(dropped.raw, DEFAULT_WIDGET_SPEC)?
+        expected_owners(dropped.raw, [a.clone()])?
+        let set = api.apply_object(apply_widget(), "sample", r#"{"spec":{"replicas":0,"optional":null}}"#, alpha)?
+        let expected = DEFAULT_WIDGET_SPEC.replace(r#""replicas":3"#, r#""replicas":0"#).replace(r#""optional":false"#, r#""optional":null"#)
+        expect_default_spec(set.raw, expected)?
+        let reverted = api.apply_object(apply_widget(), "sample", r#"{"spec":{"replicas":null}}"#, alpha)?
+        expect_default_spec(reverted.raw, DEFAULT_WIDGET_SPEC)?
+        expected_owners(reverted.raw, [a.clone()])?
+        let reported = api.apply_status(reverted, r#"{"ready":true}"#, beta)?
+        expect_default_spec(reported.raw, DEFAULT_WIDGET_SPEC)?
+        assert reported.metadata.generation == reverted.metadata.generation
+        let actual = api.apply_object(apply_widget(), "sample", override, beta)?
+        assert actual.raw.contains(r#""replicas":7"#) && actual.raw.contains(r#""ready":true"#)
+    }
+}
+
+test "fake defaults support nested keyed rows and keep unconfigured arrays atomic" {
+    let explicit = r#"{"spec":{"rows":[{"name":"a"}]}}"#
+    let changed = r#"{"spec":{"rows":[{"name":"a","enabled":false}]}}"#
+    for keyed in [false, true] {
+        let rules = FakeDefaults.new()
+        rules.set(["spec", "rows", "[]", "enabled"], "true")?
+        let lists = FakeApplyLists.new()
+        if keyed { lists.merge_list("spec.rows", "name")? }
+        let store = defaulted_widget(move rules, move lists)?
+        defer ApiFake.close(move store)
+        let alpha = ApplyOptions { field_manager: "alpha" }
+        let beta = ApplyOptions { field_manager: "beta" }
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+            let api = store.client()
+            defer ApiClient.close(move api)
+            let first = api.apply_object(apply_widget(), "sample", explicit, alpha)?
+            expect_default_spec(first.raw, r#"{"rows":[{"name":"a","enabled":true}]}"#)?
+            assert !first.raw.contains("f:enabled")
+            let repeat = api.apply_object(apply_widget(), "sample", explicit, alpha)?
+            assert repeat.metadata.version == first.metadata.version
+            if !keyed {
+                assert widget_conflict(mut api, changed, beta)
+            } else {
+                let set = api.apply_object(apply_widget(), "sample", changed, beta)?
+                expect_default_spec(set.raw, r#"{"rows":[{"name":"a","enabled":false}]}"#)?
+                assert set.raw.contains("f:enabled")
+                let restored = api.apply_object(apply_widget(), "sample", "{}", beta)?
+                expect_default_spec(restored.raw, r#"{"rows":[{"name":"a","enabled":true}]}"#)?
+                let removed = api.apply_object(apply_widget(), "sample", "{}", alpha)?
+                assert document(removed.raw)?.get_field("spec")?.is_none()
+            }
+        }
+    }
+}
+
+test "fake defaults reject list identity defaults and malformed writes before committing" {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    let rules = FakeDefaults.new()
+    rules.set(["spec", "rows", "[]", "name"], r#""default""#)?
+    for keyed in [false, true] {
+        let lists = FakeApplyLists.new()
+        if keyed { lists.merge_list("spec.rows", "name")? }
+        else { lists.set_list("spec.rows")? }
+        assert invalid_fake([FakeResource {
+            descriptor: descriptor.clone(), plural: "widgets", apply: true, apply_lists: lists, defaults: rules.clone(),
+        }])
+    }
+    let store = defaulted_widget(move rules, FakeApplyLists.new())?
+    defer ApiFake.close(move store)
+    let watch = store.watch(apply_widget())?
+    defer FakeWatch.close(move watch)
+    let bad = set_review_field(DEFAULT_WIDGET_DRAFT, "spec", r#"{"rows":[false]}"#)?
+    assert fake_exchange(store, "POST", DEFAULT_WIDGETS, bad)?.code == 422
+    assert watch.try_next()?.is_none()
+    assert fake_exchange(store, "GET", "$DEFAULT_WIDGETS/sample", "")?.code == 404
+}
+
+test "fake defaults preserve generated siblings across ordinary edits and apply acquisition" {
+    let rules = FakeDefaults.new()
+    rules.set(["spec"], r#"{"replicas":3,"policy":{"mode":"default"}}"#)?
+    rules.set(["spec", "a.b/c~d"], r#""$literal""#)?
+    let store = defaulted_widget(move rules, FakeApplyLists.new())?
+    defer ApiFake.close(move store)
+    let created = fake_exchange(store, "POST", "$DEFAULT_WIDGETS?fieldManager=writer", DEFAULT_WIDGET_DRAFT)?
+    expected_owners(created.body, [])?
+    let patch = r#"{"spec":{"other":false}}"#
+    let edited = fake_exchange(store, "PATCH", "$DEFAULT_WIDGETS/sample?fieldManager=writer", patch)?
+    let writer = managed_entry("writer", r#"{"f:spec":{"f:other":{}}}"#, false, true)
+    expected_owners(edited.body, [writer.clone()])?
+    let alpha = ApplyOptions { field_manager: "alpha" }
+    let beta = ApplyOptions { field_manager: "beta" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let api = store.client()
+        defer ApiClient.close(move api)
+        let first = api.apply_object(apply_widget(), "sample", r#"{"spec":{"replicas":3,"policy":{"active":true},"a.b/c~d":"new"}}"#, alpha)?
+        expect_default_spec(first.raw, r#"{"replicas":3,"policy":{"mode":"default","active":true},"other":false,"a.b/c~d":"new"}"#)?
+        let managed = r#"{"f:spec":{".":{},"f:replicas":{},"f:policy":{".":{},"f:active":{}},"f:a.b/c~d":{}}}"#
+        expected_owners(first.raw, [managed_entry("alpha", managed, false, false), writer.clone()])?
+        assert widget_conflict(mut api, r#"{"spec":{"replicas":6}}"#, beta)
+        let second = api.apply_object(apply_widget(), "sample", r#"{"spec":{"policy":{"mode":"custom"}}}"#, beta)?
+        expect_default_spec(second.raw, r#"{"replicas":3,"policy":{"mode":"custom","active":true},"other":false,"a.b/c~d":"new"}"#)?
+        let reset = fake_exchange(store, "PATCH", "$DEFAULT_WIDGETS/sample?fieldManager=writer", r#"{"spec":{"a.b/c~d":null}}"#)?
+        assert reset.body.contains(r#""$literal""#)
+        let changed = api.apply_object(apply_widget(), "sample", r#"{"spec":{"a.b/c~d":"other"}}"#, beta)?
+        assert changed.raw.contains(r#""a.b/c~d":"other""#)
+    }
+}

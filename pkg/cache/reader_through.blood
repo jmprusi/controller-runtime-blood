@@ -1,0 +1,204 @@
+namespace mirror.runtime
+
+/// Opt a distinct, otherwise unwatched kind into live read_through and list_through requests.
+/// This never changes strict cache operations, bypasses existing static
+/// watches, or grants a new scope.
+pub fn Manager.bypass_cache<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    configure_source(mut m, name, move resource, true, WatchOptions { bypass: true })?
+}
+
+/// Use live reads for read_through and list_through on an unfiltered,
+/// full-object static source. Strict get/list and the watch remain cached.
+pub fn Manager.bypass_static_cache<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str) fails { Error } {
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    configure_source(mut m, name, move resource, false, WatchOptions { bypass: true })?
+}
+
+priv fn watch_projection(options: WatchOptions) -> bool {
+    options.bookmarks.is_some() || !(options.transform is .None) || options.metadata_only || options.strip_managed_fields ||
+        !options.selectors.label.is_empty() || !options.selectors.field.is_empty()
+}
+
+priv fn observed_worker(reader: CacheReader, root: Object) -> ObservedRoot from {} fails { Error } {
+    let .Some(bound) = reader.root else { fail Error { message: "cache dependency requires a worker root" } }
+    let feeds = reader.feeds
+    let scope = root_resource(feeds, reader.id)
+    if root.metadata.uid.is_empty() || root.metadata.name != bound.metadata.name || root.metadata.uid != bound.metadata.uid ||
+        root.metadata.ns != bound.metadata.ns || root.version != scope.version || root.kind != scope.kind ||
+        !scope_accepts(scope.ns, root.metadata.ns) {
+        fail Error { message: "cache dependency requires the current worker root and UID" }
+    }
+    // A selected registration keys roots by ns/name. Each concrete store
+    // uses just the name. Use that physical key to validate the current UID.
+    for slot in feeds.slots[reader.id] {
+        let registered = feeds.sources[slot].resource
+        if same_kind(registered, scope) && scope_accepts(registered.ns, root.metadata.ns) &&
+            !excluded_namespace(feeds.sources[slot].excluded, root.metadata.ns) {
+            let name = scope_key(registered.ns, root.metadata.ns, root.metadata.name)
+            return ObservedRoot { slot, name, uid: root.metadata.uid.clone() }
+        }
+    }
+    fail Error { message: "unregistered dynamic root namespace" }
+}
+
+priv fn static_kind(reader: CacheReader, resource: Resource) -> bool {
+    for slot in reader.feeds.slots[reader.id] {
+        if same_kind(reader.feeds.sources[slot].resource, resource) { return true }
+    }
+    false
+}
+
+priv fn validate_dependency(reader: CacheReader, resource: Resource, root: Object) fails { Error } {
+    let cluster = dynamic_options(reader.feeds.dynamic, reader.id, resource) is .Some(options) && options.cluster
+    if cluster != resource.ns.is_empty() || (!cluster && resource.ns != root.metadata.ns) {
+        fail Error { message: "cache dependency requires the root namespace or an explicit cluster grant" }
+    }
+    if static_kind(reader, resource) { fail Error { message: "dynamic watch duplicates a static source" } }
+    resource.validate_collection()?
+}
+
+/// Check the API version, kind and optional concrete namespace locally.
+/// Discovery must still confirm the scope before performing a live read.
+pub fn Resource.validate_collection(resource: Resource) fails { Error } {
+    validate_target(Operation {
+        verb: "list", version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(),
+    })?
+}
+
+// The dispatcher's eligibility record and the most recent physical view
+// must agree. Reject a replacement even before its dispatcher catches up.
+priv fn worker_current(state: DynamicState, feeds: SharedFeeds, key: DynamicRoot, observed: ObservedRoot) -> bool {
+    let .Some(active) = state.eligible.get_view(key) else { return false }
+    if active != observed.uid { return false }
+    feeds.stores[observed.slot].with { mut roots =>
+        let .Some(obj) = roots.objects.get_view(observed.name) else { return false }
+        obj.metadata.uid == observed.uid
+    }
+}
+
+// Read-through slots have a private prefix outside the ordinary named slot
+// grammar. A logical read can move across resources without retaining a
+// subscription to a previous target or disturbing manual watches.
+priv fn detach_other_reads(mut state: DynamicState, feeds: SharedFeeds, root: DynamicRoot, uid: str,
+    slot: str, keep: Resource) fails { Error } {
+    for i in 0..state.sources.len() {
+        if dynamic_resource(state.sources[i].store.resource, keep) { continue }
+        let .Some(dep) = state.sources[i].by_root.get_view(root) else { continue }
+        if dep.uid != uid || !dep.named.contains(slot) { continue }
+        let _ = attach(mut state.sources[i], mut state.inboxes[root.id], root, uid, slot, [])?
+        if !state.sources[i].by_root.contains(root) {
+            remove_pin(mut state.sources[i], root, uid)
+            retire_unused(mut state, feeds, i)
+        }
+    }
+}
+
+priv fn prepare_read(mut state: DynamicState, feeds: SharedFeeds, key: DynamicRoot, observed: ObservedRoot,
+    slot: str, resource: Resource) -> bool fails { Error } {
+    if !worker_current(state, feeds, key, observed) { return false }
+    detach_other_reads(mut state, feeds, key, observed.uid, slot, resource)?
+    true
+}
+
+@derive(Copy)
+priv struct ReadWorker { id: u64, endpoint: view Endpoint }
+
+priv fn bound_api(reader: CacheReader, worker: Option<ReadWorker>) -> bool {
+    let .Some(identity) = worker else { return false }
+    if identity.id != reader.id { return false }
+    let auth = reader.feeds.dynamic.keys[reader.id]
+    let endpoint = identity.endpoint
+    endpoint.client_files == auth.client_files && endpoint.client_identity == auth.client_identity && endpoint.http2 == auth.http2 && endpoint.authority == auth.endpoint && endpoint.proxy == auth.proxy &&
+        endpoint.proxy_identity == auth.proxy_identity && endpoint.base_path == auth.base_path && endpoint.server_name == auth.server_name &&
+        endpoint.ca_file == auth.ca_file && endpoint.ca_identity == auth.ca_identity &&
+        endpoint.token_file == auth.token_file && endpoint.token == auth.token
+}
+
+/// Read a concrete name from a static watch, explicit bypass, or automatic
+/// dynamic subscription. Missing is definitive for that snapshot and never
+/// triggers a live fallback. Pending means initial sync or a stale worker.
+/// An empty slot is the default. Reuse it to change targets or pass an
+/// empty name to detach. Manual watch slots are independent.
+pub fn CacheReader.read_through(reader: CacheReader, mut api: ApiClient, resource: Resource, slot: str,
+    name: str, root: Object) -> ObjectRead from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let worker: Option<ReadWorker> = if api.observer is .Some(observer) {
+        .Some(ReadWorker { id: observer.id, endpoint: api.connection.endpoint })
+    } else { .None }
+    let plan = plan_read(reader, worker, resource, slot, name, root)?
+    match move plan {
+        .Local { result } => result,
+        .Live { key, observed } => {
+            let item = api.get_object(resource, name)?
+            finish_read(reader.feeds, key, observed, move item)
+        },
+    }
+}
+
+// Only an explicit bypass for the current worker can produce Live. A
+// missing cache entry is a complete Local result, never a live fallback.
+priv enum ReadPlan { Local { result: ObjectRead }, Live { key: DynamicRoot, observed: ObservedRoot } }
+
+@derive(Copy)
+priv enum ReadRoute { Static, Dynamic, Live }
+
+priv fn read_route(reader: CacheReader, worker: Option<ReadWorker>, resource: Resource, slot: str)
+    -> ReadRoute fails { Error } {
+    if !slot.is_empty() && !valid_watch_slot(slot) { fail Error { message: "invalid read slot" } }
+    if multi_scope(resource.ns) { fail Error { message: "automatic reads require a concrete namespace" } }
+    let bypass = dynamic_options(reader.feeds.dynamic, reader.id, resource) is .Some(options) && options.bypass
+    if static_kind(reader, resource) {
+        if reader_slot(reader, resource).is_none() { fail Error { message: "unregistered static read scope" } }
+        if !bypass { return .Static }
+    } else {
+        let .Some(root) = reader.root else { fail Error { message: "cache dependency requires a worker root" } }
+        validate_dependency(reader, resource, root)?
+        if !bypass { return .Dynamic }
+    }
+    if !bound_api(reader, worker) { fail Error { message: "cache bypass requires this registration's worker client" } }
+    .Live
+}
+
+priv fn move_read(feeds: SharedFeeds, key: DynamicRoot, observed: ObservedRoot, slot: str, resource: Resource)
+    -> bool fails { Error } {
+    let result = feeds.dynamic.state.with { mut state =>
+        try prepare_read(mut state, feeds, key, observed, slot, resource)
+    }
+    match move result {
+        .Err(err) => fail err,
+        .Ok(active) => active,
+    }
+}
+
+priv fn plan_read(reader: CacheReader, worker: Option<ReadWorker>, resource: Resource, slot: str,
+    name: str, root: Object) -> ReadPlan from {} fails { Error } {
+    let observed = observed_worker(reader, root)?
+    if !name.is_empty() && !object_name(name) { fail Error { message: "invalid dependency name" } }
+    let route = read_route(reader, worker, resource, slot)?
+    let private_slot = "@$slot"
+    if route is .Dynamic {
+        let ready = watch_slot(reader, resource, private_slot, WatchSet { names: [name.clone()] }, root)?
+        if !ready { return .Local { result: .Pending } }
+        if name.is_empty() { return .Local { result: .Missing } }
+        let .Some(obj) = reader.get(resource, name)? else { return .Local { result: .Missing } }
+        return .Local { result: .Present { obj } }
+    }
+    let feeds = reader.feeds
+    let key = dynamic_root(feeds, reader.id, root)
+    if !move_read(feeds, key, observed, private_slot, resource)? { return .Local { result: .Pending } }
+    if name.is_empty() { return .Local { result: .Missing } }
+    if route is .Live { return .Live { key, observed } }
+    let item = reader.get(resource, name)?
+    .Local { result: finish_read(feeds, key, observed, move item) }
+}
+
+priv fn finish_read(feeds: SharedFeeds, key: DynamicRoot, observed: ObservedRoot, move item: Option<Object>) -> ObjectRead from {} {
+    let active = feeds.dynamic.state.with { mut state => worker_current(state, feeds, key, observed) }
+    if !active { return .Pending }
+    let .Some(obj) = move item else { return .Missing }
+    .Present { obj }
+}

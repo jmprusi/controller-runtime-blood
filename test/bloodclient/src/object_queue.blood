@@ -1,0 +1,68 @@
+namespace bloodclient
+
+// Queue by most recent notification. A duplicate Add promotes the same
+// ready key, while notifications during processing still coalesce.
+priv fn recent_queue() -> mirror.workqueue.ReadyQueue {
+    mirror.workqueue.ReadyQueue {
+        start: { mut state, controller, scope, _policy =>
+            state.values.insert("controller", controller.clone())
+            state.values.insert("scope", scope.clone())
+        },
+        push: { mut state, move name, _priority => state.rows.push(move name) },
+        touch: { mut state, name, _priority =>
+            for i in 0..state.rows.len() {
+                if state.rows[i] == name {
+                    let .Ok(prior) = try state.rows.remove(i) else { break }
+                    state.rows.push(move prior)
+                    break
+                }
+            }
+        },
+        pop: { mut state => if (try state.rows.pop()) is .Ok(key) { .Some(key.clone()) } else { .None } },
+        len: { state => state.rows.len() },
+    }
+}
+
+@derive(Copy)
+priv struct OrderedRequests { recent: bool }
+
+impl mirror.runtime.Reconciler for OrderedRequests {}
+impl mirror.runtime.Managed for OrderedRequests {
+    fn predicate(r: OrderedRequests) -> mirror.runtime.Predicate {
+        let p = mirror.runtime.Predicate.operator(|_obj| true)
+        if r.recent { p.ready_queue = .Some(recent_queue()) }
+        p
+    }
+
+    fn source(r: OrderedRequests, out: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        let ns = out.resource().ns
+        for key in ["a", "b", "a", "c"] { out.emit(ns, key, 0)? }
+        out.mark_synced()?
+    }
+}
+
+priv layer OrderedReads: mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        read_marker(mut api, "${req.controller}-${req.name}")?
+        mirror.runtime.ReconcileResult {}
+    }
+}
+
+priv fn serve_object_queue(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    let manager = mirror.runtime.Manager.new<OrderedRequests>()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    for name in ["recent", "normal"] {
+        let root = mirror.runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let config = mirror.runtime.Registration.requests("kubeconfig", root, "watched=yes")
+        config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+        config.sync_source = true
+        config.retry.base_ms = 50
+        manager.register(name, move config, OrderedRequests { recent: name == "recent" })?
+    }
+    provide { OrderedReads } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}

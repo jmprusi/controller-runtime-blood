@@ -1,0 +1,156 @@
+namespace mirror.runtime
+
+// Keep the queued image immutable. Decode a separate Object on each read.
+priv const FAKE_WATCH_CAPACITY: u64 = 100
+priv struct FakeNotice { event_type: str, raw: str }
+
+priv linear struct FakeSubscriber {
+    id: u64,
+    resource: u64,
+    ns: str,
+    sink: std.sync.Sink<FakeNotice>,
+}
+
+pub struct FakeWatchEvent { pub event_type: str, pub object: Object }
+
+/// An independent bounded subscription. Call FakeWatch.close even after stop.
+/// There is no replay, initial LIST, HTTP stream, or selector filtering.
+pub linear struct FakeWatch {
+    priv tracker: view std.sync.Mutex<ScriptState>,
+    priv id: u64,
+    priv stream: std.sync.Channel<FakeNotice>,
+    priv stopped: std.sync.Atomic<u64>,
+}
+
+/// Subscribe to future commits to a registered group/version and kind. Empty
+/// namespace means all namespaces for namespaced kinds. Cluster kinds always
+/// require an empty namespace. Writes never wait for the consumer.
+pub fn ApiFake.watch(fake: ApiFake, resource: Resource) -> FakeWatch from { fake } fails { Error } {
+    subscribe_fake(script_state(fake.script), resource)?
+}
+
+pub fn ApiFakeTracker.watch(handle: ApiFakeTracker, resource: Resource)
+    -> FakeWatch from { handle } fails { Error } {
+    subscribe_fake(handle.state, resource)?
+}
+
+priv fn subscribe_fake(tracker: std.sync.Mutex<ScriptState>, resource: Resource)
+    -> FakeWatch from { tracker } fails { Error } {
+    let stream = std.sync.Channel.new<FakeNotice>(FAKE_WATCH_CAPACITY)
+    errdefer std.sync.Channel.release(move stream)
+    let id = std.sync.next_unique_id()
+    tracker.with { mut state =>
+        let store = state.fake
+        let target: Option<u64> = .None
+        for i in 0..store.resources.len() {
+            let item = store.resources[i].descriptor
+            if item.version == resource.version && item.kind == resource.kind {
+                if !resource.ns.is_empty() && (!item.namespaced || !valid_name(resource.ns, false)) {
+                    fail Error { message: "invalid fake watch namespace" }
+                }
+                target = .Some(i)
+                break
+            }
+        }
+        let .Some(index) = target else { fail Error { message: "unknown fake watch resource" } }
+        admit_tracker_watch(mut state.fake, FakeKey { id: index, ns: resource.ns.clone(), name: "" })?
+        state.fake.watchers.push_linear(FakeSubscriber { id, resource: index, ns: resource.ns.clone(), sink: stream.sink() })
+    }
+    FakeWatch { tracker, id, stream, stopped: std.sync.Atomic.new<u64>(0) }
+}
+
+priv fn release_fake_sink(move watcher: FakeSubscriber) {
+    let FakeSubscriber { sink, .. } = move watcher
+    std.sync.Sink.release(move sink)
+}
+
+// This runs under the same lock as the commit. The sole producer handle is
+// dropped on overflow, waking any receiver and retiring the subscription.
+priv fn notify_fake(mut store: FakeStore, key: FakeKey, event_type: str, raw: str) {
+    let i = store.watchers.len()
+    while i > 0 {
+        i -= 1
+        let sub = store.watchers[i]
+        if sub.resource != key.id || (!sub.ns.is_empty() && sub.ns != key.ns) { continue }
+        if sub.sink.try_send(FakeNotice { event_type: event_type.clone(), raw: raw.clone() }).is_err() {
+            let stale = store.watchers.swap_remove(i) ?? continue
+            release_fake_sink(move stale)
+        }
+    }
+}
+
+/// Idempotently unsubscribe and wake blocked readers. As with watch.Stop,
+/// events already queued remain readable until the handle is closed.
+pub fn FakeWatch.stop(watch: FakeWatch) {
+    stop_fake_watch(watch.tracker, watch.id, watch.stopped)
+}
+
+priv fn stop_fake_watch(tracker: std.sync.Mutex<ScriptState>, id: u64, stopped: std.sync.Atomic<u64>) {
+    tracker.with { mut state =>
+        for i in 0..state.fake.watchers.len() {
+            if state.fake.watchers[i].id != id { continue }
+            let sub = state.fake.watchers.swap_remove(i) ?? break
+            stopped.store(1, .Release)
+            release_fake_sink(move sub)
+            break
+        }
+    }
+}
+
+/// Release any unread events without requiring the caller to drain them.
+pub fn FakeWatch.close(move watch: FakeWatch) {
+    watch.stop()
+    let FakeWatch { stream, .. } = move watch
+    std.sync.Channel.release(move stream)
+}
+
+priv fn fake_watch_event(notice: FakeNotice) -> Option<FakeWatchEvent> from {} fails { Error } {
+    let object: Option<Object> = try Object.from_json(notice.raw)
+    let .Some(obj) = move object else { fail Error { message: "invalid fake watch object" } }
+    .Some(FakeWatchEvent { event_type: notice.event_type.clone(), object: obj })
+}
+
+/// A borrowed read handle for a scoped task. The owner can still call stop
+/// to wake it while keeping responsibility for closing the subscription.
+/// Copies read the same queue. Subscribe again for independent events.
+@derive(Copy)
+pub struct FakeWatchReader {
+    priv stream: view std.sync.Channel<FakeNotice>,
+    priv stopped: view std.sync.Atomic<u64>,
+}
+
+pub fn FakeWatch.reader(watch: FakeWatch) -> FakeWatchReader from { watch } {
+    FakeWatchReader { stream: watch.stream, stopped: watch.stopped }
+}
+
+priv fn fake_stopped(flag: std.sync.Atomic<u64>) -> bool { flag.load(.Acquire) != 0 }
+
+priv fn fake_watch_end(watch: FakeWatchReader) -> Option<FakeWatchEvent> from {} fails { Error } {
+    if !watch.stream.is_closed() { fail Error { message: "fake watch read cancelled", reason: "Cancelled" } }
+    if fake_stopped(watch.stopped) { return .None }
+    fail Error { message: "fake watch exceeded 100 buffered events", reason: "WatchOverflow" }
+}
+
+/// Wait for a commit. None means stopped. Cancellation of this task aborts
+/// the wait. An overrun is reported after the first 100 undrained events.
+pub fn FakeWatch.next(watch: FakeWatch) -> Option<FakeWatchEvent> from {} fails { Error } {
+    watch.reader().next()?
+}
+
+pub fn FakeWatchReader.next(watch: FakeWatchReader) -> Option<FakeWatchEvent> from {} fails { Error } {
+    let notice = watch.stream.recv() ?? return fake_watch_end(watch)?
+    fake_watch_event(notice)?
+}
+
+/// Never wait. None means empty or stopped, with the same overflow error.
+pub fn FakeWatch.try_next(watch: FakeWatch) -> Option<FakeWatchEvent> from {} fails { Error } {
+    watch.reader().try_next()?
+}
+
+pub fn FakeWatchReader.try_next(watch: FakeWatchReader) -> Option<FakeWatchEvent> from {} fails { Error } {
+    match watch.stream.try_recv() {
+        .Ok(notice) => fake_watch_event(notice)?,
+        .Err(.Empty) => .None,
+        .Err(.Closed) => fake_watch_end(watch)?,
+    }
+}

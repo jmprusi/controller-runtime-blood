@@ -1,0 +1,66 @@
+namespace mirror.runtime
+
+// Producers pause on their first complete snapshot. Only the subscriber
+// task can release them, after every physical source has finished indexing.
+priv struct FeedGate {
+    ready: std.sync.Channel<u64>,
+    proceed: std.sync.Channel<()>,
+}
+
+priv fn streaming_initial(target: InformerTarget) -> bool {
+    match target {
+        .Group { feeds, .. } => feeds.gate.is_some(),
+        .Dynamic { feeds, .. } => feeds.gate.is_some(),
+        _ => false,
+    }
+}
+
+priv fn await_snapshots(feeds: SharedFeeds) fails { Error } {
+    let .Some(gate) = feeds.gate else { return }
+    let remaining = initial_counts(feeds.slots)
+    for i in 0..feeds.sources.len() {
+        let index = gate.ready.recv() ?? fail Error { message: "informer startup cancelled" }
+        snapshot_synced(mut remaining, feeds.sources[index], feeds.lifecycle)
+    }
+    for i in 0..feeds.sources.len() {
+        if gate.proceed.send(()).is_err() { fail Error { message: "informer startup cancelled" } }
+    }
+}
+
+priv fn initial_snapshot(target: InformerTarget, move items: Vec<Object>, version: str) needs { std.tasks.Tasks } fails { Error } {
+    if target is .Group { feeds, index, callbacks } {
+        let .Some(gate) = feeds.gate else { fail Error { message: "missing startup gate" } }
+        if feeds.sources[index].readable {
+            let next = static_reader(feeds.sources[index], items, callbacks)?
+            publish_cache_snapshot(feeds, index, version, move next)
+        }
+        seed_handoff(feeds.handoffs, feeds.sources[index], items, version)?
+        feeds.initial.with { mut snapshots => snapshots[index].items = move items }
+        if gate.ready.send(index).is_err() { fail Error { message: "informer startup cancelled" } }
+        let _ = gate.proceed.recv() ?? fail Error { message: "informer startup cancelled" }
+    } else {
+        inform(target, .Replace { items })?
+    }
+}
+
+priv fn watch_list_path(binding: Binding, selector: str) -> str from {} fails { Error } {
+    let path = binding_watch_path(binding, selector, "")?
+    // The initial stream cannot be published without a completion marker.
+    // Once established, ordinary reconnects honor the per-feed preference.
+    if !binding.bookmarks { query_param(mut path, "allowWatchBookmarks", "true") }
+    query_param(mut path, "sendInitialEvents", "true")
+    query_param(mut path, "resourceVersionMatch", "NotOlderThan")
+    move path
+}
+
+priv struct InitialEvents {
+    seen: Map<str, bool> = Map.new<str, bool>(),
+    items: Vec<Object> = Vec.new<Object>(),
+}
+
+priv fn add_initial_event(mut events: InitialEvents, resource: Resource, move obj: Object) fails { Error } {
+    let key = scope_key(resource.ns, obj.metadata.ns, obj.metadata.name)
+    if events.seen.contains(key) { fail Error { message: "duplicate streaming snapshot key" } }
+    events.seen.insert(move key, true)
+    events.items.push(move obj)
+}

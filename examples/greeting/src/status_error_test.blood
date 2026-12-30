@@ -1,0 +1,70 @@
+namespace greeting
+
+priv const APPLY_FAILURE: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":409,"reason":"Conflict","message":"apply conflict","details":{"name":"hello","group":"lab.example","kind":"Greeting","uid":"owner","retryAfterSeconds":7,"causes":[{"reason":"FieldManagerConflict","message":"previous manager","field":"spec.message"},{"reason":"FieldManagerConflict","field":"spec.owner"}]}}"#
+
+test "offline Greeting apply distinguishes discovery errors from conflict details and retry headers" {
+    for discovery in [true, false] {
+        let steps = Vec.new<mirror.runtime.ApiStep>()
+        if discovery {
+            steps.push(mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", status: 403,
+                retry_after_ms: 1000, reply: APPLY_FAILURE })
+        } else {
+            steps.push(mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API })
+            steps.push(mirror.runtime.ApiStep { method: "PATCH", path: "/apis/lab.example/v1/namespaces/dev/greetings/hello?fieldManager=test",
+                status: 409, reply: APPLY_FAILURE, retry_after_ms: 11000 })
+        }
+        let script = mirror.runtime.ApiScript.new(move steps)?
+        defer mirror.runtime.ApiScript.close(move script)
+        provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let api = script.client()
+            defer mirror.runtime.ApiClient.close(move api)
+            let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+            try {
+                let _ = api.apply_object(resource, "hello", "{}", mirror.runtime.ApplyOptions { field_manager: "test" })?
+                assert false
+            } catch {
+                mirror.runtime.Error { http_code, code, details, retry_after_ms, reason, .. } => {
+                    assert http_code == (if discovery { 403 } else { 409 })
+                    assert code == 409 && reason == "Conflict"
+                    assert retry_after_ms == (if discovery { 7000 } else { 11000 })
+                    let .Some(info) = details else { assert false; return }
+                    assert info.name == "hello" && info.uid == "owner" && info.kind == "Greeting" && info.group == "lab.example"
+                    assert info.retry_after_seconds == .Some(7) && info.causes.len() == 2
+                    assert info.causes[0].reason == "FieldManagerConflict" && info.causes[1].field == "spec.owner"
+                    let .Some(cause) = info.cause("FieldManagerConflict") else { assert false; return }
+                    assert cause.field == "spec.message" && cause.message == "previous manager"
+                },
+                err => fail err,
+            }
+        }
+        assert script.verify()?.len() == (if discovery { 1 } else { 2 })
+    }
+}
+
+test "offline Greeting watch ERROR retains the successful HTTP status and API failure" {
+    let script = mirror.runtime.ApiScript.new([
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: GREETING_API },
+        mirror.runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1/namespaces/dev/greetings?watch=true",
+            reply: "{\"type\":\"ERROR\",\"object\":$APPLY_FAILURE}", retry_after_ms: 9000 },
+    ])?
+    defer mirror.runtime.ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        let stream = mirror.runtime.ApiClient.watch(move api, mirror.runtime.Operation {
+            verb: "watch", version: "lab.example/v1", kind: "Greeting", ns: "dev",
+        })?
+        defer mirror.runtime.ApiWatch.close(move stream)
+        try {
+            let _ = stream.next()?
+            assert false
+        } catch {
+            mirror.runtime.Error { http_code, code, details, retry_after_ms, .. } => {
+                assert http_code == 200 && code == 409 && retry_after_ms == 9000
+                let .Some(info) = details else { assert false; return }
+                assert info.causes[0].field == "spec.message"
+            },
+            err => fail err,
+        }
+    }
+    assert script.verify()?.len() == 2
+}

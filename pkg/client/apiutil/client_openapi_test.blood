@@ -1,0 +1,67 @@
+namespace mirror.runtime
+
+priv const OPENAPI_EXAMPLE: str = r#"  {"openapi":"3.0.10","paths":{},"components":{"schemas":{}},
+ "extras":[{"example":9007199254740993},1e+400,{"$ref":"https://external.invalid/no-fetch"}]}
+"#
+
+test "client OpenAPI fetch preserves bytes and uses one authenticated API path per version" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/openapi/v3/api/v1", reply: OPENAPI_EXAMPLE.clone() },
+        ApiStep { method: "GET", path: "/openapi/v3/apis/apps/v1", reply: OPENAPI_EXAMPLE.clone() },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for version in ["", "v2", "../v1", "apps/v1/other", "apps/v1?arg", "Apps/v1", "group/", "/v1"] {
+            let raw: Option<str> = try api.openapi_v3(version)
+            assert raw.is_none()
+        }
+        assert api.openapi_v3("v1")? == OPENAPI_EXAMPLE
+        assert api.openapi_v3("apps/v1")? == OPENAPI_EXAMPLE
+    }
+    let calls = script.verify()?
+    assert calls.len() == 2
+    for call in calls {
+        assert call.accept == "application/json" && call.body.is_empty() && call.media.is_empty()
+    }
+}
+
+test "client OpenAPI fetch rejects ambiguous keys, non-objects and invalid versions" {
+    for invalid in [
+        OPENAPI_EXAMPLE.replace("3.0.10", "3.1.0"),
+        OPENAPI_EXAMPLE.replace("3.0.10", "3.0.01"),
+        OPENAPI_EXAMPLE.replace("3.0.10", "3.0.0-beta"),
+        OPENAPI_EXAMPLE.replace("\"paths\":{}", "\"paths\":null"),
+        OPENAPI_EXAMPLE.replace("\"schemas\":{}", "\"schemas\":[]"),
+        OPENAPI_EXAMPLE.replace("9007199254740993", r#"3,"\u0065xample":false"#),
+        OPENAPI_POD.clone(),
+    ] {
+        assert !(valid_openapi_v3(invalid) ?? false)
+    }
+}
+
+test "client OpenAPI fetch returns Status details and redacts unrelated failure payloads" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/openapi/v3/api/v1", reply: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403}"#, retry_after_ms: 3000 },
+        ApiStep { method: "GET", path: "/openapi/v3/api/v1", status: 503, reply: r#"{"reason":"private","message":"private","code":429}"# },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        try { let _ = api.openapi_v3("v1")?; assert false } catch {
+            Error { code, http_code, reason, retry_after_ms, .. } => {
+                assert code == 403 && http_code == 200 && reason == "Forbidden" && retry_after_ms == 3000
+            },
+            err => fail err,
+        }
+        try { let _ = api.openapi_v3("v1")?; assert false } catch {
+            Error { code, message, reason, .. } => {
+                assert code == 503 && !message.contains("private") && reason.is_empty()
+            },
+            err => fail err,
+        }
+    }
+    assert script.verify()?.len() == 2
+}

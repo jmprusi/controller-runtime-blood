@@ -1,0 +1,87 @@
+namespace mirror.runtime
+
+// Unlike a registered check, the manager's cache gate is never excludable.
+// Exclusions and verbose output apply only to an aggregate request.
+priv fn compat_probe_result(target: str, state: Lifecycle, route: ProbeRoute) -> (str, str) from {} needs { HealthChecks } {
+    let ready = route.ready
+    let checks = if ready { state.checks.ready } else { state.checks.health }
+    let status = probe_status(state, !checks.is_empty())
+    if !route.name.is_empty() {
+        let name = route.name
+        if checks.is_empty() && name == "ping" { return ("200 OK", "ok") }
+        for c in checks {
+            if c.name != name { continue }
+            if evaluate_check(c, status, ready) { return ("200 OK", "ok") }
+            return ("500 Internal Server Error", "internal server error: check failed\n")
+        }
+        return ("404 Not Found", "404 page not found\n")
+    }
+    compat_aggregate(target, checks, status, ready)
+}
+
+priv fn probe_decode(raw: str) -> Option<str> from {} {
+    let bytes = std.enc.percent_decode_form_bytes(raw) ?? return .None
+    let value = std.bytes.to_str(bytes.view_of()) ?? return .None
+    .Some(move value)
+}
+
+// Unknown names are quoted in reports. Only echo bounded, printable ASCII.
+priv fn printable_exclusion(value: str) -> bool {
+    if value.len() > 253 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < ' ' || b > '~' { return false }
+    }
+    true
+}
+
+priv fn compat_query(target: str, mut excluded: Map<str, bool>) -> bool {
+    let query = std.text.split_once(target, "?") ?? return false
+    let verbose = false
+    for part in query.after.split("&") {
+        if part.contains(";") { continue }
+        let pair = std.text.split_once(part, "=") ?? std.text.Pair { before: part.clone(), after: "" }
+        let .Some(key) = probe_decode(pair.before) else { continue }
+        let .Some(value) = probe_decode(pair.after) else { continue }
+        if key == "verbose" { verbose = true }
+        if key == "exclude" && printable_exclusion(value) { excluded.insert(move value, true) }
+    }
+    verbose
+}
+
+priv fn compat_aggregate(target: str, checks: Vec<NamedCheck>, status: ProbeStatus, ready: bool)
+    -> (str, str) from {} needs { HealthChecks } {
+    let excluded = Map.new<str, bool>()
+    let verbose = compat_query(target, mut excluded)
+    let out = std.text.Builder.new()
+    let failed = ready && !status.caches_synced
+    if failed { out.push_str("[-]cache-sync failed: reason withheld\n") }
+    if checks.is_empty() { out.push_str("[+]ping ok\n") }
+    for c in checks {
+        if excluded.remove(c.name).is_some() {
+            out.push_str("[+]${c.name} excluded: ok\n")
+        } else if evaluate_check(c, status, ready) {
+            out.push_str("[+]${c.name} ok\n")
+        } else {
+            failed = true
+            out.push_str("[-]${c.name} failed: reason withheld\n")
+        }
+    }
+    if !failed && !verbose { return ("200 OK", "ok") }
+    if !excluded.is_empty() {
+        let unknown = excluded.keys()
+        unknown.sort()
+        out.push_str("warn: some health checks cannot be excluded: no matches for ")
+        for i in 0..unknown.len() {
+            if i != 0 { out.push_str(",") }
+            out.push_str(std.json.encode(unknown[i]))
+        }
+        out.push_str("\n")
+    }
+    if failed {
+        out.push_str("healthz check failed\n")
+        return ("500 Internal Server Error", std.text.Builder.finish(move out))
+    }
+    out.push_str("healthz check passed\n")
+    ("200 OK", std.text.Builder.finish(move out))
+}

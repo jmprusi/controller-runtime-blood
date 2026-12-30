@@ -1,0 +1,78 @@
+namespace mirror.workqueue
+
+/// All keys still owned by the queue, including running and delayed keys.
+/// The next timer uses the same monotonic nanoseconds as take and promote.
+@derive(Copy)
+pub struct QueueState {
+    pub pending: u64 = 0,
+    pub running: u64 = 0,
+    pub next_deadline_ns: Option<u64> = .None,
+}
+
+@derive(Copy)
+pub enum QueueDisposition {
+    Success,
+    After { delay_ms: u64 },
+    Poll,
+    Retry { floor_ms: u64 },
+    Terminal,
+}
+
+/// Only Retry can yield Retried or Exhausted. Reject stops the controller.
+@derive(Copy, Eq)
+pub enum QueueDecision { Done, Retried, Exhausted, Reject }
+
+/// A single dispatch task owns this state. Hooks must be synchronous and
+/// nonblocking. Each offer adds one distinct key or marks existing work dirty.
+/// Take moves a ready key to running. Completion retires it or schedules the
+/// next attempt (including any dirty follow-up). Apply the supplied retry
+/// policy and server floor in complete. Retry and Poll must wait at least
+/// 1 ms. Only a fresh notification can preempt an After delay. A failed
+/// attempt and a poll still wait through the limiter when already dirty.
+/// Return None from take only when no key can run. Pending, non-running
+/// keys then require a future deadline. Expirations must make progress.
+/// Shutdown runs once after workers join, including on failure or cancellation.
+/// A driver implementing only some outcomes must Reject unsupported ones.
+pub struct QueueDriver<K, Q> {
+    pub state: Q,
+    pub offer: fn(mut Q, move K, i32),
+    pub promote: fn(mut Q, u64),
+    pub take: fn(mut Q, u64) -> Option<TypedItem<K>>,
+    pub complete: fn(mut Q, move TypedItem<K>, u64, move QueueDisposition) -> QueueDecision,
+    pub inspect: fn(Q) -> QueueState,
+    pub shutdown: fn(mut Q),
+}
+
+/// Issue a fresh receipt from a queue with its own storage. A driver backed
+/// by TypedQueue must instead return the item minted by that queue's take.
+pub fn TypedItem.issue<K>(move key: K) -> TypedItem<K> {
+    TypedItem { key, receipt: std.sync.next_unique_id() }
+}
+
+pub fn TypedItem.receipt_id<K>(item: TypedItem<K>) -> u64 { item.receipt }
+
+pub fn TypedQueue.inspect<K>(q: TypedQueue<K>) -> QueueState {
+    QueueState { pending: q.pending(), running: q.running(), next_deadline_ns: q.next_deadline() }
+}
+
+pub fn TypedQueue.complete<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>,
+    now: u64, disposition: QueueDisposition) -> QueueDecision {
+    let accepted = match disposition {
+        .Success => q.finish(item),
+        .Terminal => q.finish(item),
+        .After { delay_ms } => q.finish_after(item, now, delay_ms),
+        .Poll => q.poll(item, now),
+        .Retry { floor_ms } => {
+            if q.retry(item, now, floor_ms) { return .Retried }
+            return .Exhausted
+        },
+    }
+    if accepted { .Done } else { .Reject }
+}
+
+/// Carry the same receipt with the equal key originally received from
+/// the channel. The worker never borrows storage from the driver.
+pub fn TypedItem.with_key<K: Eq>(item: TypedItem<K>, move key: K) -> Option<TypedItem<K>> from { key } {
+    if item.key != key { return .None }
+    .Some(TypedItem { key, receipt: item.receipt })
+}

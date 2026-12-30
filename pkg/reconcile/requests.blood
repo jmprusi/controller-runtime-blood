@@ -1,0 +1,122 @@
+namespace mirror.runtime
+
+/// A queue key, independent of any object incarnation. Even a wildcard
+/// registration delivers a concrete namespace in resource.ns.
+pub struct Request {
+    pub controller: str, pub resource: Resource, pub name: str,
+    /// Describes the root feed. A live read can still request a full object.
+    pub metadata_only: bool = false,
+    /// Cache identity at callback entry. Empty for absent keys and one-shot
+    /// requests. This hint changes neither delivery nor retry identity.
+    pub observed_uid: str = "",
+    // Priority at dispatch, inherited by managed typed projections.
+    pub priority: i32 = 0,
+}
+
+/// The layer may read through the authenticated client, use a shared
+/// cache reader or reconcile solely from the key. An absent key is valid.
+/// Errors retry independently unless marked Error.terminal.
+pub shareable service Requests {
+    fn reconcile(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult
+        fails { Error, std.sys.IoError, std.json.Bad };
+}
+
+priv layer NoRequests: Requests {
+    fn reconcile(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        fail Error.terminal("controller ${req.controller} requires a Requests layer")
+    }
+}
+
+/// Request retries have no attempt limit by default. Set retry.attempts to
+/// a positive number to retire an unsuccessful key after that many tries.
+pub fn Registration.requests(endpoint: str, resource: Resource, selector: str) -> Registration {
+    let config = Registration.new(endpoint, resource, selector)
+    config.by_key()
+    config.retry.attempts = 0
+    config
+}
+
+/// Switch an existing registration to keyed delivery. Preserve the retry
+/// policy, including any explicit attempt limit configured by the caller.
+pub fn Registration.by_key(mut config: Registration) {
+    config.keyed = true
+    config.cached = true
+    config.isolate_errors = true
+}
+
+@derive(Copy)
+pub struct RequestController {}
+impl Reconciler for RequestController {}
+impl Managed for RequestController {
+    fn predicate(controller: RequestController) -> Predicate {
+        Predicate.operator(|_obj| true)
+    }
+}
+
+pub fn Manager.requests() -> Manager<RequestController> {
+    Manager.new<RequestController>()
+}
+
+pub fn Manager.register_request(mut m: Manager<RequestController>, name: str, move config: Registration)
+    fails { Error } {
+    if !config.keyed { fail Error { message: "expected Registration.requests" } }
+    m.register(name, move config, RequestController {})?
+}
+
+priv fn require_requests<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    for entry in m.entries {
+        if !entry.config.keyed { fail Error { message: "expected Registration.requests" } }
+    }
+}
+
+pub fn Manager.run_requests<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Requests }
+    fails { Error } {
+    require_requests(m)?
+    provide { NoOperator } { run_endpoints(m, 0)? }
+}
+
+pub fn Manager.serve_requests<R: Reconciler + Managed + std.Shareable>(move m: Manager<R>, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, Requests }
+    fails { Error, std.sys.IoError } {
+    require_requests(m)?
+    provide { NoOperator } { serve_controllers(m, address)? }
+}
+
+priv fn request_for(controller: str, resource: Resource, key: str) -> Request from {} fails { Error } {
+    let RequestKey { ns, name } = resource.request_key(key)?
+    let target = Resource { ns, version: resource.version.clone(), kind: resource.kind.clone() }
+    Request { controller: controller.clone(), resource: target, name }
+}
+
+priv fn reconcile_request(mut api: ApiClient, binding: Binding, key: str, priority: i32, observer: Observer) -> Outcome
+    needs { Requests } fails { Error } {
+    let req = request_for(observer.name, binding.resource, key)?
+    req.metadata_only = binding.metadata_only
+    req.priority = priority
+    // Missing and independently emitted keys are still valid callbacks.
+    let .Some(reader) = observer.reader else { return request_outcome(req, mut api, .None)? }
+    let .Some(root) = request_identity(reader, req) else { return request_outcome(req, mut api, observer.reader)? }
+    req.observed_uid = root.metadata.uid.clone()
+    bound_request(req, mut api, reader, root)?
+}
+
+priv fn bound_request(req: Request, mut api: ApiClient, reader: CacheReader, root: Object) -> Outcome from {}
+    needs { Requests } fails { Error } {
+    let bound = CacheReader { root: .Some(root), ..reader }
+    defer unpin_dynamic(bound)
+    request_outcome(req, mut api, .Some(bound))?
+}
+
+priv fn request_outcome(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> Outcome from {}
+    needs { Requests } fails { Error } {
+    let result = try { Requests.reconcile(req, mut api, reader)? } catch {
+        Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms } => {
+            if is_terminal { fail Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms } }
+            return .Retry { code, floor_ms: retry_after_ms, expected: "" }
+        },
+        std.sys.IoError { .. } | std.json.Bad { .. } => return .Retry { code: 0, floor_ms: 0, expected: "" },
+    }
+    if !result.changes.is_empty() { fail Error.terminal("request callbacks cannot return annotation changes") }
+    scheduled_result("", result.requeue_after_ms, result.requeue)
+}

@@ -1,0 +1,135 @@
+namespace mirror.runtime
+
+/// A consumer-side view over the same bounded fake subscription. Data is
+/// detached before the policy runs. No hook runs under the tracker lock.
+pub linear struct InterceptedFakeWatch<H> {
+    priv stream: FakeWatch,
+    priv hook: H,
+    priv failed: std.sync.Mutex<Option<Error>>,
+    priv reading: std.sync.Atomic<bool>,
+}
+
+/// A borrowed consumer for a scoped task. Use one reader at a time.
+/// The owner can still call stop to interrupt a blocked next.
+@derive(Copy)
+pub struct InterceptedFakeWatchReader<H> {
+    priv stream: FakeWatchReader,
+    priv hook: view H,
+    priv tracker: view std.sync.Mutex<ScriptState>,
+    priv id: u64,
+    priv failed: view std.sync.Mutex<Option<Error>>,
+    priv reading: view std.sync.Atomic<bool>,
+}
+
+pub fn ApiFake.watch_with<H: WatchInterceptor>(fake: ApiFake, resource: Resource, move hook: H)
+    -> InterceptedFakeWatch<H> from { fake, hook } fails { Error } {
+    intercept_fake_watch(script_state(fake.script), resource, move hook)?
+}
+
+pub fn ApiFakeTracker.watch_with<H: WatchInterceptor>(handle: ApiFakeTracker, resource: Resource, move hook: H)
+    -> InterceptedFakeWatch<H> from { handle, hook } fails { Error } {
+    intercept_fake_watch(handle.state, resource, move hook)?
+}
+
+priv fn intercept_fake_watch<H: WatchInterceptor>(tracker: std.sync.Mutex<ScriptState>, resource: Resource, move hook: H)
+    -> InterceptedFakeWatch<H> from { tracker, hook } fails { Error } {
+    let op = Operation { verb: "watch", version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone() }
+    watch_preflight(hook, op)?
+    let stream = subscribe_fake(tracker, resource)?
+    InterceptedFakeWatch {
+        stream, hook, failed: std.sync.Mutex.new(Option.None<Error>), reading: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn InterceptedFakeWatch.close<H: WatchInterceptor>(move watch: InterceptedFakeWatch<H>) {
+    let InterceptedFakeWatch { stream, failed, .. } = move watch
+    FakeWatch.close(move stream)
+    let _ = std.sync.Mutex.into_inner(move failed)
+}
+
+pub fn InterceptedFakeWatch.stop<H: WatchInterceptor>(watch: InterceptedFakeWatch<H>) {
+    watch.stream.stop()
+}
+
+pub fn InterceptedFakeWatch.reader<H: WatchInterceptor>(watch: InterceptedFakeWatch<H>)
+    -> InterceptedFakeWatchReader<H> from { watch } {
+    InterceptedFakeWatchReader {
+        stream: watch.stream.reader(), hook: watch.hook, tracker: watch.stream.tracker,
+        id: watch.stream.id, failed: watch.failed, reading: watch.reading,
+    }
+}
+
+pub fn InterceptedFakeWatch.next<H: WatchInterceptor>(watch: InterceptedFakeWatch<H>)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    watch.reader().next()?
+}
+
+pub fn InterceptedFakeWatch.try_next<H: WatchInterceptor>(watch: InterceptedFakeWatch<H>)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    watch.reader().try_next()?
+}
+
+pub fn InterceptedFakeWatchReader.next<H: WatchInterceptor>(reader: InterceptedFakeWatchReader<H>)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    read_fake_intercepted(reader, false)?
+}
+
+pub fn InterceptedFakeWatchReader.try_next<H: WatchInterceptor>(reader: InterceptedFakeWatchReader<H>)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    read_fake_intercepted(reader, true)?
+}
+
+priv fn filter_fake_commit<H: WatchInterceptor>(hook: H, move item: FakeWatchEvent)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    try {
+        match move decide_watch_event(hook, item.event_type, item.object, false)? {
+            .Drop => .None,
+            .Keep => .Some(move item),
+            .Reject { error } => fail error,
+            .Replace { raw } => {
+                let obj = Object.from_json(raw)?
+                .Some(FakeWatchEvent { event_type: item.event_type.clone(), object: obj })
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid fake watch interception" },
+        err => fail err,
+    }
+}
+
+priv fn start_fake_read(gate: std.sync.Atomic<bool>) -> bool {
+    let (_, entered) = gate.compare_exchange(false, true, .AcqRel, .Acquire)
+    entered
+}
+
+priv fn end_fake_read(gate: std.sync.Atomic<bool>) { gate.store(false, .Release) }
+
+priv fn read_fake_intercepted<H: WatchInterceptor>(watch: InterceptedFakeWatchReader<H>, nonblocking: bool)
+    -> Option<FakeWatchEvent> from {} fails { Error } {
+    if !start_fake_read(watch.reading) { fail Error { message: "intercepted fake watch already has a reader" } }
+    defer end_fake_read(watch.reading)
+    let failed = watch.failed.with { mut last => last.clone() }
+    if move failed is .Some(err) { fail err }
+    // Cancellation interrupts only the calling task. A rejected event is
+    // terminal for this subscription, even if a different task reads next.
+    let skipped = 0u64
+    loop {
+        let next = if nonblocking { watch.stream.try_next()? } else { watch.stream.next()? }
+        let .Some(item) = move next else { return .None }
+        let outcome = try filter_fake_commit<H>(watch.hook, move item)
+        match move outcome {
+            .Err(err) => {
+                watch.failed.with { mut last => last = .Some(err.clone()) }
+                stop_fake_watch(watch.tracker, watch.id, watch.stream.stopped)
+                fail err
+            },
+            .Ok(.Some(accepted)) => return .Some(move accepted),
+            .Ok(.None) => {
+                skipped += 1
+                // A concurrent producer must not turn try_next into a
+                // permanent wait. Inspect at most one buffer per call.
+                if nonblocking && skipped >= FAKE_WATCH_CAPACITY { return .None }
+            },
+        }
+    }
+}

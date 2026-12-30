@@ -1,0 +1,78 @@
+namespace mirror.runtime
+
+// No addresses and no requests. Only the pool's handoff is under test.
+priv fn pool_template() -> ApiClient from {} {
+    let connection = connectable(Endpoint { authority: "local", addresses: [], token: "", config: .None })
+    ApiClient { connection, discovered: Map.new<str, Discovery>() }
+}
+
+test "client pool validates capacity and never detaches a scripted client" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let local = script.client()
+        defer ApiClient.close(move local)
+        let checked = try local.pool(1)
+        if move checked is .Ok(unexpected) { ApiClientPool.close(move unexpected); assert false }
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        for capacity in [0u64, 33u64] {
+            let check = try api.pool(capacity)
+            if move check is .Ok(unexpected) { ApiClientPool.close(move unexpected); assert false }
+        }
+        let pool = api.pool(2)?
+        defer ApiClientPool.close(move pool)
+        // Each session owns independent discovery state, even after a failure.
+        for n in 0..4 {
+            let got = pool.with_client<u64> { mut session =>
+                let before = session.groups.len()
+                session.groups.insert("$n", ["v1"])
+                before
+            }?
+            assert got == n / 2
+        }
+        assert api.groups.is_empty()
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "client pool cancellation restores the checked out session and never admits a second user" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let pool = {
+            let api = pool_template()
+            defer ApiClient.close(move api)
+            api.pool(1)?
+        }
+        defer ApiClientPool.close(move pool)
+        let started = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move started)
+        let wait = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move wait)
+        let overlap = std.sync.Atomic.new<bool>(false)
+        let handle = pool.borrow()
+        scope {
+            let first = fork {
+                let _ = try handle.with_client<()> { mut api =>
+                    api.groups.insert("apps", ["v1"])
+                    let _ = started.send(())
+                    let _ = wait.recv() ?? ()
+                }
+            }
+            assert started.recv_timeout(2_000_000_000) == .Ok(())
+            let blocked = try {
+                with_timeout(std.time.millis(20)) {
+                    let _ = try handle.with_client<()> { mut _api => overlap.store(true, .SeqCst) }
+                }
+                false
+            } catch { std.tasks.Timeout { .. } => true }
+            std.tasks.Task.cancel(move first)
+            assert blocked && !overlap.load(.Acquire)
+        }
+        let restored = try {
+            with_timeout(std.time.millis(2000)) {
+                handle.with_client<bool> { mut api => api.groups.contains("apps") }?
+            }
+        } catch { std.tasks.Timeout { .. } => false, err => fail err }
+        assert restored
+    }
+}

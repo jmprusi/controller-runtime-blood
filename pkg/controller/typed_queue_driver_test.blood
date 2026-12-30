@@ -1,0 +1,326 @@
+namespace mirror.runtime
+
+// Example application queue. Retain the standard timer heap, dirty set,
+// receipts and retry budget but dispatch newer arrivals before older ones.
+// No thread shares the insertion counter or scheduler.
+priv struct RecentJobs {
+    queue: mirror.workqueue.TypedQueue<u64>,
+    sequence: i32 = 0,
+    stopped: view std.sync.Atomic<u64>,
+    offered: Option<view std.sync.Channel<()>> = .None,
+}
+
+priv fn recent_jobs(policy: mirror.workqueue.RetryPolicy, stopped: std.sync.Atomic<u64>)
+    -> mirror.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
+    mirror.workqueue.QueueDriver {
+        state: RecentJobs { queue: mirror.workqueue.TypedQueue.with_policy<u64>(policy), stopped },
+        offer: { mut q, move key, _priority =>
+            q.sequence = q.sequence.saturating_add(1)
+            q.queue.add_priority(key, q.sequence)
+            if q.sequence == 6 && q.offered is .Some(ready) { let _ = ready.try_send(()) }
+        },
+        promote: { mut q, now => q.queue.promote(now) },
+        take: { mut q, now => q.queue.take(now) },
+        inspect: { q => q.queue.inspect() },
+        complete: { mut q, move item, now, move outcome => q.queue.complete(item, now, outcome) },
+        shutdown: { mut q => record_stop(q.stopped) },
+    }
+}
+
+test "typed queue driver changes ordering and deduplicates dirty follow-ups" {
+    let source = std.sync.Channel.new<TypedRequest<u64>>(6)
+    defer std.sync.Channel.release(move source)
+    let observed = std.sync.Channel.new<u64>(8)
+    defer std.sync.Channel.release(move observed)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let builds = std.sync.Atomic.new<u64>(0)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let config = TypedController {}
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let runner = fork {
+                try config.run_with_queue("orders", source, { name, policy =>
+                    let _ = builds.fetch_add(1, .SeqCst)
+                    if name != "orders" { Result.Err(Error.terminal("wrong name")) }
+                    else {
+                        let queue = recent_jobs(policy, stopped)
+                        queue.state.offered = .Some(ready)
+                        Result.Ok(move queue)
+                    }
+                }) { key =>
+                    let _ = observed.send(key)
+                    let _ = release.recv() ?? ()
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            assert source.send(TypedRequest { key: 0u64 }).is_ok()
+            let first = observed.recv_timeout(2_000_000_000)
+            for k in [1u64, 2u64, 2u64, 0u64, 0u64] {
+                assert source.send(TypedRequest { key: k, priority: if k == 1 { 100 } else { 0 } }).is_ok()
+            }
+            std.sync.Channel.close(source)
+            let offered = ready.recv_timeout(2_000_000_000)
+            std.sync.Channel.close(release)
+            let result = std.tasks.Task.join_ok(move runner)
+            let expected = TypedReport { attempts: 4, successes: 4 }
+            assert offered.is_ok()
+            assert result is .Ok(report) && report == expected
+            assert first == .Ok(0) && observed.try_recv() == .Ok(0)
+            assert observed.try_recv() == .Ok(2) && observed.try_recv() == .Ok(1)
+        }
+    }
+    assert stopped.load(.Acquire) == 1 && builds.load(.Acquire) == 1
+}
+
+priv fn record_stop(stopped: std.sync.Atomic<u64>) { let _ = stopped.fetch_add(1, .SeqCst) }
+
+test "typed queue driver retries respect the policy and server floor through drain" {
+    let source = std.sync.Channel.new<TypedRequest<u64>>(5)
+    defer std.sync.Channel.release(move source)
+    for k in 0..5 { assert source.send(TypedRequest { key: k }).is_ok() }
+    std.sync.Channel.close(source)
+    let retry = std.sync.Atomic.new<u64>(0)
+    let poll = std.sync.Atomic.new<u64>(0)
+    let after = std.sync.Atomic.new<u64>(0)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let config = TypedController { workers: 3, max_pending: 2,
+        retry: mirror.workqueue.RetryPolicy { attempts: 2, base_ms: 1, max_ms: 1 } }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let report = config.run_with_queue("drain", source, { _name, policy =>
+            Result.Ok(recent_jobs(policy, stopped))
+        }) { key =>
+            if key == 0 { Result.Err(Error.terminal("stop")) }
+            else if key == 1 { Result.Err(Error { message: "exhaust" }) }
+            else if key == 2 && retry.fetch_add(1, .SeqCst) == 0 { Result.Err(Error { message: "retry", retry_after_ms: 10 }) }
+            else if key == 3 && poll.fetch_add(1, .SeqCst) == 0 { Result.Ok(ReconcileResult { requeue: true }) }
+            else if key == 4 && after.fetch_add(1, .SeqCst) == 0 { Result.Ok(ReconcileResult { requeue_after_ms: 1 }) }
+            else { Result.Ok(ReconcileResult {}) }
+        }?
+        let expected = TypedReport { attempts: 9, successes: 5, errors: 4, terminal: 1, retries: 2, exhausted: 1 }
+        assert report == expected
+        assert std.sys.Clock.now() - start >= 10_000_000
+    }
+}
+
+test "typed queue driver managed cancellation joins the callback before shutdown" {
+    let source = std.sync.Channel.new<TypedRequest<u64>>(2)
+    defer std.sync.Channel.release(move source)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let waiting = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move waiting)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let route = TypedRoute<u64> { name: "jobs", config: TypedController { max_pending: 1 } }
+    let script = ApiScript.new(Vec.new<ApiStep>())?
+    defer ApiScript.close(move script)
+    assert source.send(TypedRequest { key: 1u64 }).is_ok()
+    assert source.send(TypedRequest { key: 2u64 }).is_ok()
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        scope {
+            let runner = fork {
+                let .Ok(local) = try ApiScript.new(Vec.new<ApiStep>()) else { fail Error.terminal("script failed") }
+                defer ApiScript.close(move local)
+                let api = local.client()
+                defer ApiClient.close(move api)
+                try route.run_managed_with_queue(api, source, "jobs", { name, policy =>
+                    if name != "jobs" { Result.Err(Error.terminal("wrong route")) }
+                    else {
+                        let driver = recent_jobs(policy, stopped)
+                        if route.queue_meter(api) is .Some(meter) { driver.state.queue.set_metrics(meter) }
+                        Result.Ok(move driver)
+                    }
+                }) { _key =>
+                    let _ = started.send(())
+                    let _ = waiting.recv() ?? ()
+                    let _ = stopped.compare_exchange(0, 10, .SeqCst, .SeqCst)
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            let ready = started.recv_timeout(2_000_000_000)
+            std.tasks.Task.cancel(move runner)
+            assert ready.is_ok()
+        }
+        assert stopped.load(.Acquire) == 11
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let wrong = try route.run_managed_with_queue(api, source, "other", { _name, policy =>
+            Result.Ok(recent_jobs(policy, stopped))
+        }) { _key => Result.Ok(ReconcileResult {}) }
+        assert wrong.is_err() && stopped.load(.Acquire) == 11
+        assert !source.is_closed() && source.try_recv() is .Ok(second) && second.key == 2
+        std.sync.Channel.close(source)
+        let eof = try route.run_managed_with_queue(api, source, "jobs", { _name, policy =>
+            Result.Ok(recent_jobs(policy, stopped))
+        }) { _key => Result.Ok(ReconcileResult {}) }
+        assert eof.is_err() && stopped.load(.Acquire) == 12
+    }
+}
+
+priv fn invalid_driver(mode: u64, stopped: std.sync.Atomic<u64>)
+    -> mirror.workqueue.QueueDriver<u64, RecentJobs> from { stopped } {
+    let driver = recent_jobs(mirror.workqueue.RetryPolicy {}, stopped)
+    if mode == 0 { driver.inspect = { _q => mirror.workqueue.QueueState { running: 1 } } }
+    if mode == 1 { driver.inspect = { _q => mirror.workqueue.QueueState { pending: 99 } } }
+    if mode == 2 { driver.offer = { mut _q, move _key, _priority => () } }
+    if mode == 3 || mode == 4 { driver.take = { mut _q, _now => .None } }
+    if mode == 4 {
+        driver.inspect = { q =>
+            let state = q.queue.inspect()
+            if state.pending > 0 { state.next_deadline_ns = .Some(0) }
+            state
+        }
+    }
+    if mode == 5 {
+        driver.take = { mut q, _now =>
+            if q.queue.pending() > 0 { .Some(mirror.workqueue.TypedItem.issue(17u64)) } else { .None }
+        }
+    }
+    if mode == 6 { driver.complete = { mut _q, move _item, _at, move _out => .Reject } }
+    if mode == 7 {
+        driver.take = { mut q, now =>
+            if q.queue.running() > 0 { .Some(mirror.workqueue.TypedItem.issue(1u64)) }
+            else { q.queue.take(now) }
+        }
+    }
+    move driver
+}
+
+test "typed queue driver invalid inspection, timer, key or completion fails closed" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        for mode in 0..8 {
+            let source = std.sync.Channel.new<TypedRequest<u64>>(1)
+            defer std.sync.Channel.release(move source)
+            let stopped = std.sync.Atomic.new<u64>(0)
+            let calls = std.sync.Atomic.new<u64>(0)
+            assert source.send(TypedRequest { key: 1u64 }).is_ok()
+            let config = TypedController { workers: 2 }
+            let result = try config.run_with_queue("bad", source, { _name, _policy =>
+                Result.Ok(invalid_driver(mode, stopped))
+            }) { _key =>
+                let _ = calls.fetch_add(1, .SeqCst)
+                Result.Ok(ReconcileResult {})
+            }
+            assert result is .Err(error) && error.is_terminal
+            assert stopped.load(.Acquire) == 1 && !source.is_closed()
+            assert calls.load(.Acquire) <= (if mode >= 6 { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+// A replacement with no TypedQueue inside it. This one-slot example
+// requires max_pending=1. It explicitly rejects delays it cannot honor.
+priv struct SingleJob {
+    ready: Option<str> = .None,
+    receipt: Option<u64> = .None,
+}
+
+priv fn single_job(_name: str, _policy: mirror.workqueue.RetryPolicy)
+    -> Result<mirror.workqueue.QueueDriver<str, SingleJob>, Error> from {} {
+    .Ok(mirror.workqueue.QueueDriver {
+        state: SingleJob {},
+        offer: { mut q, move key, _priority => q.ready = .Some(move key) },
+        promote: { mut _q, _now => () },
+        take: { mut q, _now =>
+            if q.ready.take() is .Some(key) {
+                let item = mirror.workqueue.TypedItem.issue(move key)
+                q.receipt = .Some(item.receipt_id())
+                .Some(move item)
+            } else { .None }
+        },
+        inspect: { q =>
+            let active = if q.receipt.is_some() { 1u64 } else { 0u64 }
+            let pending = if q.ready.is_some() { 1u64 } else { active }
+            mirror.workqueue.QueueState { pending, running: active }
+        },
+        complete: { mut q, move item, _now, move outcome =>
+            if q.receipt.take() == .Some(item.receipt_id()) && (outcome is .Success || outcome is .Terminal) {
+                .Done
+            } else { .Reject }
+        },
+        shutdown: { mut q => q.ready = .None; q.receipt = .None },
+    })
+}
+
+test "typed queue driver independent storage mints receipts and rejects unsupported delays" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(2)
+    defer std.sync.Channel.release(move source)
+    let config = TypedController { max_pending: 1 }
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        assert source.send(TypedRequest { key: "team/A" }).is_ok()
+        assert source.send(TypedRequest { key: "team/B" }).is_ok()
+        std.sync.Channel.close(source)
+        let seen = std.sync.Channel.new<str>(2)
+        defer std.sync.Channel.release(move seen)
+        let report = config.run_with_queue("single", source, single_job) { key =>
+            let _ = seen.send(key.clone())
+            Result.Ok(ReconcileResult {})
+        }?
+        assert report.attempts == 2 && seen.try_recv() == .Ok("team/A") && seen.try_recv() == .Ok("team/B")
+        let unsupported = std.sync.Channel.new<TypedRequest<str>>(1)
+        defer std.sync.Channel.release(move unsupported)
+        assert unsupported.send(TypedRequest { key: "timer" }).is_ok()
+        let delayed = try config.run_with_queue("single", unsupported, single_job) { _key =>
+            Result.Ok(ReconcileResult { requeue_after_ms: 10 })
+        }
+        assert delayed is .Err(err) && err.is_terminal
+    }
+}
+
+test "typed queue driver inspection failure cancels a blocked worker before shutdown" {
+    let source = std.sync.Channel.new<TypedRequest<u64>>(2)
+    defer std.sync.Channel.release(move source)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let config = TypedController {}
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        scope {
+            let runner = fork {
+                try config.run_with_queue("bad", source, { _name, policy =>
+                    let driver = recent_jobs(policy, stopped)
+                    driver.inspect = { q =>
+                        let state = q.queue.inspect()
+                        if q.sequence > 1 { state.running = 0 }
+                        state
+                    }
+                    Result.Ok(move driver)
+                }) { _key =>
+                    let _ = started.send(())
+                    let _ = gate.recv() ?? ()
+                    let _ = stopped.compare_exchange(0, 10, .SeqCst, .SeqCst)
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            assert source.send(TypedRequest { key: 1u64 }).is_ok()
+            let active = started.recv_timeout(2_000_000_000)
+            assert source.send(TypedRequest { key: 2u64 }).is_ok()
+            let result = std.tasks.Task.join_ok(move runner)
+            assert active.is_ok() && result is .Err(err) && err.is_terminal
+        }
+        assert stopped.load(.Acquire) == 11 && !source.is_closed()
+    }
+}
+
+test "typed queue driver factory failure preserves source and invalid configuration never builds" {
+    let source = std.sync.Channel.new<TypedRequest<str>>(1)
+    defer std.sync.Channel.release(move source)
+    assert source.send(TypedRequest { key: "untouched" }).is_ok()
+    let builds = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.Clock.Live } {
+        for workers in [0u64, 1u64] {
+            let config = TypedController { workers }
+            let failure = try config.run_with_queue<str, SingleJob>("jobs", source, { _name, _policy =>
+                let _ = builds.fetch_add(1, .SeqCst)
+                Result.Err(Error.terminal("factory failure"))
+            }) { _key => Result.Ok(ReconcileResult {}) }
+            assert failure.is_err() && builds.load(.Acquire) == workers
+        }
+        assert !source.is_closed() && source.try_recv() is .Ok(event) && event.key == "untouched"
+    }
+}

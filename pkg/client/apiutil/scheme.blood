@@ -1,0 +1,190 @@
+namespace mirror.runtime
+
+/// A resource and its collection type. Register one hub per API group and
+/// kind. Additional served versions provide both conversion directions.
+pub struct SchemeType {
+    pub version: str,
+    pub kind: str,
+    pub list_kind: str = "",
+    pub namespaced: bool,
+}
+
+priv struct SchemeEntry {
+    descriptor: SchemeType,
+    hub: str,
+    validate: Option<fn(str) -> bool> = .None,
+    to_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
+    from_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
+    defaults: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
+}
+
+/// A local table of resource kinds and pure callbacks. Conversion never
+/// performs discovery, defaults an object implicitly, or writes it back.
+pub struct Scheme { priv entries: Vec<SchemeEntry> }
+
+pub fn Scheme.new() -> Scheme { Scheme { entries: [] } }
+
+pub fn Scheme.register_hub(mut scheme: Scheme, descriptor: SchemeType, validate: Option<fn(str) -> bool>) fails { Error } {
+    register_type(mut scheme, SchemeEntry { descriptor: descriptor.clone(), hub: descriptor.version.clone(), validate })?
+}
+
+pub fn Scheme.register_spoke(mut scheme: Scheme, descriptor: SchemeType, validate: Option<fn(str) -> bool>,
+    to_hub: fn(ConversionItem) -> Result<str, Error>, from_hub: fn(ConversionItem) -> Result<str, Error>)
+    fails { Error } {
+    register_type(mut scheme, SchemeEntry { descriptor: descriptor.clone(), hub: "", validate,
+        to_hub: .Some(to_hub), from_hub: .Some(from_hub) })?
+}
+
+priv fn scheme_group(version: str) -> str from {} {
+    let pair = std.text.split_once(version, "/") ?? return ""
+    pair.before
+}
+
+priv fn register_type(mut scheme: Scheme, move item: SchemeEntry) fails { Error } {
+    if item.descriptor.list_kind.is_empty() { item.descriptor.list_kind = "${item.descriptor.kind}List" }
+    let t = item.descriptor
+    validate_scope(Resource { version: t.version.clone(), kind: t.kind.clone() })?
+    validate_list_kind(t.kind, t.list_kind)?
+    let group = scheme_group(t.version)
+    let hub = ""
+    for e in scheme.entries {
+        let other = e.descriptor
+        if t.version == other.version && (t.kind == other.kind || t.kind == other.list_kind ||
+                t.list_kind == other.kind || t.list_kind == other.list_kind) {
+            fail Error { message: "duplicate object or collection type" }
+        }
+        if t.kind == other.kind && group == scheme_group(other.version) {
+            if item.to_hub.is_none() || t.namespaced != other.namespaced {
+                fail Error { message: "a group/kind requires one hub and one resource scope" }
+            }
+            hub = e.hub.clone()
+        }
+    }
+    if item.to_hub.is_some() {
+        if hub.is_empty() { fail Error { message: "no hub registered for ${t.kind}" } }
+        item.hub = hub
+    }
+    scheme.entries.push(move item)
+}
+
+priv fn scheme_index(scheme: Scheme, version: str, kind: str) -> u64 fails { Error } {
+    for i in 0..scheme.entries.len() {
+        let t = scheme.entries[i].descriptor
+        if t.version == version && t.kind == kind { return i }
+    }
+    fail Error { message: "unregistered object type $version $kind" }
+}
+
+pub fn Scheme.lookup(scheme: Scheme, version: str, kind: str) -> Option<SchemeType> from {} {
+    let index = scheme_index(scheme, version, kind) ?? return .None
+    .Some(scheme.entries[index].descriptor.clone())
+}
+
+/// The last defaulting registration for a concrete type wins.
+pub fn Scheme.set_default(mut scheme: Scheme, version: str, kind: str,
+    defaults: fn(ConversionItem) -> Result<str, Error>) fails { Error } {
+    let index = scheme_index(scheme, version, kind)?
+    scheme.entries[index].defaults = .Some(defaults)
+}
+
+priv fn scheme_check(raw: str, entry: SchemeEntry) fails { Error } {
+    if entry.validate is .Some(check) && !check(raw) {
+        fail Error { message: "invalid ${entry.descriptor.version} ${entry.descriptor.kind}" }
+    }
+}
+
+priv fn scheme_metadata(doc: std.json.Cursor) -> str from {} fails { Error, std.json.Bad } {
+    let .Some(meta) = doc.get_field("metadata")? else { return "" }
+    review_raw(meta)?
+}
+
+// Verify each intermediate object before passing it on, including the
+// hub in a spoke-to-spoke conversion. Only this function changes version.
+priv fn scheme_step(raw: str, start: SchemeEntry, end: SchemeEntry,
+    callback: Option<fn(ConversionItem) -> Result<str, Error>>) -> str from {} fails { Error, std.json.Bad } {
+    let source = start.descriptor.version
+    let target = end.descriptor.version
+    let .Some(transform) = callback else {
+        scheme_check(raw, end)?
+        return raw.clone()
+    }
+    let input = ConversionItem { raw: raw.clone(), source: source.clone(), target: target.clone() }
+    let result = transform(input)
+    let output = match move result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail err.clone(),
+    }
+    let doc = document(output)?
+    unique_patch_keys(doc)?
+    if doc.field("apiVersion")?.as_str()? != source || doc.field("kind")?.as_str()? != start.descriptor.kind ||
+            scheme_metadata(doc)? != scheme_metadata(document(raw)?)? {
+        fail Error { message: "a scheme callback changed object identity" }
+    }
+    let next = if source == target { output }
+        else { replace_review_field(output, "apiVersion", "apiVersion", std.json.encode(target))? }
+    scheme_check(next, end)?
+    move next
+}
+
+/// Run the registered defaults for this exact API version and validate
+/// their result. A defaulting hook cannot replace metadata or type identity.
+pub fn Scheme.default_object(scheme: Scheme, raw: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let index = scheme_index(scheme, doc.field("apiVersion")?.as_str()?, doc.field("kind")?.as_str()?)?
+    let entry = scheme.entries[index]
+    scheme_step(raw, entry, entry, entry.defaults)?
+}
+
+pub fn Scheme.convert(scheme: Scheme, raw: str, target: str) -> str from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    let kind = doc.field("kind")?.as_str()?
+    let source = doc.field("apiVersion")?.as_str()?
+    let start = scheme.entries[scheme_index(scheme, source, kind)?]
+    let end = scheme.entries[scheme_index(scheme, target, kind)?]
+    if start.hub != end.hub { fail Error { message: "unsupported target version" } }
+    scheme_check(raw, start)?
+    if source == target { return raw.clone() }
+    let hub = scheme.entries[scheme_index(scheme, start.hub, kind)?]
+    if source == start.hub { return scheme_step(raw, hub, end, end.from_hub)? }
+    let middle = scheme_step(raw, start, hub, start.to_hub)?
+    if target == start.hub { return move middle }
+    scheme_step(middle, hub, end, end.from_hub)?
+}
+
+/// Use a generated descriptor directly, without registering a conversion.
+pub fn SchemeType.typed<T: std.Json>(t: SchemeType, ns: str) -> TypedResource<T> from {} fails { Error } {
+    if ns.is_empty() == t.namespaced { fail Error { message: "incorrect resource scope" } }
+    let resource = Resource { version: t.version.clone(), kind: t.kind.clone(), ns: ns.clone() }
+    let binding = resource.typed<T>()?
+    if t.list_kind.is_empty() { return move binding }
+    binding.with_list_kind(t.list_kind)?
+}
+
+/// Build an ordinary typed reader using the registered collection kind.
+pub fn Scheme.typed<T: std.Json>(scheme: Scheme, version: str, kind: str, ns: str)
+    -> TypedResource<T> from {} fails { Error } {
+    let entry = scheme.entries[scheme_index(scheme, version, kind)?]
+    entry.descriptor.typed<T>(ns)?
+}
+
+/// Project an observed revision into another version. Keep the *source*
+/// observation alongside the typed result for optimistic writes.
+pub fn Scheme.observe<T: std.Json>(scheme: Scheme, binding: TypedResource<T>, move obj: Object)
+    -> TypedObject<T> from {} fails { Error, std.json.Bad } {
+    let doc = document(obj.raw)?
+    if doc.field("apiVersion")?.as_str()? != obj.version || doc.field("kind")?.as_str()? != obj.kind {
+        fail Error { message: "object type differs from source observation" }
+    }
+    let target = binding.target
+    let index = scheme_index(scheme, target.version, target.kind)?
+    if target.ns.is_empty() == scheme.entries[index].descriptor.namespaced {
+        fail Error { message: "incorrect resource scope" }
+    }
+    let converted = obj.clone()
+    converted.raw = scheme.convert(obj.raw, target.version)?
+    converted.version = target.version.clone()
+    let value = binding.decode(converted)?
+    TypedObject { observed: obj, value }
+}

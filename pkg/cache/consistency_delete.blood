@@ -1,0 +1,68 @@
+namespace mirror.runtime
+
+priv struct NamedDelete { ticket: CacheTicket, uid: str }
+
+// Only an enabled watched resource needs an implicit UID. Preserve the
+// caller's delete options and give interceptors the actual wire intent.
+priv fn commit_named_delete(mut api: ApiClient, op: Operation, target: ResourceTarget) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(pinned) = begin_named_delete(api.observer, op)? else {
+        client_preflight(api, op, "")?
+        return commit_reserved(mut api, op, target, "", .None, op)?
+    }
+    let effective = op.clone()
+    effective.precondition_uid = move pinned.uid
+    try { client_preflight(api, effective, "")? } catch {
+        err => { cancel_cache_write(api.observer, pinned.ticket); fail err },
+    }
+    commit_reserved(mut api, effective, target, "", .Some(pinned.ticket), effective)?
+}
+
+priv fn begin_named_delete(observer: Option<view Observer>, op: Operation) -> Option<NamedDelete> from {} fails { Error } {
+    let .Some(obs) = observer else { return .None }
+    let .Some(reader) = obs.reader else { return .None }
+    let feeds = reader.feeds
+    if feeds.progress.is_empty() { return .None }
+    let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    let .Some(cut) = write_barrier(reader, resource) else { return .None }
+    if cut.generation == 0 {
+        let key = scope_key(feeds.sources[cut.slot].resource.ns, op.ns, op.name)
+        wait_for_writes(reader, cut.slot, key, 0)?
+        let reservation = feeds.stores[cut.slot].with { mut store =>
+            try pin_named_delete(store, feeds.progress[cut.slot], cut, op, key)
+        }
+        return .Some(move reservation?)
+    }
+    wait_for_writes(reader, cut.slot, op.name, cut.generation)?
+    let id = reader.id
+    let reservation = feeds.dynamic.state.with { mut state =>
+        try {
+            let store = dynamic_store(state, "", id, .None, resource, cut.generation)?
+            pin_named_delete(store, feeds.progress[cut.slot], cut, op, op.name)?
+        }
+    }
+    .Some(move reservation?)
+}
+
+// Commit the UID reservation under the store lock in the same lock order
+// as publication. An early tombstone cannot be lost between these steps.
+priv fn pin_named_delete(store: ReaderStore, gate: std.sync.Mutex<CacheProgress>, cut: DynamicBarrier,
+    op: Operation, key: str) -> NamedDelete from {} fails { Error } {
+    let .Some(obj) = store.objects.get_view(key) else {
+        fail Error { message: "read-your-writes delete requires a cached object with UID" }
+    }
+    if obj.metadata.uid.is_empty() || obj.metadata.name != op.name || obj.metadata.ns != op.ns ||
+        obj.kind != op.kind || obj.version != op.version {
+        fail Error { message: "invalid cached object identity for delete" }
+    }
+    check_precondition(obj.metadata.uid)?
+    let before = if op.precondition_resource_version.is_empty() { cache_revision(obj.metadata.version) }
+        else { cache_revision(op.precondition_resource_version) }
+    let write = PendingWrite { key: key.clone(), uid: obj.metadata.uid.clone(), before }
+    let id = gate.with { mut state =>
+        if state.generation != cut.generation { fail retired_feed_error() }
+        reserve_cache_write(mut state, move write)?
+    }
+    NamedDelete { ticket: CacheTicket { id, slot: cut.slot, generation: cut.generation }, uid: obj.metadata.uid.clone() }
+}

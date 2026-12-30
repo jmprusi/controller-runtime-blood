@@ -1,0 +1,255 @@
+namespace requests
+
+/// A live read is a choice of this example. The runtime can deliver a key
+/// after a deletion without fetching the object.
+pub layer ReadKey(verify_ms: u64): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        read_key(req, mut api, reader, verify_ms, .None, .None)?
+    }
+}
+
+priv struct PollLabel { key: str, value: str }
+priv struct Dependency { automatic: bool = false, collection: bool = false, resource: mirror.runtime.Resource, name: str }
+
+priv layer ReadWithDependency(verify_ms: u64, dependency: Option<Dependency>, until: Option<PollLabel>): mirror.runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>)
+        -> mirror.runtime.ReconcileResult fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+        read_key(req, mut api, reader, verify_ms, dependency, until)?
+    }
+}
+
+priv fn read_key(req: mirror.runtime.Request, mut api: mirror.runtime.ApiClient, reader: Option<mirror.runtime.CacheReader>,
+    verify_ms: u64, dependency: Option<Dependency>, until: Option<PollLabel>) -> mirror.runtime.ReconcileResult from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let fetched = try {
+        if req.metadata_only { api.get_metadata(req.resource, req.name)? }
+        else { api.get_object(req.resource, req.name)? }
+    } catch {
+        mirror.runtime.Error { code: 400, message, .. } => fail mirror.runtime.Error.terminal(message),
+        err => fail err,
+    }
+    let .Some(root) = fetched else { return mirror.runtime.ReconcileResult {} }
+    if dependency is .Some(dep) && !req.observed_uid.is_empty() && req.observed_uid == root.metadata.uid {
+        let .Some(cache) = reader else { fail mirror.runtime.Error.terminal("dependency requires a shared reader") }
+        let target = dep.resource.clone()
+        target.ns = req.resource.ns.clone()
+        // A pending read wakes this key at sync. Only explicit bypass
+        // can issue a live dependency read.
+        if dep.collection { let _ = cache.list_through(mut api, target, "", mirror.runtime.CacheQuery {}, root)? }
+        else if dep.automatic { let _ = cache.read_through(mut api, target, "", dep.name, root)? }
+        else { let _ = cache.read_object(target, "", dep.name, root)? }
+    }
+    if until is .Some(label) {
+        let satisfied = root.metadata.labels is .Some(labels) &&
+            labels.get_view(label.key) is .Some(value) && value == label.value
+        return mirror.runtime.ReconcileResult { requeue: !satisfied }
+    }
+    mirror.runtime.ReconcileResult { requeue_after_ms: verify_ms }
+}
+
+// A source runs once after cache sync. A channel supplied by the
+// application can drive the same callback instead of a scheduled batch.
+priv struct Schedule { keys: Vec<mirror.runtime.RequestKey>, after_ms: u64 }
+
+impl mirror.runtime.Reconciler for Schedule {}
+impl mirror.runtime.Managed for Schedule {
+    fn predicate(r: Schedule) -> mirror.runtime.Predicate { mirror.runtime.Predicate.operator(|_obj| true) }
+    fn source(r: Schedule, emitter: mirror.runtime.RequestEmitter) fails { mirror.runtime.Error } {
+        emitter.wait_ms(r.after_ms)?
+        for key in r.keys { emitter.emit(key.ns, key.name, 0)? }
+    }
+}
+
+pub fn run(args: Vec<str>, start: u64)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { mirror.runtime.Error, std.sys.IoError } {
+    if args.len() < start + 4 || args[start + 3].is_empty() {
+        fail mirror.runtime.Error { message: "usage: requests ENDPOINT API_VERSION KIND NAMESPACE [--watch] [--selector=LABELS] [--metadata-only]" }
+    }
+    let ns = if args[start + 3] == "-" { "" } else { args[start + 3].clone() }
+    let resource = mirror.runtime.Resource { version: args[start + 1].clone(), kind: args[start + 2].clone(), ns }
+    let selector = ""
+    let metrics = ""
+    let field = ""
+    let metadata_only = false
+    let watch_list = false
+    let sync_options = Vec.new<str>()
+    let read_your_writes = false
+    let dependency: Option<Dependency> = .None
+    let until: Option<PollLabel> = .None
+    let mappings = Vec.new<EventRoute>()
+    let watch_filters = Vec.new<str>()
+    let static_bypass = false
+    let bypass: Option<mirror.runtime.Resource> = .None
+    let schedule = Schedule { keys: Vec.new<mirror.runtime.RequestKey>(), after_ms: 0 }
+    let seen = Map.new<str, bool>()
+    let filters = mirror.runtime.EventFilters {}
+    let flags = Vec.new<str>()
+    for i in start + 4..args.len() {
+        let arg = args[i]
+        if arg == "--watch" || arg == "--http2" || arg == "--reload-client-certificate" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" { flags.push(arg.clone()); continue }
+        if arg == "--read-your-writes" {
+            if read_your_writes { fail mirror.runtime.Error { message: "duplicate --read-your-writes" } }
+            read_your_writes = true
+            continue
+        }
+        if arg.starts_with("--cache-sync-timeout-ms=") || arg.starts_with("--rest-metrics=")
+            || arg.starts_with("--api-qps=") || arg.starts_with("--api-burst=")
+            || arg.starts_with("--api-max-retries=") || arg.starts_with("--api-watch-retries=")
+            || arg.starts_with("--graceful-shutdown-timeout-ms=") {
+            sync_options.push(arg.clone())
+            continue
+        }
+        if arg == "--watch-list" {
+            if watch_list { fail mirror.runtime.Error { message: "duplicate --watch-list" } }
+            watch_list = true
+            continue
+        }
+        if arg == "--metadata-only" {
+            if metadata_only { fail mirror.runtime.Error { message: "duplicate --metadata-only" } }
+            metadata_only = true
+            continue
+        }
+        let opt = std.text.split_once(arg, "=") ?? fail mirror.runtime.Error { message: "invalid requests flag" }
+        match opt.before {
+            "--bypass-cache" | "--bypass-static-cache" => {
+                static_bypass = opt.before == "--bypass-static-cache"
+                let parts = opt.after.split(",")
+                if bypass.is_some() || parts.len() != 2 {
+                    fail mirror.runtime.Error { message: "expected one cache bypass VERSION,KIND" }
+                }
+                bypass = .Some(mirror.runtime.Resource { version: parts[0].clone(), kind: parts[1].clone() })
+            },
+            "--read-dependency" | "--watch-dependency" | "--list-dependency" => {
+                let automatic = opt.before != "--watch-dependency"
+                let collection = opt.before == "--list-dependency"
+                let count = if collection { 2u64 } else { 3u64 }
+                let parts = opt.after.split(",")
+                if dependency.is_some() || parts.len() != count || resource.ns.is_empty() {
+                    fail mirror.runtime.Error { message: "expected one valid dependency for a namespaced root" }
+                }
+                let target = mirror.runtime.Resource { version: parts[0].clone(), kind: parts[1].clone() }
+                let name = if collection { "" } else { parts[2].clone() }
+                if collection { target.validate_collection()? } else { target.validate_key(name)? }
+                if !automatic && target.version == resource.version && target.kind == resource.kind {
+                    fail mirror.runtime.Error { message: "dependency must be a distinct resource" }
+                }
+                dependency = .Some(Dependency { automatic, collection, resource: target, name })
+            },
+            "--requeue-until-label" => {
+                let pair = std.text.split_once(opt.after, "=") ?? fail mirror.runtime.Error { message: "expected KEY=VALUE" }
+                if until.is_some() || !mirror.runtime.valid_label(pair.before, pair.after) {
+                    fail mirror.runtime.Error { message: "expected one literal --requeue-until-label=KEY=VALUE" }
+                }
+                until = .Some(PollLabel { key: pair.before.clone(), value: pair.after.clone() })
+            },
+            "--metrics-bind-address" => {
+                if !metrics.is_empty() || opt.after.is_empty() {
+                    fail mirror.runtime.Error { message: "empty or duplicate --metrics-bind-address" }
+                }
+                metrics = opt.after.clone()
+            },
+            "--map-request" | "--handle-request" => add_route(mut mappings, resource.ns, opt.before, opt.after)?,
+            "--watch-filter" => watch_filters.push(opt.after.clone()),
+            "--enqueue-key" => {
+                let key = resource.request_key(opt.after)?
+                if !seen.contains(opt.after) {
+                    seen.insert(opt.after.clone(), true)
+                    schedule.keys.push(move key)
+                }
+            },
+            "--enqueue-after-ms" => {
+                let delay = std.num.parse_u64(opt.after) ?? 0
+                if opt.after.starts_with("+") || schedule.after_ms != 0 || delay == 0 || delay > 3600000 {
+                    fail mirror.runtime.Error { message: "invalid or duplicate --enqueue-after-ms" }
+                }
+                schedule.after_ms = delay
+            },
+            "--event-filter" => filters.add(opt.after)?,
+            "--field-selector" => {
+                if !field.is_empty() || opt.after.is_empty() {
+                    fail mirror.runtime.Error { message: "empty or duplicate --field-selector" }
+                }
+                field = opt.after.clone()
+            },
+            "--selector" => {
+                if !selector.is_empty() { fail mirror.runtime.Error { message: "duplicate --selector" } }
+                let _ = mirror.runtime.LabelSelector.parse(opt.after)?
+                selector = opt.after.clone()
+            },
+            "--list-page-size" | "--sync-period-ms" | "--reconcile-timeout-ms" | "--verify-after-ms" | "--workers" | "--max-attempts" | "--retry-base-ms" | "--retry-max-ms" |
+            "--retry-fast-attempts" | "--retry-qps" | "--retry-burst" |
+            "--ca-file" | "--token-file" | "--client-cert-file" | "--client-key-file" | "--client-certificate-refresh-ms" | "--kubeconfig" | "--kubeconfig-list" | "--context"
+            | "--kubeconfig-proxy-ca-file" | "--kubeconfig-proxy-server-name" => flags.push(arg.clone()),
+            _ => fail mirror.runtime.Error { message: "unsupported requests flag" },
+        }
+    }
+    let config = mirror.runtime.Registration.requests(args[start], resource, selector)
+    config.event_filters = filters
+    config.options(flags)?
+    let verify = config.verify_after_ms
+    if until.is_some() && (!config.watching || verify > 0) {
+        fail mirror.runtime.Error { message: "--requeue-until-label requires --watch without --verify-after-ms" }
+    }
+    if dependency.is_some() && !config.watching { fail mirror.runtime.Error { message: "dependency requires --watch" } }
+    if verify > 0 && !config.watching { fail mirror.runtime.Error { message: "--verify-after-ms requires --watch" } }
+    if schedule.after_ms > 0 && schedule.keys.is_empty() {
+        fail mirror.runtime.Error { message: "--enqueue-after-ms requires --enqueue-key" }
+    }
+    if !schedule.keys.is_empty() && !config.watching {
+        fail mirror.runtime.Error { message: "--enqueue-key requires --watch" }
+    }
+    let manager = mirror.runtime.Manager.new<Schedule>()
+    if !sync_options.is_empty() {
+        let rest = Vec.new<str>()
+        let _ = manager.options(sync_options, mut rest)?
+    }
+    if !metrics.is_empty() { manager.metrics_address = metrics }
+    manager.share_informers = config.watching
+    manager.watch_list = watch_list
+    manager.read_your_writes = read_your_writes
+    manager.register("requests", move config, move schedule)?
+    for mapping in mappings {
+        let target = mapping.resource
+        if dependency is .Some(dep) && !dep.automatic && target.version == dep.resource.version && target.kind == dep.resource.kind {
+            fail mirror.runtime.Error { message: "dynamic dependency cannot repeat a static mapping" }
+        }
+        if mapping.field is .Some(path) { manager.map_request_field("requests", target, path)? }
+        else { manager.handle_request_fields("requests", target, mapping.phases)? }
+    }
+    for spec in watch_filters {
+        let parts = spec.split(",")
+        if parts.len() != 4 { fail mirror.runtime.Error { message: "expected --watch-filter=CONTROLLER,API_VERSION,KIND,FILTER" } }
+        manager.watch_filter(parts[0], parts[1], parts[2], parts[3])?
+    }
+    if bypass is .Some(target) {
+        if !(dependency is .Some(dep) && dep.automatic && dep.resource.version == target.version && dep.resource.kind == target.kind) {
+            fail mirror.runtime.Error { message: "cache bypass requires a matching --read-dependency or --list-dependency" }
+        }
+        if static_bypass { manager.bypass_static_cache("requests", target.version, target.kind)? }
+        else { manager.bypass_cache("requests", target.version, target.kind)? }
+    }
+    if metadata_only { manager.watch_metadata("requests", resource.version, resource.kind)? }
+    if !field.is_empty() {
+        manager.select_watch("requests", resource.version, resource.kind, mirror.runtime.WatchSelectors { field })?
+    }
+    provide { ReadWithDependency(verify, dependency, until) } { mirror.runtime.Manager.serve_requests(move manager, "0")? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
+              std.sys.SystemProcess, std.sys.Signals.Live } {
+        try {
+            run(mirror.runtime.cluster_args(std.os.args(), 0)?, 0)?
+            0
+        } catch {
+            mirror.runtime.Error { message, .. } => { std.sys.Stdio.eprintln("requests: $message"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("requests: $path: $kind"); 1 },
+        }
+    }
+}

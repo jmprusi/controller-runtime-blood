@@ -1,0 +1,39 @@
+namespace mirror.runtime
+
+test "bearer tokens trim ASCII whitespace and reject embedded whitespace, VT and NBSP" {
+    assert parse_bearer_token(" \tfixture\r\n")? == "fixture"
+    for token in ["", " \n", "a b", "a\r\nb", "\u{a0}fixture", "fixture\u{b}"] {
+        assert (try parse_bearer_token(token)).is_err()
+    }
+}
+
+test "service account endpoint expansion preserves arguments in CLI and standalone operators" {
+    let args: Vec<str> = ["client", "in-cluster", "get", "v1", "Pod", "--service-account-dir=/fixture/", "--namespace=dev"]
+    let got = account_args(args, 1, "10.0.0.1", "0443")?
+    assert got == ["client", "https://10.0.0.1:443", "get", "v1", "Pod", "--namespace=dev",
+        "--ca-file=/fixture/ca.crt", "--token-file=/fixture/token"]
+    let standalone = account_args(["in-cluster", "dev"], 0, "kubernetes.default.svc", "443")?
+    assert standalone == ["https://kubernetes.default.svc:443", "dev",
+        "--ca-file=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        "--token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"]
+    assert service_url("fd00::1", "443")? == "https://[fd00::1]:443"
+    assert service_url("[fd00::1]", "443")? == "https://[fd00::1]:443"
+}
+
+test "service account endpoints reject ambiguous addresses and credential overrides" {
+    for host in [
+        "", " ", "https://example.test", "x:8443", "x@host", "x#y", "x?y", "x%2fy",
+        "foo..bar", "_foo", "-x", "x-", "a.123", "127.0.0.999", "0127.0.0.1", "0x7f000001", "127.0x1",
+        "[]", "[127.0.0.1]", "[::1", "::1]", "fe80::1%lo0", "[::1]:443",
+    ] {
+        assert (try service_url(host, "443")).is_err()
+    }
+    for port in ["", "0", "65536", "443 ", "+443", "443/path"] {
+        assert (try service_url("127.0.0.1", port)).is_err()
+    }
+    for flag in ["--service-account-dir", "--service-account-dir=", "--service-account-dir=ab\ncd", "--ca-file=", "--token-file=x"] {
+        assert (try account_args(["in-cluster", flag.clone()], 0, "127.0.0.1", "443")).is_err()
+    }
+    let dup: Vec<str> = ["in-cluster", "--service-account-dir=a", "--service-account-dir=b"]
+    assert (try account_args(dup, 0, "127.0.0.1", "443")).is_err()
+}

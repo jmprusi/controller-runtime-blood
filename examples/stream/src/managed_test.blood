@@ -1,0 +1,42 @@
+namespace stream
+
+priv fn assignment_request() -> mirror.runtime.Request from {} {
+    let resource = mirror.runtime.Resource { version: "lab.example/v1", kind: "ShardAssignment", ns: "dev" }
+    mirror.runtime.Request { resource, name: "source", controller: "assignments", observed_uid: "uid-1" }
+}
+
+priv fn assignment_row(raw: str) -> mirror.runtime.Object from {} {
+    let obj = mirror.runtime.Object { version: "lab.example/v1", kind: "ShardAssignment", data: .None, raw: raw.clone() }
+    obj.metadata.name = "source"
+    obj.metadata.ns = "dev"
+    obj.metadata.uid = "uid-1"
+    obj.metadata.version = "123"
+    obj
+}
+
+test "managed assignments preserve adjacent large shard keys in the event namespace" {
+    let req = assignment_request()
+    for shard in [9007199254740992u64, 9007199254740993u64, 9223372036854775807u64] {
+        let obj = assignment_row("{\"spec\":{\"target\":\"cfg.prod\",\"shard\":$shard}}")
+        let .Ok(.Some(item)) = move project_assignment(req, .Some(obj)) else { assert false; return }
+        assert item.key.ns == "dev" && item.key.name == "cfg.prod" && item.key.shard == shard
+    }
+}
+
+test "managed assignments retire invalid sources and ignore absent or terminating rows" {
+    let req = assignment_request()
+    for raw in [r#"{"spec":{"target":"other/name","shard":1}}"#,
+                r#"{"spec":{"target":"cfg","shard":9223372036854775808}}"#,
+                r#"{"spec":{"target":"cfg","shard":-1}}"#, "{}"] {
+        assert project_assignment(req, .Some(assignment_row(raw))) is .Err(err) && err.is_terminal
+    }
+    let obj = assignment_row(r#"{"spec":{"target":"cfg","shard":0}}"#)
+    obj.metadata.uid = ""
+    assert project_assignment(req, .Some(obj.clone())) is .Err(no_uid) && no_uid.is_terminal
+    obj.metadata.uid = "uid-1"
+    obj.metadata.version = ""
+    assert project_assignment(req, .Some(obj.clone())) is .Err(no_rv) && no_rv.is_terminal
+    obj.metadata.deleting = .Some("2026-01-01T00:00:00Z")
+    assert project_assignment(req, .Some(obj)) is .Ok(.None)
+    assert project_assignment(req, .None) is .Ok(.None)
+}

@@ -1,0 +1,69 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct EditIntent {
+    kind: str,
+    ns: str,
+    name: str,
+    verb: str,
+    action: str = "",
+    owners: str = "",
+    message: str = "",
+    reason: str = "",
+}
+
+priv fn edit_fields(obj: mirror.runtime.Object, input: EditIntent) -> str from {}
+    fails { mirror.runtime.Error, std.json.Bad } {
+    let doc = mirror.runtime.Unstructured.new(obj.raw)?
+    if input.kind == "Greeting" {
+        doc.set_nested_json(["spec", "message"], std.json.encode(input.message))?
+        if input.reason.is_empty() {
+            let _ = doc.remove_nested(["status", "reason"])?
+        } else {
+            doc.set_nested_json(["status", "reason"], std.json.encode(input.reason))?
+        }
+        return doc.raw()
+    }
+    match input.action {
+        "seed" => {
+            doc.set_nested_json(["data", "mode"], r#""cold""#)?
+            doc.set_nested_json(["data", "obsolete"], r#""remove""#)?
+            doc.set_nested_json(["metadata", "annotations", "lab.example/old"], r#""drop""#)?
+        },
+        "promote" => {
+            let .Some(origin) = doc.nested_string(["data", "origin"])? else {
+                fail mirror.runtime.Error { message: "expected a provider" }
+            }
+            let _ = doc.remove_nested(["data", "obsolete"])?
+            let _ = doc.remove_nested(["metadata", "annotations", "lab.example/old"])?
+            doc.set_nested_json(["data", "mode"], r#""live""#)?
+            doc.set_nested_json(["metadata", "annotations", "lab.example/provider"], std.json.encode(origin))?
+            doc.set_nested_json(["metadata", "finalizers"], r#"["lab.example/edit"]"#)?
+            doc.set_nested_json(["metadata", "ownerReferences"], input.owners)?
+        },
+        "rename" => doc.set_nested_json(["metadata", "name"], r#""other""#)?,
+        _ => fail mirror.runtime.Error { message: "stop before write" },
+    }
+    doc.raw()
+}
+
+priv fn edit_object(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { mirror.runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<EditIntent>(body)?
+    let api = mirror.runtime.ApiClient.from_kubeconfig_http2(mirror.runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer mirror.runtime.ApiClient.close(move api)
+    let target = mirror.runtime.Resource {
+        version: if input.kind == "Greeting" { "lab.example/v1" } else { "v1" },
+        kind: input.kind.clone(), ns: input.ns.clone(),
+    }
+    let result = if input.verb == "update" {
+        api.create_or_update_edit(target, input.name) { obj => edit_fields(obj, input)? }?
+    } else {
+        api.create_or_patch_edit(target, input.name) { obj => edit_fields(obj, input)? }?
+    }
+    let op = result.operation.as_str()
+    std.sys.Stdio.write_out("{\"operation\":\"$op\",\"object\":${result.object.raw}}")?
+}

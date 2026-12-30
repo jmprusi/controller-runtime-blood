@@ -1,0 +1,265 @@
+namespace mirror.runtime
+
+priv fn tracked_pod() -> FakeResource from {} fails { Error } {
+    let descriptor = SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    let defaults = FakeDefaults.new()
+    defaults.set(["spec"], "{}")?
+    defaults.set(["spec", "nodeName"], r#""default-node""#)?
+    FakeResource { descriptor, defaults, plural: "pods", status: true }
+}
+
+// Keep dev in a second store keyed by name, all other namespaces in
+// the standard map. No fake dispatch can use a cached second copy.
+priv fn shard_pods(mut state: FakeRows, req: TrackerRequest) -> Result<Vec<str>, Error> from {} {
+    let key = req.key
+    if key.ns == "offline" || key.name == "unavailable" {
+        return .Err(Error { message: "provider unavailable", code: 503 })
+    }
+    if req.verb is .List {
+        let .Ok(rows) = state.delegate(req) else { return .Err(Error { message: "list" }) }
+        if key.ns.is_empty() || key.ns == "dev" {
+            for name in state.extra.keys_view() {
+                if state.extra.get_cloned(name) is .Some(row) { rows.push(move row) }
+            }
+        }
+        return .Ok(move rows)
+    }
+    if key.ns != "dev" { return state.delegate(req) }
+    match req.verb {
+        .Get => {
+            if state.extra.get_cloned(key.name) is .Some(raw) { return .Ok([move raw]) }
+        },
+        .Create | .Update | .Patch => {
+            state.extra.insert(key.name.clone(), req.current.clone())
+            // Even changes made to the candidate before rejection roll back.
+            if req.current.contains(r#""reject":"yes""#) {
+                return .Err(Error { message: "provider rejected the complete object", code: 503 })
+            }
+            if !req.current.contains("resourceVersion") || !req.current.contains("default-node") ||
+               ((req.verb is .Create) != req.previous.is_empty()) {
+                return .Err(Error { message: "expected a versioned defaulted object" })
+            }
+        },
+        .Delete => {
+            let _ = state.extra.remove(key.name)
+            if key.name == "protected" { return .Err(Error { message: "protected", code: 403 }) }
+        },
+        _ => {},
+    }
+    .Ok([])
+}
+
+priv fn check_custom_storage(fake: ApiFake)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.json.Bad, std.sys.IoError } {
+    let tracker = fake.tracker()
+    let other = tracker.session()
+    defer ApiFake.close(move other)
+    let dev = pod_stream(other, "dev")?
+    defer FakeWatch.close(move dev)
+    let prod = pod_stream(fake, "prod")?
+    defer FakeWatch.close(move prod)
+    let denied = try pod_stream(other, "offline")
+    if move denied is .Ok(unexpected) { FakeWatch.close(move unexpected); assert false; return }
+    assert subscribers(fake) == 2
+    assert fake_exchange(other, "GET", "/api/v1/namespaces/offline/pods", "")?.code == 503
+    assert fake_exchange(fake, "GET", "$POD_PATH/unavailable", "")?.code == 503
+    let bad = r#"{"metadata":{"name":"denied","labels":{"reject":"yes"}}}"#
+    assert fake_exchange(fake, "POST", POD_PATH, bad)?.code == 503
+    assert fake_exchange(other, "GET", "$POD_PATH/denied", "")?.code == 404
+    assert tracker.storage_snapshot()?.extra.is_empty()
+    let api = fake.client()
+    defer ApiClient.close(move api)
+    let create = Operation { version: "v1", kind: "Pod", verb: "create", ns: "dev" }
+    let rejected = api.with_fake_interceptor<bool>({ _op, _body =>
+        FakeDecision.Reject { error: Error { message: "client-only restriction", code: 403 } }
+    }) { mut client =>
+        let blocked: Option<str> = try client.execute(create, WATCH_POD)
+        blocked.is_none()
+    }?
+    assert rejected
+    create.dry_run = true
+    let _ = api.execute(create, WATCH_POD)?
+    assert dev.try_next()?.is_none() && tracker.storage_snapshot()?.extra.is_empty()
+    create.dry_run = false
+    let created = api.execute(create, WATCH_POD)?
+    let a = expect_fake_event(dev, "ADDED", "dev", "a")?
+    assert a.raw == created && a.metadata.version == "1"
+    assert tracker.storage_snapshot()?.extra.get_cloned("a") == .Some(created)
+    assert tracker.storage_snapshot()?.rows.is_empty()
+    let green = set_review_field(a.raw, "metadata", set_review_field(
+        review_raw(document(a.raw)?.field("metadata")?)?, "labels", r#"{"tier":"green"}"#)?)?
+    assert tracker_write_revision(tracker, green) == 200
+    let update = expect_fake_event(dev, "MODIFIED", "dev", "a")?
+    assert update.metadata.version == "2" && tracker_update(mut api, a.raw) == 409
+    let rejected = r#"{"metadata":{"labels":{"reject":"yes"}}}"#
+    assert fake_exchange(other, "PATCH", "$POD_PATH/a", rejected)?.code == 503
+    assert dev.try_next()?.is_none() && fake_exchange(other, "GET", "$POD_PATH/a", "")?.body == update.raw
+    let status = r#"{"spec":{"nodeName":"lost"},"status":{"phase":"Ready"}}"#
+    assert fake_exchange(other, "PATCH", "$POD_PATH/a/status", status)?.code == 200
+    let ready = expect_fake_event(dev, "MODIFIED", "dev", "a")?
+    assert ready.metadata.version == "3" && ready.raw.contains("Ready") && !ready.raw.contains("lost")
+    assert fake_exchange(other, "POST", "/api/v1/namespaces/prod/pods", WATCH_POD.replace("dev", "prod"))?.code == 201
+    let _ = expect_fake_event(prod, "ADDED", "prod", "a")?
+    let pods = Resource { version: "v1", kind: "Pod" }
+    let both = api.list_objects(pods, ListOptions {})?
+    assert both.items.len() == 2 && both.items[0].raw == ready.raw && both.items[1].metadata.ns == "prod"
+    let selected = fake_exchange(fake, "GET", "/api/v1/pods?labelSelector=tier%3Dgreen", "")?
+    assert selected.body.contains("Ready") && !selected.body.contains("prod")
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD.replace(r#""a""#, r#""protected""#))?.code == 201
+    let held = expect_fake_event(dev, "ADDED", "dev", "protected")?
+    assert fake_exchange(other, "DELETE", "$POD_PATH/protected", "")?.code == 403
+    assert tracker.storage_snapshot()?.extra.get_cloned("protected") == .Some(held.raw)
+    assert fake_exchange(other, "DELETE", "$POD_PATH/a", "")?.code == 200
+    let removed = expect_fake_event(dev, "DELETED", "dev", "a")?
+    let snapshot = tracker.storage_snapshot()?
+    assert removed.raw == ready.raw && snapshot.extra.len() == 1 && snapshot.rows.len() == 1
+    assert dev.try_next()?.is_none() && prod.try_next()?.is_none()
+}
+
+test "custom tracker replaces storage for multiple clients but preserves defaults versions status and watch commits" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let result = ApiFake.with_object_tracker<bool>([tracked_pod()?], FakeRows {}, shard_pods) { fake =>
+            let code: Option<()> = try check_custom_storage(fake)
+            code.is_some()
+        }?
+        assert result
+    }
+}
+
+priv fn invalid_backend(mut state: FakeRows, req: TrackerRequest) -> Result<Vec<str>, Error> from {} {
+    if req.verb is .Get {
+        // Deliberately break identity, scope, revision or cardinality.
+        match req.key.name {
+            "wrong" => return .Ok([INJECTED_POD]),
+            "scope" => return .Ok([INJECTED_POD.replace(r#""a""#, r#""scope""#).replace("dev", "qa")]),
+            "kind" => return .Ok([INJECTED_POD.replace(r#""a""#, r#""kind""#).replace("Pod", "Node")]),
+            "bad" => return .Ok(["{}"]),
+            "unchanged" => return .Ok([]),
+            _ => {},
+        }
+    }
+    if req.verb is .List { return .Ok([INJECTED_POD, INJECTED_POD]) }
+    if req.key.name == "corrupt" && req.verb is .Create {
+        state.rows.insert(req.key.clone(), INJECTED_POD.clone())
+        return .Ok([])
+    }
+    state.delegate(req)
+}
+
+priv fn check_rejected_backend(fake: ApiFake) fails { Error } {
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    for name in ["wrong", "kind", "scope", "bad"] {
+        assert fake_exchange(fake, "GET", "$POD_PATH/$name", "")?.code == 500
+    }
+    assert fake_exchange(fake, "GET", POD_PATH, "")?.code == 500
+    for name in ["corrupt", "unchanged"] {
+        let body = WATCH_POD.replace(r#""a""#, std.json.encode(name))
+        assert fake_exchange(fake, "POST", POD_PATH, body)?.code == 500
+    }
+    assert stream.try_next()?.is_none() && fake.tracker().storage_snapshot()?.rows.is_empty()
+    assert fake_exchange(fake, "POST", POD_PATH, WATCH_POD)?.code == 201
+    let row = expect_fake_event(stream, "ADDED", "dev", "a")?
+    assert row.metadata.version == "1"
+}
+
+test "custom tracker validates data before dispatch and a corrupt provider cannot consume a version" {
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([tracked_pod()?], FakeRows {}, invalid_backend) { fake =>
+            (try check_rejected_backend(fake)).is_ok()
+        }?
+        assert ok
+    }
+}
+
+priv fn check_seeded_backend(fake: ApiFake) fails { Error, std.json.Bad } {
+    let paired = fake.tracker().session()
+    defer ApiFake.close(move paired)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let path = "$POD_PATH/a"
+    let seeded = fake_exchange(paired, "GET", path, "")?
+    assert seeded.code == 200 && stream.try_next()?.is_none()
+    let patch = r#"{"metadata":{"resourceVersion":"1","finalizers":["lab.example/keep"],"labels":{"tier":"managed"}}}"#
+    let edited = fake_exchange(fake, "PATCH", path, patch)?
+    assert edited.code == 200 && edited.body.contains("9007199254740993")
+    let row = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+    assert row.metadata.version != "1" && row.metadata.uid == "synthetic"
+    assert fake_exchange(fake, "PATCH", path, patch)?.code == 409
+    assert fake_exchange(paired, "DELETE", "$POD_PATH?labelSelector=tier%3Dmanaged", "")?.code == 200
+    let terminating = expect_fake_event(stream, "MODIFIED", "dev", "a")?
+    assert terminating.metadata.deleting.is_some()
+    let done = fake_exchange(fake, "PATCH", path, r#"{"metadata":{"finalizers":[]}}"#)?
+    assert done.code == 200
+    let removed = expect_fake_event(stream, "DELETED", "dev", "a")?
+    assert removed.raw == terminating.raw && fake_exchange(paired, "GET", path, "")?.code == 404
+    assert fake.tracker().storage_snapshot()?.rows.is_empty() && stream.try_next()?.is_none()
+}
+
+test "custom tracker can start from seeded rows and process collection deletes through finalizers" {
+    let initial = FakeRows {}
+    let key = TrackerKey { version: "v1", kind: "Pod", ns: "dev", name: "a" }
+    initial.rows.insert(key, INJECTED_POD.replace("1234", "1"))
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([tracked_pod()?], move initial, FakeRows.delegate) { fake =>
+            let code: Option<()> = try check_seeded_backend(fake)
+            code.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "custom tracker rejects unsupported ownership and built-in endpoints before running work" {
+    provide { std.tasks.PoolTasks } {
+        for mode in ["apply", "eviction"] {
+            let resource = tracked_pod()?
+            if mode == "apply" { resource.apply = true } else { resource.subresources = ["eviction"] }
+            let started = try ApiFake.with_object_tracker<bool>([move resource], FakeRows {}, FakeRows.delegate) { _fake => true }
+            assert started.is_err()
+        }
+    }
+}
+
+priv fn check_cancelled_storage(fake: ApiFake, started: std.sync.Channel<()>, resume: std.sync.Channel<()>)
+    -> bool needs { std.tasks.Tasks } {
+    let tracker = fake.tracker()
+    let stream = pod_stream(fake, "dev") ?? return false
+    defer FakeWatch.close(move stream)
+    let timed_in = scope {
+        let writer = fork {
+            let session = tracker.session()
+            defer ApiFake.close(move session)
+            let _ = try fake_exchange(session, "POST", POD_PATH, WATCH_POD)
+        }
+        let began = started.recv_timeout(2_000_000_000).is_ok()
+        std.tasks.Task.cancel(move writer)
+        began
+    }
+    let _ = resume.try_send(())
+    if !timed_in { return false }
+    let later = fake_exchange(fake, "GET", "$POD_PATH/a", "") ?? return false
+    let snapshot = tracker.storage_snapshot() ?? return false
+    let change = stream.try_next() ?? return false
+    later.code == 500 && snapshot.rows.is_empty() && change.is_none()
+}
+
+test "custom tracker cancellation cannot commit or reuse an abandoned provider response" {
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let resume = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move resume)
+    provide { std.tasks.PoolTasks } {
+        let ok = ApiFake.with_object_tracker<bool>([tracked_pod()?], FakeRows {}, { mut storage, req =>
+            let reply = storage.delegate(req)
+            if req.verb is .Create {
+                // Deliberately pause this test double after editing its private
+                // copy. Cancellation races with delivery of its reply.
+                let _ = started.try_send(())
+                let _ = resume.recv_timeout(4_000_000_000)
+            }
+            move reply
+        }) { fake => check_cancelled_storage(fake, started, resume) }?
+        assert ok
+    }
+}

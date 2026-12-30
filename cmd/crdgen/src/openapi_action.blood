@@ -1,0 +1,103 @@
+namespace crdgen
+
+// Bind a create-only action only after ruling out ordinary resource paths.
+// Kubernetes publishes '*/*' for the input and JSON for each success code.
+priv fn action_model(doc: yaml.Doc, post: yaml.NodeId) -> str from {} fails { Problem } {
+    let request = field(doc, post, "requestBody")?
+    if !flag(doc, request, "required")? { fail bad("an action requires a request body") }
+    let content = field(doc, request, "content")?
+    let reference = ""
+    for media in ["application/json", "*/*"] {
+        let .Some(entry) = doc.get(content, media) else { continue }
+        let shape = field(doc, entry, "schema")?
+        let id = model_link(doc, shape)? ?? fail bad("expected a local JSON action schema")
+        if !reference.is_empty() && reference != id { fail bad("conflicting action request bodies") }
+        reference = id.clone()
+    }
+    if reference.is_empty() { fail bad("missing action request schema") }
+    let responses = field(doc, post, "responses")?
+    let found = false
+    for status in ["200", "201", "202"] {
+        let .Some(reply) = doc.get(responses, status) else { continue }
+        let json = field(doc, field(doc, reply, "content")?, "application/json")?
+        let result = model_link(doc, field(doc, json, "schema")?)?
+        if result != .Some(reference.clone()) { fail bad("action response type disagrees with request") }
+        found = true
+    }
+    if !found { fail bad("missing action success schema") }
+    reference
+}
+
+priv fn openapi_action(doc: yaml.Doc, paths: yaml.NodeId, models: yaml.NodeId, key: ModelKey, base: str)
+    -> Schema from {} fails { Problem } {
+    let result: Option<Schema> = .None
+    let next = doc.first_child(paths)
+    while next is .Some(id) {
+        let path = text(doc, id)?
+        let ops = doc.next_child(paths, id) ?? fail bad("missing path operations")
+        next = doc.next_child(paths, ops)
+        if !path.starts_with(base) || path.len() <= base.len() { continue }
+        let segment = path[base.len()..]
+        let namespaced = segment.starts_with("namespaces/{namespace}/")
+        let plural = if namespaced { segment[23..].clone() } else { segment.clone() }
+        if plural.contains("/") { continue }
+        let .Some(post) = doc.get(ops, "post") else { continue }
+        if !matches_action(doc, post, key, "post")? { continue }
+        if !dns(plural, false) || !lower(plural.byte(0)) || result.is_some() { fail bad("ambiguous OpenAPI action paths") }
+        if doc.get(paths, "$path/{name}").is_some() { fail bad("action has a named resource route") }
+        for other in ["get", "put", "patch", "delete"] {
+            if doc.get(ops, other).is_some() { fail bad("expected a create-only action") }
+        }
+        let shape = field(doc, models, action_model(doc, post)?)?
+        verify_model(doc, shape, key)?
+        let props = field(doc, shape, "properties")?
+        let binding = key.group.is_empty() && key.version == "v1" && key.kind == "Binding"
+        if binding {
+            if !namespaced || plural != "bindings" || doc.get(props, "target").is_none() {
+                fail bad("expected a namespaced Binding action")
+            }
+        } else if doc.get(props, "status").is_none() { fail bad("missing action status") }
+        result = .Some(Schema {
+            group: key.group.clone(), version: key.version.clone(), kind: key.kind.clone(), list_kind: "",
+            namespaced, root: shape, entry: ops, models: .Some(models), action_collection: plural,
+        })
+    }
+    move result ?? fail bad("missing matching named resource and collection or create-only action")
+}
+
+// A review can omit the original spec, even when it was required at input.
+// Keep the two projections separate and never serialize response status.
+priv fn generate_action(doc: yaml.Doc, target: Schema, version: str, name: str, fn_name: str, pkg: str)
+    -> str from {} fails { Problem } {
+    let kind = if target.subresource.is_empty() { target.kind.clone() } else { target.input_kind.clone() }
+    let out = Output { models: target.models, prefix: name.clone(), kind, action: true }
+    let request = "${name}Request"
+    emit_struct(doc, target.root, request, true, mut out)?
+    let props = field(doc, target.root, "properties")?
+    let pod_ack = version == "v1" && target.kind == "Pod" && target.action_collection == "pods" &&
+        (target.subresource == "binding" || target.subresource == "eviction")
+    let status = if pod_ack || (version == "v1" && target.kind == "Binding" && target.subresource.is_empty()) {
+        "str"
+    } else {
+        field_type(doc, field(doc, props, "status")?, "${name}Status", mut out)?
+    }
+    if out.names.contains(name) { fail bad("action result type collides with a component") }
+    let arg = if target.namespaced { "ns: str" } else { "" }
+    let ns = if target.namespaced { "ns.clone()" } else { "\"\"" }
+    let scope = if target.namespaced { "true" } else { "false" }
+    let code = std.text.Builder.new()
+    code.push_str("// Generated by crdgen from $version ${target.kind}. Create-only action.\nnamespace $pkg\n\n")
+    for item in out.types { code.push_str(item) }
+    code.push_str("@derive(std.Json)\npub struct $name {\n    pub status: $status,\n}\n\n")
+    code.push_str("pub fn $fn_name($arg) -> mirror.runtime.TypedAction<$request, $name> from {} fails { mirror.runtime.Error } {\n")
+    code.push_str("    let target = mirror.runtime.Resource { version: \"$version\", kind: \"${target.kind}\", ns: $ns }\n")
+    if target.subresource.is_empty() {
+        code.push_str("    target.typed_action<$request, $name>(\"${target.action_collection}\", $scope)?\n}\n")
+    } else {
+        code.push_str("    target.typed_subresource_action<$request, $name>(\"${target.action_collection}\", \"${target.subresource}\", ")
+        code.push_str("\"${target.input_version}\", \"${target.input_kind}\", $scope)?\n}\n")
+    }
+    let built = std.text.Builder.finish(move code)
+    if built.len() > 8388608 { fail bad("generated code exceeds 8 MiB") }
+    built
+}

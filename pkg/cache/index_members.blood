@@ -1,0 +1,79 @@
+namespace mirror.runtime
+
+// Most field values or subscription targets have only a few members.
+// Keep those groups contiguous. Use a hash map once a hot target would
+// make repeated insertions or membership checks expensive. Boxing the
+// map keeps its five buffers out of every small bucket's inline storage.
+priv enum IndexMembers<K> {
+    Small { entries: Vec<K> },
+    Large { index: Box<Map<K, bool>> },
+}
+
+priv fn member_len<K>(bucket: IndexMembers<K>) -> u64 {
+    match bucket {
+        .Small { entries } => entries.len(),
+        .Large { index } => index.view().len(),
+    }
+}
+
+priv fn member_keys(bucket: IndexMembers<str>) -> Vec<str> from {} {
+    match bucket {
+        .Small { entries } => entries.clone(),
+        .Large { index } => index.view().keys(),
+    }
+}
+
+priv fn member_contains<K: Eq + std.Hash>(bucket: IndexMembers<K>, key: K) -> bool {
+    match bucket {
+        .Small { entries } => {
+            for member in entries { if member == key { return true } }
+            false
+        },
+        .Large { index } => index.view().contains(key),
+    }
+}
+
+priv fn add_member<K: Eq + std.Hash + std.Clone>(move old: Option<IndexMembers<K>>, key: K)
+    -> IndexMembers<K> {
+    let .Some(bucket) = move old else { return .Small { entries: [key.clone()] } }
+    match move bucket {
+        .Small { entries } => {
+            for member in entries { if member == key { return .Small { entries } } }
+            if entries.len() < 8 {
+                entries.push(key.clone())
+                return .Small { entries }
+            }
+            let index = Map.new<K, bool>()
+            for member in move entries { index.insert(move member, true) }
+            index.insert(key.clone(), true)
+            .Large { index: std.Box.new(move index) }
+        },
+        .Large { index } => {
+            let set = index.take()
+            set.insert(key.clone(), true)
+            index.set(move set)
+            .Large { index }
+        },
+    }
+}
+
+priv fn remove_member<K: Eq + std.Hash + std.Clone>(move bucket: IndexMembers<K>, key: K)
+    -> Option<IndexMembers<K>> {
+    match move bucket {
+        .Small { entries } => {
+            for i in 0..entries.len() {
+                if entries[i] == key { let _ = try entries.swap_remove(i); break }
+            }
+            if entries.is_empty() { return .None }
+            .Some(.Small { entries })
+        },
+        .Large { index } => {
+            let set = index.take()
+            let _ = set.remove(key)
+            // Shrink only at four to avoid repeated conversions around eight.
+            if set.len() <= 4 { return .Some(.Small { entries: set.keys() }) }
+            index.set(move set)
+            .Some(.Large { index })
+        },
+    }
+}

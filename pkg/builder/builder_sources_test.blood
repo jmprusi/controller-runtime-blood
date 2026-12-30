@@ -1,0 +1,200 @@
+namespace mirror.runtime
+
+priv struct JobRouter { rank: i32 = 0 }
+
+impl InformerHandler<ExternalJob> for JobRouter {
+    fn accept(h: JobRouter, event: InformerEvent<ExternalJob>) -> bool { accept_external(event) }
+    fn handle(h: JobRouter, event: InformerEvent<ExternalJob>, out: RequestEmitter) fails { Error } {
+        if event is .Create { item, initial } {
+            out.emit("dev", item.key, if initial { -100 } else { h.rank })?
+        } else { route_external(event, out)? }
+    }
+}
+
+test "informer builder defers attachment and dispatches a typed handler only on the configured registration" {
+    let feed = InformerChannel.new<ExternalJob>(8)?
+    defer InformerChannel.release(move feed)
+    let m = Manager.new<InformerController<ExternalJob, InformerChannel<ExternalJob>, JobRouter>>()
+    m.share_informers = true
+    let b = request_plan()
+    b.name = "main"
+    b.config.event_filters.add("generation")?
+    b.owns(builder_resource("Secret"))
+    b.cache_sync_timeout_ms = 80
+    b.complete_informer(mut m, InformerBinding { source: feed, handler: JobRouter { rank: 7 } })?
+    let peer = request_plan()
+    peer.name = "peer"
+    peer.complete(mut m, InformerController.plain())?
+    assert m.entries.len() == 2 && !feed.claimed.load(.SeqCst)
+    assert m.entries[0].config.event_filters.generation && m.entries[0].children.len() == 1
+    assert m.sync_timeouts.get_cloned("main") == .Some(80)
+    let updates = std.sync.Channel.new<InformerUpdate>(8)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: b.config.resource, name: "main", updates }
+    feed.publish(.Create { item: job_key("hidden"), initial: true })?
+    feed.publish(.Create { item: job_key("initial"), initial: true })?
+    feed.publish(.Create { item: job_key("live"), initial: false })?
+    feed.publish(.Update { previous: job_key("a"), current: job_key("b") })?
+    feed.publish(.Delete { item: job_key("missing"), tombstone: true })?
+    feed.close()
+    m.entries[1].reconciler.source(out)?
+    assert !feed.claimed.load(.SeqCst) && updates.len() == 0
+    m.entries[0].reconciler.source(out)?
+    emitted_request(updates, "initial", -100)
+    emitted_request(updates, "live", 7)
+    emitted_request(updates, "old-a", 1)
+    emitted_request(updates, "new-b", 2)
+    emitted_request(updates, "lost-missing", 3)
+    assert updates.len() == 0 && feed.claimed.load(.SeqCst)
+}
+
+priv struct LateJobRouter {}
+
+impl SourceHandler<u64> for LateJobRouter {
+    fn start(h: LateJobRouter, source: u64, out: RequestEmitter) fails { Error } {
+        if source == 0 { fail Error { message: "no source", code: 409 } }
+    }
+    fn run(h: LateJobRouter, source: u64, out: RequestEmitter) fails { Error } {
+        out.emit("dev", "late-$source", 1)?
+    }
+}
+
+test "informer builder configures late watches and isolates rejected starts from the active registry" {
+    let registry = WatchSources.new<u64>(2)?
+    defer WatchSources.release(move registry)
+    let m = Manager.new<SourceController<u64, LateJobRouter>>()
+    m.share_informers = true
+    let b = request_plan()
+    b.name = "jobs"
+    b.complete_sources(mut m, registry, LateJobRouter {})?
+    assert b.config.watch_slots == 0 && !b.config.sync_source
+    b.name = "duplicate"
+    assert (try b.complete_sources(mut m, registry, LateJobRouter {})).is_err()
+    assert m.entries.len() == 1 && (try registry.watch(1)).is_err()
+    let entry = m.entries[0]
+    assert entry.config.watch_slots == 2 && entry.config.sync_source
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: entry.config.resource, name: entry.name, updates,
+        sync_source: entry.config.sync_source, watch_registry: entry.config.watch_registry }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(entry.reconciler, out, entry.config.watch_slots) }
+            defer std.tasks.Task.cancel(move producer)
+            assert hot_change(updates)?.change is .SourceSync { finished } && !finished
+            assert (try registry.watch(0)) is .Err(err) && err.code == 409
+            registry.watch(7)?
+            assert hot_change(updates)?.change is .Request { key, .. } && key == "late-7"
+        }
+    }
+    assert (try registry.watch(1)).is_err()
+}
+
+test "informer builder requires shared keyed watches and rolls back declaration failures without consuming streams" {
+    let feed = InformerChannel.new<ExternalJob>(2)?
+    defer InformerChannel.release(move feed)
+    let registry = WatchSources.new<u64>(1)?
+    defer WatchSources.release(move registry)
+    for mode in ["unshared", "one-shot", "uncached", "unkeyed", "configured", "bad-index"] {
+        let plan = request_plan()
+        let m = Manager.new<InformerController<ExternalJob, InformerChannel<ExternalJob>, JobRouter>>()
+        m.share_informers = mode != "unshared"
+        if mode == "one-shot" { plan.config.watching = false }
+        if mode == "uncached" { plan.config.cached = false }
+        if mode == "unkeyed" { plan.config.keyed = false }
+        if mode == "configured" { registry.configure(mut plan.config)? }
+        if mode == "bad-index" { plan.index_field(builder_resource("Unwatched"), "metadata.name") }
+        let failed = try plan.complete_informer(mut m, InformerBinding { source: feed, handler: JobRouter {} })
+        assert failed.is_err() && m.entries.is_empty() && !feed.claimed.load(.SeqCst)
+    }
+    let late = Manager.new<SourceController<u64, LateJobRouter>>()
+    late.share_informers = true
+    let broken = request_plan()
+    broken.watches(builder_resource("Pod"), .Handler)
+    assert (try broken.complete_sources(mut late, registry, LateJobRouter {})).is_err()
+    assert late.entries.is_empty() && !broken.config.sync_source
+    request_plan().complete_sources(mut late, registry, LateJobRouter {})?
+}
+
+test "informer builder reports attach errors and detaches after startup sync exactly once" {
+    let adds = std.sync.Atomic.new(0u64)
+    let removals = std.sync.Atomic.new(0u64)
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    for mode in ["reject", "empty", "pending"] {
+        let source = ForeignEvents { adds, removals, mode }
+        let m = Manager.new<InformerController<ExternalJob, ForeignEvents, JobRouter>>()
+        m.share_informers = true
+        let plan = request_plan()
+        plan.config.sync_source = true
+        let before = adds.load(.SeqCst)
+        plan.complete_informer(mut m, InformerBinding { source, handler: JobRouter {} })?
+        assert adds.load(.SeqCst) == before
+        let out = RequestEmitter { target: plan.config.resource, name: "configmap", updates, sync_source: true }
+        run_request_source(m.entries[0].reconciler, out)
+        if mode == "empty" {
+            assert updates.try_recv() is .Ok(mark) && mark.change is .SourceSync { finished } && !finished
+            assert updates.try_recv() is .Ok(end) && end.change is .SourceSync { finished } && finished
+        } else {
+            assert updates.try_recv() is .Ok(msg) && msg.change is .Failed { .. }
+        }
+        assert updates.len() == 0 && adds.load(.SeqCst) == removals.load(.SeqCst)
+    }
+    assert removals.load(.SeqCst) == 2
+}
+
+test "informer builder uses ordinary typed route registration for startup and late inputs" {
+    let feed = InformerChannel.new<ExternalJob>(2)?
+    defer InformerChannel.release(move feed)
+    let registry = WatchSources.new<u64>(2)?
+    defer WatchSources.release(move registry)
+    let startup = Manager.new<InformerController<ExternalJob, InformerChannel<ExternalJob>, JobRouter>>()
+    let late = Manager.new<SourceController<u64, LateJobRouter>>()
+    startup.share_informers = true
+    late.share_informers = true
+    let plan = request_plan()
+    plan.election = .Some(.All)
+    let worker = TypedController { workers: 4 }
+    let first: TypedRoute<DeliveryKey> = plan.complete_typed_informer(mut startup,
+        InformerBinding { source: feed, handler: JobRouter {} }, worker)?
+    let second: TypedRoute<DeliveryKey> = plan.complete_typed_sources(mut late, registry, LateJobRouter {}, worker)?
+    assert first.name == "configmap" && first.name == second.name
+    assert !startup.runnables[0].needs_leader && !late.runnables[0].needs_leader
+    assert startup.runnables[0].typed_workers == 4 && late.runnables[0].typed_workers == 4
+    assert !startup.entries[0].config.sync_source && late.entries[0].config.sync_source
+    assert late.entries[0].config.watch_slots == 2 && !feed.claimed.load(.SeqCst)
+}
+
+priv struct CountJobs { accepted: view std.sync.Atomic<u64> }
+
+impl InformerHandler<ExternalJob> for CountJobs {
+    fn handle(h: CountJobs, event: InformerEvent<ExternalJob>, out: RequestEmitter) fails { Error } {
+        count_hot_source(h.accepted)
+        route_external(event, out)?
+    }
+}
+
+test "informer builder shares handler state and cancels an idle subscription" {
+    let count = std.sync.Atomic.new(0u64)
+    let feed = InformerChannel.new<ExternalJob>(2)?
+    defer InformerChannel.release(move feed)
+    let m = Manager.new<InformerController<ExternalJob, InformerChannel<ExternalJob>, CountJobs>>()
+    m.share_informers = true
+    let plan = request_plan()
+    plan.config.sync_source = true
+    plan.complete_informer(mut m, InformerBinding { source: feed, handler: CountJobs { accepted: count } })?
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: plan.config.resource, name: "configmap", updates, sync_source: true }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let producer = fork { run_source_pool(m.entries[0].reconciler, out, 0) }
+            defer std.tasks.Task.cancel(move producer)
+            assert hot_change(updates)?.change is .SourceSync { finished } && !finished
+            feed.publish(.Create { item: job_key("hidden"), initial: false })?
+            assert hot_change(updates)?.change is .Request { key, .. } && key == "add-hidden"
+        }
+    }
+    assert count.load(.SeqCst) == 1
+    assert feed.events.is_closed() && !updates.is_closed() && updates.len() == 0
+}

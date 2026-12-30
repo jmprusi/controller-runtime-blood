@@ -1,0 +1,176 @@
+namespace mirror.runtime
+
+// Two startup groups can need the same physical watch. Until the second
+// joins, retain a current snapshot, not an unbounded history of events.
+// After joining, forward changes in the original watch order.
+priv struct HandoffState {
+    joined: bool = false,
+    current: Option<ReaderStore> = .None,
+    version: str = "",
+}
+
+priv struct HandoffChange { change: Change, version: str }
+
+priv struct FeedHandoffs {
+    indexes: Map<FeedKey, u64>,
+    states: Vec<std.sync.Mutex<HandoffState>>,
+    ready: Vec<std.sync.Channel<()>>,
+    changes: Vec<std.sync.Channel<HandoffChange>>,
+}
+
+priv fn open_feed_handoffs(move indexes: Map<FeedKey, u64>) -> FeedHandoffs from {} {
+    let states = Vec.new_linear<std.sync.Mutex<HandoffState>>()
+    let ready = Vec.new_linear<std.sync.Channel<()>>()
+    let changes = Vec.new_linear<std.sync.Channel<HandoffChange>>()
+    for _ in 0..indexes.len() {
+        states.push_linear(std.sync.Mutex.new(HandoffState {}))
+        ready.push_linear(std.sync.Channel.new<()>(1))
+        changes.push_linear(std.sync.Channel.new<HandoffChange>(128))
+    }
+    FeedHandoffs { indexes, states, ready, changes }
+}
+
+priv fn close_feed_handoffs(move plan: FeedHandoffs) {
+    let FeedHandoffs { states, ready, changes, .. } = move plan
+    std.Vec.drain_with(move states) { move state => let _ = std.sync.Mutex.into_inner(move state) }
+    std.Vec.drain_with(move ready) { move ch => std.sync.Channel.release(move ch) }
+    std.Vec.drain_with(move changes) { move ch => std.sync.Channel.release(move ch) }
+}
+
+priv fn plan_handoffs<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    groups: ElectionGroups) -> FeedHandoffs from {} fails { Error } {
+    let phases = Map.new<FeedKey, u64>()
+    let shared = Map.new<FeedKey, u64>()
+    if !m.share_informers { return open_feed_handoffs(move shared) }
+    for id in 0..bindings.len() {
+        let phase = if (groups.early & (1u64 << id)) != 0 { 1u64 } else { 2u64 }
+        for level in 0..bindings[id].len() {
+            let b = bindings[id][level]
+            let selector = if level == 0 { m.entries[id].config.selector } else { "" }
+            let plan = watch_partitions(m.entries[id], b.resource)
+            for ns in plan.names {
+                let filters = partition_filters(m.entries[id], b, ns, plan.excluded)
+                let projection = partition_projection(m.entries[id], b, ns)
+                let bookmarks = partition_bookmarks(m.entries[id], b, ns)
+                let key = physical_feed_key(b, id, ns, selector, filters, projection, bookmarks)?
+                if ns == "*" { key.excluded = plan.excluded.clone() }
+                let old = phases.lookup(key) ?? 0u64
+                if old == 0 { phases.insert(move key, phase) }
+                else if old != phase && !shared.contains(key) {
+                    let slot = shared.len()
+                    shared.insert(move key, slot)
+                }
+                if phases.len() > 4096 { fail Error { message: "manager supports at most 4096 distinct static feeds" } }
+            }
+        }
+    }
+    open_feed_handoffs(move shared)
+}
+
+priv fn install_handoff(plan: FeedHandoffs, slot: u64, resource: Resource, items: Vec<Object>, version: str)
+    fails { Error } {
+    let next = new_reader_store(resource, [])?
+    for item in items { change_reader(mut next, item, false)? }
+    plan.states[slot].with { mut state =>
+        state.version = version.clone()
+        state.current = .Some(move next)
+    }
+    let _ = plan.ready[slot].try_send(())
+}
+
+priv fn seed_handoff(plan: Option<view FeedHandoffs>, source: Feed, items: Vec<Object>, version: str) fails { Error } {
+    let .Some(handoff) = plan else { return }
+    let .Some(slot) = source.handoff else { return }
+    if !source.follow { install_handoff(handoff, slot, source.resource, items, version)? }
+}
+
+priv fn update_handoff(mut state: HandoffState, resource: Resource, change: Change, version: str) -> bool fails { Error } {
+    if state.joined { return true }
+    match change {
+        .Expired => state.current = .None,
+        .Replace { items } => {
+            let next = new_reader_store(resource, [])?
+            for item in items { change_reader(mut next, item, false)? }
+            state.current = .Some(move next)
+            state.version = version.clone()
+        },
+        .Upsert { obj } => {
+            if move std.mem.replace(mut state.current, .None) is .Some(store) {
+                change_reader(mut store, obj, false)?
+                state.current = .Some(move store)
+            }
+            state.version = obj.metadata.version.clone()
+        },
+        .Delete { obj } => {
+            if move std.mem.replace(mut state.current, .None) is .Some(store) {
+                change_reader(mut store, obj, true)?
+                state.current = .Some(move store)
+            }
+            state.version = obj.metadata.version.clone()
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn handoff_event(feeds: SharedFeeds, index: u64, change: Change, version: str) fails { Error } {
+    let .Some(plan) = feeds.handoffs else { return }
+    let source = feeds.sources[index]
+    let .Some(slot) = source.handoff else { return }
+    if source.follow { return }
+    let outcome = plan.states[slot].with { mut state => try update_handoff(mut state, source.resource, change, version) }
+    let forward = outcome?
+    if forward {
+        if plan.changes[slot].send(HandoffChange { change: change.clone(), version: version.clone() }).is_err() {
+            fail Error { message: "informer handoff cancelled" }
+        }
+    } else if change is .Replace { .. } {
+        let _ = plan.ready[slot].try_send(())
+    }
+}
+
+priv fn join_handoff(plan: FeedHandoffs, slot: u64) -> Snapshot from {} fails { Error } {
+    loop {
+        let current = plan.states[slot].with { mut state =>
+            if state.joined { fail Error { message: "informer already joined" } }
+            let ready = std.mem.replace(mut state.current, .None)
+            state.joined = ready.is_some()
+            (move ready, state.version.clone())
+        }
+        let (ready, version) = move current
+        if move ready is .Some(store) {
+            let names = store.objects.keys()
+            names.sort()
+            let items = Vec.with_capacity<Object>(names.len())
+            for key in names {
+                if store.objects.remove(key) is .Some(obj) { items.push(move obj) }
+            }
+            return Snapshot { version, items }
+        }
+        let _ = plan.ready[slot].recv() ?? fail Error { message: "informer handoff cancelled" }
+    }
+}
+
+priv fn start_snapshot(plan: Option<view FeedHandoffs>, source: Feed, binding: Binding, transform: LocalTransform)
+    -> Snapshot from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error } {
+    if source.follow && source.handoff is .Some(slot) && plan is .Some(h) { return join_handoff(h, slot)? }
+    let result = informer_list(binding, source.selector, transform)?
+    seed_handoff(plan, source, result.items, result.version)?
+    move result
+}
+
+priv fn follow_handoff(feeds: SharedFeeds, source: Feed, target: InformerTarget)
+    needs { std.tasks.Tasks } fails { Error } {
+    let .Some(plan) = feeds.handoffs else { fail Error { message: "missing feed handoff" } }
+    let .Some(slot) = source.handoff else { fail Error { message: "missing feed handoff slot" } }
+    if feeds.gate.is_some() {
+        let Snapshot { items, version } = move join_handoff(plan, slot)?
+        initial_snapshot(target, move items, version)?
+    }
+    loop {
+        let item = plan.changes[slot].recv() ?? fail Error { message: "informer handoff cancelled" }
+        let HandoffChange { change, version } = move item
+        inform_at(target, move change, version)?
+    }
+}

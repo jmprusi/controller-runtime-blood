@@ -1,0 +1,152 @@
+namespace mirror.runtime
+
+/// Identifies one callback attempt. A retry or delayed check gets a fresh ID.
+pub struct ReconcileContext {
+    pub controller: str,
+    pub ns: str,
+    pub name: str,
+    pub reconcile_id: str,
+}
+
+/// An owned, structured record. Only finish records carry result, elapsed
+/// time and terminal/timeout indicators. Log consumers can use std.json.encode.
+@derive(std.Json)
+pub struct ReconcileLog {
+    pub controller: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub name: str,
+    @std.Json(rename: "reconcileID") pub reconcile_id: str,
+    pub event: str,
+    pub fields: Map<str, str>,
+    @std.Json(omit_empty) pub message: str = "",
+    @std.Json(omit_empty) pub result: str = "",
+    @std.Json(rename: "elapsedNanos", omit_empty) pub elapsed_nanos: Option<u64> = .None,
+    @std.Json(omit_empty) pub terminal: Option<bool> = .None,
+    @std.Json(rename: "timedOut", omit_empty) pub timed_out: Option<bool> = .None,
+}
+
+priv fn log_identifier(text: str) -> bool {
+    if text.is_empty() || text.len() > 63 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i == 0 || !((c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_log_fields(fields: Map<str, str>) -> bool {
+    if fields.len() > 16 { return false }
+    for key in fields.keys() {
+        if !log_identifier(key) { return false }
+        let value = fields.get_cloned(key) ?? return false
+        if value.is_empty() || value.len() > 128 { return false }
+        for i in 0..value.len() {
+            if value.byte(i) < 32 || value.byte(i) > 126 { return false }
+        }
+    }
+    true
+}
+
+priv fn attempt_record(info: ReconcileContext, event: str, move fields: Map<str, str>) -> ReconcileLog from {} {
+    ReconcileLog { controller: info.controller.clone(), ns: info.ns.clone(), name: info.name.clone(),
+        reconcile_id: info.reconcile_id.clone(), event: event.clone(), fields }
+}
+
+@derive(Copy)
+priv enum ReconcileSink {
+    Direct { sink: view std.sync.Channel<ReconcileLog> },
+    Combined { sink: view std.sync.Channel<ManagerLog> },
+}
+
+priv fn emit_attempt(target: ReconcileSink, move record: ReconcileLog) -> bool {
+    match target {
+        .Direct { sink } => sink.try_send(move record).is_ok(),
+        .Combined { sink } => sink.try_send(ManagerLog.Attempt { record }).is_ok(),
+    }
+}
+
+priv fn next_log_id(sequence: std.sync.Atomic<u64>, start: u64) -> str from {} {
+    let n: u64 = sequence.fetch_add(1, .Relaxed)
+    "r-$start-$n"
+}
+
+priv fn start_log(pool: Pool, key: str, start: u64) -> Option<ReconcileContext> from {} {
+    if pool.observer.lifecycle.log_sink.is_none() { return .None }
+    let scope_ns = pool.config.resource.ns
+    if multi_scope(scope_ns) {
+        let pair = std.text.split_once(key, "/") ?? return .None
+        return start_attempt_log(pool.observer, pair.before, pair.after, start)
+    }
+    start_attempt_log(pool.observer, scope_ns, key, start)
+}
+
+priv fn start_attempt_log(observer: Observer, ns: str, name: str, start: u64) -> Option<ReconcileContext> from {} {
+    let state = observer.lifecycle
+    let .Some(sink) = state.log_sink else { return .None }
+    let info = ReconcileContext {
+        controller: state.controllers[observer.id].name.clone(), ns: ns.clone(), name: name.clone(),
+        reconcile_id: next_log_id(state.log_sequence, start),
+    }
+    let _ = emit_attempt(sink, attempt_record(info, "start", state.log_fields.clone()))
+    .Some(info)
+}
+
+priv fn finish_log(state: Lifecycle, info: ReconcileContext, outcome: Outcome, elapsed: u64, expired: bool) {
+    finish_attempt_log(state, info, attempt_result(outcome), elapsed, expired)
+}
+
+priv fn finish_attempt_log(state: Lifecycle, info: ReconcileContext, result: AttemptResult, elapsed: u64, expired: bool) {
+    let .Some(sink) = state.log_sink else { return }
+    let record = attempt_record(info, "finish", state.log_fields.clone())
+    record.elapsed_nanos = .Some(elapsed)
+    record.timed_out = .Some(expired)
+    record.terminal = .Some(result is .Failure { terminal } && terminal)
+    record.result = match result {
+        .Success => "success",
+        .Poll => "requeue",
+        .After => "requeue_after",
+        .Failure { .. } => "error",
+    }
+    let _ = emit_attempt(sink, move record)
+}
+
+/// The active managed callback's concrete key and correlation ID, if enabled.
+pub fn ApiClient.reconcile_context(api: ApiClient) -> Option<ReconcileContext> from {} {
+    api.log_context.clone()
+}
+
+/// Submit an application event identifier and public, bounded tags. Never
+/// pass raw payloads, errors or credentials. A full or closed sink returns false.
+pub fn ApiClient.log_reconcile(api: ApiClient, message: str, fields: Map<str, str>) -> bool {
+    let logger = ReconcileLogger { observer: api.observer, info: api.log_context }
+    logger.log_reconcile(message, fields)
+}
+
+/// A borrowed handle scoped to one callback. A typed worker never serializes
+/// the application key, so its namespace and name are both empty.
+pub struct ReconcileLogger {
+    priv observer: Option<view Observer>,
+    priv info: view Option<ReconcileContext>,
+}
+
+pub fn ReconcileLogger.reconcile_context(logger: ReconcileLogger) -> Option<ReconcileContext> from {} {
+    logger.info.to_owned()
+}
+
+/// Submit a public event and tags. Returns false when disabled or unavailable.
+pub fn ReconcileLogger.log_reconcile(logger: ReconcileLogger, message: str, fields: Map<str, str>) -> bool {
+    let .Some(info) = logger.info else { return false }
+    let .Some(observer) = logger.observer else { return false }
+    let .Some(sink) = observer.lifecycle.log_sink else { return false }
+    if !log_identifier(message) || !valid_log_fields(fields) { return false }
+    let tags = observer.lifecycle.log_fields.clone()
+    if tags.len() + fields.len() > 16 { return false }
+    for key in fields.keys() {
+        if tags.contains(key) { return false }
+        tags.insert(key.clone(), fields.get_cloned(key) ?? return false)
+    }
+    let record = attempt_record(info, "application", move tags)
+    record.message = message.clone()
+    emit_attempt(sink, move record)
+}

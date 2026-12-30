@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+test "reconcile log channels correlate typed application messages with scoped attempts and never expose errors" {
+    let sink = std.sync.Channel.new<ReconcileLog>(4)
+    defer std.sync.Channel.release(move sink)
+    let lifecycle = new_lifecycle(1)
+    lifecycle.controllers.push(controller_metrics("test"))
+    lifecycle.log_sink = .Some(.Direct { sink })
+    lifecycle.log_fields.insert("component", "public")
+    let observer = Observer { lifecycle, id: 0 }
+    let config = Registration.new("8001", Resource { version: "v1", kind: "ConfigMap", ns: "dev+prod" }, "")
+    let pool = Pool {
+        observer, config, limit: 1,
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(0),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    let .Some(info) = start_log(pool, "prod/test", 12) else { assert false; return }
+    assert info.ns == "prod" && info.name == "test" && info.controller == "test"
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        assert api.reconcile_context().is_none()
+        api.observer = .Some(observer)
+        api.log_context = .Some(info.clone())
+        let .Some(active) = api.reconcile_context() else { assert false; return }
+        assert active.reconcile_id == info.reconcile_id
+        let tags = Map.new<str, str>()
+        tags.insert("action", "publish")
+        assert api.log_reconcile("notify", tags)
+        assert !api.log_reconcile("raw error text", tags)
+        tags.insert("component", "override")
+        assert !api.log_reconcile("notify", tags)
+    }
+    finish_log(lifecycle, info, .Failed { error: Error.terminal("sensitive") }, 33, false)
+    let .Some(next) = start_log(pool, "prod/test", 12) else { assert false; return }
+    assert next.reconcile_id != info.reconcile_id
+    // Neither a full nor a closed channel stalls the worker.
+    finish_log(lifecycle, next, .Done, 7, false)
+    std.sync.Channel.close(sink)
+    finish_log(lifecycle, next, .Done, 7, false)
+    for event in ["start", "application", "finish"] {
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        assert record.event == event && record.reconcile_id == info.reconcile_id
+        assert record.fields.get_cloned("component") == .Some("public")
+        assert !std.json.encode(record).contains("sensitive")
+        if event == "application" { assert record.message == "notify" && record.fields.get_cloned("action") == .Some("publish") }
+        if event == "finish" { assert record.terminal == .Some(true) && record.elapsed_nanos == .Some(33) }
+    }
+}
+
+test "typed route logs correlate delayed calls without serializing an application key" {
+    let sink = std.sync.Channel.new<ReconcileLog>(8)
+    defer std.sync.Channel.release(move sink)
+    let lifecycle = new_lifecycle(1)
+    lifecycle.controllers.push(controller_metrics("partition"))
+    lifecycle.controllers.push(controller_metrics("partition/typed"))
+    lifecycle.typed_stages = 1
+    lifecycle.log_sink = .Some(.Direct { sink })
+    lifecycle.log_fields.insert("component", "public")
+    let observer = Observer { lifecycle, id: 1, name: "partition" }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let route = manager.register_typed<str>("partition", route_source("8001"), TypedController {})?
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    assert input.send(TypedRequest { key: "private-key" }).is_ok()
+    std.sync.Channel.close(input)
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.typed_observer = .Some(observer)
+        let result = try route.run_managed_with_context(api, input, "partition") { key, logger =>
+            let tags = Map.new<str, str>()
+            if logger.reconcile_context() is .Some(context) { tags.insert("attempt", context.reconcile_id.clone()) }
+            let _ = logger.log_reconcile("partition-work", tags)
+            if calls.fetch_add(1, .SeqCst) == 0 { Result.Ok(ReconcileResult { requeue_after_ms: 1 }) }
+            else { Result.Err(Error.terminal(key)) }
+        }
+        assert result is .Err(err) && err.message == "typed input closed while manager running"
+        assert calls.load(.SeqCst) == 2
+        let plain = route.input()
+        defer std.sync.Channel.release(move plain)
+        assert plain.send(TypedRequest { key: "private-key" }).is_ok()
+        std.sync.Channel.close(plain)
+        let _ = try route.run_managed(api, plain, "partition") { _key => Result.Ok(ReconcileResult {}) }
+    }
+    let id = ""
+    for expected in ["requeue_after", "error", "success"] {
+        for event in ["start", "application", "finish"] {
+            if expected == "success" && event == "application" { continue }
+            let .Ok(record) = sink.try_recv() else { assert false; return }
+            if event == "start" {
+                assert !record.reconcile_id.is_empty() && record.reconcile_id != id
+                id = record.reconcile_id.clone()
+            }
+            assert record.controller == "partition/typed" && record.name == "" && record.ns == ""
+            assert record.event == event && record.reconcile_id == id
+            assert record.fields.get_cloned("component") == .Some("public")
+            assert !std.json.encode(record).contains("private-key")
+            if event == "application" { assert record.fields.get_cloned("attempt") == .Some(id.clone()) }
+            if event == "finish" {
+                assert record.result == expected && record.terminal == .Some(expected == "error")
+                assert record.elapsed_nanos.is_some() && record.timed_out == .Some(false)
+            }
+        }
+    }
+}

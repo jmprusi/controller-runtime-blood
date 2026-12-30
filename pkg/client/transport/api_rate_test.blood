@@ -1,0 +1,79 @@
+namespace mirror.runtime
+
+test "API rate validates options and keeps queue limits separate" {
+    let m = Manager.operators()
+    let flags = Vec.new<str>()
+    let args: Vec<str> = ["--api-burst=100000", "--api-qps=1", "--reconcile-qps=10", "--retry-qps=4"]
+    let _ = m.options(args, mut flags)?
+    assert m.api_qps == 1 && m.api_burst == 100000
+    assert flags == ["--reconcile-qps=10", "--retry-qps=4"]
+    for input in ["", "+2", "-1", "1.5", "1_2", "0", "100001", "18446744073709551616"] {
+        assert (try api_rate_value(input)).is_err()
+    }
+    assert (try validate_api_rate(0, 1)).is_err()
+    validate_api_rate(0, 0)?
+    validate_api_rate(100000, 100000)?
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let local = script.client()
+        defer ApiClient.close(move local)
+        assert (try local.set_api_rate(1, 0)).is_err()
+    }
+}
+
+test "API rate token bucket bounds idle refill and never advances while waiting" {
+    let tokens = api_tokens(3, 2)
+    assert take_api_token(mut tokens, 1) == 0
+    assert take_api_token(mut tokens, 1) == 0
+    assert take_api_token(mut tokens, 1) == 333333335
+    assert take_api_token(mut tokens, 333333334) == 333333335
+    assert take_api_token(mut tokens, 333333335) == 0
+    assert take_api_token(mut tokens, 10000000000) == 0
+    assert take_api_token(mut tokens, 10000000000) == 0
+    assert take_api_token(mut tokens, 10000000000) == 10333333334
+    let single = api_tokens(1, 0)
+    assert take_api_token(mut single, 1000) == 0
+    assert take_api_token(mut single, 1000) == 1000001000
+}
+
+priv fn rate_snapshot(api: ApiClient) -> u64 {
+    let .Some(rate) = api.connection.rate else { return 0 }
+    rate.with { gate =>
+        let .Ok(tokens) = gate.try_recv() else { return 0u64 }
+        let _ = gate.try_send(tokens)
+        tokens.next
+    }
+}
+
+test "API rate belongs to every session after template close and is restored by cancellation" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let issued: u64 = 0
+        let pool = {
+            let api = pool_template()
+            defer ApiClient.close(move api)
+            assert (try api.set_api_rate(0, 0)).is_err()
+            api.set_api_rate(1, 0)?
+            assert (try api.set_api_rate(10, 1)).is_err()
+            wait_for_api(mut api.connection)?
+            issued = rate_snapshot(api)
+            assert issued > 0
+            api.pool(2)?
+        }
+        defer ApiClientPool.close(move pool)
+        let handle = pool.borrow()
+        let timed = try {
+            with_timeout(std.time.millis(20)) {
+                let _ = try handle.with_client<bool> { mut session =>
+                    provide { std.sys.Poll.Live } { (try wait_for_api(mut session.connection)).is_ok() }
+                }
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert timed
+        for _ in 0..2 {
+            let next = handle.with_client<u64> { mut session => rate_snapshot(session) }?
+            assert next == issued
+        }
+    }
+}

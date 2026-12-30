@@ -1,0 +1,40 @@
+namespace mirror.runtime
+
+test "metadata sources are explicit and cannot hide an object root" {
+    let m = Manager.operators()
+    let root = Resource { version: "apps/v1", kind: "Deployment", ns: "*" }
+    let config = Registration.new("8001", root, "")
+    config.watching = true
+    config.cached = true
+    m.register_operator("objects", move config)?
+    m.owns("objects", "apps/v1", "ReplicaSet")?
+    assert (try m.watch_metadata("missing", "apps/v1", "ReplicaSet")).is_err()
+    assert (try m.watch_metadata("objects", "apps/v1", "Deployment")).is_err()
+    assert (try m.watch_metadata("objects", "v1", "Pod")).is_err()
+    m.watch_metadata("objects", "apps/v1", "ReplicaSet")?
+    assert (try m.watch_metadata("objects", "apps/v1", "ReplicaSet")).is_err()
+    assert (try m.watch_dynamic_metadata("objects", "apps/v1", "ReplicaSet")).is_err()
+    m.watch_dynamic_metadata("objects", "v1", "ConfigMap")?
+    assert (try validate_sources(m.entries[0], false)).is_err()
+    validate_sources(m.entries[0], true)?
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert watch_options(m.entries[0].sources, cm) is .Some(opts) && opts.metadata_only
+    assert watch_options(m.entries[0].sources, root).is_none()
+    m.owns("objects", "v1", "ConfigMap")?
+    assert (try validate_sources(m.entries[0], true)).is_err()
+}
+
+test "metadata watch advances bookmarks and projects a full fallback before publication" {
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let frames = WatchBuffer { pending: std.bytes.Bytes.new(), metadata_only: true }
+    let version = "1"
+    frames.pending.push_str(r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"2"}}}"#)
+    assert next_watch_frame(mut frames, resource, false, mut version)? is .More
+    assert version == "2"
+    frames.pending.push_str(r#"{"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"dev","resourceVersion":"3","uid":"uid-3"},"data":{"note":"private"}}}"#)
+    let .Item { obj, deleted } = next_watch_frame(mut frames, resource, false, mut version)? else { assert false; return }
+    assert version == "3" && !deleted && obj.metadata.uid == "uid-3"
+    assert obj.kind == "ConfigMap" && obj.version == "v1" && obj.data.is_none()
+    assert document(obj.raw)?.get_field("data")?.is_none()
+    assert document(obj.raw)?.field("kind")?.as_str()? == "PartialObjectMetadata"
+}

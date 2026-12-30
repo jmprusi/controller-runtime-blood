@@ -1,0 +1,61 @@
+namespace mirror.runtime
+
+@derive(Copy)
+priv struct TestRequestMapping {}
+impl Reconciler for TestRequestMapping {}
+impl Managed for TestRequestMapping {
+    fn predicate(r: TestRequestMapping) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_mapping(r: TestRequestMapping, resource: Resource) -> Option<fn(Object) -> Vec<RequestKey>> {
+        if resource.kind != "ConfigMap" { return .None }
+        .Some(test_mapped_keys)
+    }
+}
+
+priv fn test_mapped_keys(obj: Object) -> Vec<RequestKey> from {} {
+    let name = if obj.metadata.version == "1" { "beta" } else { "alpha" }
+    let key = RequestKey { ns: obj.metadata.ns.clone(), name }
+    [key.clone(), key, RequestKey { ns: "prod", name: "cross" }, RequestKey { ns: "dev", name: "../bad" }]
+}
+
+test "direct request mappings skip out-of-scope targets and coalesce updates without an existing root" {
+    let resource = Resource { version: "v1", kind: "Pod", ns: "dev+prod" }
+    let config = Registration.requests("1234", resource, "role=primary")
+    config.watching = true
+    let m = Manager.new<TestRequestMapping>()
+    m.share_informers = true
+    let child = Resource { version: "v1", kind: "ConfigMap", ns: resource.ns.clone() }
+    let secret = Resource { version: "v1", kind: "Secret", ns: resource.ns.clone() }
+    m.register("keys", move config, TestRequestMapping {})?
+    assert (try m.map_requests("keys", resource)).is_err()
+    assert (try m.map_requests("keys", secret)).is_err()
+    assert (try m.map_requests("keys", Resource { version: "v1", kind: "ConfigMap", ns: "*" })).is_err()
+    m.map_requests("keys", child)?
+    assert (try m.map_request_field("keys", child, "spec.groups")).is_err()
+    m.map_request_field("keys", secret, "spec.groups")?
+    m.map_fields("keys", "v1", "Service", FieldPaths { event: "metadata.name", root: "metadata.name" })?
+    let mappings = prepare_mappings(m.entries[0].mappings, TestRequestMapping {})?
+    assert mappings.pairs.len() == 1
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev+prod", false), cached: true, keyed: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    let old = dynamic_item("secondary", "1")
+    let next = dynamic_item("secondary", "2")
+    route_secondary(mut src, mut mappings, 1, .Some(old), .Some(next))?
+    assert src.queue.take(0) == .Some("dev/alpha")
+    assert src.queue.finish("dev/alpha")
+    assert src.queue.take(0) == .Some("dev/beta")
+    assert src.queue.finish("dev/beta")
+    assert src.queue.pending() == 0 && src.live.is_empty()
+    route_secondary(mut src, mut mappings, 1, .Some(next), .None)?
+    assert src.queue.take(0) == .Some("dev/alpha")
+    assert src.queue.finish("dev/alpha")
+    let event = reader_item("s", "3", r#"["absent","absent","bad/name",""]"#)
+    route_secondary(mut src, mut mappings, 2, .None, .Some(event))?
+    assert src.queue.take(0) == .Some("dev/absent")
+    assert src.queue.finish("dev/absent")
+    // Existing joins retain root membership and ignore this missing root.
+    route_secondary(mut src, mut mappings, 3, .None, .Some(event))?
+    assert src.queue.pending() == 0
+}

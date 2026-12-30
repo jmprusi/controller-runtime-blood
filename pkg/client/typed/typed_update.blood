@@ -1,0 +1,83 @@
+namespace mirror.runtime
+
+/// Options for one parent or status PUT. The client default field owner
+/// applies when omitted. A scoped dry run cannot be disabled here.
+pub struct UpdateOptions {
+    pub field_manager: str = "",
+    pub field_validation: str = "",
+    pub dry_run: bool = false,
+}
+
+/// Overlay typed changes on a complete unmodified observation, then PUT
+/// the full object at its original revision. Never use a stripped cache
+/// row or a redacted response as the source for a full replacement.
+/// Metadata and status changes are forbidden. Conflicts are not retried.
+///
+/// Returns the server's new typed observation. None means no change (no
+/// request) or a dry run with no returned object, as in ApiFake.
+pub fn ApiClient.update_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, observed: Object,
+    desired: T, options: UpdateOptions) -> Option<TypedObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    typed_put(mut api, binding, observed, desired, options, false)?
+}
+
+/// As update_typed, but accept only status edits and PUT to /status.
+/// Pass the whole-object projection. Reuse the acknowledgment from any
+/// preceding parent update to avoid submitting a stale resourceVersion.
+pub fn ApiClient.update_status_typed<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, observed: Object,
+    desired: T, options: UpdateOptions) -> Option<TypedObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    typed_put(mut api, binding, observed, desired, options, true)?
+}
+
+priv fn typed_put<T: std.Json>(mut api: ApiClient, binding: TypedResource<T>, observed: Object, desired: T,
+    options: UpdateOptions, status_only: bool) -> Option<TypedObject<T>> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = observed.operation("update")
+    op.status = status_only
+    op.manager = options.field_manager.clone()
+    op.field_validation = options.field_validation.clone()
+    op.dry_run = options.dry_run || api.defaults.dry_run
+    if !op.manager.is_empty() && !valid_field_manager(op.manager) { fail Error { message: "invalid update field manager" } }
+    validate_op(op)?
+    let .Some(body) = typed_update_body(binding, observed, desired, status_only)? else { return .None }
+    // A namespace default must not reinterpret a cluster observation as
+    // namespaced. Resolve its original scope first, as in create_typed.
+    if op.ns.is_empty() && !api.defaults.ns.is_empty() { let _ = resolve_target(mut api, op)? }
+    let raw = api.execute(op, body)?
+    if op.dry_run && raw.is_empty() { return .None }
+    let doc = document(raw)?
+    check_transform_names(doc, false)?
+    check_created_keys(doc.field("metadata")?, ["name", "namespace", "uid", "resourceVersion"])?
+    let updated = applied_object(op, raw, observed.metadata.uid)?
+    .Some(binding.observe(move updated)?)
+}
+
+// Share the projection safety checks with merge_typed. Only the PUT path
+// needs to materialize the result and restore a list item's omitted GVK.
+priv fn typed_update_body<T: std.Json>(binding: TypedResource<T>, observed: Object, desired: T, status_only: bool)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    let source = document(observed.raw)?
+    check_transform_names(source, false)?
+    check_created_keys(source.field("metadata")?, ["name", "namespace", "uid", "resourceVersion"])?
+    let .Some(delta) = typed_merge_patch(binding, observed, desired, status_only)? else { return .None }
+    let patch = if status_only { "{\"status\":$delta}" } else { delta.clone() }
+    let changes = document(patch)?
+    check_transform_names(changes, false)?
+    if changes.get_field("metadata")?.is_some() { fail Error { message: "typed update cannot change metadata" } }
+    let out = std.text.Builder.new()
+    // Omitting a projection default for a field that never existed in
+    // the source can produce a nonempty delta with no actual effect.
+    if !overlay_fields(mut out, source, changes, true)? { return .None }
+    let body = std.text.Builder.finish(move out)
+    if source.get_field("apiVersion")?.is_none() {
+        body = set_review_field(body, "apiVersion", std.json.encode(observed.version))?
+    }
+    if source.get_field("kind")?.is_none() {
+        body = set_review_field(body, "kind", std.json.encode(observed.kind))?
+    }
+    .Some(move body)
+}

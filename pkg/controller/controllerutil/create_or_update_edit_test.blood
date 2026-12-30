@@ -1,0 +1,119 @@
+namespace mirror.runtime
+
+priv const EDIT_STORED: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"u","resourceVersion":"3","generation":1,"managedFields":[{"manager":"other","operation":"Update"}],"annotations":{"other":"keep","obsolete":"yes"},"finalizers":["example.org/hold"]},"spec":{"n":9007199254740993,"message":"first","remove":true},"status":{"ready":false,"drop":true}}"#
+priv const EDIT_AFTER: str = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev","uid":"u","resourceVersion":"3","generation":1,"managedFields":[{"manager":"other","operation":"Update"}],"annotations":{"other":"keep"},"finalizers":["example.org/replacement"],"ownerReferences":[{"apiVersion":"v1","kind":"ConfigMap","name":"parent","uid":"parent-uid"}]},"spec":{"n":9007199254740993,"message":"second"},"status":{"ready":false,"drop":true}}"#
+
+priv fn edit_resource() -> Resource {
+    Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+}
+
+test "full object edit creates a bound named draft, removes fields via PUT and skips a no-op" {
+    let saved = EDIT_AFTER.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#)
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 },
+        ApiStep { method: "POST", path: DEFAULTS_PATH, status: 201, reply: EDIT_STORED },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED },
+        ApiStep { method: "PUT", path: "$DEFAULTS_PATH/x", reply: saved.clone() },
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: saved },
+    ])?
+    defer ApiScript.close(move script)
+    let first = r#"{"message":"first"}"#
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { ns: "dev" }) { mut scoped =>
+            let created = scoped.create_or_update_edit(defaults_resource(), "x") { obj =>
+                assert obj.metadata.uid.is_empty() && obj.metadata.version.is_empty()
+                assert obj.metadata.ns == "dev" && obj.metadata.name == "x"
+                set_review_field(obj.raw, "spec", first)?
+            }?
+            assert created.operation == .Created
+            let updated = scoped.create_or_update_edit(defaults_resource(), "x") { obj =>
+                assert obj.raw == EDIT_STORED
+                EDIT_AFTER
+            }?
+            assert updated.operation == .Updated && updated.object.metadata.version == "4"
+            let same = scoped.create_or_update_edit(defaults_resource(), "x") { obj => obj.raw.clone() }?
+            assert same.operation == .Unchanged
+        }?
+    }
+    let calls = script.verify()?
+    assert calls.len() == 6
+    let created = document(calls[2].body)?
+    assert created.field("metadata")?.field("namespace")?.as_str()? == "dev"
+    assert created.field("spec")?.field("message")?.as_str()? == "first"
+    assert calls[4].body == EDIT_AFTER
+}
+
+test "full object edit rejects protected fields malformed documents and unsafe owners" {
+    let old = Object.from_json(EDIT_STORED)?
+    let parent = r#"{"apiVersion":"v1","kind":"ConfigMap","name":"parent","uid":"parent-uid"}"#
+    for raw in [
+        "", "{}", "[]", EDIT_AFTER.replace("Greeting", "Other"), EDIT_AFTER.replace("lab.example/v1", "lab.example/v2"),
+        EDIT_AFTER.replace(r#""name":"x""#, r#""name":"y""#), EDIT_AFTER.replace("dev", "qa"),
+        EDIT_AFTER.replace(r#""uid":"u""#, r#""uid":"other""#), EDIT_AFTER.replace(r#""resourceVersion":"3""#, r#""resourceVersion":"4""#),
+        EDIT_AFTER.replace(r#""generation":1"#, r#""generation":2"#),
+        EDIT_AFTER.replace(r#""generation":1"#, r#""deletionTimestamp":"2026-01-01T00:00:00Z","generation":1"#),
+        EDIT_AFTER.replace(r#""manager":"other""#, r#""manager":"override""#),
+        EDIT_AFTER.replace(r#""managedFields":[{"manager":"other","operation":"Update"}],"#, ""),
+        EDIT_AFTER.replace(r#""other":"keep""#, r#""other":42"#),
+        EDIT_AFTER.replace(r#""example.org/replacement""#, r#""invalid key""#),
+        EDIT_AFTER.replace(r#""example.org/replacement""#, r#""one","one""#),
+        EDIT_AFTER.replace(r#""message":"second""#, r#""message":"second","mess\u0061ge":null"#),
+        EDIT_AFTER.replace(r#""status":"#, r#""Status":{},"status":"#),
+        EDIT_AFTER.replace(r#""metadata":"#, r#""MetaData":{},"metadata":"#),
+        EDIT_AFTER.replace(parent, "$parent,$parent"), EDIT_AFTER.replace("parent-uid", "u"),
+        EDIT_AFTER.replace("parent-uid", ""), EDIT_AFTER.replace(parent, r#"{"uid":"other"}"#),
+        EDIT_AFTER.replace(parent, r#"{"apiVersion":"v1","kind":"Pod","name":"a","uid":"a","controller":true},{"apiVersion":"v1","kind":"Pod","name":"b","uid":"b","controller":true}"#),
+    ] {
+        let parsed: Option<std.json.Cursor> = try document(raw)
+        let .Some(doc) = parsed else { continue }
+        let rejected: Option<()> = try validate_named_edit(old, doc)
+        assert rejected.is_none()
+    }
+}
+
+test "full object edit callback and key failures send no writes even on a miss" {
+    let live = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: EDIT_STORED }
+    let missing = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", status: 404 }
+    let deleting = EDIT_STORED.replace(r#""generation":1"#, r#""generation":1,"deletionTimestamp":"2026-01-01T00:00:00Z""#)
+    let terminating = ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: deleting }
+    let script = ApiScript.new([defaults_discovery(), live.clone(), live.clone(), live.clone(), live,
+        missing.clone(), missing, terminating.clone(), terminating])?
+    defer ApiScript.close(move script)
+    let calls = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let key = edit_resource()
+        let moved: Option<CreateOrPatchResult> = try api.create_or_patch_edit(key, "x") { obj =>
+            obj.raw.replace(r#""name":"x""#, r#""name":"other""#)
+        }
+        let renamed: Option<CreateOrPatchResult> = try api.create_or_update_edit(key, "x") { obj =>
+            obj.raw.replace("dev", "qa")
+        }
+        let status: Option<CreateOrPatchResult> = try api.create_or_update_edit(key, "x") { obj =>
+            obj.raw.replace("false", "true")
+        }
+        let null_value: Option<CreateOrPatchResult> = try api.create_or_patch_edit(key, "x") { obj =>
+            obj.raw.replace(r#""first""#, "null")
+        }
+        assert moved.is_none() && renamed.is_none() && status.is_none() && null_value.is_none()
+        let failed: Option<CreateOrPatchResult> = try api.create_or_patch_edit(key, "x") { _ =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            fail Error { message: "declined edit" }
+        }
+        let denied: Option<CreateOrPatchResult> = try api.create_or_update_edit(key, "x") { _ =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            fail Error { message: "declined edit" }
+        }
+        assert failed.is_none() && denied.is_none()
+        let a = api.create_or_patch_edit(key, "x") { _ => fail Error { message: "must not run" } }?
+        let b = api.create_or_update_edit(key, "x") { _ => fail Error { message: "must not run" } }?
+        assert a.operation == .Terminating && b.operation == .Terminating
+    }
+    assert calls.load(.SeqCst) == 2
+    assert script.verify()?.len() == 9
+}

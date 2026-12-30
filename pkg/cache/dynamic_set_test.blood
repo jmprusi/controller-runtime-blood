@@ -1,0 +1,113 @@
+namespace mirror.runtime
+
+priv fn watch_set_item(name: str, rv: str, groups: str, zone: str) -> Object from {} {
+    let item = dynamic_item(name, rv)
+    item.raw = "{\"spec\":{\"groups\":$groups,\"zone\":\"$zone\"}}"
+    item
+}
+
+priv fn set_event(feeds: SharedFeeds, name: str, rv: str, groups: str, zone: str) -> Vec<DynamicTrigger> from {} fails { Error } {
+    dynamic_publish(feeds, 0, 1, .Upsert { obj: watch_set_item(name, rv, groups, zone) })?
+}
+
+test "dynamic watch set backfills indexes and combines names and field matches once" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let peer = CacheReader { feeds, id: 1, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let empty = WatchSet { names: ["", ""] }
+    empty.fields.insert("spec.groups", ["", ""])
+    assert reader.watch_set(resource, empty, root)?
+    assert dynamic_request(feeds, 0).is_none()
+
+    // Both indexes must include the objects synced for the earlier name watch.
+    assert !peer.watch_object(resource, "overlap", root)?
+    let initial = watch_set_item("overlap", "1", r#"["blue","red"]"#, "west")
+    let listed = dynamic_publish(feeds, 0, 1, .Replace { items: [initial] })?
+    assert listed.len() == 1 && listed[0].id == 1
+    let set = WatchSet { names: ["overlap", "direct", "", "direct"] }
+    set.fields.insert("spec.groups", ["blue", "red", "", "blue"])
+    set.fields.insert("spec.zone", ["west", "north", "west"])
+    set.fields.insert("spec.empty", [""])
+    assert reader.watch_set(resource, set, root)?
+    assert set.names == ["overlap", "direct", "", "direct"]
+    let .Some(groups) = set.fields.get_cloned("spec.groups") else { assert false; return }
+    assert groups == ["blue", "red", "", "blue"]
+    set.names[1] = "mutated"
+    set.fields.insert("spec.groups", ["changed"])
+    let query = CacheQuery {}
+    query.fields.insert("spec.groups", "blue")
+    query.fields.insert("spec.zone", "west")
+    let items = reader.list(resource, query)?
+    assert items.len() == 1 && items[0].metadata.name == "overlap"
+
+    let mixed = set_event(feeds, "overlap", "2", r#"["blue","blue","red"]"#, "north")?
+    assert mixed.len() == 2 && mixed[0].id == 0 && mixed[1].id == 1
+    assert dynamic_valid(feeds, mixed[0]) && dynamic_valid(feeds, mixed[1])
+    assert set_event(feeds, "direct", "1", "null", "south")?.len() == 1
+    assert set_event(feeds, "group-only", "1", r#""red""#, "south")?.len() == 1
+    assert set_event(feeds, "zone-only", "1", "null", "west")?.len() == 1
+    assert set_event(feeds, "mutated", "1", r#""changed""#, "red")?.is_empty()
+    assert set_event(feeds, "group-only", "2", "null", "south")?.len() == 1
+    assert set_event(feeds, "group-only", "3", "null", "south")?.is_empty()
+    assert reader.watch_set(resource, empty, root)?
+    let remaining = set_event(feeds, "overlap", "3", r#""red""#, "west")?
+    assert remaining.len() == 1 && remaining[0].id == 1
+    assert dynamic_request(feeds, 1).is_none()
+    assert peer.watch_object(resource, "", root)?
+    assert dynamic_request(feeds, 0).is_none()
+}
+
+test "dynamic watch set replacement preserves equivalent revisions and rejects partial changes" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let original = WatchSet { names: ["retain", "drop"] }
+    original.fields.insert("spec.groups", ["blue", "red"])
+    original.fields.insert("spec.zone", ["west", "north"])
+    assert !reader.watch_set(resource, original, root)?
+    let wakes = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert wakes.len() == 1
+    let equivalent = WatchSet { names: ["drop", "retain", "drop", ""] }
+    equivalent.fields.insert("spec.zone", ["north", "west", "north"])
+    equivalent.fields.insert("spec.groups", ["red", "", "blue"])
+    equivalent.fields.insert("spec.empty", [])
+    assert reader.watch_set(resource, equivalent, root)?
+    assert dynamic_valid(feeds, wakes[0])
+
+    let bad_name = WatchSet { names: ["changed", "../bad"] }
+    bad_name.fields.insert("spec.groups", ["added"])
+    let bad_path = WatchSet { names: ["changed"] }
+    bad_path.fields.insert("spec.groups", ["added"])
+    bad_path.fields.insert("spec..invalid", ["bad"])
+    let empty_path = WatchSet {}
+    empty_path.fields.insert("", ["bad"])
+    for bad in [bad_name, bad_path, empty_path] {
+        assert (try reader.watch_set(resource, bad, root)).is_err()
+        assert dynamic_valid(feeds, wakes[0])
+    }
+    assert set_event(feeds, "changed", "1", r#""added""#, "south")?.is_empty()
+    assert set_event(feeds, "drop", "1", "null", "south")?.len() == 1
+    assert set_event(feeds, "old-field", "1", r#""blue""#, "south")?.len() == 1
+
+    let next = WatchSet { names: ["retain", "add"] }
+    next.fields.insert("spec.groups", ["green", "red"])
+    next.fields.insert("spec.zone", ["west", "east"])
+    assert reader.watch_set(resource, next, root)?
+    assert !dynamic_valid(feeds, wakes[0]) && dynamic_current(feeds, 0, 1)
+    assert set_event(feeds, "drop", "2", r#""blue""#, "north")?.is_empty()
+    assert set_event(feeds, "retain", "1", "null", "south")?.len() == 1
+    assert set_event(feeds, "add", "1", "null", "south")?.len() == 1
+    assert set_event(feeds, "new-field", "1", r#""green""#, "east")?.len() == 1
+    assert set_event(feeds, "kept-field", "1", r#""red""#, "west")?.len() == 1
+    assert dynamic_publish(feeds, 0, 1, .Expired)?.is_empty()
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 1
+    assert reader.watch_set(resource, WatchSet {}, root)?
+    assert dynamic_request(feeds, 0).is_none()
+}

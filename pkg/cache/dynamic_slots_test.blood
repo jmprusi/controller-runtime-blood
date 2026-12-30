@@ -1,0 +1,109 @@
+namespace mirror.runtime
+
+test "named slots overlap, keep unchanged revisions and prune only the affected controller" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let peer = CacheReader { feeds, id: 1, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object(resource, "red", root)?
+    assert !reader.watch_object_slot(resource, "left", "red", root)?
+    assert !reader.watch_field_slot(resource, "right", "spec.groups", ["east", "west"], root)?
+    assert !peer.watch_object_slot(resource, "left", "peer", root)?
+    assert dynamic_request(feeds, 1).is_none() && !is_ready(lifecycle)
+    let snapshot = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+    assert snapshot.len() == 2 && is_ready(lifecycle)
+    let overlap = set_event(feeds, "red", "1", r#""west""#, "outer")?
+    assert overlap.len() == 1 && overlap[0].id == 0
+    let equivalent = WatchSet {}
+    equivalent.fields.insert("spec.groups", ["west", "", "east", "west"])
+    for i in 0..10 { assert reader.watch_set_slot(resource, "right", equivalent, root)? }
+    assert dynamic_valid(feeds, snapshot[0]) && dynamic_valid(feeds, overlap[0])
+    for name in ["", "NO", "bad.slot", "bad/path", "-", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        assert (try reader.unwatch_slot(resource, name, root)).is_err()
+    }
+    assert reader.unwatch_slot(resource, "missing", root)?
+    assert reader.watch_object(resource, "", root)?
+    assert reader.unwatch_slot(resource, "left", root)?
+    assert dynamic_valid(feeds, overlap[0])
+    assert reader.watch_object_slot(resource, "right", "blue", root)?
+    assert !dynamic_valid(feeds, snapshot[0]) && !dynamic_valid(feeds, overlap[0])
+    assert dynamic_valid(feeds, snapshot[1])
+    assert set_event(feeds, "red", "2", r#""west""#, "outer")?.is_empty()
+    let blue = set_event(feeds, "blue", "1", "null", "outer")?
+    assert blue.len() == 1 && blue[0].id == 0
+    let theirs = set_event(feeds, "peer", "1", "null", "outer")?
+    assert theirs.len() == 1 && theirs[0].id == 1
+    assert reader.watch_object_slot(resource, "left", "another", root)?
+    let stale = root.clone()
+    stale.metadata.uid = "earlier"
+    dynamic_forget(feeds, 0, stale)
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 2
+    dynamic_observe(feeds, 0, stale, true)
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 1
+    assert feeds.dynamic.state.with { mut state => state.sources[0].by_match.len() == 1 }
+    assert peer.unwatch_slot(resource, "left", root)?
+    assert dynamic_request(feeds, 0).is_none() && is_ready(lifecycle)
+}
+
+test "slot fanout coalesces by root without losing a sibling on rebind" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(1))
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object_slot(resource, "first", "a", root)?
+    assert !reader.watch_object_slot(resource, "second", "b", root)?
+    assert dynamic_publish(feeds, 0, 1, .Replace { items: [] })?.len() == 1
+    let a = set_event(feeds, "a", "1", "null", "east")?
+    let b = set_event(feeds, "b", "1", "null", "east")?
+    assert a.len() == 1 && b.len() == 1
+    for i in 0..8 {
+        queue_batch(feeds, a, 0, 1)
+        queue_batch(feeds, b, 0, 1)
+    }
+    assert feeds.dynamic.state.with { mut state => state.inboxes[0].order.len() == 1 }
+    assert reader.watch_object_slot(resource, "first", "new", root)?
+    assert reader.watch_object_slot(resource, "first", "a", root)?
+    assert !dynamic_valid(feeds, a[0]) && dynamic_valid(feeds, b[0])
+    queue_batch(feeds, a, 0, 1)
+    let batch = test_drain(feeds, 0, true)
+    assert batch.len() == 1 && dynamic_valid(feeds, batch[0])
+    queue_batch(feeds, b, 0, 1)
+    assert reader.unwatch_slot(resource, "second", root)?
+    assert feeds.dynamic.state.with { mut state => state.inboxes[0].pending.is_empty() }
+    assert reader.watch_field_slot(resource, "third", "spec.zone", ["west"], root)?
+    assert reader.watch_set_slot(resource, "fourth", WatchSet { names: ["a"] }, root)?
+    let updated = set_event(feeds, "a", "2", "null", "west")?
+    assert updated.len() == 1
+    queue_batch(feeds, updated, 0, 1)
+    dynamic_forget(feeds, 0, root)
+    assert dynamic_request(feeds, 0).is_none() && test_drain(feeds, 0, true).is_empty()
+}
+
+test "slot names are local to the target and a surviving slot retains a worker pin" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let other = Resource { version: "v1", kind: "Secret", ns: "dev" }
+    assert !reader.watch_object_slot(resource, "one", "a", root)?
+    assert !reader.watch_object_slot(other, "one", "b", root)?
+    assert !reader.watch_object_slot(resource, "two", "b", root)?
+    let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("a", "1")] })?
+    assert initial.len() == 1
+    assert reader.watch_object_slot(resource, "two", "b", root)?
+    assert reader.unwatch_slot(resource, "one", root)?
+    assert dynamic_current(feeds, 1, 2)
+    dynamic_observe(feeds, 0, root, false)
+    assert !dynamic_current(feeds, 0, 1) && !dynamic_current(feeds, 1, 2) && is_ready(lifecycle)
+    assert reader.get(resource, "a")?.is_some()
+    unpin_dynamic(reader)
+    assert (try reader.get(resource, "a")).is_err()
+}

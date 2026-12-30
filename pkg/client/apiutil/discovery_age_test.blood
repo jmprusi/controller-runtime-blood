@@ -1,0 +1,73 @@
+namespace mirror.runtime
+
+test "discovery age expires related aliases, version preference and routes at exactly the interval" {
+    let script = ApiScript.new([live_index_step(MAPPER_STABLE), live_index_step(LIVE_REPLACEMENT)])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.set_discovery_ttl(20)
+        assert api.kind_for(live_query("person"))?.resource == "people"
+        api.groups.insert(MAPPER_GROUP.clone(), ["$MAPPER_GROUP/v1"])
+        let .Some(epoch) = api.discovery_age.started else { assert false; return }
+        api.set_discovery_ttl(20)
+        expire_discovery_at(mut api, epoch + 19_999_999)
+        assert api.groups.len() == 1 && api.discovered.len() == 1 && api.mapper_indexes.len() == 1
+        assert api.kind_for(live_query("person"))?.namespaced
+        expire_discovery_at(mut api, epoch + 20_000_000)
+        assert api.groups.is_empty() && api.discovered.is_empty() && api.mapper_indexes.is_empty()
+        assert api.rest_mapping(MAPPER_GROUP, "Member", ["v1"])?.resource == "members"
+        api.set_discovery_ttl(0)
+        expire_discovery_at(mut api, epoch + 100_000_000)
+        assert !api.kind_for(live_query("members"))?.namespaced
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "discovery age enabling drops undated hits and a failed refresh cannot send a stale object request" {
+    let denied = live_index_step(r#"{"kind":"Status","code":403,"reason":"Forbidden"}"#)
+    denied.status = 403
+    let script = ApiScript.new([live_index_step(MAPPER_STABLE), move denied, live_index_step(LIVE_REPLACEMENT),
+        ApiStep { method: "GET", path: "/apis/$MAPPER_GROUP/v1/members/a", status: 404 }])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        assert api.kind_for(live_query("person"))?.namespaced
+        api.set_discovery_ttl(100)
+        let before = Resource { version: "$MAPPER_GROUP/v1", kind: "Member", ns: "dev" }
+        let denied_status = try {
+            let _ = api.get_object(before, "a")?
+            false
+        } catch {
+            Error { code, .. } => code == 403,
+            unexpected => fail unexpected,
+        }
+        assert denied_status
+        assert api.discovered.is_empty() && api.mapper_indexes.is_empty()
+        let after = Resource { version: "$MAPPER_GROUP/v1", kind: "Member" }
+        assert api.get_object(after, "a")?.is_none()
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "discovery age is independent per pool member and preserved over repeated checkouts" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        api.set_discovery_ttl(5)
+        expire_discovery_at(mut api, 55)
+        let pool = api.pool(2)?
+        defer ApiClientPool.close(move pool)
+        for i in 0..4 {
+            let passed = pool.with_client<bool> { mut session =>
+                let prior = session.discovery_age.started
+                expire_discovery_at(mut session, 100 + i)
+                session.discovery_age.ttl_ms == 5 && if i < 2 { prior.is_none() }
+                    else { prior is .Some(epoch) && epoch == 98 + i }
+            }?
+            assert passed
+        }
+        assert api.discovery_age.started == .Some(55)
+    }
+}

@@ -1,0 +1,115 @@
+namespace mirror.runtime
+
+test "wildcard namespace filters partition a logical source without changing default dimensions" {
+    let m = Manager.operators()
+    m.share_informers = true
+    let resource = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let cfg = Registration.new("8001", resource, "app=web")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    let default_plan = watch_partitions(m.entries[0], resource)
+    assert !default_plan.physical && default_plan.names.len() == 1
+    m.select_namespace_watch("work", "v1", "Pod", "*", WatchSelectors { label: "team=global" })?
+    let fallback_plan = watch_partitions(m.entries[0], resource)
+    assert fallback_plan.physical && fallback_plan.excluded.is_empty()
+    m.select_namespace_watch("work", "v1", "Pod", "qa", WatchSelectors { field: "metadata.name=test" })?
+    m.select_namespace_watch("work", "v1", "Pod", "dev", WatchSelectors { label: "team=dev" })?
+    let e = m.entries[0]
+    let plan = watch_partitions(e, resource)
+    assert plan.excluded == "dev+qa" && std.text.join(plan.names, ",") == "dev,qa,*"
+    let b = Binding {
+        resource, legacy: false, collection: "/api/v1/pods",
+        endpoint: Endpoint { authority: "localhost", token: "", addresses: [], config: .None },
+        selectors: WatchSelectors { label: "tier=base", field: "metadata.name!=old" },
+    }
+    let global = partition_filters(e, b, "*", plan.excluded)
+    assert global.field == "metadata.namespace!=dev,metadata.namespace!=qa,metadata.name!=old"
+    assert global.label == "team=global"
+    let qa = partition_filters(e, b, "qa", plan.excluded)
+    assert qa.label == "tier=base" && qa.field == "metadata.name=test"
+    let dev = partition_filters(e, b, "dev", plan.excluded)
+    assert dev.label == "team=dev" && dev.field == "metadata.name!=old"
+    assert !excluded_namespace(plan.excluded, "dev-a") && excluded_namespace(plan.excluded, "dev")
+}
+
+test "wildcard namespace overrides limit concrete partitions independently of fallback" {
+    let m = Manager.operators()
+    m.share_informers = true
+    let resource = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let cfg = Registration.new("8001", resource, "")
+    cfg.watching = true
+    cfg.cached = true
+    m.register_operator("work", move cfg)?
+    for i in 0..32 {
+        m.select_namespace_watch("work", "v1", "Pod", "app-$i", WatchSelectors { label: "team=web" })?
+    }
+    m.select_namespace_watch("work", "v1", "Pod", "*", WatchSelectors { label: "team=global" })?
+    m.select_namespace_watch("work", "v1", "Pod", "app-0", WatchSelectors { field: "metadata.name=test" })?
+    assert (try m.select_namespace_watch("work", "v1", "Pod", "app-32", WatchSelectors { label: "team=web" })).is_err()
+    assert m.entries[0].namespace_selectors.len() == 33
+}
+
+test "wildcard namespace partitions merge indexed reads once and reject aggregate listeners" {
+    let lifecycle = new_lifecycle(0)
+    let other = reader_item("same", "1", "null")
+    other.metadata.ns = "dev-a"
+    let feeds = scoped_dynamic_fixture(lifecycle, other, "*")?
+    defer close_feeds(move feeds)
+    let all = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let dev = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let prod = reader_item("same", "2", "null")
+    prod.metadata.ns = "prod"
+    feeds.sources[0].excluded = "dev"
+    feeds.stores[0].with { mut store =>
+        change_reader(mut store, prod, false)?
+        index_store_field(mut store, "spec.node")?
+    }
+    let explicit = new_reader_store(dev, ["spec.node"])?
+    let root = reader_item("same", "3", "null")
+    change_reader(mut explicit, root, false)?
+    feeds.stores.push_linear(std.sync.Mutex.new(move explicit))
+    feeds.sources.push(Feed {
+        resource: dev.clone(), controller: "test", selector: "", version: "3",
+        subscribers: Vec.new<Subscription>(), readable: true,
+    })
+    feeds.slots[0].push(1)
+    feeds.roots.push(all.clone())
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    assert observed_worker(reader, root)?.slot == 1
+    let query = CacheQuery {}
+    query.fields.insert("spec.node", "west")
+    let rows = reader.list(all, query)?
+    assert rows.len() == 3 && rows[0].metadata.ns == "dev-a" && rows[1].metadata.ns == "dev" && rows[2].metadata.ns == "prod"
+    let part = all.clone()
+    part.ns = "prod+dev"
+    let selected = reader.list(part, query)?
+    assert selected.len() == 2 && selected[0].metadata.ns == "dev" && selected[1].metadata.ns == "prod"
+    part.ns = "dev-a+prod"
+    assert reader.list(part, query)?.len() == 2
+    let .Some(item) = reader.get(dev, "same")? else { assert false; return }
+    assert item.metadata.version == "3"
+    let result = try reader.listen(all, 8)
+    if move result is .Ok(listener) { CacheListener.close(move listener); assert false }
+}
+
+test "wildcard namespace relist cannot retire another partition's identities" {
+    let policy = Predicate.operator(|_obj| true)
+    policy.filter = .Some(only_added_or_lost)
+    let src = Source {
+        queue: mirror.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("*", false), cached: true, keyed: true, initial: true, policy,
+    }
+    let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
+    let first = reader_item("same", "1", "null")
+    let next = reader_item("same", "2", "null")
+    next.metadata.ns = "dev-a"
+    replace_level(mut src, mut routes, .None, 0, [first.clone(), next.clone()])?
+    src.initial = false
+    assert (try replace_namespace(mut src, mut routes, .None, 0, "*", "dev", [first.clone()])).is_err()
+    replace_namespace(mut src, mut routes, .None, 0, "*", "dev", [])?
+    assert src.queue.take(0) == .Some("dev-a/same")
+    assert src.queue.finish("dev-a/same")
+    assert src.store.get_view("dev/same").is_some() && src.store.get_view("dev-a/same").is_none()
+    assert src.queue.pending() == 0
+}

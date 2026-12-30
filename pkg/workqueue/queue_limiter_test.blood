@@ -1,0 +1,64 @@
+namespace mirror.workqueue
+
+test "fast slow retries count separately, honor floors and forget successes" {
+    let q = Queue.with_policy(RetryPolicy { base_ms: 7, max_ms: 50, fast_attempts: 2, attempts: 0 })
+    q.add("dev/app")
+    assert q.take(0) == .Some("dev/app")
+    let now = 0u64
+    for wait in [7u64, 7u64, 50u64, 50u64] {
+        assert q.retry("dev/app", now, 0)
+        now += wait * 1_000_000
+        assert q.next_deadline() == .Some(now)
+        assert q.take(now - 1).is_none() && q.take(now) == .Some("dev/app")
+    }
+    q.add("qa/app")
+    assert q.take(now) == .Some("qa/app")
+    assert q.retry("qa/app", now, 0)
+    assert q.retry("dev/app", now, 125)
+    assert q.take(now + 7_000_000) == .Some("qa/app")
+    assert q.finish("qa/app")
+    assert q.next_deadline() == .Some(now + 125_000_000)
+    assert q.take(now + 125_000_000) == .Some("dev/app")
+    assert q.finish("dev/app")
+    q.add("dev/app")
+    now += 126_000_000
+    assert q.take(now) == .Some("dev/app")
+    assert q.retry("dev/app", now, 0)
+    assert q.next_deadline() == .Some(now + 7_000_000)
+}
+
+priv fn test_custom_delay(key: str, retry: u64) -> u64 {
+    if key != "dev/app" { return 73 }
+    if retry == 1 { return 12 }
+    if retry == 2 { return 0 }
+    if retry == std.u64.MAX { return 17 }
+    std.u64.MAX
+}
+
+test "custom retry delays saturate and dirty notifications respect backoff" {
+    let q = Queue.with_policy(RetryPolicy { max_ms: 100, attempts: 0 })
+    q.add("dev/app")
+    let now = 0u64
+    for wait in [12u64, 0u64, 100u64] {
+        assert q.take(now) == .Some("dev/app")
+        q.add_priority("dev/app", 3)
+        assert q.retry_with("dev/app", now, 0, .Some(test_custom_delay))
+        q.add_priority("dev/app", 7)
+        now += wait * 1_000_000
+        assert q.next_deadline() == .Some(now) && q.priority("dev/app") == .Some(7)
+        assert q.take(now - 1).is_none()
+    }
+    assert q.take(now) == .Some("dev/app")
+    let _ = q.keys.modify("dev/app") { mut entry => entry.failures = std.u64.MAX }
+    assert q.retry_with("dev/app", now, 0, .Some(test_custom_delay))
+    now += 17_000_000
+    assert q.next_deadline() == .Some(now) && q.take(now) == .Some("dev/app")
+    assert q.finish_after("dev/app", now, 31)
+    now += 31_000_000
+    assert q.take(now) == .Some("dev/app")
+    assert q.retry_with("dev/app", now, 0, .Some(test_custom_delay))
+    now += 12_000_000
+    assert q.next_deadline() == .Some(now) && q.take(now) == .Some("dev/app")
+    assert q.retry_with("dev/app", now, std.u64.MAX, .Some(test_custom_delay))
+    assert q.next_deadline() == .Some(std.u64.MAX)
+}

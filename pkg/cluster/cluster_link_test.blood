@@ -1,0 +1,81 @@
+namespace mirror.runtime
+
+priv fn linked_source(port: str) -> Registration from {} {
+    let source = Registration.requests(port, Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    source.watching = true
+    source
+}
+
+test "cluster links require explicit directed grants and compatible activation" {
+    let m = Manager.requests()
+    m.register_request("source", linked_source("8001"))?
+    m.register_request("peer", linked_source("8002"))?
+    m.register_request("other", linked_source("8003"))?
+    assert (try m.link_cluster("missing", "source")).is_err()
+    assert (try m.link_cluster("source", "missing")).is_err()
+    assert (try m.link_cluster("source", "source")).is_err()
+    m.link_cluster("source", "peer")?
+    assert (try m.link_cluster("source", "peer")).is_err()
+    assert m.entries[0].cluster_links == 2 && m.entries[1].cluster_links == 0
+    assert (try linked_members(m)).is_err()
+    m.share_informers = true
+    assert linked_members(m)? == 0
+    let election = LeaderElection { ns: "dev", id: "pair", identity: "worker" }
+    m.elect(election.clone())?
+    assert linked_members(m)? == 0
+    election.config = .Some(ElectionClientConfig { endpoint: "8001" })
+    m.election = .Some(move election)
+    assert linked_members(m)? == 3
+    m.set_controller_election("source", .All)?
+    assert (try linked_members(m)).is_err()
+    m.set_controller_election("peer", .Warm)?
+    assert (try linked_members(m)).is_err()
+}
+
+test "cluster links use peer credentials and static snapshots without granting transit or live fallback" {
+    let lifecycle = new_lifecycle(3)
+    for name in ["source", "peer", "denied"] { lifecycle.controllers.push(controller_metrics(name)) }
+    let root = reader_item("item", "7", "null")
+    let target = Resource { ns: "dev", version: "v1", kind: "Pod" }
+    let destination = Binding {
+        resource: target.clone(), collection: "/api/v1/namespaces/dev/pods", legacy: false,
+        discovery: .Some(tracked_subresources()),
+        endpoint: Endpoint { authority: "remote", addresses: [], token: "scoped", config: .None },
+    }
+    let feeds = dynamic_fixture(lifecycle, root)?
+    feeds.cluster_bindings.push(ClusterPeer { id: 1, binding: destination })
+    feeds.cluster_bindings.push(ClusterPeer { id: 2, binding: destination })
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle, id: 0, name: "source", cluster_links: 2,
+        reader: .Some(CacheReader { feeds, id: 0 }) }
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        assert (try api.cluster("peer")).is_err()
+        api.observer = .Some(observer)
+        let .Err(wait) = try api.cluster("peer") else { assert false; return }
+        assert wait.code == 503 && wait.reason == "ClusterNotSynced"
+        set_ready(lifecycle, 1, true)
+        set_ready(lifecycle, 2, true)
+        assert (try api.cluster("denied")).is_err()
+        assert (try api.cluster("source")).is_err()
+        let peer = api.cluster("peer")?
+        let .Some(snapshot) = peer.get(target, "item")? else { assert false; return }
+        assert snapshot.metadata.version == "7"
+        assert peer.get(target, "absent")?.is_none()
+        assert peer.list(target, CacheQuery {})?.len() == 1
+        let absent = Resource { version: "v1", kind: "Pod", ns: "other" }
+        assert (try peer.get(absent, "item")).is_err()
+        assert (try peer.list(absent, CacheQuery {})).is_err()
+        absent.ns = "dev+other"
+        assert (try peer.list(absent, CacheQuery {})).is_err()
+        let remote = peer.client()
+        defer ApiClient.close(move remote)
+        assert remote.connection.endpoint.authority == "remote" && remote.connection.endpoint.token == "scoped"
+        assert remote.discovered.contains("v1")
+        assert (try remote.cluster("denied")).is_err()
+        assert (try remote.cluster("peer")).is_err()
+        let .Some(owner) = remote.observer else { assert false; return }
+        assert owner.id == 1 && owner.name == "peer" && owner.cluster_links == 0
+    }
+}

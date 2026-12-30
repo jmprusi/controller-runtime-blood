@@ -1,0 +1,98 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ControllerJob { key: StreamKey, priority: i32, steps: Vec<str> }
+@derive(std.Json)
+priv struct ControllerTrace { workers: u64, limit: u64, jobs: Vec<ControllerJob> }
+@derive(std.Json)
+priv struct ControllerDigest {
+    attempts: u64, successes: u64, errors: u64, retries: u64, terminal: u64,
+    exhausted: u64, calls: Vec<u64>, peak: u64, invalid: bool,
+}
+
+priv struct Progress {
+    calls: Vec<u64>, due: Vec<u64>, active: u64 = 0, peak: u64 = 0, invalid: bool = false,
+}
+
+priv fn step_result(step: str) -> Result<mirror.runtime.ReconcileResult, mirror.runtime.Error> from {} {
+    match step {
+        "done" => .Ok(mirror.runtime.ReconcileResult {}),
+        "after" => .Ok(mirror.runtime.ReconcileResult { requeue: true, requeue_after_ms: 4 }),
+        "poll" => .Ok(mirror.runtime.ReconcileResult { requeue: true }),
+        "retry" => .Err(mirror.runtime.Error { message: "busy", code: 429, retry_after_ms: 6 }),
+        "terminal" => .Err(mirror.runtime.Error.terminal("retired")),
+        _ => .Err(mirror.runtime.Error.terminal("unexpected call")),
+    }
+}
+
+priv fn check_controller(input: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
+    fails { mirror.runtime.Error, std.json.Bad, std.sys.IoError } {
+    let trace = std.json.decode<ControllerTrace>(input)?
+    let n = trace.jobs.len()
+    let target = std.num.min(n, std.num.min(trace.workers, trace.limit))
+    let source = std.sync.Channel.new<mirror.runtime.TypedRequest<StreamKey>>(n)
+    defer std.sync.Channel.release(move source)
+    let indices = Map.new<StreamKey, u64>()
+    for i in 0..n {
+        let job = trace.jobs[i]
+        if indices.contains(job.key) || job.steps.is_empty() {
+            fail mirror.runtime.Error { message: "expected a distinct key with a nonempty trace" }
+        }
+        indices.insert(job.key.clone(), i)
+        let request = mirror.runtime.TypedRequest { key: job.key.clone(), priority: job.priority }
+        if source.send(move request).is_err() { fail mirror.runtime.Error { message: "source stopped" } }
+    }
+    std.sync.Channel.close(source)
+    let config = mirror.runtime.TypedController {
+        workers: trace.workers, max_pending: trace.limit,
+        retry: mirror.workqueue.RetryPolicy { base_ms: 1, max_ms: 3, attempts: 2 },
+    }
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let state = std.sync.Mutex.new(Progress { calls: Vec.filled<u64>(n, 0), due: Vec.filled<u64>(n, 0) })
+    let result = try config.run(source) { key =>
+        let i = indices.lookup(key) ?? n
+        let now = std.sys.Clock.now()
+        let step = state.with { mut progress =>
+            if i >= n || progress.calls[i] >= trace.jobs[i].steps.len() {
+                progress.invalid = true
+                std.sync.Channel.close(release)
+                "invalid"
+            } else {
+                if now < progress.due[i] { progress.invalid = true }
+                let index = progress.calls[i]
+                progress.calls[i] += 1
+                progress.active += 1
+                // Hold the first wave until all available workers are active.
+                if progress.active > progress.peak {
+                    progress.peak = progress.active
+                    if progress.peak == target {
+                        if trace.limit <= trace.workers && source.len() != n - target { progress.invalid = true }
+                        std.sync.Channel.close(release)
+                    }
+                }
+                trace.jobs[i].steps[index].clone()
+            }
+        }
+        let _ = release.recv() ?? ()
+        let floor = match step {
+            "poll" => 1_000_000u64, "after" => 4_000_000u64, "retry" => 6_000_000u64, _ => 0u64,
+        }
+        let next = std.sys.Clock.now().saturating_add(floor)
+        if step != "invalid" {
+            state.with { mut progress =>
+                progress.active -= 1
+                progress.due[i] = next
+            }
+        }
+        step_result(step)
+    }
+    let progress = std.sync.Mutex.into_inner(move state)
+    let report = result?
+    let digest = ControllerDigest {
+        attempts: report.attempts, successes: report.successes, errors: report.errors,
+        retries: report.retries, terminal: report.terminal, exhausted: report.exhausted,
+        calls: progress.calls, peak: progress.peak, invalid: progress.invalid,
+    }
+    std.sys.Stdio.write_out(std.json.encode(digest))?
+}

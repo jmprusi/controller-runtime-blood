@@ -1,0 +1,77 @@
+namespace mirror.runtime
+
+priv struct FakeField { path: FieldPath, value: str }
+priv struct FakeSelector {
+    labels: Option<LabelSelector> = .None,
+    fields: Vec<FakeField> = [],
+}
+
+priv fn invalid_fake_selector() -> Error { Error { message: "invalid fake list selector" } }
+
+priv fn fake_decode(raw: str) -> str from {} fails { Error } {
+    let bytes = std.enc.percent_decode_form_bytes(raw) ?? fail invalid_fake_selector()
+    std.bytes.to_str(bytes.view_of()) ?? fail invalid_fake_selector()
+}
+
+// In Kubernetes field selectors a backslash quotes only comma, equals
+// and backslash. Split terms while consuming these escapes exactly once.
+priv fn fake_fields_selector(indexes: Map<str, FieldPath>, text: str) -> Vec<FakeField> from {} fails { Error } {
+    let terms = Vec.new<FakeField>()
+    let i = 0u64
+    loop {
+        let start = i
+        while i < text.len() && text.byte(i) != '=' { i += 1 }
+        if i == text.len() || i == start { fail invalid_fake_selector() }
+        let path = indexes.get_cloned(text[start..i]) ?? fail invalid_fake_selector()
+        i += 1
+        if i < text.len() && text.byte(i) == '=' { i += 1 }
+        let bytes = std.bytes.Bytes.new()
+        while i < text.len() && text.byte(i) != ',' {
+            let b = text.byte(i)
+            if b == '=' { fail invalid_fake_selector() }
+            if b == '\\' {
+                i += 1
+                if i == text.len() { fail invalid_fake_selector() }
+                b = text.byte(i)
+                if b != ',' && b != '=' && b != '\\' { fail invalid_fake_selector() }
+            }
+            bytes.push_byte(b)
+            i += 1
+        }
+        let value = std.bytes.Bytes.into_str(move bytes) ?? fail invalid_fake_selector()
+        terms.push(FakeField { path, value })
+        if i == text.len() { return move terms }
+        i += 1
+    }
+}
+
+priv fn fake_selector(indexes: Map<str, FieldPath>, query: str) -> FakeSelector from {} fails { Error } {
+    let selector = FakeSelector {}
+    if query.is_empty() { return move selector }
+    // Split the wire query first: %26 and %3D belong to selector values.
+    for arg in query.split("&") {
+        let pair = std.text.split_once(arg, "=") ?? fail invalid_fake_selector()
+        let key = fake_decode(pair.before)?
+        let value = fake_decode(pair.after)?
+        if key == "labelSelector" {
+            if selector.labels.is_some() { fail invalid_fake_selector() }
+            selector.labels = .Some(LabelSelector.parse(value)?)
+        } else if key == "fieldSelector" {
+            if !selector.fields.is_empty() { fail invalid_fake_selector() }
+            selector.fields = fake_fields_selector(indexes, value)?
+        } else { fail Error { code: 405, message: "unsupported fake list option" } }
+    }
+    move selector
+}
+
+// Evaluate the registered extractors against the current revision while
+// holding the store lock. A write cannot leave a stale lookup behind.
+priv fn fake_matches(selector: FakeSelector, raw: str) -> bool {
+    if selector.labels.is_none() && selector.fields.is_empty() { return true }
+    let obj = Object.from_json(raw) ?? return false
+    if selector.labels is .Some(labels) && !labels.matches(obj) { return false }
+    for field in selector.fields {
+        if !field.path.values(obj).contains(field.value) { return false }
+    }
+    true
+}

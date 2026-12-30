@@ -1,0 +1,131 @@
+namespace mirror.runtime
+
+/// Explicit interest in one on-demand informer, independent of any root.
+/// Retain the handle while reading or listening. Close every acquisition,
+/// including on timeout. A source may acquire a handle before any enqueue.
+pub linear struct CacheInformer {
+    priv feeds: view SharedFeeds,
+    priv id: u64,
+    priv index: u64,
+    priv generation: u64,
+}
+
+// A single, cancellable one-shot signal per starting generation. Waiters
+// borrow it by shared ownership and never park under the registry mutex.
+priv linear struct InformerSync {
+    generation: u64,
+    signal: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn finish_informer_signal(move entry: InformerSync) {
+    let InformerSync { signal, .. } = move entry
+    signal.with { flag => flag.notify_all() }
+    release_signal(move signal)
+}
+
+priv fn wake_informer(mut state: DynamicState, generation: u64) {
+    for i in 0..state.signals.len() {
+        if state.signals[i].generation == generation {
+            let item = state.signals.swap_remove(i) ?? return
+            finish_informer_signal(move item)
+            return
+        }
+    }
+}
+
+priv fn can_read_dynamic(source: DynamicSource, id: u64) -> bool {
+    (source.requested & (1u64 << id)) != 0 || source.holders.contains(id)
+}
+
+priv fn active_dynamic(source: DynamicSource, id: u64) -> bool {
+    source.active_roots.contains(id) || source.holders.contains(id)
+}
+
+priv fn hold_informer(mut state: DynamicState, reader: CacheReader, resource: Resource)
+    -> (u64, u64) fails { Error } {
+    let feeds = reader.feeds
+    let id = reader.id
+    if reader.root is .Some(root) {
+        let scope = root_resource(feeds, id).ns
+        for older in state.retired {
+            if dynamic_resource(older.store.resource, resource) && dynamic_pin(older, scope, id, root) {
+                fail retired_feed_error()
+            }
+        }
+    }
+    let (index, present) = locate_dynamic(state, feeds.dynamic, resource, id)
+    if !present {
+        if index >= 32 { fail Error { message: "manager supports at most 32 dynamic sources" } }
+        let source = DynamicSource { owner: id, store: new_reader_store(resource, [])?, generation: state.generation + 1 }
+        start_dynamic(mut state, feeds, index, move source)
+    }
+    let count = state.sources[index].holders.lookup(id) ?? 0
+    state.sources[index].holders.insert(id, count + 1)
+    (index, state.sources[index].generation)
+}
+
+/// Start or reuse a dynamic informer. Acquisition is nonblocking. Wait
+/// for the first snapshot before get, list or listen_dynamic. An explicit
+/// interest does not subscribe any root to queue notifications.
+pub fn CacheReader.acquire_informer(reader: CacheReader, resource: Resource) -> CacheInformer from { reader }
+    fails { Error } {
+    resource.validate_collection()?
+    if multi_scope(resource.ns) || static_kind(reader, resource) {
+        fail Error { message: "expected one non-static informer resource" }
+    }
+    let scope = root_resource(reader.feeds, reader.id).ns
+    let cluster = dynamic_options(reader.feeds.dynamic, reader.id, resource) is .Some(options) && options.cluster
+    if cluster != resource.ns.is_empty() || (!cluster && (!scope_accepts(scope, resource.ns) ||
+        (reader.root is .Some(obj) && resource.ns != obj.metadata.ns))) {
+        fail Error { message: "informer outside the controller namespace or cluster grant" }
+    }
+    let result = reader.feeds.dynamic.state.with { mut state => try hold_informer(mut state, reader, resource) }
+    let (index, generation) = move result?
+    CacheInformer { feeds: reader.feeds, id: reader.id, index, generation }
+}
+
+/// True after the initial snapshot has been installed. A relist keeps
+/// the last successful snapshot available until its replacement commits.
+pub fn CacheInformer.has_synced(handle: CacheInformer) -> bool {
+    handle.feeds.dynamic.state.with { mut state =>
+        is_current(state, handle.index, handle.generation) && state.sources[handle.index].ready
+    }
+}
+
+priv fn informer_signal(mut state: DynamicState, index: u64, generation: u64)
+    -> Option<std.sync.Shared<std.sync.WaitFlag>> from {} {
+    if !is_current(state, index, generation) || state.sources[index].ready { return .None }
+    for i in 0..state.signals.len() {
+        if state.signals[i].generation == generation { return .Some(state.signals[i].signal.share()) }
+    }
+    let signal = std.sync.Shared.new(std.sync.WaitFlag.new())
+    state.signals.push_linear(InformerSync { generation, signal: signal.share() })
+    .Some(move signal)
+}
+
+/// Wait up to timeout_ms for initial sync, or poll with zero. A false
+/// result on timeout or cancellation leaves other interests untouched.
+pub fn CacheInformer.wait_for_sync(handle: CacheInformer, timeout_ms: u64) -> bool {
+    if timeout_ms == 0 { return handle.has_synced() }
+    let pending = handle.feeds.dynamic.state.with { mut state =>
+        informer_signal(mut state, handle.index, handle.generation)
+    }
+    if move pending is .Some(signal) {
+        let ok = signal.with { flag => flag.wait_cancel(.Some(timeout_ms.saturating_mul(1_000_000))) }
+        release_signal(move signal)
+        if !ok { return false }
+    }
+    handle.has_synced()
+}
+
+/// Stop this interest. Release the producer slot and cancel pending network
+/// I/O only when no other handle or root still needs the same informer.
+pub fn CacheInformer.close(move handle: CacheInformer) {
+    let CacheInformer { feeds, id, index, generation } = move handle
+    feeds.dynamic.state.with { mut state =>
+        if !is_current(state, index, generation) { return }
+        let n = state.sources[index].holders.remove(id) ?? return
+        if n > 1 { state.sources[index].holders.insert(id, n - 1) }
+        else { retire_unused(mut state, feeds, index) }
+    }
+}

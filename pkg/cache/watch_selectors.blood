@@ -1,0 +1,88 @@
+namespace mirror.runtime
+
+/// Additional, server-side filters for one LIST/WATCH pair. These never
+/// constrain live reads, discovery or writes through the worker's client.
+@derive(Eq)
+pub struct WatchSelectors {
+    pub label: str = "",
+    pub field: str = "",
+}
+
+// Field values support exactly three escape sequences. An empty value is
+// valid, but empty terms, malformed paths and raw equals in a value are not.
+priv fn valid_field_selector(raw: str) -> bool {
+    let pos = 0u64
+    while pos < raw.len() {
+        loop {
+            let start = pos
+            while pos < raw.len() && field_byte(raw.byte(pos)) { pos += 1 }
+            if pos == start || pos == raw.len() { return false }
+            if raw.byte(pos) != '.' { break }
+            pos += 1
+        }
+        let first = raw.byte(pos)
+        pos += 1
+        if first == '!' {
+            if pos == raw.len() || raw.byte(pos) != '=' { return false }
+            pos += 1
+        } else if first == '=' {
+            if pos < raw.len() && raw.byte(pos) == '=' { pos += 1 }
+        } else { return false }
+        while pos < raw.len() {
+            let b = raw.byte(pos)
+            pos += 1
+            if b == ',' {
+                if pos == raw.len() { return false }
+                break
+            }
+            if b == '=' || b == 0 || b == '\r' || b == '\n' { return false }
+            if b == '\\' {
+                if pos == raw.len() { return false }
+                let escaped = raw.byte(pos)
+                if escaped != '\\' && escaped != ',' && escaped != '=' { return false }
+                pos += 1
+            }
+        }
+    }
+    !raw.is_empty()
+}
+
+priv fn validate_selectors(filters: WatchSelectors) fails { Error } {
+    if !filters.label.is_empty() {
+        for i in 0..filters.label.len() {
+            let b = filters.label.byte(i)
+            if b == 0 || b == '\r' || b == '\n' { fail Error { message: "invalid watch label selector" } }
+        }
+        let _ = LabelSelector.parse(filters.label)?
+    }
+    if !filters.field.is_empty() && !valid_field_selector(filters.field) {
+        fail Error { message: "invalid watch field selector" }
+    }
+}
+
+priv fn watch_labels(base: str, extra: str) -> str from {} {
+    if base.is_empty() { return extra.clone() }
+    if extra.is_empty() { return base.clone() }
+    "$base,$extra"
+}
+
+priv fn watch_query(mut query: str, selectors: WatchSelectors, base: str) {
+    query_param(mut query, "labelSelector", watch_labels(base, selectors.label))
+    query_param(mut query, "fieldSelector", selectors.field)
+}
+
+/// Configure one registered root, mapped or owned source. A label selector
+/// is combined with the existing root selector using logical AND.
+pub fn Manager.select_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, move selectors: WatchSelectors) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        false, WatchOptions { selectors })?
+}
+
+/// Apply a selector to future CacheReader.watch_* subscriptions. A filtered
+/// cache miss establishes absence within that selector only.
+pub fn Manager.select_dynamic_watch<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, move selectors: WatchSelectors) fails { Error } {
+    configure_source(mut m, name, Resource { version: version.clone(), kind: kind.clone() },
+        true, WatchOptions { selectors })?
+}

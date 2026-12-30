@@ -1,0 +1,276 @@
+namespace mirror.runtime
+
+priv struct ExternalJob { key: str }
+
+priv fn job_key(name: str) -> ExternalJob from {} { ExternalJob { key: name.clone() } }
+
+priv fn accept_external(event: InformerEvent<ExternalJob>) -> bool {
+    match event {
+        .Create { item, .. } => item.key != "hidden" && item.key != "skip",
+        .Update { previous, current } => previous.key != current.key,
+        .Delete { item, .. } => item.key != "protected",
+    }
+}
+
+priv fn route_external(event: InformerEvent<ExternalJob>, out: RequestEmitter) -> Result<(), Error> from {} {
+    try {
+        match event {
+            .Create { item, initial } => {
+                let prefix = if initial { "initial" } else { "add" }
+                out.emit("dev", "$prefix-${item.key}", if initial { -100 } else { 0 })?
+            },
+            .Update { previous, current } => {
+                out.emit("dev", "old-${previous.key}", 1)?
+                out.emit("dev", "new-${current.key}", 2)?
+            },
+            .Delete { item, tombstone } => {
+                let prefix = if tombstone { "lost" } else { "delete" }
+                out.emit("dev", "$prefix-${item.key}", 3)?
+            },
+        }
+        ()
+    }
+}
+
+priv fn emitted_request(updates: std.sync.Channel<InformerUpdate>, expected: str, rank: i32) {
+    let .Ok(msg) = updates.try_recv() else { assert false; return }
+    assert msg.change is .Request { key, priority } && key == expected && rank == priority
+}
+
+test "informer source delivers typed event images and filters tombstones in order" {
+    let root = listener_pods("dev")
+    let updates = std.sync.Channel.new<InformerUpdate>(12)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: root, name: "jobs", updates }
+    let stream = InformerChannel.new<ExternalJob>(9)?
+    defer InformerChannel.release(move stream)
+    stream.publish(.Create { item: job_key("alpha"), initial: true })?
+    stream.publish(.Create { item: job_key("hidden"), initial: true })?
+    stream.publish(.Create { item: job_key("skip"), initial: false })?
+    stream.publish(.Create { item: job_key("beta"), initial: false })?
+    stream.publish(.Update { previous: job_key("a"), current: job_key("a") })?
+    stream.publish(.Update { previous: job_key("a"), current: job_key("b") })?
+    stream.publish(.Delete { item: job_key("protected"), tombstone: true })?
+    stream.publish(.Delete { item: job_key("beta"), tombstone: false })?
+    stream.publish(.Delete { item: job_key("alpha"), tombstone: true })?
+    stream.close()
+    out.listen_informer<ExternalJob, InformerChannel<ExternalJob>>(stream, accept_external, route_external)?
+    emitted_request(updates, "initial-alpha", -100)
+    emitted_request(updates, "add-beta", 0)
+    emitted_request(updates, "old-a", 1)
+    emitted_request(updates, "new-b", 2)
+    emitted_request(updates, "delete-beta", 3)
+    emitted_request(updates, "lost-alpha", 3)
+    assert updates.try_recv().is_err()
+    assert (try out.listen_informer<ExternalJob, InformerChannel<ExternalJob>>(stream, accept_external, route_external)).is_err()
+}
+
+priv fn cache_accept(event: InformerEvent<Object>) -> bool {
+    if event is .Create { item, .. } { return item.metadata.name != "filtered" }
+    true
+}
+
+priv fn route_cache_notice(event: InformerEvent<Object>, out: RequestEmitter) -> Result<(), Error> from {} {
+    match event {
+        .Create { item, initial } => try out.emit(item.metadata.ns, item.metadata.name, if initial { -100 } else { 0 }),
+        .Update { previous, current } => {
+            let name = "change-${previous.metadata.version}-${current.metadata.version}"
+            try out.emit(current.metadata.ns, name, 5)
+        },
+        .Delete { item, tombstone } => {
+            let prefix = if tombstone { "lost" } else { "delete" }
+            try out.emit(item.metadata.ns, "$prefix-${item.metadata.name}", 3)
+        },
+    }
+}
+
+test "informer source forwards cache snapshots and relist tombstones with explicit prefix sync" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = cache_test_feeds(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pods = listener_pods("dev")
+    listener_snapshot(feeds, "3", [listener_row("filtered", "3"), listener_row("b", "2"), listener_row("a", "1")])?
+    let listener = reader.listen(pods, 12)?
+    defer CacheListener.close(move listener)
+    publish_cache_event(feeds, 0, [], listener_row("a", "4"), false)?
+    publish_cache_event(feeds, 0, [], listener_row("filtered", "5"), true)?
+    listener_snapshot(feeds, "8", [listener_row("d", "7"), listener_row("a", "6")])?
+    listener.stop()
+    let updates = std.sync.Channel.new<InformerUpdate>(12)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: pods, name: "jobs", updates, sync_source: true }
+    out.listen_informer<Object, CacheListener>(listener, cache_accept, route_cache_notice)?
+    emitted_request(updates, "a", -100)
+    emitted_request(updates, "b", -100)
+    assert updates.try_recv() is .Ok(mark) && mark.change is .SourceSync { finished } && !finished
+    emitted_request(updates, "change-1-4", 5)
+    emitted_request(updates, "delete-filtered", 3)
+    emitted_request(updates, "lost-b", 3)
+    emitted_request(updates, "change-4-6", 5)
+    emitted_request(updates, "d", 0)
+    assert updates.try_recv().is_err() && listener_count(feeds) == 0
+}
+
+test "informer source detaches on handler failure and reports cache overflow after the initial prefix" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pods = listener_pods("dev")
+    let updates = std.sync.Channel.new<InformerUpdate>(4)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: pods, name: "jobs", updates, sync_source: true }
+    let listener = reader.listen(pods, 1)?
+    defer CacheListener.close(move listener)
+    let status = try out.listen_informer<Object, CacheListener>(listener, |_e| true) { _e, emitter =>
+        try emitter.emit("other", "illegal", 0)
+    }
+    assert status.is_err() && updates.try_recv().is_err() && listener_count(feeds) == 0
+    let full = reader.listen(pods, 1)?
+    defer CacheListener.close(move full)
+    publish_cache_event(feeds, 0, [], listener_row("a", "2"), false)?
+    let overflow = try out.listen_informer<Object, CacheListener>(full, cache_accept, route_cache_notice)
+    assert overflow is .Err(err) && err.reason == "ListenerOverflow"
+    emitted_request(updates, "a", -100)
+    assert updates.try_recv() is .Ok(mark) && mark.change is .SourceSync { .. }
+    assert updates.try_recv().is_err() && listener_count(feeds) == 0
+}
+
+@derive(Copy)
+priv struct ForeignEvents {
+    adds: view std.sync.Atomic<u64>,
+    removals: view std.sync.Atomic<u64>,
+    mode: view str,
+}
+
+impl Informer<ExternalJob> for ForeignEvents {
+    fn add_handler(h: ForeignEvents) -> u64 fails { Error } {
+        if h.mode == "reject" { fail Error { message: "informer rejected", code: 409 } }
+        count_hot_source(h.adds)
+        42
+    }
+    fn handler_synced(h: ForeignEvents, id: u64) -> bool { h.mode != "pending" }
+    fn next_event(h: ForeignEvents, id: u64) -> Option<InformerEvent<ExternalJob>> fails { Error } {
+        assert id == 42
+        if h.mode == "fail" { fail Error { message: "upstream error", code: 503 } }
+        .None
+    }
+    fn remove_handler(h: ForeignEvents, id: u64) {
+        assert id == 42
+        count_hot_source(h.removals)
+    }
+}
+
+test "informer source third party registration removes exactly once and only after a successful start" {
+    let root = listener_pods("dev")
+    let updates = std.sync.Channel.new<InformerUpdate>(8)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: root, name: "jobs", updates }
+    let adds = std.sync.Atomic.new(0u64)
+    let removals = std.sync.Atomic.new(0u64)
+    for mode in ["reject", "fail", "done", "pending", "empty"] {
+        let foreign = ForeignEvents { adds, removals, mode }
+        out.sync_source = mode == "pending" || mode == "empty"
+        let status = try out.listen_informer<ExternalJob, ForeignEvents>(foreign, accept_external, route_external)
+        match mode {
+            "reject" => assert status is .Err(err) && err.code == 409 && adds.load(.SeqCst) == 0,
+            "fail" => assert status is .Err(err) && err.code == 503,
+            "pending" => assert status.is_err(),
+            _ => assert status.is_ok(),
+        }
+        assert removals.load(.SeqCst) == adds.load(.SeqCst)
+        if mode == "empty" { assert updates.try_recv() is .Ok(mark) && mark.change is .SourceSync { .. } }
+        assert updates.try_recv().is_err()
+    }
+    assert removals.load(.SeqCst) == 4
+}
+
+test "informer source cancellation while idle and during a full dispatch unwinds blocked publishers" {
+    for capacity in [0u64, 65537u64] {
+        let checked = try InformerChannel.new<ExternalJob>(capacity)
+        if move checked is .Ok(unexpected) { InformerChannel.release(move unexpected); assert false }
+    }
+    for blocked in [false, true] {
+        let root = listener_pods("dev")
+        let updates = std.sync.Channel.new<InformerUpdate>(1)
+        defer std.sync.Channel.release(move updates)
+        let out = RequestEmitter { target: root, name: "jobs", updates, sync_source: true }
+        let stream = InformerChannel.new<ExternalJob>(1)?
+        defer InformerChannel.release(move stream)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let task = fork {
+                    try out.listen_informer<ExternalJob, InformerChannel<ExternalJob>>(stream, accept_external, route_external)
+                }
+                assert (try hot_change(updates)) is .Ok(mark) && mark.change is .SourceSync { .. }
+                if blocked {
+                    // One key sits in the controller, one is blocked in
+                    // emit, one in the feed, then no producer credit.
+                    for name in ["a", "b", "c"] {
+                        assert (try stream.publish(.Create { item: job_key(name), initial: false })).is_ok()
+                    }
+                    assert updates.len() == 1 && stream.events.len() == 1
+                }
+                let sender = fork {
+                    if blocked { (try stream.publish(.Delete { item: job_key("d"), tombstone: true })).is_err() }
+                    else { true }
+                }
+                std.tasks.Task.cancel(move task)
+                assert std.tasks.Task.join_ok(move sender)
+            }
+        }
+        assert stream.events.is_closed() && stream.events.len() == 0
+        assert !updates.is_closed()
+        if blocked { emitted_request(updates, "add-a", 0) }
+        assert updates.try_recv().is_err()
+        assert (try stream.publish(.Create { item: job_key("late"), initial: false })).is_err()
+    }
+}
+
+@derive(Copy)
+priv struct LateInformer {
+    group: view WatchSources<u64>,
+    stream: view InformerChannel<ExternalJob>,
+}
+
+impl Managed for LateInformer {
+    fn predicate(h: LateInformer) -> Predicate { Predicate.operator(|_obj| true) }
+    fn source(h: LateInformer, out: RequestEmitter) fails { Error } {
+        h.group.serve(out, h)?
+    }
+}
+
+impl SourceHandler<u64> for LateInformer {
+    fn start(h: LateInformer, id: u64, out: RequestEmitter) fails { Error } {
+        if id != 7 { fail Error { message: "unknown external source", code: 404 } }
+    }
+    fn run(h: LateInformer, id: u64, out: RequestEmitter) fails { Error } {
+        out.listen_informer<ExternalJob, InformerChannel<ExternalJob>>(h.stream, accept_external, route_external)?
+    }
+}
+
+test "informer source serves late WatchSources after caller validation without reopening sync" {
+    let group = WatchSources.new<u64>(1)?
+    defer WatchSources.release(move group)
+    let stream = InformerChannel.new<ExternalJob>(1)?
+    defer InformerChannel.release(move stream)
+    let policy = LateInformer { group, stream }
+    let root = listener_pods("dev")
+    let updates = std.sync.Channel.new<InformerUpdate>(3)
+    defer std.sync.Channel.release(move updates)
+    let out = RequestEmitter { target: root, name: "jobs", updates, watch_registry: group.id, sync_source: true }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let runner = fork { run_source_pool(policy, out, 1) }
+            defer std.tasks.Task.cancel(move runner)
+            assert (try hot_change(updates)) is .Ok(started) && started.change is .SourceSync { .. }
+            assert (try group.watch(4)) is .Err(err) && err.code == 404
+            assert (try group.watch(7)).is_ok()
+            assert (try stream.publish(.Create { item: job_key("one"), initial: true })).is_ok()
+            assert (try hot_change(updates)) is .Ok(msg) && msg.change is .Request { key, .. } && key == "initial-one"
+        }
+    }
+    assert stream.events.is_closed()
+    assert (try group.watch(7)).is_err()
+}

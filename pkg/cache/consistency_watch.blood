@@ -1,0 +1,107 @@
+namespace mirror.runtime
+
+// Called only after committing a real event or an entire authoritative
+// snapshot. A bookmark can advance the network cursor without publishing
+// any objects, so bookmarks never release readers.
+priv fn advance_cache_revision(mut state: CacheProgress, rv: u64) {
+    if rv <= state.observed { return }
+    state.observed = rv
+    if !state.pending.is_empty() { state.pending.retain { _, minimum => minimum > rv } }
+}
+
+priv fn removal_seen(key: str, uid: str, before: u64, confirmed: bool, event_key: str,
+    metadata: Metadata, deleted: bool, old_uid: str, revision: u64) -> bool {
+    if key != event_key { return false }
+    if deleted { return metadata.uid == uid || (metadata.uid.is_empty() && old_uid == uid) }
+    !metadata.uid.is_empty() && metadata.uid != uid &&
+        (old_uid == uid || (confirmed && before > 0 && revision > before))
+}
+
+priv fn observe_cache_event(mut state: CacheProgress, key: str, meta: Metadata, deleted: bool, old_uid: str) {
+    let rv = cache_revision(meta.version)
+    // An old tombstone can acknowledge that UID's deletion but must not
+    // release other work while the replacement is still at an older RV.
+    if !deleted || old_uid.is_empty() || meta.uid.is_empty() || old_uid == meta.uid {
+        advance_cache_revision(mut state, rv)
+    }
+    state.active.for_each_mut { _, mut write =>
+        if !write.uid.is_empty() && removal_seen(write.key, write.uid, write.before, false, key, meta, deleted, old_uid, rv) {
+            write.observed_delete = true
+        }
+    }
+    if !state.deletes.is_empty() {
+        state.deletes.retain { target, before =>
+            !removal_seen(target.key, target.uid, before, true, key, meta, deleted, old_uid, rv)
+        }
+    }
+    wake_cache_waiters(state)
+}
+
+priv fn store_contains_uid(store: ReaderStore, key: str, uid: str) -> bool {
+    store.objects.get_view(key) is .Some(obj) && obj.metadata.uid == uid
+}
+
+priv fn observe_cache_snapshot(mut state: CacheProgress, version: str, previous: ReaderStore, current: ReaderStore) {
+    advance_cache_revision(mut state, cache_revision(version))
+    state.active.for_each_mut { _, mut write =>
+        if !write.uid.is_empty() && store_contains_uid(previous, write.key, write.uid) &&
+            !store_contains_uid(current, write.key, write.uid) {
+            write.observed_delete = true
+        }
+    }
+    if !state.deletes.is_empty() {
+        state.deletes.retain { target, _ => store_contains_uid(current, target.key, target.uid) }
+    }
+    wake_cache_waiters(state)
+}
+
+// The producer always takes store then progress. A blocked reader drops
+// the progress lock before waiting and never holds it during a cache read.
+priv fn publish_cache_event(feeds: SharedFeeds, index: u64, callbacks: Vec<LocalIndex>, obj: Object, deleted: bool)
+    fails { Error } {
+    let result = feeds.stores[index].with { mut store => try commit_cache_event(mut store, feeds, index, obj, deleted, callbacks) }
+    if move result is .Err(err) { fail err }
+}
+
+priv fn commit_cache_event(mut store: ReaderStore, feeds: SharedFeeds, index: u64, obj: Object,
+    deleted: bool, callbacks: Vec<LocalIndex>) fails { Error } {
+    let tracked = feeds.sources[index].consistent
+    if !tracked && store.listener_count == 0 { return change_static_reader(mut store, obj, deleted, callbacks)? }
+    let key = scope_key(store.resource.ns, obj.metadata.ns, obj.metadata.name)
+    let old_uid = if tracked && store.objects.get_view(key) is .Some(old) { old.metadata.uid.clone() } else { "" }
+    let previous: Option<Object> = if store.listener_count > 0 { store.objects.get_cloned(key) } else { .None }
+    change_static_reader(mut store, obj, deleted, callbacks)?
+    if tracked {
+        feeds.progress[index].with { mut state => observe_cache_event(mut state, key, obj.metadata, deleted, old_uid) }
+    }
+    if store.listener_count > 0 { publish_live_notice(mut store, feeds.listeners, index, key, move previous, obj, deleted) }
+}
+
+priv fn publish_cache_snapshot(feeds: SharedFeeds, index: u64, version: str, move next: ReaderStore) {
+    if feeds.sources[index].consistent {
+        publish_tracked_snapshot(feeds.stores[index], feeds.progress[index], feeds.listeners, index, version, move next)
+    } else {
+        publish_static_snapshot(feeds.stores[index], feeds.listeners, index, move next)
+    }
+}
+
+priv fn publish_static_snapshot(store_lock: std.sync.Mutex<ReaderStore>, listeners: std.sync.Mutex<ListenerHub>,
+    index: u64, move next: ReaderStore) {
+    store_lock.with { mut store =>
+        let previous = std.mem.replace(mut store, move next)
+        publish_relist_notices(mut store, listeners, index, previous)
+    }
+}
+
+priv fn publish_tracked_snapshot(store_lock: std.sync.Mutex<ReaderStore>, progress: std.sync.Mutex<CacheProgress>,
+    listeners: std.sync.Mutex<ListenerHub>, index: u64, version: str, move next: ReaderStore) {
+    store_lock.with { mut store =>
+        let previous = std.mem.replace(mut store, move next)
+        commit_cache_snapshot(progress, version, previous, store)
+        publish_relist_notices(mut store, listeners, index, previous)
+    }
+}
+
+priv fn commit_cache_snapshot(progress: std.sync.Mutex<CacheProgress>, version: str, previous: ReaderStore, current: ReaderStore) {
+    progress.with { mut state => observe_cache_snapshot(mut state, version, previous, current) }
+}

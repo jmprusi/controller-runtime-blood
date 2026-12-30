@@ -1,0 +1,210 @@
+namespace mirror.runtime
+
+priv struct SourceTicket<T> { slot: u64, source: T, informer: bool }
+priv struct SourceSlots {
+    run: u64 = 0,
+    started: bool = false,
+    stopped: bool = false,
+    waiting: u64 = 0,
+    active: u64 = 0,
+    paired_ready: u64 = 0,
+}
+
+/// Attach application-defined sources to a running request controller.
+/// One bounded registry per controller. Start it inside Managed.source,
+/// then call watch from a reconciler or any other scoped task. Each T is
+/// an owned source description. Application channels can stay borrowed
+/// by the source handler. Join all callers before releasing the registry.
+pub struct WatchSources<T> {
+    priv id: u64,
+    priv slots: std.sync.Mutex<SourceSlots>,
+    priv ready: std.sync.Channel<SourceTicket<T>>,
+    priv arrivals: std.sync.Channel<SourceTicket<T>>,
+    priv answers: Vec<std.sync.Channel<Result<(), Error>>>,
+}
+
+pub fn WatchSources.new<T: std.Portable>(limit: u64) -> WatchSources<T> from {} fails { Error } {
+    if limit == 0 || limit > 32 { fail Error { message: "expected 1 to 32 simultaneous sources" } }
+    let answers = Vec.new_linear<std.sync.Channel<Result<(), Error>>>()
+    for _i in 0..limit { answers.push_linear(std.sync.Channel.new<Result<(), Error>>(1)) }
+    WatchSources {
+        id: std.sync.next_unique_id(), slots: std.sync.Mutex.new(SourceSlots {}),
+        ready: std.sync.Channel.new<SourceTicket<T>>(limit),
+        arrivals: std.sync.Channel.new<SourceTicket<T>>(limit), answers,
+    }
+}
+
+pub fn WatchSources.release<T: std.Portable>(move registry: WatchSources<T>) {
+    let WatchSources { slots, arrivals, ready, answers, .. } = move registry
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move arrivals)
+    std.Vec.drain_with(move answers) { move answer => std.sync.Channel.release(move answer) }
+    let _ = std.sync.Mutex.into_inner(move slots)
+}
+
+priv fn finish_source<T: std.Portable>(registry: WatchSources<T>, slot: u64) {
+    registry.slots.with { mut slots =>
+        if !slots.stopped { slots.active = slots.active ^ (1u64 << slot) }
+    }
+}
+
+priv fn release_source_waiter<T: std.Portable>(registry: WatchSources<T>, slot: u64) {
+    // A caller can be cancelled right as Start returns. Discard its
+    // unclaimed answer before this slot is available for another caller.
+    registry.slots.with { mut slots =>
+        slots.waiting = slots.waiting ^ (1u64 << slot)
+        let _ = registry.answers[slot].try_recv()
+    }
+}
+
+/// Wait for Start only. A rejection is returned to this caller, without
+/// failing the controller or any other source. No source-specific sync
+/// barrier runs. The controller owns each accepted source even if the
+/// submitting task is cancelled. Never submit recursively from Start.
+pub fn WatchSources.watch<T: std.Portable>(registry: WatchSources<T>, move source: T) fails { Error } {
+    submit_source(registry, move source, false)?
+}
+
+/// Wait for the first successful listen_informer attachment in Run, not
+/// for an event or prefix sync. An error before attachment returns only
+/// to the caller. A subsequent handler error fails the controller.
+pub fn WatchSources.watch_informer<T: std.Portable>(registry: WatchSources<T>, move source: T) fails { Error } {
+    submit_source(registry, move source, true)?
+}
+
+priv fn submit_source<T: std.Portable>(registry: WatchSources<T>, move source: T, informer: bool) fails { Error } {
+    let limit = registry.answers.len()
+    let slot = registry.slots.with { mut slots =>
+        if !slots.started || slots.stopped { fail Error { message: "controller sources are not running" } }
+        let busy = slots.waiting | slots.active
+        let index = for i in 0..limit {
+            if busy & (1u64 << i) == 0 { break i }
+        } else { fail Error { message: "controller source limit reached" } }
+        slots.waiting = slots.waiting | (1u64 << index)
+        slots.active = slots.active | (1u64 << index)
+        index
+    }
+    defer release_source_waiter(registry, slot)
+    if registry.arrivals.send(SourceTicket { slot, source, informer }).is_err() {
+        finish_source(registry, slot)
+        fail Error { message: "controller source submission cancelled" }
+    }
+    let result = registry.answers[slot].recv() ?? fail Error { message: "controller source start cancelled" }
+    if move result is .Err(err) { fail err }
+}
+
+priv fn stop_sources<T: std.Portable>(registry: WatchSources<T>) {
+    registry.slots.with { mut slots =>
+        slots.stopped = true
+        slots.active = 0
+    }
+    std.sync.Channel.close(registry.arrivals)
+    std.sync.Channel.close(registry.ready)
+    for answer in registry.answers { std.sync.Channel.close(answer) }
+}
+
+priv fn answer_start<T: std.Portable>(registry: WatchSources<T>, index: u64, move answer: Result<(), Error>) {
+    registry.slots.with { mut slots =>
+        // A cancelled caller may have already dropped its waiting bit.
+        // Leave no opportunity for a new caller to inherit the old reply.
+        if !slots.stopped && answer.is_err() { slots.active = slots.active ^ (1u64 << index) }
+        if slots.waiting & (1u64 << index) != 0 { let _ = registry.answers[index].try_send(move answer) }
+    }
+}
+
+/// Source handlers borrow application state for the life of a controller.
+pub trait SourceHandler<T> {
+    fn start(handler: Self, source: T, out: RequestEmitter) fails { Error };
+    fn run(handler: Self, source: T, out: RequestEmitter) fails { Error };
+}
+
+priv fn start_sources<T: std.Portable, C: SourceHandler<T> + std.Shareable>(registry: WatchSources<T>, out: RequestEmitter,
+    callbacks: C) {
+    while !std.tasks.scope_cancelled() {
+        let ticket = registry.arrivals.recv() ?? break
+        let index = ticket.slot
+        let result = try callbacks.start(ticket.source, out)
+        if std.tasks.scope_cancelled() { break }
+        if move result is .Err(err) {
+            answer_start(registry, index, .Err(move err))
+        } else {
+            // The active bit reserves a queue slot until Run returns.
+            // Answer before Run can finish and make that slot reusable.
+            if !ticket.informer { answer_start(registry, index, .Ok(())) }
+            if registry.ready.send(move ticket).is_err() { break }
+        }
+    }
+}
+
+/// Configure a watched request registration after parsing its options.
+/// Its startup gate opens when this registry can accept Watch calls.
+pub fn WatchSources.configure<T: std.Portable>(registry: WatchSources<T>, mut config: Registration) fails { Error } {
+    if !config.watching || !config.keyed || config.watch_slots != 0 {
+        fail Error { message: "expected a watched request controller without a source registry" }
+    }
+    config.watch_slots = registry.answers.len()
+    config.watch_registry = registry.id
+    config.sync_source = true
+}
+
+priv fn join_source_pool<T: std.Portable>(registry: WatchSources<T>, emitter: RequestEmitter) fails { Error } {
+    if emitter.watch_registry != registry.id || emitter.watch_run == 0 {
+        fail Error { message: "source registry does not match registration" }
+    }
+    let run = emitter.watch_run
+    let starter = emitter.watch_slot == 0
+    let valid = registry.slots.with { mut slots =>
+        if slots.run == 0 { slots.run = run }
+        if slots.run == run && !slots.stopped {
+            if starter { slots.started = true }
+            true
+        } else { false }
+    }
+    if !valid { fail Error { message: "controller sources already used" } }
+}
+
+/// Delegate Managed.source to this method for the configured controller.
+/// The manager runs one serial starter and a bounded pool of consumers.
+/// Start must return promptly. Run may block on cancellable input and emit
+/// until EOF. A finite source frees its slot. A Run error fails the
+/// controller after attachment. Neither callback can reopen startup sync.
+pub fn WatchSources.serve<T: std.Portable, C: SourceHandler<T> + std.Shareable>(registry: WatchSources<T>, emitter: RequestEmitter,
+    callbacks: C) fails { Error } {
+    join_source_pool(registry, emitter)?
+    let out = emitter
+    out.sync_source = false
+    out.paired = .None
+    out.watch_registry = 0
+    out.watch_run = 0
+    if emitter.watch_slot == 0 {
+        defer stop_sources(registry)
+        emitter.mark_synced()?
+        start_sources(registry, out, callbacks)
+        return
+    }
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let ticket = registry.ready.recv() ?? return
+        if ticket.informer {
+            run_late_informer(registry, ticket, out, callbacks)?
+            continue
+        }
+        defer finish_source(registry, ticket.slot)
+        callbacks.run(ticket.source, out)?
+    }
+}
+
+// Most registrations only need their original startup task. A configured
+// registry borrows the controller's existing scope and dispatch channel.
+priv fn run_source_pool<R: Managed + std.Shareable>(r: R, emitter: RequestEmitter, slots: u64)
+    needs { std.tasks.Tasks } {
+    if slots == 0 { run_request_source(r, emitter); return }
+    let run = std.sync.next_unique_id()
+    let _ = std.tasks.for_n_bounded(slots + 1, slots + 1) { i =>
+        let out = emitter
+        out.watch_slot = i
+        out.watch_run = run
+        if i != 0 { out.sync_source = false }
+        run_request_source(r, out)
+    }
+}

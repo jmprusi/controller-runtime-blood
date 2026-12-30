@@ -1,0 +1,59 @@
+namespace mirror.runtime
+
+/// Without election all controllers run immediately. Otherwise All runs
+/// on every replica, Warm fills its queue before acquiring the Lease and
+/// Leader starts its sources only after acquisition.
+@derive(Copy)
+pub enum ControllerElection { All, Warm, Leader }
+
+/// Configure a named controller and any typed worker pool registered for
+/// it. Omitted settings inherit LeaderElection.warmup.
+pub fn Manager.set_controller_election<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>,
+    name: str, mode: ControllerElection) fails { Error } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        if m.entries[i].election.is_some() {
+            fail Error { message: "duplicate controller election policy for $name" }
+        }
+        m.entries[i].election = .Some(mode)
+        for task in mut m.runnables {
+            if task.typed_workers > 0 && task.entry == i { task.needs_leader = !(mode is .All) }
+        }
+        return
+    }
+    fail Error { message: "unknown controller $name for election policy" }
+}
+
+@derive(Copy)
+priv struct ElectionGroups { early: u64 = 0, late: u64 = 0, warming: u64 = 0 }
+
+priv fn election_groups<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> ElectionGroups {
+    let groups = ElectionGroups {}
+    let warm = m.election is .Some(e) && e.warmup
+    for i in 0..m.entries.len() {
+        let bit = 1u64 << i
+        let mode = m.entries[i].election ?? if warm { ControllerElection.Warm } else { ControllerElection.Leader }
+        if m.election.is_none() || mode is .All { groups.early |= bit }
+        else if mode is .Warm {
+            groups.early |= bit
+            groups.warming |= bit
+        } else { groups.late |= bit }
+    }
+    groups
+}
+
+// An all-replica worker must never wait on another controller's gate.
+priv fn activation_for(observer: Observer) -> Option<view std.sync.Channel<()>> from { observer } {
+    if (observer.lifecycle.warming & (1u64 << observer.id)) == 0 { return .None }
+    observer.lifecycle.activation
+}
+
+priv fn run_after_election<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, members: u64, plan: FeedHandoffs)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests }
+    fails { Error } {
+    let .Some(gate) = lifecycle.activation else { fail Error { message: "missing leadership gate" } }
+    let _ = gate.recv() ?? ()
+    if !gate.is_closed() { return }
+    run_controller_group(m, bindings, lifecycle, members, .Some(plan))?
+}

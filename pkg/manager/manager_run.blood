@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+// One dispatch task per controller. all_n keeps the first error, cancels
+// sibling scopes (including their worker pools), and waits for cleanup.
+priv fn run_manager<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lifecycle: Lifecycle)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    let groups = election_groups(m)
+    if groups.early != 0 && groups.late != 0 {
+        let plan = plan_handoffs(m, bindings, groups)?
+        defer close_feed_handoffs(move plan)
+        race {
+            run_controller_group(m, bindings, lifecycle, groups.early, .Some(plan))?,
+            run_after_election(m, bindings, lifecycle, groups.late, plan)?,
+        }
+    } else { run_controller_group(m, bindings, lifecycle, groups.early | groups.late, .None)? }
+}
+
+priv fn run_controller_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, members: u64, handoffs: Option<view FeedHandoffs>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    let deadlines = cache_deadlines(m, std.sync.wait_clock_ns(), members)
+    if deadlines.is_empty() { return run_sources(m, bindings, lifecycle, members, handoffs)? }
+    let expired = std.sync.Atomic.new(0u64)
+    let result = scope {
+        let token = std.tasks.scope_token()
+        scope {
+            let timer = fork { monitor_initial_sync(deadlines, lifecycle, token, expired) }
+            let outcome = try run_sources(m, bindings, lifecycle, members, handoffs)
+            std.tasks.Task.cancel(move timer)
+            outcome
+        }
+    }
+    let failed = expired.load(.Acquire)
+    if failed > 0 {
+        let name = m.entries[failed - 1].name
+        fail Error { message: "controller $name: timed out waiting for cache sync" }
+    }
+    let _ = result?
+}
+
+priv fn run_sources<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>, lifecycle: Lifecycle, members: u64, handoffs: Option<view FeedHandoffs>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    if !m.share_informers {
+        run_subscribers(m, bindings, lifecycle, members, .None)?
+        return
+    }
+    let feeds = shared_feeds(m, bindings, lifecycle, members, handoffs)?
+    defer close_feeds(move feeds)
+    let readers = for i in 0..m.entries.len() {
+        if (members & (1u64 << i)) != 0 && reads_cache(m.entries[i].reconciler.predicate()) { break true }
+    } else { false }
+    if readers {
+        race {
+            run_feeds(m, feeds, bindings)?,
+            run_dynamic(m, feeds, bindings)?,
+            run_subscribers(m, bindings, lifecycle, members, .Some(feeds))?,
+        }
+    } else {
+        race {
+            run_feeds(m, feeds, bindings)?,
+            run_subscribers(m, bindings, lifecycle, members, .Some(feeds))?,
+        }
+    }
+}
+
+priv fn run_subscribers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, members: u64, feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    let active = Vec.new<u64>()
+    for id in 0..m.entries.len() {
+        if (members & (1u64 << id)) != 0 { active.push(id) }
+    }
+    let count = active.len()
+    if feeds is .Some(shared) { await_snapshots(shared)? }
+    let outcome = std.tasks.all_n<(), Error>(count, count) { slot =>
+        let i = active[slot]
+        let entry = m.entries[i]
+        try {
+            if lifecycle.drain is .Some(d) && d.ordered {
+                let leader = !(entry.election is .Some(.All))
+                if enter_phase(d, leader) {
+                    defer exit_phase(d, leader)
+                    race {
+                        run_subscription(m, bindings, lifecycle, i, feeds)?,
+                        await_phase_stop(d, leader),
+                    }
+                }
+            } else { run_subscription(m, bindings, lifecycle, i, feeds)? }
+            Result.Ok(())
+        } catch {
+            Error { message, code, reason, .. } => Result.Err(Error {
+                message: "controller ${entry.name}: $message", code, reason,
+            }),
+        }
+    }
+    if move outcome is .Err(err) { fail err }
+    // Only the shutdown coordinator can end the group during a clean
+    // stop. Returning early here would cancel hooks or shared producers.
+    if lifecycle.drain is .Some(d) && d.ordered && d.stopping.is_set() {
+        let _ = d.finished.wait_cancel(.None)
+    }
+}
+
+priv fn run_subscription<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, i: u64, feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    defer retire_queue(lifecycle, i)
+    let entry = m.entries[i]
+    if entry.config.keyed && feeds is .Some(shared) {
+        // All shared snapshots have completed. A finite source
+        // can exit without closing the long-lived watch stream.
+        let emitter = RequestEmitter {
+            sync_source: entry.config.sync_source, watch_registry: entry.config.watch_registry,
+            context_values: .Some(lifecycle.context_values),
+            name: entry.name, target: entry.config.resource, updates: feed_channel(shared, i),
+            reader: if reads_cache(entry.reconciler.predicate()) { .Some(CacheReader { feeds: shared, id: i }) } else { .None },
+        }
+        let result = scope {
+            let producer = fork {
+                run_source_pool(entry.reconciler, emitter, entry.config.watch_slots)
+            }
+            let outcome = try run_entry(m, bindings[i], lifecycle, i, feeds)
+            std.tasks.Task.cancel(move producer)
+            outcome
+        }
+        if move result is .Err(err) { fail err }
+    } else {
+        run_entry(m, bindings[i], lifecycle, i, feeds)?
+    }
+}

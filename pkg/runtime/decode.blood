@@ -1,0 +1,130 @@
+namespace mirror.runtime
+
+// Validate the full document before interpreting any fields or enqueueing work.
+priv fn document(body: str) -> std.json.Cursor fails { Error, std.json.Bad } {
+    let stream = std.json.Cursor.new(body)
+    let _ = stream.next_doc()? ?? fail Error { message: "missing API response" }
+    if !stream.at_end() { fail Error { message: "trailing API response" } }
+    std.json.Cursor.new(body)
+}
+
+// A typed GET or LIST already supplies a default kind and version. Watch
+// objects must identify their own type before they reach the dispatcher.
+priv fn check_type(doc: std.json.Cursor, kind: str, watch: bool) fails { Error, std.json.Bad } {
+    let actual = doc.str_or("kind", "")?
+    let version = doc.str_or("apiVersion", "")?
+    if (actual != kind && (watch || !actual.is_empty())) ||
+       (version != "v1" && (watch || !version.is_empty())) {
+        fail Error { message: "expected v1 $kind, received $version $actual" }
+    }
+}
+
+// Go's string map decoder distinguishes a missing key from a JSON null
+// value. The latter is present with the zero value of a string.
+priv fn strings(doc: std.json.Cursor, key: str) -> Option<Map<str, str>> from {} fails { std.json.Bad } {
+    let .Some(fields) = doc.opt_field(key)? else { return .None }
+    // Most cached field maps are tiny. Reserve two entries to avoid the
+    // default first-insert allocation, then grow as needed.
+    let result = Map.with_capacity<str, str>(2)
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let value = if field.value.kind()? is .Null { "" } else { field.value.as_str()? }
+        result.insert(field.key_str()?, move value)
+    }
+    .Some(result)
+}
+
+test "decoded fields grow past the initial reservation without losing entries" {
+    let doc = document(r#"{"data":{"a":"first","b":null,"c":"third","d":"last"}}"#)?
+    let .Some(data) = strings(doc, "data")? else { assert false; return }
+    assert data.len() == 4
+    assert data.get_cloned("a") == .Some("first")
+    assert data.get_cloned("b") == .Some("")
+    assert data.get_cloned("d") == .Some("last")
+}
+
+priv fn metadata(doc: std.json.Cursor) -> Metadata from {} fails { Error, std.json.Bad } {
+    let .Some(m) = doc.opt_field("metadata")? else {
+        return Metadata { labels: .None, annotations: .None, deleting: .None }
+    }
+    let deleting = m.opt_str("deletionTimestamp")?
+    let finalizers = if m.opt_field("finalizers")? is .Some(items) {
+        std.json.decode_bytes<Vec<str>>(items.raw()?)?
+    } else { Vec.new<str>() }
+    let generation = m.u64_or("generation", 0)?
+    if generation > 9223372036854775807 { fail Error { message: "invalid object generation" } }
+    let owners: Option<Vec<OwnerReference>> = .None
+    if m.opt_field("ownerReferences")? is .Some(refs) {
+        owners = .Some(std.json.decode_bytes<Vec<OwnerReference>>(refs.raw()?)?)
+    }
+    if deleting is .Some(timestamp) && (try std.time.parse_rfc3339(timestamp)).is_err() {
+        fail Error { message: "invalid deletionTimestamp" }
+    }
+    Metadata {
+        name: m.str_or("name", "")?, ns: m.str_or("namespace", "")?,
+        uid: m.str_or("uid", "")?, version: m.str_or("resourceVersion", "")?,
+        labels: strings(m, "labels")?, annotations: strings(m, "annotations")?, deleting, owners, generation, finalizers,
+    }
+}
+
+priv fn config_map(doc: std.json.Cursor) -> Object from {} fails { Error, std.json.Bad } {
+    if doc.kind()? is .Null { return Object { data: .None } }
+    let _ = doc.opt_bool("immutable")?
+    if doc.opt_field("binaryData")? is .Some(raw) {
+        let blobs = raw
+        loop {
+            let .Some(blob) = blobs.next_field()? else { break }
+            if blob.value.kind()? is .Null { continue }
+            // Kubernetes decodes standard Base64 and permits line wrapping.
+            let value = blob.value.as_str()?.replace("\r", "").replace("\n", "")
+            if (try std.enc.base64_decode_vec(value, .Standard)).is_err() {
+                fail Error { message: "invalid binaryData" }
+            }
+        }
+    }
+    Object { metadata: metadata(doc)?, data: strings(doc, "data")? }
+}
+
+priv fn decode_map(body: str) -> Object from {} fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    if !(doc.kind()? is .Null) { check_type(doc, "ConfigMap", false)? }
+    config_map(doc)?
+}
+
+priv fn resource_object(doc: std.json.Cursor, resource: Resource, list_item: bool) -> Object from {}
+    fails { Error, std.json.Bad } {
+    let version = doc.str_or("apiVersion", "")?
+    let kind = doc.str_or("kind", "")?
+    if (version != resource.version && (!list_item || !version.is_empty())) ||
+       (kind != resource.kind && (!list_item || !kind.is_empty())) {
+        fail Error { message: "expected ${resource.version} ${resource.kind}" }
+    }
+    let raw = std.bytes.to_str(doc.raw()?) ?? fail Error { message: "invalid object encoding" }
+    Object { version: resource.version.clone(), kind: resource.kind.clone(), metadata: metadata(doc)?, raw, data: .None }
+}
+
+priv fn decode_event(doc: std.json.Cursor, resource: Resource, legacy: bool, bookmark: bool) -> Object from {}
+    fails { Error, std.json.Bad } {
+    let obj = if legacy {
+        check_type(doc, "ConfigMap", true)?
+        config_map(doc)?
+    } else { resource_object(doc, resource, false)? }
+    if obj.metadata.version.is_empty() { fail Error { message: "missing watch resourceVersion" } }
+    if !bookmark { check_key(obj.metadata, resource.ns, legacy)? }
+    obj
+}
+
+priv fn page_info(page: std.json.Cursor, resource: Resource, legacy: bool) -> (str, str) from {}
+    fails { Error, std.json.Bad } {
+    if legacy {
+        if page.kind()? is .Null { return ("", "") }
+        check_type(page, "ConfigMapList", false)?
+        return (metadata(page)?.version, "")
+    }
+    let kind = page.str_or("kind", "")?
+    if kind.is_empty() || kind == "Status" || page.str_or("apiVersion", "")? != resource.version {
+        fail Error { message: "unexpected list type" }
+    }
+    let .Some(meta) = page.opt_field("metadata")? else { return ("", "") }
+    (meta.str_or("resourceVersion", "")?, meta.str_or("continue", "")?)
+}

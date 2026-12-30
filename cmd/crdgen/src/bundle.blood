@@ -1,0 +1,68 @@
+namespace crdgen
+
+priv const CRD_VERSION: str = "apiextensions.k8s.io/v1"
+
+priv struct Definitions {
+    selected: Option<yaml.NodeId> = .None,
+    seen: Map<str, bool> = Map.new<str, bool>(),
+}
+
+priv fn definition_name(name: str) -> bool {
+    let parts = std.text.split_once(name, ".") ?? return false
+    dns(name, true) && lower(name.byte(0)) && parts.after.contains(".")
+}
+
+// Walk manifest roots and Kubernetes List items only. An arbitrary field
+// inside a CR, ConfigMap or example is never a candidate for selection.
+// Raw CustomResourceDefinitionList items may omit both TypeMeta fields.
+priv fn collect_definition(doc: yaml.Doc, root: yaml.NodeId, wanted: str, typed: bool,
+    standalone: bool, mut defs: Definitions) fails { Problem } {
+    if doc.kind(root) != .Map { fail bad("expected a Kubernetes manifest") }
+    if !typed || doc.get(root, "apiVersion").is_some() || doc.get(root, "kind").is_some() {
+        let version = read(doc, root, "apiVersion")?
+        let kind = read(doc, root, "kind")?
+        if !typed && ((version == "v1" && kind == "List") ||
+            (version == CRD_VERSION && kind == "CustomResourceDefinitionList")) {
+            let items = field(doc, root, "items")?
+            if doc.kind(items) != .Seq { fail bad("expected a sequence of List items") }
+            let next = doc.first_child(items)
+            while next is .Some(item) {
+                next = doc.next_child(items, item)
+                collect_definition(doc, item, wanted, kind != "List", false, mut defs)?
+            }
+            return
+        }
+        if kind != "CustomResourceDefinition" || version != CRD_VERSION {
+            if typed { fail bad("invalid CustomResourceDefinitionList item") }
+            return
+        }
+    }
+    // Preserve support for a minimal single-schema input without metadata.
+    if !standalone || !wanted.is_empty() || doc.get(root, "metadata").is_some() {
+        let name = read(doc, field(doc, root, "metadata")?, "name")?
+        let spec = field(doc, root, "spec")?
+        let group = read(doc, spec, "group")?
+        let plural = read(doc, field(doc, spec, "names")?, "plural")?
+        if !definition_name(name) || !dns(plural, false) || !dns(group, true) || name != "$plural.$group" {
+            fail bad("CRD metadata.name must match spec.names.plural and spec.group")
+        }
+        if defs.seen.contains(name) { fail bad("duplicate CRD $name") }
+        defs.seen.insert(name.clone(), true)
+        if !wanted.is_empty() && name != wanted { return }
+    }
+    if defs.selected.is_some() { fail bad("multiple CRDs, select one with --crd=PLURAL.GROUP") }
+    defs.selected = .Some(root)
+}
+
+priv fn select_definition(doc: yaml.Doc, wanted: str) -> yaml.NodeId fails { Problem } {
+    if !wanted.is_empty() && !definition_name(wanted) { fail bad("invalid --crd=PLURAL.GROUP") }
+    let defs = Definitions {}
+    for i in 0..doc.doc_count() {
+        let .Some(root) = doc.doc_root(i) else { continue }
+        if doc.is_null(root) { continue }
+        collect_definition(doc, root, wanted, false, doc.doc_count() == 1, mut defs)?
+    }
+    if defs.selected is .Some(root) { return root }
+    if !wanted.is_empty() { fail bad("CRD $wanted not found") }
+    fail bad("expected an apiextensions.k8s.io/v1 CustomResourceDefinition")
+}

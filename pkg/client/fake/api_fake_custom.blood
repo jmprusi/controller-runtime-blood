@@ -1,0 +1,171 @@
+namespace mirror.runtime
+
+/// A storage key. Empty name selects a collection. An empty ns on a
+/// namespaced LIST or WATCH selects all namespaces.
+@derive(Eq, Hash)
+pub struct TrackerKey { pub version: str, pub kind: str, pub ns: str, pub name: str }
+
+@derive(Copy, Eq)
+pub enum TrackerVerb { Get, List, Create, Update, Patch, Delete, Watch }
+
+/// Storage operations, not HTTP requests. Create, Update and Patch carry
+/// the complete validated image with assigned UID and resourceVersion.
+/// Removing the last finalizer produces Delete. The previous image is
+/// empty for creation. Watch only authorizes the initial subscription.
+pub struct TrackerRequest {
+    pub verb: TrackerVerb,
+    pub key: TrackerKey,
+    pub previous: str = "",
+    pub current: str = "",
+}
+
+/// The default row map plus space for a custom representation. Each
+/// storage operation sees a private candidate. Only accepted writes can
+/// replace storage. Store complete raw strings unchanged on readback.
+pub struct FakeRows {
+    pub rows: Map<TrackerKey, str> = Map.new<TrackerKey, str>(),
+    pub extra: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Delegate any subset of storage operations. Return zero or one raw row
+/// for Get, all in-scope rows for List, and no rows for writes and Watch.
+pub fn FakeRows.delegate(mut state: FakeRows, req: TrackerRequest) -> Result<Vec<str>, Error> from {} {
+    let key = req.key
+    match req.verb {
+        .Get => {
+            if state.rows.get_cloned(key) is .Some(row) { return .Ok([move row]) }
+            .Ok([])
+        },
+        .List => {
+            let rows = Vec.new<str>()
+            for item in state.rows.keys_view() {
+                if item.version != key.version || item.kind != key.kind || (!key.ns.is_empty() && item.ns != key.ns) { continue }
+                if state.rows.get_cloned(item) is .Some(row) { rows.push(move row) }
+            }
+            .Ok(move rows)
+        },
+        .Create | .Update | .Patch => {
+            state.rows.insert(key.clone(), req.current.clone())
+            .Ok([])
+        },
+        .Delete => {
+            let _ = state.rows.remove(key)
+            .Ok([])
+        },
+        .Watch => .Ok([]),
+    }
+}
+
+priv struct TrackerCall { state: FakeRows, op: TrackerRequest }
+priv struct TrackerAnswer { state: FakeRows, rows: Vec<str> }
+priv linear struct FakeBackend {
+    requests: std.sync.Sink<TrackerCall>,
+    replies: std.sync.Channel<Result<TrackerAnswer, Error>>,
+    state: FakeRows,
+    patch: bool = false,
+}
+
+priv fn close_fake_backend(move backend: FakeBackend) {
+    let FakeBackend { requests, replies, .. } = move backend
+    std.sync.Sink.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+priv fn tracker_write(verb: TrackerVerb) -> bool {
+    verb is .Create | .Update | .Patch | .Delete
+}
+
+priv fn tracker_result(move call: TrackerCall, track: (mut FakeRows, TrackerRequest) -> Result<Vec<str>, Error> from {})
+    -> TrackerAnswer from {} fails { Error } {
+    let rows = track(mut call.state, call.op)?
+    if tracker_write(call.op.verb) {
+        if !rows.is_empty() { fail Error { message: "unexpected tracker write response" } }
+        // Validate persistence against a disposable candidate. Returning
+        // success without storing the proposed image must not send a watch.
+        let verify = call.state.clone()
+        let read = TrackerRequest { verb: .Get, key: call.op.key.clone() }
+        let stored = track(mut verify, read)?
+        if call.op.verb is .Delete {
+            if !stored.is_empty() { fail Error { message: "tracker did not remove the object" } }
+        } else if stored.len() != 1 || stored[0] != call.op.current {
+            fail Error { message: "tracker did not persist the proposed image" }
+        }
+    } else if call.op.verb is .Watch && !rows.is_empty() {
+        fail Error { message: "unexpected tracker watch response" }
+    }
+    TrackerAnswer { state: move call.state, rows }
+}
+
+/// Install an application-owned storage policy below all fake sessions
+/// and client interceptors. Use PoolTasks. Work may create multiple
+/// clients and watches. Close them inside work. Track is synchronous,
+/// serialized under the fake lock, and must not block or reenter the fake.
+/// Keep state in FakeRows: side effects on captured state cannot roll back.
+/// The candidate is copied per operation. Normal writes get one additional
+/// Get to check exact readback. The fake owns versions, defaulting, status,
+/// selection and watch delivery. No Apply or scale, eviction or token
+/// endpoints. Cancelling an in-flight storage exchange stops the backend.
+/// A storage error discards that row's candidate. Collection deletion
+/// commits one row at a time. Seed fully versioned objects with unique UIDs
+/// outside the reserved fake- prefix. A successful provider must leave
+/// unrelated rows unchanged and agree on Get and List across namespaces.
+///
+///     ApiFake.with_object_tracker<bool>([pod], FakeRows {}, FakeRows.delegate) { fake =>
+///         let api = fake.client()
+///         defer ApiClient.close(move api)
+///         // Exercise the client and inspect fake.tracker().storage_snapshot().
+///         true
+///     }?
+pub fn ApiFake.with_object_tracker<T>(move resources: Vec<FakeResource>, move initial: FakeRows,
+    track: (mut FakeRows, TrackerRequest) -> Result<Vec<str>, Error> from {}, work: ApiFake -> T from {})
+    -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    for entry in resources {
+        if entry.apply || !entry.subresources.is_empty() {
+            fail Error { message: "custom trackers do not support apply or built-in subresources" }
+        }
+    }
+    let fake = ApiFake.new(move resources)?
+    defer ApiFake.close(move fake)
+    let requests = std.sync.Channel.new<TrackerCall>(1)
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.new<Result<TrackerAnswer, Error>>(1)
+    let answers = replies.sink()
+    defer std.sync.Sink.release(move answers)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    script_state(fake.script).with { mut state =>
+        state.fake.backend.push_linear(FakeBackend { requests: requests.sink(), replies, state: initial })
+    }
+    scope {
+        let token = std.tasks.scope_token()
+        let worker = fork {
+            defer std.sync.Sink.close(answers)
+            if ready.recv_timeout(1_000_000_000).is_ok() {
+                let _ = started.try_send(())
+                loop {
+                    let call = requests.recv() ?? break
+                    if token.is_cancelled() { break }
+                    let result = try tracker_result(move call, track)
+                    if token.is_cancelled() || answers.send(move result).is_err() { break }
+                }
+            }
+        }
+        defer {
+            std.sync.Channel.close(requests)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let _ = ready.try_send(())
+        if started.recv_timeout(2_000_000_000).is_err() { fail Error { message: "expected a concurrent task scheduler" } }
+        work(fake)
+    }
+}
+
+/// A detached copy of committed custom storage, for assertions.
+pub fn ApiFakeTracker.storage_snapshot(handle: ApiFakeTracker) -> FakeRows from {} fails { Error } {
+    handle.state.with { mut state =>
+        if state.fake.backend.is_empty() { fail Error { message: "expected a custom tracker" } }
+        state.fake.backend[0].state.clone()
+    }
+}

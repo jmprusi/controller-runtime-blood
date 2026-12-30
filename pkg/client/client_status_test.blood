@@ -1,0 +1,42 @@
+namespace mirror.runtime
+
+priv const CAUSE_FIXTURE: str = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":409,"reason":"Conflict","message":"apply conflict","details":{"name":"app","group":"apps","kind":"Deployment","uid":"original","retryAfterSeconds":7,"causes":[{"reason":"FieldManagerConflict","message":"owner","field":"spec.image"},{"reason":"FieldManagerConflict","message":"other","field":"spec.count"}]}}"#
+
+test "client status exposes ordered causes separately from the wire code and retry floor" {
+    let err = response_error(403, CAUSE_FIXTURE, 11000)
+    assert err.http_code == 403 && err.code == 409 && err.reason == "Conflict" && err.retry_after_ms == 11000
+    let .Some(info) = err.details else { assert false; return }
+    assert info.name == "app" && info.group == "apps" && info.kind == "Deployment" && info.uid == "original"
+    assert info.retry_after_seconds == .Some(7) && info.causes.len() == 2 && info.causes[1].field == "spec.count"
+    let .Some(cause) = err.cause("FieldManagerConflict") else { assert false; return }
+    assert cause.message == "owner" && cause.field == "spec.image"
+    assert err.cause("FieldValueInvalid").is_none()
+    assert err.status_json() == CAUSE_FIXTURE
+    assert response_error(200, CAUSE_FIXTURE, 3000).retry_after_ms == 7000
+    let safe = metadata_error(err)
+    assert safe.http_code == 403 && safe.retry_after_ms == 11000 && safe.cause("FieldManagerConflict").is_none()
+    let expected = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":409,"reason":"Conflict","message":"metadata request failed","details":{"retryAfterSeconds":7}}"#
+    assert safe.status_json() == expected
+}
+
+test "client status suppresses unstructured and malformed error payloads" {
+    for raw in ["", "private", r#"{"kind":"Other","message":"private"}"#,
+        r#"{"kind":"Status","message":"private","code":"404"}"#, r#"{"kind":"Status","message":"private","details":{"causes":"bad"}}"#,
+        r#"{"kind":"Status","message":"private","details":{"causes":[{"field":4}]}}"#,
+        r#"{"kind":"Status","message":"private","message":"second"}"#] {
+        let err = response_error(503, raw, 1000)
+        assert err.http_code == 503 && err.details.is_none() && err.retry_after_ms == 1000
+        assert err.status_json() == r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":503,"message":"API request failed"}"#
+    }
+}
+
+test "client status retry floor belongs to the failing request only" {
+    let absent = api_response(404, r#"{"kind":"Status","code":404,"reason":"NotFound","details":{"retryAfterSeconds":30}}"#, 60000)
+    assert object_not_found(absent)
+    let _ = checked_body(api_response(200, r#"{"kind":"Greeting"}"#, 60000))?
+    let embedded = api_response(200, CAUSE_FIXTURE.clone(), 1000)
+    assert embedded.http_code == 200 && embedded.code == 409
+    assert root_retry_delay(embedded, false) == 7000 && root_retry_delay(embedded, true) == 1000
+    assert root_retry_delay(api_response(409, CAUSE_FIXTURE.clone(), 11000), false) == 11000
+    assert root_retry_delay(api_response(503, "", 0), false) == 0
+}

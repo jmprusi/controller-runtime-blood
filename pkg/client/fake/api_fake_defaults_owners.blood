@@ -1,0 +1,76 @@
+namespace mirror.runtime
+
+// SSA resolves row identity before applying defaults. Never synthesize
+// a missing selector or change a set element under an existing identity.
+priv fn check_fake_default_lists(defaults: FakeDefaults, index: u64, lists: FakeApplyLists, path: str) fails { Error } {
+    let node = defaults.nodes[index]
+    let children = index
+    if lists.rules.get_view(path) is .Some(rule) {
+        let list = rule.set || !rule.keys.is_empty()
+        if !node.value.is_empty() && !node.value.starts_with(if list { "[" } else { "{" }) {
+            fail Error { message: "default does not match registered list shape" }
+        }
+        if !node.children.is_empty() && node.children.contains("[]") != list {
+            fail Error { message: "defaults must follow registered list paths" }
+        }
+        if node.children.lookup("[]") is .Some(i) {
+            let row = defaults.nodes[i]
+            if rule.set || !row.value.is_empty() { fail Error { message: "cannot default a list identity" } }
+            for name in rule.keys {
+                if row.children.contains(name) { fail Error { message: "cannot default a list key" } }
+            }
+            children = i
+        }
+    } else if !path.is_empty() { return }
+    for name in defaults.nodes[children].children.keys_view() {
+        let .Some(child) = defaults.nodes[children].children.lookup(name) else { continue }
+        check_fake_default_lists(defaults, child, lists, fake_apply_path(path, name))?
+    }
+}
+
+// Empty ownership is intentional. A generated field has no FieldsV1
+// entry. The first client to supply its value can acquire it without force.
+// An existing atomic list belongs to its writer as a unit, even if a field
+// inside one of its members was defaulted.
+priv fn mark_fake_defaults(mut owners: Map<str, Vec<FakeFieldOwner>>, lists: FakeApplyLists,
+    path: str, before: str, current: str) fails { Error, std.json.Bad } {
+    if current == before { return }
+    let absent = before.is_empty() || before == "null"
+    if fake_apply_list_rule(lists, path, current)? is .Some(rule) {
+        let old = fake_apply_rows(if absent { "" } else { before }, rule, [])?
+        let next = fake_apply_rows(current, rule, old.columns.clone())?
+        for selector in next.order {
+            let .Some(row) = next.rows.remove(selector) else { continue }
+            mark_fake_defaults(mut owners, lists, fake_row_path(path, selector, rule.set),
+                old.rows.remove(selector) ?? "", row)?
+        }
+        return
+    }
+    if absent { owners.insert(path.clone(), []) }
+    if !current.starts_with("{") { return }
+    let old = if absent { Map.new<str, str>() } else { fake_fields(before)? }
+    let fields = document(current)?
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let name = field.key_str()?
+        mark_fake_defaults(mut owners, lists, fake_apply_path(path, name), old.remove(name) ?? "", fake_fragment(field.value)?)?
+    }
+}
+
+// Managed field paths use escaped JSON Pointer tokens. A list selector
+// visits the element rule; a literal tilde in a property is always "~0".
+priv fn default_for_apply(defaults: FakeDefaults, path: str) -> Option<u64> {
+    let index = 0u64
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let name = if parts[i].starts_with("~k") || parts[i].starts_with("~v") { "[]" }
+            else { parts[i].replace("~1", "/").replace("~0", "~") }
+        index = defaults.nodes[index].children.lookup(name) ?? return .None
+    }
+    .Some(index)
+}
+
+priv fn nullable_fake_field(defaults: FakeDefaults, path: str) -> bool {
+    let .Some(index) = default_for_apply(defaults, path) else { return false }
+    defaults.nodes[index].nullable
+}

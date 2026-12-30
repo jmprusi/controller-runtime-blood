@@ -1,0 +1,40 @@
+namespace mirror.runtime
+
+test "reconcile metrics include exact boundaries and explicit terminal failures" {
+    let meters = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
+    defer close_measures(move meters)
+    meters.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: 4 }))
+    let state = new_lifecycle(1)
+    state.controllers.push(controller_metrics("test"))
+    state.measures = .Some(meters)
+    let initial = metrics_text(state)
+    assert initial.contains("controller_runtime_max_concurrent_reconciles{controller=\"test\"} 4\n")
+    assert initial.contains("controller_runtime_reconcile_time_seconds_count{controller=\"test\"} 0\n")
+    observe_attempt(meters[0], .Done, 5_000_000, false)
+    observe_attempt(meters[0], .Requeue { delay: 500, expected: "" }, 5_000_001, false)
+    observe_attempt(meters[0], .Retry { code: 429, floor_ms: 0, expected: "" }, 10_000_000, false)
+    observe_attempt(meters[0], .Failed { error: Error { message: "ordinary" } }, 60_000_000_000, false)
+    observe_attempt(meters[0], .Failed { error: Error.terminal("private") }, 60_000_000_001, false)
+    let text = metrics_text(state)
+    assert !text.contains("private")
+    assert text.contains("mirror_reconcile_total{controller=\"test\",result=\"success\"} 2\n")
+    assert text.contains("controller_runtime_reconcile_total{controller=\"test\",result=\"requeue_after\"} 1\n")
+    assert text.contains("controller_runtime_reconcile_errors_total{controller=\"test\"} 3\n")
+    assert text.contains("controller_runtime_terminal_reconcile_errors_total{controller=\"test\"} 1\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_bucket{controller=\"test\",le=\"0.005\"} 1\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_bucket{controller=\"test\",le=\"0.01\"} 3\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_bucket{controller=\"test\",le=\"60\"} 4\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_bucket{controller=\"test\",le=\"+Inf\"} 5\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_count{controller=\"test\"} 5\n")
+    assert text.contains("controller_runtime_reconcile_time_seconds_sum{controller=\"test\"} 120.020000002\n")
+}
+
+test "reconcile metrics snapshots are coherent across second boundaries" {
+    let slot = std.sync.Mutex.new(AttemptMetrics { workers: 2 })
+    defer { let _ = std.sync.Mutex.into_inner(move slot) }
+    observe_attempt(slot, .Done, 999_999_999, false)
+    observe_attempt(slot, .Done, 1, false)
+    let item = slot.with { mut v => v.clone() }
+    assert item.seconds == 1 && item.nanos == 0
+    assert item.success == 2 && item.buckets[17] == 1 && item.buckets[0] == 1
+}
