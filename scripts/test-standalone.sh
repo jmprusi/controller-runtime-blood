@@ -36,6 +36,7 @@ for lib in tls http yaml proto; do
 done
 cmp "$root/scripts/blood-tls-client/client_auth.blood" tls/client_auth.blood
 cmp "$root/scripts/blood-tls-client/server_auth.blood" tls/server_auth.blood
+cmp "$root/scripts/blood-tls-client/client_issuer.blood" tls/client_issuer.blood
 cmp "$root/scripts/blood-tls-client/tls.patch" tls/client.patch
 cd webhookcert
 BLOOD_OFFLINE=1 "$root/.tools/blood/blood" build --db "$work/compiler.db" -o ../issue

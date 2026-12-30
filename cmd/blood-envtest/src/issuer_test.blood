@@ -1,0 +1,25 @@
+namespace bloodenvtest
+
+test "envtest client CA is distinct and the server receives only its public PEM path" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("test", 0o700)?
+        let now = std.time.parse_rfc3339("2026-03-01T00:02:00Z")?
+        prepare("test", now, [])?
+        let signer = "test/server/issuer"
+        for path in [signer.clone(), "$signer/ca.crt", "$signer/ca.key", "$signer/ca.der"] {
+            assert std.sys.Fs.stat(path)?.mode & 0o077 == 0
+        }
+        let issuer = std.sys.Fs.read("$signer/ca.crt")?
+        let _ = tls.ClientRoots.from_pem(issuer.view_of(), now)?
+        let cert = std.sys.Fs.read("$signer/ca.der")?
+        assert issuer == tls.cert_pem(cert.view_of())
+        assert issuer != std.sys.Fs.read("test/client/ca.crt")?
+        assert issuer != std.sys.Fs.read("test/server/sa.crt")?
+        let key = std.sys.Fs.read("$signer/ca.key")?
+        defer key.zeroize()
+        assert key.len() == 32
+        let args = api_args("/test", 1234, 5678)
+        assert args.contains("--client-ca-file=/test/server/issuer/ca.crt")
+        for arg in args { assert !arg.contains("ca.key") && !arg.contains("ca.der") }
+    }
+}

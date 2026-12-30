@@ -34,6 +34,7 @@ test -z "$(find "$src" -name '*.go' ! -path "$src/test/*" -print)"
 test ! -e "$sdk/.tools"
 grep -Fxq '/minimal' "$sdk/.gitignore"
 grep -Fxq '*.key' "$sdk/.gitignore"
+cmp "$src/scripts/blood-tls-client/client_issuer.blood" "$sdk/tls/client_issuer.blood"
 for name in tls http yaml proto; do
     test -s "$sdk/$name/LICENSE"
 done

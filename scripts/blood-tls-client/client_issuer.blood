@@ -1,0 +1,70 @@
+/// Test-only client leaves for a disposable Kubernetes API. Reuse the
+/// pinned writer and signing routines. Never use as a production issuer.
+namespace tls
+
+// Each group is a separate organization RDN (2.5.4.10). The API server
+// reads the user from commonName (2.5.4.3).
+priv fn fixture_rdn(mut out: std.bytes.Bytes, attribute: u8, value: str) fails { CertWriteError } {
+    xw_check_name(value)?
+    let set = xw_open(mut out, DER_SET)
+    let pair = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes([DER_OID, 3, 0x55, 0x04, attribute])
+    xw_push(mut out, DER_UTF8_STRING, value)
+    xw_close(mut out, pair)
+    xw_close(mut out, set)
+}
+
+priv fn fixture_extensions(mut out: std.bytes.Bytes, key_id: [u8]) {
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    xw_push_aki(mut out, key_id)
+    out.push_bytes(XW_BC_EE)
+    out.push_bytes(XW_KU_EE)
+    // id-kp-clientAuth (1.3.6.1.5.5.7.3.2) alone.
+    let ext = xw_push_ext_header(mut out, [0x55, 0x1d, 0x25], false)
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    xw_push(mut out, DER_OID, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02])
+    xw_close(mut out, seq)
+    xw_push_ext_close(mut out, ext)
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+}
+
+/// Issue a P-256 client certificate under an explicit test authority.
+/// Inputs are borrowed. Callers must supply fresh keys and serials, check
+/// Kubernetes name policy, and wipe both private keys on all paths.
+pub fn cert_client_p256(name: str, groups: Vec<str>, validity: CertValidity, ca_der: [u8],
+    ca_key: [u8; 32], leaf_key: [u8; 32], serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
+    if groups.len() > 32 { fail CertWriteError.LongName }
+    xw_check_key(ca_key)?
+    xw_check_key(leaf_key)?
+    if std.crypto.ct_eq(ca_key, leaf_key) { fail CertWriteError.BadKey }
+    let ca_pub: [u8; 65] = [0; 65]
+    let ca = xw_check_ca(ca_der, ca_key, mut ca_pub)?
+    let start = x509_seconds(validity.not_before)
+    let end = x509_seconds(validity.not_after)
+    if start >= end || start < ca.not_before || end > ca.not_after { fail CertWriteError.InvalidValidity }
+    if x509_client_ca_fault(ca, 0, start) is .Some(fault) { fail CertWriteError.BadCa { fault } }
+    let ski = xw_ca_ski(ca, ca_der)?
+    let fallback = xw_key_id_from_point(ca_pub)
+    let key_id: [u8] = match ski { .Some(sp) => span_bytes(ca_der, sp), .None => fallback }
+    let at = xw_serial_start(serial)?
+    let point: [u8; 65] = [0; 65]
+    p256_public_into(leaf_key, mut point)
+    let out = std.bytes.Bytes.with_capacity(640 + ca.subject.len.to_u64() + 80 * groups.len())
+    let cert = xw_open(mut out, DER_SEQUENCE)
+    let tbs = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, serial, at)
+    out.push_bytes(XW_SIG_ALG)
+    out.push_bytes(span_bytes(ca_der, ca.subject))
+    xw_push_validity(mut out, validity)
+    let subject = xw_open(mut out, DER_SEQUENCE)
+    fixture_rdn(mut out, 0x03, name)?
+    for group in groups { fixture_rdn(mut out, 0x0a, group)? }
+    xw_close(mut out, subject)
+    xw_push_spki(mut out, point)
+    fixture_extensions(mut out, key_id)
+    xw_finish_signed(mut out, cert, tbs, ca_key)
+    out.into_vec()
+}

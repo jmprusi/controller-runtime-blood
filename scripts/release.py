@@ -90,7 +90,8 @@ def library():
             if not files.get(f"{name}/{required}"):
                 raise ValueError(f"missing {name}/{required}, run make setup-blood")
     for upstream, local in (("client.patch", "tls.patch"), ("client_auth.blood", "client_auth.blood"),
-                            ("server_auth.blood", "server_auth.blood")):
+                            ("server_auth.blood", "server_auth.blood"),
+                            ("client_issuer.blood", "client_issuer.blood")):
         if files.get("tls/" + upstream) != regular(ROOT / "scripts/blood-tls-client" / local):
             raise ValueError("TLS extension out of date, run make setup-blood")
     return files

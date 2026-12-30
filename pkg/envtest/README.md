@@ -84,11 +84,46 @@ An unknown user fails without falling back to administrator credentials.
 These users test API access inside one trusted process. They do not
 isolate the child from other credentials in its private workspace.
 
-Declare all users before startup. The launcher accepts up to 32 users
+Declare all bearer-token users before startup. The launcher accepts up to 32 users
 with up to 32 groups each. Use lowercase DNS labels (1–63 characters)
 for names and groups. `blood-envtest`, `1`, `admin`, `system`, and
 identities beginning with `system:` are reserved. Duplicate users and
 repeated group names for one user are rejected.
+
+## Issue a certificate after startup
+
+A trusted child of `blood-envtest` can
+[`issue_user`](issue_user.blood) while the API is running. This needs no
+additional launch flags and does not change the token file.
+
+```blood
+let env = controller_runtime.envtest.Environment.current()?
+let analyst = env.issue_user("analyst", ["team-blue", "observers"])?
+defer controller_runtime.envtest.IssuedUser.cleanup(move analyst)?
+let client = analyst.config()?.client()?
+defer controller_runtime.ApiClient.close(move client)
+```
+
+The name and groups follow the same rules as startup users. Choose an
+identity distinct from all startup users. Each call generates a fresh
+P-256 key and a client certificate valid for 15 minutes, backdated by 30
+seconds. Kubernetes reads the name from the common name and groups from
+organizations. RBAC grants apply to these names and groups across all
+credentials. The [live fixture](../../test/nativeclient/src/issue_user.blood)
+checks that granting one group access to a single ConfigMap leaves a
+second user without access.
+
+The supervisor creates an independent, disposable client CA. Its signing
+key stays in the supervisor's private server directory. Only use this
+facility with **trusted administrator-level test code**. It is unavailable
+through `with_attached`. The client uses the launcher's verified loopback
+HTTPS endpoint and serving CA via an explicit, private file-backed config.
+No ambient configuration is consulted.
+
+Stop clients and managers before cleaning up the user handle. Cleanup
+unlinks its own certificate, private key and config. It cannot revoke
+copies already loaded by clients or terminate existing connections.
+The supervisor removes the full workspace on normal shutdown.
 
 ## Install a single CRD
 

@@ -1,0 +1,147 @@
+namespace controller_runtime.envtest
+
+priv fn issue_fixture() -> Environment from {}
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { controller_runtime.Error, tls.CertWriteError, std.sys.IoError, std.Overflow } {
+    let dir = "/work/server/issuer"
+    for path in ["/work", "/work/server", "/work/client", dir.clone()] {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+    }
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-300))?,
+        not_after: std.time.add(now, std.time.seconds(3600))?,
+    }
+    let key: [u8; 32] = [3; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "test", key, serial: [7; 16], validity })?
+    webhook_file("$dir/ca.der", ca.view_of())?
+    webhook_file("$dir/ca.key", key)?
+    webhook_file("$dir/ca.crt", tls.cert_pem(ca.view_of()).view_of())?
+    webhook_file("/work/client/ca.crt", tls.cert_pem(ca.view_of()).view_of())?
+    fixture_environment("https://127.0.0.1:12345", "/work/client")?
+}
+
+test "native fixture certificate usernames and groups are bounded and nonprivileged" {
+    user_policy("reader", [])?
+    user_policy("analyst", ["team-blue", "observers"])?
+    for name in ["", "admin", "system", "system:masters", "system:authenticated", "system:anonymous",
+                 "1", "blood-envtest", "x/y", "x,y", "a.b", "a\nb", "USER", "aa\u{0000}", "-a", "b-"] {
+        assert (try user_policy(name, [])).is_err()
+        assert (try user_policy("user", [name.clone()])).is_err()
+    }
+    assert (try user_policy("user", ["group", "group"])).is_err()
+    let groups = Vec.new<str>()
+    for i in 0..32 { groups.push("team-$i") }
+    user_policy("user", groups)?
+    groups.push("one-more")
+    assert (try user_policy("user", groups)).is_err()
+}
+
+test "native fixture issued leaf has only clientAuth, checks its signer, and expires" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let _ = issue_fixture()?
+        let ca = std.sys.Fs.read("/work/server/issuer/ca.der")?
+        let now = std.sys.Clock.wall()
+        let validity = tls.CertValidity {
+            not_before: std.time.add(now, std.time.seconds(-30))?,
+            not_after: std.time.add(now, std.time.seconds(900))?,
+        }
+        let issuer: [u8; 32] = [3; 32]
+        let user: [u8; 32] = [5; 32]
+        let der = tls.cert_client_p256("analyst", ["team-blue", "observers"], validity, ca.view_of(), issuer, user, [1; 16])?
+        let cert = tls.Cert.parse(der.view_of())?
+        assert !cert.ca && cert.san.is_none() && cert.not_after - cert.not_before == 930
+        assert cert.eku is .Some(eku) && eku.client_auth && !eku.server_auth && !eku.any_eku
+        assert cert.key_usage is .Some(usage) && usage.digital_signature && !usage.key_cert_sign
+        let key = tls.p256_pkcs8_pem(user)?
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        let pem = tls.cert_pem(der.view_of())
+        let expired = try {
+            let id = tls.ClientIdentity.from_pem(pem.view_of(), key.view_of(), std.time.add(now, std.time.seconds(902))?)?
+            tls.ClientIdentity.wipe(move id)
+            false
+        } catch { tls.ServerConfigError.BadChain { fault: .Expired, .. } => true, err => fail err }
+        assert expired
+        assert (try tls.cert_client_p256("user", [], validity, ca.view_of(), [8; 32], user, [1; 16])).is_err()
+        assert (try tls.cert_client_p256("user", [], validity, ca.view_of(), issuer, issuer, [1; 16])).is_err()
+        assert (try tls.cert_client_p256("user", [], validity, ca.view_of(), issuer, user, [0; 16])).is_err()
+        validity.not_after = std.time.add(now, std.time.seconds(7200))?
+        assert (try tls.cert_client_p256("user", [], validity, ca.view_of(), issuer, user, [2; 16])).is_err()
+    }
+}
+
+priv fn check_issued_files(env: Environment) -> str from {}
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, tls.ServerConfigError, std.sys.IoError } {
+    let handle = env.issue_user("analyst", ["team-blue", "observers"])?
+    defer IssuedUser.cleanup(move handle)?
+    let dir = handle.dir.clone()
+    let config = handle.config()?
+    let reg = config.registration(controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "default" }, "")
+    assert reg.http2 && reg.kubeconfig.path == "$dir/config.json"
+    let raw = user_kubeconfig(env)
+    assert raw.contains("https://127.0.0.1:12345") && !raw.contains("token") && !raw.contains("PRIVATE KEY")
+    for path in [dir.clone(), "$dir/client.crt", "$dir/client.key", "$dir/config.json"] {
+        assert std.sys.Fs.stat(path)?.mode & 0o077 == 0
+    }
+    let cert = std.sys.Fs.read("$dir/client.crt")?
+    let key = std.sys.Fs.read("$dir/client.key")?
+    defer key.zeroize()
+    let id = tls.ClientIdentity.from_pem(cert.view_of(), key.view_of(), std.sys.Clock.wall())?
+    tls.ClientIdentity.wipe(move id)
+    // The fixed test RNG repeats, so the same certificate would try
+    // to reuse this directory. Exclusive creation must fail.
+    let duplicate = try {
+        let another = env.issue_user("analyst", ["team-blue", "observers"])?
+        IssuedUser.cleanup(move another)?
+        false
+    } catch { controller_runtime.Error { .. } => true }
+    assert duplicate
+    move dir
+}
+
+test "native fixture issued credentials stay private and cleanup leaves the issuer and peers alone" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let env = issue_fixture()?
+        let dir = check_issued_files(env)?
+        assert (try std.sys.Fs.stat(dir)).is_err()
+        assert std.sys.Fs.stat("/work/server/issuer/ca.key")?.len == 32
+        assert std.sys.Fs.list("/work/client")?.len() == 1
+    }
+}
+
+test "native fixture rejects startup duplicates and link substitutions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let env = issue_fixture()?
+        std.sys.Fs.create_dir_mode("/work/client/users", 0o700)?
+        std.sys.Fs.create_dir_mode("/work/client/users/reader", 0o700)?
+        assert (try issuer_path(env, "reader")).is_err()
+        let user = env.issue_user("another", [])?
+        defer { assert (try IssuedUser.cleanup(move user)).is_err() }
+        let dir = user.dir.clone()
+        std.sys.Fs.rename(dir, "/work/client/original")?
+        std.sys.Fs.symlink("/work/client/original", dir)?
+        assert (try user.config()).is_err()
+        assert std.sys.Fs.stat("/work/client/original/client.key")?.len > 0
+        std.sys.Fs.remove("/work/server/issuer/ca.key")?
+        std.sys.Fs.symlink("/work/client/original/client.key", "/work/server/issuer/ca.key")?
+        assert (try issuer_path(env, "user")).is_err()
+    }
+}
+
+test "native fixture rejects modified user config and never recursively cleans unrelated entries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let env = issue_fixture()?
+        let user = env.issue_user("guest", [])?
+        let dir = user.dir.clone()
+        defer {
+            assert (try IssuedUser.cleanup(move user)).is_err()
+            assert std.sys.Fs.stat("$dir/peer")?.kind == .Dir
+            assert (try std.sys.Fs.stat("$dir/client.key")).is_err()
+        }
+        std.sys.Fs.create_dir_mode("$dir/peer", 0o700)?
+        std.sys.Fs.remove("$dir/config.json")?
+        save_manifest("$dir/config.json", "{}")?
+        assert (try user.config()).is_err()
+    }
+}

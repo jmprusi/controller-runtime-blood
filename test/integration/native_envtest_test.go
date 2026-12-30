@@ -51,11 +51,24 @@ func nativeEnvironmentProbe() int {
 	if err != nil || u.Hostname() != "127.0.0.1" || u.Scheme != "https" || u.Port() == "" || u.Path != "" || u.User != nil {
 		return 13
 	}
-	for _, path := range []string{root, dir, filepath.Join(dir, "ca.crt"), filepath.Join(dir, "token"), filepath.Join(root, "server", "tokens.csv"), filepath.Join(root, "server", "sa.key"), filepath.Join(root, "server", "tls.key")} {
+	issuer := filepath.Join(root, "server", "issuer")
+	for _, path := range []string{
+		root, dir, filepath.Join(dir, "ca.crt"), filepath.Join(dir, "token"),
+		filepath.Join(root, "server", "tokens.csv"), filepath.Join(root, "server", "sa.key"), filepath.Join(root, "server", "tls.key"),
+		issuer, filepath.Join(issuer, "ca.crt"), filepath.Join(issuer, "ca.key"), filepath.Join(issuer, "ca.der"),
+	} {
 		info, err := os.Lstat(path)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
 			return 14
 		}
+	}
+	clientCA, err := os.ReadFile(filepath.Join(issuer, "ca.crt"))
+	if err != nil {
+		return 34
+	}
+	servingCA, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil || len(clientCA) == 0 || bytes.Equal(clientCA, servingCA) {
+		return 35
 	}
 	switch filepath.Base(root) {
 	case "failed":

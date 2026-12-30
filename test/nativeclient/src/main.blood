@@ -60,6 +60,8 @@ priv fn exercise(mut stage: u8)
     check_user(env, "writer", ["operators", "team-a", "system:authenticated"])?
     stage = 50
     check_user(env, "reader", ["system:authenticated"])?
+    stage = 61
+    check_issue_user(env, mut api, mut stage)?
     stage = 42
     let invalid_map = controller_runtime.Error { message: "minimal controller changed an unexpected field" }
     let raw = r#"{"metadata":{"labels":{"demo.example/enabled":"true"},"annotations":{"keep":"yes"}},"data":{"message":"hello"}}"#

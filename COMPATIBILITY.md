@@ -252,7 +252,7 @@ Compare the [fake client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Install and update local mutating and validating webhooks, rewrite Service targets and prove dry-run mutation and rejection. [Upstream](test/integration/envtest_webhook_install_test.go) · [Native](test/nativeclient/src/webhooks.blood)
 - [x] Configure CRD conversion with the same test listener and CA. Round-trip a v1beta1 resource through v1 storage with v1 ConversionReview. [Upstream](test/integration/envtest_webhook_conversion_install_test.go) · [Native](test/nativeclient/src/conversion.blood)
 - [x] Attach to a caller-supplied test API. Keep definitions, remove only newly created ones or explicitly clean up all installed definitions. Leaving the scope keeps the API running. [Upstream](test/integration/envtest_attach_test.go) · [Native](test/nativeclient/src/attach.blood) · [Guide](pkg/envtest/README.md#attach-to-an-existing-test-control-plane)
-- [ ] Issue additional user certificates after startup.
+- [x] Issue short-lived user certificates after startup on the disposable server. Verify group membership, RBAC isolation and credential cleanup. [Upstream](test/integration/envtest_issue_user_test.go) · [Native](test/nativeclient/src/issue_user.blood) · [Guide](docs/envtest.md#add-a-user-while-the-test-server-is-running)
 
 The offline collection test uses indexed lists and individual deletes as its oracle when selecting by field. The pinned upstream fake ignores field selectors on `DeleteAllOf`. The test documents this difference.
 

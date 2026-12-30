@@ -11,7 +11,8 @@ the MIT license. Setup keeps the license with both copies.
 sources without the I/O adapters and then runs
 [setup-client-tls.sh](../setup-client-tls.sh). It applies
 [tls.patch](tls.patch) with zero fuzz to a separate copy and adds
-[client_auth.blood](client_auth.blood) and [server_auth.blood](server_auth.blood).
+[client_auth.blood](client_auth.blood), [server_auth.blood](server_auth.blood)
+and [client_issuer.blood](client_issuer.blood).
 The workspace links this copy.
 Exported operators contain the assembled sources, the patch and license.
 No additional tool or network connection is required at runtime.
@@ -32,6 +33,13 @@ package's parser, chain verifier, transcript and signature verification
 routines. The [interoperability suite](../../test/conformance/webhook_client_auth_test.go)
 uses Go TLS clients. The [admission test](../../test/integration/envtest_webhook_mtls_test.go)
 also checks the identity supplied by a disposable kube-apiserver.
+
+The [native envtest fixture](../../pkg/envtest/issue_user.blood) uses the
+issuer helper to write P-256 client certificates with a common name,
+one organization per group, digital signature usage and the clientAuth
+extended key usage. The helper uses the pinned X.509 writer's DER,
+issuer checks and signing routines. Only the disposable test supervisor
+creates its CA. Serving and service-account keys remain separate.
 
 ## Limits
 

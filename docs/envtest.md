@@ -81,7 +81,7 @@ go test -C test -count=1 -tags=bloodenvtest -run '^TestBloodEnvtestNativeClient$
 
 ## Use the test package
 
-Add `ctrl`, `mirror` and `controller_runtime.envtest` as workspace dependencies, as in
+Add `ctrl`, `controller_runtime` and `controller_runtime.envtest` as workspace dependencies, as in
 the [consumer manifest](../test/nativeclient/package.blood). The
 launcher supplies `BLOOD_ENVTEST_ENDPOINT` and `BLOOD_ENVTEST_DIR` with
 the local API URL and the directory holding CA and token files.
@@ -98,6 +98,27 @@ attempts one create. A duplicate returns the Kubernetes conflict. After
 creation it polls for `Established` and checks every served version's
 discovery mapping, resource name and scope. The 10-second polling limit
 is checked between API calls. The supervisor also bounds the full test.
+
+## Add a user while the test server is running
+
+A trusted test launched by `blood-envtest` can request a client certificate
+after installing its RBAC rules. Choose a name distinct from all startup
+users. Groups are optional.
+
+```blood
+let env = controller_runtime.envtest.Environment.current()?
+let user = env.issue_user("analyst", ["readers"])?
+defer controller_runtime.envtest.IssuedUser.cleanup(move user)?
+let reader = user.config()?.client()?
+defer controller_runtime.ApiClient.close(move reader)
+```
+
+The launcher creates a separate client CA for the disposable server.
+The test child has administrator access to its signing key. Issuance is
+unavailable for attached clusters. Cleanup removes the files. A client
+that already loaded the certificate can still use it until the certificate
+expires or the local server stops. See the [15-minute certificate policy](../pkg/envtest/README.md#issue-a-certificate-after-startup)
+and [RBAC example](../test/nativeclient/src/issue_user.blood).
 
 ## Install and update a directory of CRDs
 

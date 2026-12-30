@@ -18,6 +18,7 @@ proto="$root/.tools/proto-0.0.25"
 if [ ! -f "$tls/package.blood" ] || [ ! -f "$tls/LICENSE" ] ||
    ! cmp -s "$root/scripts/blood-tls-client/tls.patch" "$tls/client.patch" ||
    ! cmp -s "$root/scripts/blood-tls-client/client_auth.blood" "$tls/client_auth.blood" ||
+   ! cmp -s "$root/scripts/blood-tls-client/client_issuer.blood" "$tls/client_issuer.blood" ||
    ! cmp -s "$root/scripts/blood-tls-client/server_auth.blood" "$tls/server_auth.blood" ||
    [ ! -f "$http/package.blood" ] || [ ! -f "$http/LICENSE" ] ||
    [ ! -f "$proto/package.blood" ] || [ ! -f "$proto/LICENSE" ] || \

@@ -10,6 +10,7 @@ ext="scripts/blood-tls-client"
 if [ -f "$dest/package.blood" ] &&
    cmp -s "$ext/tls.patch" "$dest/client.patch" &&
    cmp -s "$ext/server_auth.blood" "$dest/server_auth.blood" &&
+   cmp -s "$ext/client_issuer.blood" "$dest/client_issuer.blood" &&
    cmp -s "$ext/client_auth.blood" "$dest/client_auth.blood"; then
   exit 0
 fi
@@ -22,7 +23,7 @@ trap 'rm -rf "$tmp"' EXIT
 cp -R "$source_dir" "$tmp/tls"
 # Refuse context mismatches and never interactively try to reverse a patch.
 patch -f -F 0 -s -d "$tmp/tls" -p1 < "$ext/tls.patch"
-cp "$ext/client_auth.blood" "$ext/server_auth.blood" "$tmp/tls/"
+cp "$ext/client_auth.blood" "$ext/server_auth.blood" "$ext/client_issuer.blood" "$tmp/tls/"
 cp "$ext/tls.patch" "$tmp/tls/client.patch"
 if [ -e "$dest" ]; then
   # Only refresh this script's generated copy.

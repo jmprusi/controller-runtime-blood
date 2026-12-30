@@ -1,0 +1,78 @@
+namespace nativeclient
+
+priv fn who_am_i(mut api: controller_runtime.ApiClient, username: str, expected: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected certificate identity" }
+    let review = controller_runtime.Operation { verb: "create", version: "authentication.k8s.io/v1", kind: "SelfSubjectReview" }
+    let raw = api.execute(review, r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","spec":{}}"#)?
+    let seen = std.json.Cursor.new(raw).field("status")?.field("userInfo")?
+    let groups = std.json.decode<Vec<str>>(std.bytes.to_str(seen.field("groups")?.raw()?) ?? fail bad)?
+    if seen.field("username")?.as_str()? != username || groups.len() != expected.len() { fail bad }
+    for group in expected { if !groups.contains(group) { fail bad } }
+}
+
+priv fn can_read(mut api: controller_runtime.ApiClient, maps: controller_runtime.Resource, name: str, uid: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "issued user observed a different object" }
+    try {
+        let map = api.get_object(maps, name)? ?? fail bad
+        if map.metadata.uid != uid { fail bad }
+        true
+    } catch {
+        controller_runtime.Error { http_code: 403, code: 403, reason: "Forbidden", .. } => false,
+        err => fail err,
+    }
+}
+
+priv fn grant_read(mut admin: controller_runtime.ApiClient, opts: controller_runtime.ApplyOptions)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let role = controller_runtime.Resource { version: "rbac.authorization.k8s.io/v1", kind: "Role", ns: "default" }
+    let rules = r#"{"rules":[{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["sentinel"],"verbs":["get"]}]}"#
+    let _ = admin.apply_object(role, "read-sentinel", rules, opts)?
+    role.kind = "RoleBinding"
+    let grant = r#"{"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"read-sentinel"},"subjects":[{"kind":"Group","apiGroup":"rbac.authorization.k8s.io","name":"team-blue"}]}"#
+    let _ = admin.apply_object(role, "read-sentinel", grant, opts)?
+}
+
+priv fn check_issue_user(env: controller_runtime.envtest.Environment, mut admin: controller_runtime.ApiClient, mut stage: u8)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "issued user access mismatch" }
+    let maps = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "default" }
+    let opts = controller_runtime.ApplyOptions { field_manager: "test-issuer", field_validation: "Strict" }
+    let sentinel = admin.apply_object(maps, "sentinel", "{}", opts)?
+    let private = admin.apply_object(maps, "private", "{}", opts)?
+    who_am_i(mut admin, "blood-envtest", ["system:masters", "system:authenticated"])?
+    stage = 62
+    let analyst = env.issue_user("analyst", ["team-blue", "observers"])?
+    defer controller_runtime.envtest.IssuedUser.cleanup(move analyst)?
+    stage = 63
+    let reader = analyst.config()?.client()?
+    defer controller_runtime.ApiClient.close(move reader)
+    stage = 64
+    who_am_i(mut reader, "analyst", ["team-blue", "observers", "system:authenticated"])?
+    if can_read(mut reader, maps, "sentinel", sentinel.metadata.uid)? { fail bad }
+    stage = 65
+    grant_read(mut admin, opts)?
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !can_read(mut reader, maps, "sentinel", sentinel.metadata.uid)? {
+        if std.sys.Clock.now() >= deadline { fail bad }
+        std.tasks.sleep(std.time.millis(25)) ?? fail bad
+    }
+    if can_read(mut reader, maps, "private", private.metadata.uid)? { fail bad }
+    stage = 66
+    let outsider = env.issue_user("outsider", ["observers"])?
+    defer controller_runtime.envtest.IssuedUser.cleanup(move outsider)?
+    let other = outsider.config()?.client()?
+    defer controller_runtime.ApiClient.close(move other)
+    who_am_i(mut other, "outsider", ["observers", "system:authenticated"])?
+    if can_read(mut other, maps, "sentinel", sentinel.metadata.uid)? { fail bad }
+    stage = 67
+    if !can_read(mut reader, maps, "sentinel", sentinel.metadata.uid)? ||
+       !can_read(mut admin, maps, "private", private.metadata.uid)? { fail bad }
+    who_am_i(mut admin, "blood-envtest", ["system:masters", "system:authenticated"])?
+    stage = 68
+}

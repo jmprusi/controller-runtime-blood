@@ -1,0 +1,157 @@
+namespace controller_runtime.envtest
+
+/// One short-lived client certificate for a supervised local test.
+/// Keep the handle alive until all consumers of its config have stopped.
+pub linear struct IssuedUser {
+    priv dir: str,
+    priv identity: std.sys.FileId,
+    priv config_hash: [u8; 32],
+}
+
+priv fn fixture_principal(name: str) -> bool {
+    controller_runtime.valid_dns_label(name) && name != "blood-envtest" && name != "1" &&
+        name != "admin" && name != "system"
+}
+
+priv fn user_policy(name: str, groups: Vec<str>) fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "invalid or reserved fixture identity" }
+    if !fixture_principal(name) || groups.len() > 32 { fail bad }
+    for i in 0..groups.len() {
+        if !fixture_principal(groups[i]) { fail bad }
+        for j in 0..i {
+            if groups[i] == groups[j] { fail bad }
+        }
+    }
+}
+
+priv fn private_user_dir(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "invalid fixture identity directory" }
+    let dir = std.sys.Fs.stat(path) ?? fail bad
+    let resolved = std.sys.Fs.resolve(path) ?? fail bad
+    if resolved != path || dir.kind != .Dir || dir.mode & 0o077 != 0 { fail bad }
+    dir.file_id() ?? fail bad
+}
+
+priv fn check_user_file(path: str) needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "invalid fixture identity file" }
+    let file = std.sys.Fs.stat(path) ?? fail bad
+    if file.kind != .File || file.mode & 0o077 != 0 || file.nlink > 1 { fail bad }
+}
+
+priv fn issuer_path(env: Environment, name: str) -> str from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "invalid fixture issuer or conflicting startup user" }
+    let root = std.path.parent(env.dir) ?? fail bad
+    let issuer = "$root/server/issuer"
+    for dir in [root.clone(), env.dir.clone(), "$root/server", issuer.clone()] {
+        let _ = private_user_dir(dir)?
+    }
+    for path in ["${env.dir}/ca.crt", "$issuer/ca.der", "$issuer/ca.key", "$issuer/ca.crt"] {
+        check_user_file(path)?
+    }
+    // Never mint a certificate for a bearer identity from --user.
+    let startup = "${env.dir}/users"
+    try {
+        let _ = std.sys.Fs.stat(startup)?
+        let _ = private_user_dir(startup)?
+        for entry in std.sys.Fs.list(startup)? {
+            if entry.name == name { fail controller_runtime.Error { message: "duplicate fixture identity" } }
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return move issuer,
+        _ => fail bad,
+    }
+    issuer
+}
+
+priv fn user_kubeconfig(env: Environment) -> str from {} {
+    // All credentials stay file-backed. No secret goes into a string.
+    let base = r#"{"apiVersion":"v1","kind":"Config","current-context":"test","contexts":[{"name":"test","context":{"cluster":"local","user":"issued"}}],"clusters":[{"name":"local","cluster":{"server":"ENDPOINT","certificate-authority":"../ca.crt"}}],"users":[{"name":"issued","user":{"client-certificate":"client.crt","client-key":"client.key"}}]}"#
+    base.replace("ENDPOINT", env.endpoint)
+}
+
+priv fn remove_issued_user(dir: str, identity: std.sys.FileId) needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "cannot safely remove issued fixture credentials" }
+    if private_user_dir(dir)? != identity { fail bad }
+    // Never recurse into an unexpected entry, even under our own directory.
+    for file in ["client.key", "client.crt", "config.json"] {
+        let path = "$dir/$file"
+        try {
+            let item = std.sys.Fs.stat(path)?
+            if item.kind != .File || item.nlink > 1 { fail controller_runtime.Error { message: "unexpected entry" } }
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail bad,
+        }
+    }
+    std.sys.Fs.remove(dir) ?? fail bad
+}
+
+/// Issue a separate clientAuth identity after startup. Only a trusted
+/// blood-envtest child has the local issuer. No ambient config or token
+/// fallback. Groups map to X.509 organizations and require explicit RBAC.
+pub fn Environment.issue_user(env: Environment, name: str, groups: Vec<str>) -> IssuedUser from {}
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { controller_runtime.Error } {
+    user_policy(name, groups)?
+    let issuer = issuer_path(env, name)?
+    let bad = controller_runtime.Error { message: "fixture user issuance failed" }
+    let ca = std.sys.Fs.read_regular_bounded_nofollow("$issuer/ca.der", 4096) ?? fail bad
+    let pem = std.sys.Fs.read_regular_bounded_nofollow("$issuer/ca.crt", 8192) ?? fail bad
+    if !std.bytes.eq(tls.cert_pem(ca).view_of(), pem) { fail bad }
+    let signer = std.sys.Fs.read_regular_bounded_nofollow("$issuer/ca.key", 32) ?? fail bad
+    defer signer.zeroize()
+    if signer.len() != 32 { fail bad }
+    let random = std.sys.Random.bytes(48) ?? fail bad
+    defer random.zeroize()
+    let ca_key: [u8; 32] = [0; 32]
+    let key: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut ca_key)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let serial: [u8; 16] = [0; 16]
+    for i in 0..32 {
+        ca_key[i] = signer.byte(i)
+        key[i] = random[i]
+    }
+    for i in 0..16 { serial[i] = random[32 + i] }
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-30)) ?? fail bad,
+        not_after: std.time.add(now, std.time.seconds(900)) ?? fail bad,
+    }
+    let cert = tls.cert_client_p256(name, groups, validity, ca, ca_key, key, serial) ?? fail bad
+    let private = tls.p256_pkcs8_pem(key) ?? fail bad
+    defer std.crypto.Wipe.wipe_in_place(mut private)
+    let id = std.enc.hex_32(std.crypto.sha256(cert.view_of()))
+    let dir = "${env.dir}/.issued-$id"
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail bad
+    let identity = private_user_dir(dir)?
+    errdefer { remove_issued_user(dir, identity) ?? () }
+    let config = user_kubeconfig(env)
+    webhook_file("$dir/client.crt", tls.cert_pem(cert.view_of()).view_of()) ?? fail bad
+    webhook_file("$dir/client.key", private.view_of()) ?? fail bad
+    webhook_file("$dir/config.json", config) ?? fail bad
+    IssuedUser { dir, identity, config_hash: std.crypto.sha256(config) }
+}
+
+/// Reopen this test identity via a private, explicit config. HTTP/2 and
+/// verification against the fixture's serving CA are required.
+pub fn IssuedUser.config(user: IssuedUser) -> ctrl.Config from {}
+    needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "issued credential directory or config changed" }
+    if private_user_dir(user.dir)? != user.identity { fail bad }
+    for name in ["config.json", "client.crt", "client.key"] { check_user_file("${user.dir}/$name")? }
+    let path = "${user.dir}/config.json"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1024) ?? fail bad
+    if std.crypto.sha256(raw) != user.config_hash { fail bad }
+    let config = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig { path })
+    config.http2 = true
+    move config
+}
+
+/// Unlink this handle's files. Already opened clients and copied
+/// certificates remain valid until expiry or control plane shutdown.
+pub fn IssuedUser.cleanup(move user: IssuedUser) needs { std.sys.Fs } fails { controller_runtime.Error } {
+    let IssuedUser { dir, identity, .. } = move user
+    remove_issued_user(dir, identity)?
+}

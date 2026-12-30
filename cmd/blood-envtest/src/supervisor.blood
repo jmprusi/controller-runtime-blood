@@ -114,6 +114,7 @@ priv fn api_args(root: str, port: u16, etcd: u16) -> Vec<str> from {} {
     ["--endpoint-reconciler-type=none", "--bind-address=127.0.0.1", "--advertise-address=127.0.0.1", "--secure-port=$port",
      "--etcd-servers=http://127.0.0.1:$etcd", "--service-cluster-ip-range=10.0.0.0/24",
      "--authorization-mode=RBAC", "--cert-dir=$server", "--tls-cert-file=$server/tls.crt",
+     "--client-ca-file=$server/issuer/ca.crt",
      "--tls-private-key-file=$server/tls.key", "--token-auth-file=$server/tokens.csv",
      "--service-account-issuer=https://127.0.0.1:$port", "--service-account-key-file=$server/sa.crt",
      "--service-account-signing-key-file=$server/sa.key"]
