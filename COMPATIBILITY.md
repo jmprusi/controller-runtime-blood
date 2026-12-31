@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,700 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,772 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -35,7 +35,7 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Apply cooperative per-attempt timeouts to ordinary manager reconcilers. [Upstream](test/integration/envtest_timeout_test.go)
 - [x] Periodically reconcile cached keys without a new LIST. [Shared](test/conformance/controller_resync_test.go)
 - [x] Resync static owned and mapped secondary resources independently of the primary and other consumers of the feed. [Guide](docs/manager.md#revisit-a-quiet-secondary-watch) · [Upstream](test/integration/envtest_secondary_resync_test.go) · [Shared](test/conformance/watch_sync_period_test.go)
-- [ ] Inherit informer periods at namespace, kind and cache scope, with upstream jitter. Blood uses one explicit period per registered watch across its selected namespaces.
+- [x] Inherit static cache resync periods by namespace and kind. Preserve explicit opt-outs, jitter inherited intervals and keep exact registration overrides. These settings schedule local notifications within the selected watch scopes. [Guide](docs/cache.md#set-cache-resync-periods) · [Upstream](test/integration/envtest_cache_sync_policy_test.go) · [Shared](test/conformance/cache_sync_period_test.go)
 - [x] Apply an independent deadline to each typed attempt, retain initial event priority and report worker and queue metrics separately from projection. [Upstream](test/integration/envtest_typed_timeout_test.go) · [Shared](test/conformance/assignments_metrics_test.go)
 - [ ] Recover a failed callback after a native panic or assertion trap. Blood handles returned errors, but a native trap can terminate the process.
 - [x] Set an initial cache-sync deadline for each controller, including shared and streaming sources. [Upstream](test/integration/envtest_cache_sync_test.go) · [Shared](test/conformance/cache_sync_timeout_test.go)
@@ -251,7 +251,7 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 - [x] Observe actual local DNS lookups, including failures, with the upstream REST duration histogram and host label. IP literals produce no DNS samples. [Shared](test/conformance/rest_dns_test.go) · [Native](pkg/client/transport/endpoint_dns_test.blood)
 - [x] Register application counters, gauges and classic histograms with bounded labels on the manager’s metrics endpoint. [Guide](docs/observability.md#export-application-metrics) · [Upstream](test/integration/application_metrics_test.go) · [Native](pkg/metrics/application_metrics_test.blood)
 - [x] Measure built-in concurrent FIFO and priority queues, including typed stages. Opt in to all seven `workqueue_*` families with aggregate depth. [Guide](docs/observability.md#measure-concurrent-queues) · [Shared](test/conformance/concurrent_queue_metrics_test.go) · [Upstream](test/integration/envtest_queue_metrics_test.go)
-- [ ] Split concurrent priority depth by class. The public metrics provider reports aggregate depth with `priority=""`. The default dispatcher already exposes priority classes.
+- [x] Opt into per-priority depth for concurrent drivers. Promotions keep the original arrival time. The first 25 labels remain stable on overflow, including on drain. [Shared](test/conformance/concurrent_priority_metrics_test.go) · [Upstream](test/integration/envtest_queue_metrics_test.go) · [Limits](docs/observability.md#measure-concurrent-queues)
 - [ ] Add panic, process and runtime instrumentation with upstream registration options.
 - [x] Serve HTTPS metrics on a dedicated loopback listener with optional client certificates and serving certificate rotation. [Upstream](test/integration/envtest_metrics_tls_test.go) · [Shared](test/conformance/metrics_tls_test.go)
 - [x] Authorize each metrics scrape through Kubernetes TokenReview and SubjectAccessReview. The native hosts do not cache decisions. [Upstream](test/integration/envtest_metrics_filter_test.go) · [Shared](test/conformance/metrics_auth_test.go)

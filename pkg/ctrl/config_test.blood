@@ -64,3 +64,25 @@ test "protobuf preference is opt in and follows the cluster config into worker r
     assert cfg.registration(cm, "").protobuf_writes
     assert !cfg.registration(cm, "").protobuf
 }
+
+test "ctrl cache sync policy preserves explicit namespace map and disabled defaults" {
+    let defaults = Map.new<str, u64>()
+    defaults.insert("dev", 0)
+    let rows = Map.new<str, Option<u64>>()
+    rows.insert("dev", .Some(60_000))
+    rows.insert("prod", .None)
+    let policy = controller_runtime.CacheSyncPolicy {
+        period_ms: .Some(60_000), namespaces: move defaults,
+        by_kind: [controller_runtime.KindSyncPolicy {
+            version: "v1", kind: "ConfigMap", period_ms: .Some(0), namespaces: .Some(move rows),
+        }],
+    }
+    let manager = new_manager(Options { cache_sync: .Some(move policy) })?
+    let .Some(sync) = manager.cache_sync else { assert false; return }
+    assert sync.period_ms == .Some(60_000) && sync.namespaces.get_cloned("dev") == .Some(0)
+    assert sync.by_kind.len() == 1 && sync.by_kind[0].period_ms == .Some(0)
+    let .Some(overrides) = sync.by_kind[0].namespaces else { assert false; return }
+    assert overrides.get_cloned("dev") == .Some(.Some(60_000))
+    assert overrides.get_cloned("prod") == .Some(.None)
+    assert (try new_manager(Options { mode: .Once, cache_sync: .Some(controller_runtime.CacheSyncPolicy {}) })).is_err()
+}

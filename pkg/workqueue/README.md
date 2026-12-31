@@ -97,7 +97,14 @@ The caller owns the queue and releases its storage after all workers join.
 
 Set `manager.concurrent_queue_metrics = true` with the manager’s metrics
 listener enabled to observe built-in concurrent drivers. FIFO and priority
-queues each publish a single aggregate depth with `priority=""`. A delayed
+queues publish one aggregate depth with `priority=""` by default. Select
+`manager.concurrent_priority_metrics = true` to track promotions without
+changing arrival counts. For a standalone priority queue, attach a
+`std.sync.Mutex.new(ConcurrentMeter.by_priority())` slot with
+`queue_attach_metrics` before observing samples. A FIFO queue attached to
+such a slot still reports aggregate depth.
+After retirement, draining buffered keys leaves the published counters
+and cleared gauges [unchanged](concurrent_metrics_test.blood). A delayed
 item enters ready depth when its timer matures. A dirty key waiting for a
 busy worker counts once. The manager retires running gauges after workers
 join and keeps totals for the run.

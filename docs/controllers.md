@@ -651,7 +651,9 @@ object name. Wildcard registrations use `namespace/name`.
 ## Periodic reconciliation
 
 A discovered watch with a cache can set `--sync-period-ms=N` or
-`Registration.sync_period_ms`. The default is off. Choose 1 through
+`Registration.sync_period_ms`. An explicit value overrides the
+[cache resync policy](cache.md#set-cache-resync-periods). With neither
+setting, periodic reconciliation is off. Choose 1 through
 86,400,000 milliseconds. For example, `--sync-period-ms=60000` revisits
 the current eligible roots once a minute, even on a quiet stream.
 Use a [secondary watch period](manager.md#revisit-a-quiet-secondary-watch)

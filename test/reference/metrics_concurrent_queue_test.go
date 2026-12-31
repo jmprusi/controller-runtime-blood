@@ -28,7 +28,7 @@ func TestConcurrentQueueMetricTransitions(t *testing.T) {
 				t.Helper()
 				_ = q.Len() // flush priorityqueue's asynchronous offer buffer
 				s := m.snapshot()
-				if !s.aggregate || s.classes != 1 || s.adds != adds || s.retries != retries || s.depth[0] != depth ||
+				if !s.aggregate || s.classes != 1 || s.adds != adds || s.retries != retries || s.depth[0] != int64(depth) ||
 					observations(s.wait) != gets || observations(s.work) != done {
 					t.Fatalf("unexpected queue samples: %+v", s)
 				}

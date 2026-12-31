@@ -87,6 +87,9 @@ func (r Mirror) selector() string {
 }
 
 func (r Mirror) schedules() bool {
+	if r.binding != nil && len(r.options.cachePeriods[r.binding.resource]) != 0 {
+		return true
+	}
 	if r.options.VerifyAfter > 0 || r.options.ReconcileQPS > 0 || r.options.RetryQPS > 0 || r.options.SyncPeriod > 0 {
 		return true
 	}

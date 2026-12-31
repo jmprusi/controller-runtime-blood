@@ -235,6 +235,8 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
     let queue_drivers = Map.new<str, u64>()
     let watch_filters = Vec.new<str>()
     let watch_periods = Vec.new<str>()
+    let periods = controller_runtime.CacheSyncPolicy {}
+    let use_periods = false
     let controller_elections = Vec.new<str>()
     let selectors = Map.new<str, controller_runtime.LabelSelector>()
     let remaining = Vec.new<str>()
@@ -295,6 +297,10 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
         else if arg.starts_with("--owner-version=") { owner_versions.push(arg[16..].clone()) }
         else if arg.starts_with("--owns=") || arg.starts_with("--owns-from=") { ownership.push(arg.clone()) }
         else if arg.starts_with("--map=") || arg.starts_with("--map-from=") { mappings.push(arg.clone()) }
+        else if arg.starts_with("--cache-sync-period-ms=") {
+            cache_sync_flag(mut periods, arg[23..].clone())?
+            use_periods = true
+        }
         else if arg.starts_with("--watch-sync-period-ms=") { watch_periods.push(arg[23..].clone()) }
         else if arg.starts_with("--watch-filter=") { watch_filters.push(arg[15..].clone()) }
         else if arg.starts_with("--queue-driver=") {
@@ -333,6 +339,7 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
         }
         else { remaining.push(arg.clone()) }
     }
+    if use_periods { manager.cache_sync = .Some(move periods) }
     if specs.is_empty() { fail controller_runtime.Error { message: usage } }
     let options = Vec.new<str>()
     let flags = Vec.new<str>()

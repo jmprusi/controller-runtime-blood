@@ -117,7 +117,8 @@ def example_queues():
     """Run the same cases against the distributed example entry points."""
     selected = ["TestAssignments", "TestAssignmentsMetrics", "TestTypedConcurrentPriority",
                 "TestRequests", "TestRequeueUntilLabel", "TestRequeuePriority",
-                "TestConcurrentQueue", "TestConcurrentPriorityQueue", "TestConcurrentQueueMetrics", "TestWatchSyncPeriod"]
+                "TestConcurrentQueue", "TestConcurrentPriorityQueue", "TestConcurrentQueueMetrics",
+                "TestConcurrentPriorityMetrics", "TestWatchSyncPeriod"]
     flags = ["-run", "^(" + "|".join(selected) + ")$"]
     reference = run("reference", flags)
     check_batch(selected, reference)

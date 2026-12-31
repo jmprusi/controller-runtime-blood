@@ -1,0 +1,44 @@
+namespace controllerlab
+
+// Only the conformance manager exposes this shorthand. The SDK keeps nil
+// maps, empty maps and explicit inheritance separate.
+priv fn cache_sync_flag(mut policy: controller_runtime.CacheSyncPolicy, move spec: str) fails { controller_runtime.Error } {
+    let bad = controller_runtime.Error { message: "expected --cache-sync-period-ms=[VERSION,KIND,][NAMESPACE,]MS" }
+    let parts = spec.split(",")
+    if parts.is_empty() || parts.len() > 4 { fail bad }
+    let raw = parts[parts.len() - 1]
+    let inherit = parts.len() == 4 && raw == "inherit"
+    let ms = 0u64
+    if !inherit {
+        if raw.is_empty() || raw.starts_with("+") { fail bad }
+        ms = std.num.parse_u64(raw) ?? fail bad
+        if ms > 86_400_000 { fail bad }
+    }
+    if parts.len() == 1 {
+        if policy.period_ms.is_some() { fail bad }
+        policy.period_ms = .Some(ms)
+        return
+    }
+    if parts.len() == 2 {
+        if policy.namespaces.contains(parts[0]) || policy.namespaces.len() >= 32 { fail bad }
+        policy.namespaces.insert(parts[0].clone(), ms)
+        return
+    }
+    let id = for i in 0..policy.by_kind.len() {
+        if policy.by_kind[i].version == parts[0] && policy.by_kind[i].kind == parts[1] { break i }
+    } else { policy.by_kind.len() }
+    if id == policy.by_kind.len() {
+        if id >= 64 { fail bad }
+        policy.by_kind.push(controller_runtime.KindSyncPolicy { version: parts[0].clone(), kind: parts[1].clone() })
+    }
+    if parts.len() == 3 {
+        if policy.by_kind[id].period_ms.is_some() { fail bad }
+        policy.by_kind[id].period_ms = .Some(ms)
+        return
+    }
+    let prior = std.mem.replace(mut policy.by_kind[id].namespaces, .None)
+    let rows = move prior ?? Map.new<str, Option<u64>>()
+    if rows.contains(parts[2]) || rows.len() >= 32 { fail bad }
+    rows.insert(parts[2].clone(), if inherit { .None } else { .Some(ms) })
+    policy.by_kind[id].namespaces = .Some(move rows)
+}

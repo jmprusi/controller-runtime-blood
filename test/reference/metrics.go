@@ -19,7 +19,11 @@ type controllerMetrics struct {
 	sent, failed, dropped atomic.Uint64
 }
 
-func (l *lifecycle) metrics(w io.Writer) {
+func (l *lifecycle) metrics(w io.Writer) error {
+	queues, err := l.queueSnapshots()
+	if err != nil {
+		return err
+	}
 	snapshots := l.snapshots()
 	family := func(name, kind, help string) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
@@ -60,9 +64,10 @@ func (l *lifecycle) metrics(w io.Writer) {
 	series("mirror_events_total", "failed", func(_ int, c *controllerMetrics) uint64 { return c.failed.Load() })
 	series("mirror_events_total", "dropped", func(_ int, c *controllerMetrics) uint64 { return c.dropped.Load() })
 	l.reconcileMetrics(w, family, snapshots)
-	l.workqueueMetrics(w, family)
+	l.workqueueMetrics(w, family, queues)
 	l.webhooks.write(w, family)
 	l.certificates.write(w, family)
 	l.consistency.write(w, family)
 	l.rest.write(w, family)
+	return nil
 }

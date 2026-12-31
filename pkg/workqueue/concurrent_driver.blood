@@ -80,9 +80,9 @@ impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for Co
     }
     fn queue_attach_metrics(q: ConcurrentQueue<K>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
         q.state.with { mut s =>
-            if s.stopped || s.running != 0 || !attach_observation(mut s.observations, slot) { return false }
+            if s.stopped || s.running != 0 || !attach_observation(mut s.observations, slot, false) { return false }
             // Typed controllers may start with a preloaded queue.
-            for key in s.keys.keys_view() { concurrent_ready(mut s.observations, key) }
+            for key in s.keys.keys_view() { concurrent_ready(mut s.observations, key, 0) }
             true
         }
     }

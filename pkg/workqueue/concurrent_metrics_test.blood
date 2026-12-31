@@ -169,3 +169,114 @@ test "concurrent FIFO metrics cannot attach to a retired slot" {
     assert !q.queue_attach_metrics(m)
     assert !concurrent_sample(m).aggregate
 }
+
+test "concurrent priority metrics preserve preloaded and dirty raises with one admission" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.by_priority())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.add_with_opts("x", AddOpts { priority: -100 })
+    q.add_with_opts("peer", AddOpts { priority: -100 })
+    assert q.queue_attach_metrics(m)
+    let initial = concurrent_sample(m)
+    assert initial.attached && !initial.aggregate && initial.adds == 2 && initial.classes == 1
+    assert initial.priorities[0] == -100 && initial.depth[0] == 2
+    q.add_with_opts("x", AddOpts {})
+    q.add_with_opts("x", AddOpts { priority: -5 })
+    let raised = concurrent_sample(m)
+    assert raised.classes == 2 && raised.adds == 2 && raised.depth[0] == 1
+    assert raised.priorities[1] == 0 && raised.depth[1] == 1
+    verify_priority(q, "x", 0)?
+    q.add_with_opts("x", AddOpts { priority: 1 })
+    q.add_with_opts("x", AddOpts { priority: 7, rate_limited: true })
+    q.add_with_opts("x", AddOpts { priority: 2 })
+    q.add_with_opts("peer", AddOpts { priority: 4 })
+    let busy = concurrent_sample(m)
+    assert busy.adds == 3 && busy.retries == 1 && busy.classes == 5
+    assert busy.priorities[2] == 1 && busy.priorities[3] == 7 && busy.priorities[4] == 4
+    assert busy.depth[0] == 0 && busy.depth[1] == 0 && busy.depth[2] == 0
+    assert busy.depth[3] == 1 && busy.depth[4] == 1 && concurrent_observations(busy.wait) == 1
+    assert q.done("x")
+    verify_priority(q, "x", 7)?
+    assert q.done("x")
+    q.shut_down()
+    m.with { mut slot => slot.retire() }
+    let retired = concurrent_sample(m)
+    assert retired.attached && !retired.aggregate && retired.classes == 5 && retired.adds == 3
+    assert retired.unfinished == 0 && retired.longest == 0 && retired.retries == 1
+    assert concurrent_observations(retired.wait) == 2 && concurrent_observations(retired.work) == 2
+    for i in 0..retired.classes {
+        assert retired.priorities[i] == busy.priorities[i] && retired.depth[i] == 0
+    }
+}
+
+test "concurrent priority metrics retain only the winning rank when a delayed offer matures" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.by_priority())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    assert concurrent_sample(m).attached && concurrent_sample(m).classes == 0
+    q.add_with_opts("x", AddOpts { priority: 5, after_ms: 60_000 })
+    q.add_with_opts("x", AddOpts { priority: 17, after_ms: 90_000 })
+    let waiting = concurrent_sample(m)
+    assert waiting.classes == 0 && waiting.adds == 0 && waiting.retries == 2
+    q.state.with { mut s => mature_priority(mut s, std.u64.MAX) }
+    let ready = concurrent_sample(m)
+    assert ready.classes == 1 && ready.adds == 1 && ready.depth[0] == 1 && ready.priorities[0] == 17
+    verify_priority(q, "x", 17)?
+    assert q.done("x") && concurrent_sample(m).depth[0] == 0
+}
+
+test "concurrent priority metrics timers wake for a locked key under saturation" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.by_priority())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    q.add_with_opts("active", AddOpts { priority: 2 })
+    verify_priority(q, "active", 2)?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiter = fork { q.queue_wait_metrics() }
+            q.add_with_opts("active", AddOpts { priority: 2, after_ms: 3 })
+            assert wait_for_measured_depth(m)
+            q.add_with_opts("active", AddOpts { priority: 11 })
+            let sample = concurrent_sample(m)
+            assert sample.adds == 2 && sample.retries == 1 && sample.depth[0] == 0
+            assert sample.priorities[1] == 11 && sample.depth[1] == 1
+            q.shut_down()
+            std.tasks.Task.join_ok(move waiter)
+        }
+    }
+    m.with { mut slot => slot.retire() }
+    assert q.done("active")
+    let final = concurrent_sample(m)
+    assert final.depth[1] == 0 && final.unfinished == 0 && concurrent_observations(final.work) == 0
+}
+
+test "concurrent priority metrics drain original classes and overflow without negative gauges" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.by_priority())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<u64>()
+    defer ConcurrentPriorityQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    for i in 0..80 { q.add_with_opts(i, AddOpts { priority: i.to_i32() }) }
+    q.add_with_opts(80, AddOpts { priority: 5 })
+    q.add_with_opts(80, AddOpts { priority: 99 })
+    q.add_with_opts(79, AddOpts { priority: 100 })
+    let full = concurrent_sample(m)
+    assert full.classes == 26 && full.adds == 81 && full.depth[25] == 56
+    for i in 0..25 { assert full.priorities[i] == i.to_i32() && full.depth[i] == 1 }
+    for i in 0..81 {
+        let .Some(item) = q.get_with_priority()? else { assert false; break }
+        assert q.done(item.key)
+        let v = concurrent_sample(m)
+        let total = 0u64
+        for j in 0..v.classes { total += v.depth[j] }
+        assert total == 80 - i
+    }
+    let final = concurrent_sample(m)
+    assert final.classes == 26 && concurrent_observations(final.work) == 81
+    for i in 0..26 { assert final.depth[i] == 0 }
+}

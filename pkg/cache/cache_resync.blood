@@ -1,0 +1,135 @@
+namespace controller_runtime
+
+/// Local synthetic Update notifications for existing static watches.
+/// The global default is ten hours. Zero disables a scope. A positive
+/// period is sampled once per run and GVK/namespace in [90%,110%), then
+/// floored at one second. Explicit registration timers remain exact.
+/// Namespace "*" covers other namespaced rows and never a cluster kind.
+/// This policy does not select objects, create feeds, or change cursors.
+pub struct CacheSyncPolicy {
+    pub period_ms: Option<u64> = .None,
+    pub namespaces: Map<str, u64> = Map.new<str, u64>(),
+    pub by_kind: Vec<KindSyncPolicy> = [],
+}
+
+/// None copies the manager namespace rules before applying the kind
+/// default. Some(empty) replaces those rules with an empty map. A None
+/// value inside a replacement map inherits from the kind, the matching
+/// manager namespace entry, then the global period, in that order.
+pub struct KindSyncPolicy {
+    pub version: str,
+    pub kind: str,
+    pub period_ms: Option<u64> = .None,
+    pub namespaces: Option<Map<str, Option<u64>>> = .None,
+}
+
+priv fn check_sync_namespace(ns: str, ms: u64) fails { Error } {
+    if (ns != "*" && !valid_name(ns, false)) || ms > 86_400_000 {
+        fail Error { message: "invalid namespace cache sync period" }
+    }
+}
+
+priv fn validate_sync_policy<R: Reconciler + Managed + std.Shareable>(manager: Manager<R>) fails { Error } {
+    let .Some(policy) = manager.cache_sync else { return }
+    for entry in manager.entries {
+        if entry.config.legacy || !entry.config.watching || !entry.config.cached {
+            fail Error { message: "cache sync periods require watched, cached registrations" }
+        }
+    }
+    if (policy.period_ms ?? 0) > 86_400_000 || policy.by_kind.len() > 64 || policy.namespaces.len() > 32 {
+        fail Error { message: "invalid cache sync policy" }
+    }
+    for ns in policy.namespaces.keys_view() {
+        check_sync_namespace(ns, policy.namespaces.get_cloned(ns) ?? 0)?
+    }
+    let seen = Map.new<NamespaceSelectorKey, bool>()
+    for rule in policy.by_kind {
+        let target = Resource { version: rule.version.clone(), kind: rule.kind.clone() }
+        validate_scope(target)?
+        let key = namespace_selector_key(target, "")
+        if seen.contains(key) || (rule.period_ms ?? 0) > 86_400_000 {
+            fail Error { message: "duplicate or invalid kind cache sync period" }
+        }
+        seen.insert(move key, true)
+        let found = false
+        for entry in manager.entries {
+            if static_resource(entry, target) is .Some(resource) {
+                if resource.ns.is_empty() && rule.namespaces.is_some() {
+                    fail Error { message: "cluster-scoped kind cannot have namespace cache sync periods" }
+                }
+                found = true
+            }
+        }
+        if !found { fail Error { message: "cache sync period requires a registered static kind" } }
+        if rule.namespaces is .Some(rows) {
+            if rows.len() > 32 { fail Error { message: "too many namespace cache sync periods" } }
+            for ns in rows.keys_view() {
+                let ms: Option<u64> = rows.get_cloned(ns) ?? .None
+                check_sync_namespace(ns, ms ?? 0)?
+            }
+        }
+    }
+}
+
+// Use only the replacement map's names to partition a wildcard. In
+// particular its "*" entry inherits the matching "*" manager setting.
+priv fn scoped_sync_ms(policy: CacheSyncPolicy, rule: Option<view KindSyncPolicy>, ns: str) -> u64 {
+    let global = policy.period_ms ?? 36_000_000
+    let fallback = global
+    if rule is .Some(kind) {
+        fallback = kind.period_ms ?? global
+        if ns.is_empty() { return fallback }
+        if kind.namespaces is .Some(rows) {
+            let key = if rows.contains(ns) { ns } else { "*" }
+            let .Some(local) = rows.get_cloned(key) else { return fallback }
+            if local is .Some(ms) { return ms }
+            return kind.period_ms ?? policy.namespaces.get_cloned(key) ?? global
+        }
+    }
+    if ns.is_empty() { return fallback }
+    policy.namespaces.get_cloned(ns) ?? policy.namespaces.get_cloned("*") ?? fallback
+}
+
+priv struct SyncInterval { ns: str, period: u64 }
+
+priv fn cache_sync_jitter(ms: u64) -> u64 needs { std.sys.Random } fails { Error } {
+    if ms == 0 { return 0 }
+    let span = ms * 200_000
+    if span == 0 { return 0 }
+    let offset = std.rand.below(span) ?? fail Error { message: "cache sync random source unavailable" }
+    std.num.max<u64>(1_000_000_000, ms * 900_000 + offset)
+}
+
+// Sampling belongs to the manager, never to a dispatcher or feed. The same
+// concrete GVK/namespace appearing in two registrations gets one period.
+priv fn sync_intervals(policy: CacheSyncPolicy, target: Resource, mut samples: Map<NamespaceSelectorKey, u64>)
+    -> Vec<SyncInterval> from {} needs { std.sys.Random } fails { Error } {
+    let rule: Option<view KindSyncPolicy> = for row in policy.by_kind {
+        if row.version == target.version && row.kind == target.kind { break .Some(row) }
+    } else { .None }
+    let names = Vec.new<str>()
+    if target.ns == "*" {
+        names.push("*")
+        if rule is .Some(kind) && kind.namespaces is .Some(rows) {
+            for ns in rows.keys_view() { if ns != "*" { names.push(ns.clone()) } }
+        } else {
+            for ns in policy.namespaces.keys_view() { if ns != "*" { names.push(ns.clone()) } }
+        }
+    } else if selected_scope(target.ns) {
+        for ns in target.ns.split("+") { names.push(ns.clone()) }
+    } else { names.push(target.ns.clone()) }
+    let active = false
+    let intervals = Vec.new<SyncInterval>()
+    for ns in move names {
+        let key = namespace_selector_key(target, ns)
+        let period = if samples.get_cloned(key) is .Some(existing) { existing } else {
+            let jittered = cache_sync_jitter(scoped_sync_ms(policy, rule, ns))?
+            samples.insert(move key, jittered)
+            jittered
+        }
+        if period != 0 { active = true }
+        intervals.push(SyncInterval { ns, period })
+    }
+    if !active { return [] }
+    move intervals
+}

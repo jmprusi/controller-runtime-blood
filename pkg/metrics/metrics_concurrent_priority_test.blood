@@ -1,0 +1,118 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv enum MetricRequests {
+    Ordinary { queue: view controller_runtime.workqueue.ConcurrentQueue<RequestKey> },
+    Ranked { queue: view controller_runtime.workqueue.ConcurrentPriorityQueue<RequestKey> },
+}
+
+impl Managed for MetricRequests {
+    fn predicate(r: MetricRequests) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_queue(r: MetricRequests, call: RequestQueueCall) -> RequestQueueReply {
+        match r {
+            .Ordinary { queue } => call.use_queue(queue),
+            .Ranked { queue } => call.use_priority_queue(queue),
+        }
+    }
+}
+impl Reconciler for MetricRequests {}
+
+test "concurrent priority metrics preserve FIFO alongside ranked registrations on the same manager" {
+    let ordinary = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move ordinary)
+    let ranked = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move ranked)
+    let manager = Manager.new<MetricRequests>()
+    manager.share_informers = true
+    let rest = Vec.new<str>()
+    let _ = manager.options(["--concurrent-queue-metrics=priority"], mut rest)?
+    assert manager.concurrent_priority_metrics && rest.is_empty()
+    manager.register("fifo", sync_registration(), .Ordinary { queue: ordinary })?
+    assert (try validate_concurrent_metrics(manager, 9000)).is_err()
+    manager.register("ranked", sync_registration(), .Ranked { queue: ranked })?
+    assert (try validate_concurrent_metrics(manager, 0)).is_err()
+    validate_concurrent_metrics(manager, 9000)?
+
+    let meters = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>()
+    defer close_concurrent_meters(move meters)
+    add_concurrent_meters(mut meters, 2, manager.concurrent_priority_metrics)
+    let queues = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>()
+    defer close_queue_measures(move queues)
+    for i in 0..2 {
+        queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))
+        let req = RequestQueueCall { action: .AttachMeter { slot: meters[i] } }
+        assert manager.entries[i].reconciler.request_queue(req).ok
+    }
+    let state = managed_lifecycle(manager)
+    state.concurrent_meters = .Some(meters)
+    state.queues = .Some(queues)
+    let initial = metrics_text(state)
+    assert initial.contains("workqueue_depth{controller=\"fifo\",name=\"fifo\",priority=\"\"} 0\n")
+    assert !initial.contains("workqueue_depth{controller=\"ranked\"")
+    assert initial.contains("workqueue_adds_total{controller=\"ranked\",name=\"ranked\"} 0\n")
+    let key = RequestKey { ns: "dev", name: "same" }
+    ordinary.add(key)
+    ranked.add_with_opts(key, controller_runtime.workqueue.AddOpts { priority: -4 })
+    let work = metrics_text(state)
+    assert work.contains("workqueue_depth{controller=\"fifo\",name=\"fifo\",priority=\"\"} 1\n")
+    assert work.contains("workqueue_depth{controller=\"ranked\",name=\"ranked\",priority=\"-4\"} 1\n")
+    retire_queue(state, 1)
+    let stopped = metrics_text(state)
+    assert stopped.contains("workqueue_depth{controller=\"fifo\",name=\"fifo\",priority=\"\"} 1\n")
+    assert stopped.contains("workqueue_depth{controller=\"ranked\",name=\"ranked\",priority=\"-4\"} 0\n")
+    stop_request_queues(manager)
+}
+
+test "concurrent priority metrics reject malformed mode and duplicate options before discovery" {
+    let bare = "--concurrent-queue-metrics"
+    let ranked = "--concurrent-queue-metrics=priority"
+    let rest = Vec.new<str>()
+    for bad in ["--concurrent-queue-metrics=", "--concurrent-queue-metrics=Priority", "--concurrent-queue-metrics=aggregate"] {
+        let manager = Manager.requests()
+        assert (try manager.options([bad.clone()], mut rest)).is_err()
+    }
+    for first in [bare.clone(), ranked.clone()] {
+        let manager = Manager.requests()
+        assert (try manager.options([first.clone(), ranked.clone()], mut rest)).is_err()
+        let other = Manager.requests()
+        assert (try other.options([first.clone(), bare.clone()], mut rest)).is_err()
+    }
+    let typed = Manager.requests()
+    let _ = typed.options([ranked, "--concurrent-queue=assignments/typed"], mut rest)?
+    assert (try validate_concurrent_metrics(typed, 9000)).is_err()
+    let config = route_source("8001")
+    assert (try config.options(rest)).is_err()
+}
+
+test "concurrent priority metrics select the late bound typed driver and isolate repeated names" {
+    let manager = Manager.requests()
+    manager.share_informers = true
+    manager.concurrent_priority_metrics = true
+    let _ = manager.register_typed_concurrent<str>("work", route_source("8001"), TypedController {})?
+    validate_concurrent_metrics(manager, 9000)?
+    let meters = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>()
+    defer close_concurrent_meters(move meters)
+    add_concurrent_meters(mut meters, 2, manager.concurrent_priority_metrics)
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<str>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    queue.add_with_opts("key", controller_runtime.workqueue.AddOpts { priority: 17 })
+    let state = new_lifecycle(1)
+    state.concurrent_meters = .Some(meters)
+    let observer = Observer { lifecycle: state, id: 1, name: "work/typed" }
+    assert attach_typed_meter<str, controller_runtime.workqueue.ConcurrentPriorityQueue<str>>(queue, .Some(observer))?
+    let first = meters[1].with { mut slot => slot.snapshot() }
+    assert first.attached && !first.aggregate && first.priorities[0] == 17 && first.depth[0] == 1
+
+    let other = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>()
+    defer close_concurrent_meters(move other)
+    add_concurrent_meters(mut other, 2, manager.concurrent_priority_metrics)
+    let fifo = controller_runtime.workqueue.ConcurrentQueue.new<str>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move fifo)
+    let repeated = new_lifecycle(1)
+    repeated.concurrent_meters = .Some(other)
+    let second = Observer { lifecycle: repeated, id: 1, name: "work/typed" }
+    assert attach_typed_meter<str, controller_runtime.workqueue.ConcurrentQueue<str>>(fifo, .Some(second))?
+    let fresh = other[1].with { mut slot => slot.snapshot() }
+    assert fresh.attached && fresh.aggregate && fresh.classes == 1 && fresh.adds == 0
+    assert meters[1].with { mut slot => slot.snapshot().depth[0] == 1 }
+}

@@ -12,12 +12,18 @@ priv fn next_resync(due: u64, period: u64, now: u64) -> u64 {
 // client-go, even if a key is active, delayed or already queued.
 priv fn resync_roots(mut src: Source, token: std.tasks.CancelToken)
     needs { std.tasks.Tasks } fails { Error } {
+    resync_roots_at(mut src, ResyncClock { level: 0 }, 0, token)?
+}
+
+priv fn resync_roots_at(mut src: Source, clock: ResyncClock, now: u64, token: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } fails { Error } {
     let eligible = src.policy.eligible
     let low = initial_priority(src)
     for i in 0..src.store.entries.len() {
         let name = src.store.entries.keys_view()[i]
         if token.is_cancelled() { fail Error { message: "resync cancelled" } }
         let .Some(obj) = src.store.get_view(name) else { continue }
+        if !resync_due(clock, obj.metadata.ns, now) { continue }
         if !eligible(obj) || !permit_event(src, ObjectEvent { kind: .Updated, old: .Some(obj), current: .Some(obj) }) { continue }
         let priority = if low != 0 { low } else { source_priority(src, obj) }
         if src.concurrent {

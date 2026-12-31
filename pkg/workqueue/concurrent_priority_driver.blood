@@ -37,8 +37,8 @@ impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for Co
     }
     fn queue_attach_metrics(q: ConcurrentPriorityQueue<K>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
         q.state.with { mut s =>
-            if s.stopped || s.active.len() != 0 || !attach_observation(mut s.observations, slot) { return false }
-            for row in s.ready.rows { concurrent_ready(mut s.observations, row.key) }
+            if s.stopped || s.active.len() != 0 || !attach_observation(mut s.observations, slot, true) { return false }
+            for row in s.ready.rows { concurrent_ready(mut s.observations, row.key, row.rank.priority) }
             true
         }
     }

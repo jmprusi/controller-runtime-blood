@@ -98,12 +98,13 @@ func readQueueScrape(t *testing.T, client *http.Client, address, name string) (q
 	return s, true
 }
 
-type queueMetricMode string
+type queueMetricMode uint8
 
 const (
-	defaultQueueMetrics  queueMetricMode = ""
-	fifoQueueMetrics     queueMetricMode = "--concurrent-queue=requests"
-	priorityQueueMetrics queueMetricMode = "--concurrent-priority-queue=requests"
+	defaultQueueMetrics queueMetricMode = iota
+	fifoQueueMetrics
+	priorityQueueMetrics
+	priorityClassMetrics
 )
 
 func TestKubernetesWorkqueueMetrics(t *testing.T) {
@@ -113,6 +114,9 @@ func TestKubernetesWorkqueueMetrics(t *testing.T) {
 func TestKubernetesConcurrentWorkqueueMetrics(t *testing.T) {
 	t.Run("fifo", func(t *testing.T) { compareQueueMetrics(t, fifoQueueMetrics) })
 	t.Run("priority", func(t *testing.T) { compareQueueMetrics(t, priorityQueueMetrics) })
+	// Compare each priority with upstream directly, including zero gauges
+	// after the backlog drains. These samples are never summed.
+	t.Run("classes", func(t *testing.T) { compareQueueMetrics(t, priorityClassMetrics) })
 }
 
 func compareQueueMetrics(t *testing.T, mode queueMetricMode) {
@@ -196,8 +200,13 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string, mode qu
 	run := startOperator(t, ctx, func(ctx context.Context) *exec.Cmd {
 		args := []string{"kubeconfig", "v1", "ConfigMap", c.ns, "--kubeconfig-server-options", "--http2", "--workers=1",
 			"--watch", "--event-filter=generation", "--verify-after-ms=60000", "--metrics-bind-address=" + address}
-		if mode != defaultQueueMetrics {
-			args = append(args, string(mode), "--concurrent-queue-metrics")
+		switch mode {
+		case fifoQueueMetrics:
+			args = append(args, "--concurrent-queue=requests", "--concurrent-queue-metrics")
+		case priorityQueueMetrics:
+			args = append(args, "--concurrent-priority-queue=requests", "--concurrent-queue-metrics")
+		case priorityClassMetrics:
+			args = append(args, "--concurrent-priority-queue=requests", "--concurrent-queue-metrics=priority")
 		}
 		if binary != "requests" {
 			args = append([]string{"requests"}, args...)

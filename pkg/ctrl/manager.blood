@@ -18,6 +18,8 @@ pub struct Options {
     pub strip_managed_fields: bool = false,
     pub watch_bookmarks: Option<bool> = .None,
     pub read_your_writes: bool = false,
+    /// Optional local resync policy for static cached sources.
+    pub cache_sync: Option<controller_runtime.CacheSyncPolicy> = .None,
     pub cache_sync_timeout_ms: u64 = 0,
     pub graceful_shutdown_timeout_ms: u64 = 0,
     pub leader_election: Option<controller_runtime.LeaderElection> = .None,
@@ -29,7 +31,7 @@ pub fn new_manager(move options: Options) -> controller_runtime.Manager<controll
     fails { controller_runtime.Error } {
     let manager = controller_runtime.Manager.operators()
     manager.share_informers = options.mode == .Watch
-    if options.mode == .Once && (options.watch_list || options.strip_managed_fields ||
+    if options.mode == .Once && (options.watch_list || options.strip_managed_fields || options.cache_sync.is_some() ||
        !options.default_selectors.label.is_empty() || !options.default_selectors.field.is_empty() ||
        options.watch_bookmarks.is_some() || options.read_your_writes || options.cache_sync_timeout_ms != 0 ||
        options.graceful_shutdown_timeout_ms != 0 || options.leader_election.is_some()) {
@@ -45,6 +47,7 @@ pub fn new_manager(move options: Options) -> controller_runtime.Manager<controll
     manager.default_strip_managed_fields = options.strip_managed_fields
     manager.default_enable_watch_bookmarks = options.watch_bookmarks
     manager.read_your_writes = options.read_your_writes
+    manager.cache_sync = move options.cache_sync
     manager.cache_sync_timeout_ms = options.cache_sync_timeout_ms
     manager.graceful_shutdown_timeout_ms = options.graceful_shutdown_timeout_ms
     if move options.leader_election is .Some(election) { manager.elect(move election)? }

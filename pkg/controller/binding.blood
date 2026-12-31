@@ -3,6 +3,7 @@ namespace controller_runtime
 // One immutable discovery result per controller scope. Workers open separate
 // connections using the same CA, credentials, addresses and collection path.
 priv struct Binding {
+    sync_intervals: Vec<SyncInterval> = [],
     worker_options: Option<ManagedClientOptions> = .None,
     max_retries: u64 = 0,
     watch_retries: u64 = 0,

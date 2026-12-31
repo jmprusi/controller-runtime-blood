@@ -110,7 +110,9 @@ priv fn run_service_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>
     }
     if cfg.drain_ms > 60000 { fail Error { message: "webhook drain timeout exceeds 60000ms" } }
     let paths = if cfg.metric_paths.is_empty() { cfg.mux.paths() } else { cfg.metric_paths.clone() }
-    let metrics = new_webhook_metrics(paths, probe_port(m.metrics_address)? != 0)?
+    let port = probe_port(m.metrics_address)?
+    validate_concurrent_metrics(m, port)?
+    let metrics = new_webhook_metrics(paths, port != 0)?
     metrics.drain = drain
     defer close_webhook_metrics(move metrics)
     let BoundWebhook { listener, server } = move bind_webhook(cfg, .Some(metrics.certificates))?

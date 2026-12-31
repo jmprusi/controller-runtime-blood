@@ -16,6 +16,39 @@ type cacheResync struct {
 	next   time.Time
 	level  int
 	period time.Duration
+	// A partitioned level keeps one deadline per active namespace.
+	// Nil entries exclude a disabled namespace from the "*" deadline.
+	scopes map[string]*cacheResync
+}
+
+// Visit each underlying timer, keeping only the earliest deadline for
+// this level. Simultaneous namespace ticks still scan the store once.
+func (r *cacheResync) updateTimers(update func(*cacheResync)) {
+	if r.scopes == nil {
+		update(r)
+		return
+	}
+	r.next = time.Time{}
+	for _, scope := range r.scopes {
+		if scope == nil {
+			continue
+		}
+		update(scope)
+		if r.next.IsZero() || scope.next.Before(r.next) {
+			r.next = scope.next
+		}
+	}
+}
+
+func (r *cacheResync) includes(ns string, now time.Time) bool {
+	if r == nil || r.scopes == nil {
+		return true
+	}
+	scope, found := r.scopes[ns]
+	if !found {
+		scope = r.scopes["*"]
+	}
+	return scope != nil && !now.Before(scope.next)
 }
 
 func (r *cacheResync) advance(now time.Time, period time.Duration) {
@@ -26,6 +59,10 @@ func (r *cacheResync) advance(now time.Time, period time.Duration) {
 // the watch cursor. Normal filtering and priority see the same cached object
 // on both sides of the synthetic update.
 func (c *ownerChain) resync(ctx context.Context, q *workQueue) {
+	c.resyncRoots(ctx, q, nil, time.Time{})
+}
+
+func (c *ownerChain) resyncRoots(ctx context.Context, q *workQueue, clock *cacheResync, now time.Time) {
 	if len(c.expired) != 0 {
 		return
 	}
@@ -35,7 +72,7 @@ func (c *ownerChain) resync(ctx context.Context, q *workQueue) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !c.accepts(obj) || !c.matches(ObjectEvent{Kind: EventUpdated, Old: obj, New: obj}) {
+		if !clock.includes(key.Namespace, now) || !c.accepts(obj) || !c.matches(ObjectEvent{Kind: EventUpdated, Old: obj, New: obj}) {
 			continue
 		}
 		if q.concurrent != nil {
@@ -101,18 +138,41 @@ type resyncPlan struct {
 
 func (c *ownerChain) resyncPlan() *resyncPlan {
 	var clocks []cacheResync
-	for level, store := range c.stores {
-		if level == 0 {
-			continue
+	add := func(level int, period time.Duration) {
+		if period != 0 {
+			// A registration's explicit clock covers its whole logical
+			// source, even if an inherited namespace clock was disabled.
+			clocks = append(clocks, cacheResync{level: level, period: period})
+			return
 		}
-		if rule := c.watchFilters[store.resource.kindKey()]; rule != nil && rule.syncPeriod != 0 {
-			clocks = append(clocks, cacheResync{level: level, period: rule.syncPeriod})
+		if len(c.stores) == 0 {
+			return
+		}
+		rows := c.options.cachePeriods[c.stores[level].resource]
+		if len(rows) == 0 {
+			return
+		}
+		scopes := make(map[string]*cacheResync, len(rows))
+		for ns, d := range rows {
+			if d == 0 {
+				scopes[ns] = nil
+			} else {
+				scopes[ns] = &cacheResync{period: d}
+			}
+		}
+		clocks = append(clocks, cacheResync{level: level, scopes: scopes})
+	}
+	for level, store := range c.stores {
+		if level > 0 {
+			var period time.Duration
+			if rule := c.watchFilters[store.resource.kindKey()]; rule != nil {
+				period = rule.syncPeriod
+			}
+			add(level, period)
 		}
 	}
 	// A simultaneous routed tick carries a live UID check, so do it first.
-	if c.options.SyncPeriod != 0 {
-		clocks = append(clocks, cacheResync{period: c.options.SyncPeriod})
-	}
+	add(0, c.options.SyncPeriod)
 	if len(clocks) == 0 {
 		return nil
 	}
@@ -120,9 +180,12 @@ func (c *ownerChain) resyncPlan() *resyncPlan {
 }
 
 func (p *resyncPlan) start(now time.Time) {
+	p.next = time.Time{}
 	for i := range p.clocks {
 		clock := &p.clocks[i]
-		clock.next = now.Add(clock.period)
+		clock.updateTimers(func(timer *cacheResync) {
+			timer.next = now.Add(timer.period)
+		})
 		if p.next.IsZero() || clock.next.Before(p.next) {
 			p.next = clock.next
 		}
@@ -144,13 +207,14 @@ func (p *resyncPlan) tick(ctx context.Context, q *workQueue, now time.Time) erro
 	defer func() { p.ticking = false; q.defaultPriority = 0 }()
 	if len(p.chain.expired) == 0 {
 		q.defaultPriority = p.chain.initialPriority()
-		for _, clock := range p.clocks {
+		for i := range p.clocks {
+			clock := &p.clocks[i]
 			if now.Before(clock.next) {
 				continue
 			}
 			if clock.level == 0 {
-				p.chain.resync(ctx, q)
-			} else if err := p.chain.resyncSecondary(ctx, q, clock.level); err != nil {
+				p.chain.resyncRoots(ctx, q, clock, now)
+			} else if err := p.chain.resyncSecondary(ctx, q, clock, now); err != nil {
 				return err
 			}
 		}
@@ -160,7 +224,11 @@ func (p *resyncPlan) tick(ctx context.Context, q *workQueue, now time.Time) erro
 	for i := range p.clocks {
 		clock := &p.clocks[i]
 		if !now.Before(clock.next) {
-			clock.advance(finished, clock.period)
+			clock.updateTimers(func(timer *cacheResync) {
+				if !now.Before(timer.next) {
+					timer.advance(finished, timer.period)
+				}
+			})
 		}
 		if p.next.IsZero() || clock.next.Before(p.next) {
 			p.next = clock.next
@@ -169,15 +237,19 @@ func (p *resyncPlan) tick(ctx context.Context, q *workQueue, now time.Time) erro
 	return nil
 }
 
-func (c *ownerChain) resyncSecondary(ctx context.Context, q *workQueue, level int) error {
+func (c *ownerChain) resyncSecondary(ctx context.Context, q *workQueue, clock *cacheResync, now time.Time) error {
+	level := clock.level
 	store := c.stores[level]
 	rule := c.watchFilters[store.resource.kindKey()]
 	for _, obj := range store.objects {
 		if ctx.Err() != nil {
 			return nil
 		}
+		if !clock.includes(obj.Namespace, now) {
+			continue
+		}
 		event := ObjectEvent{Kind: EventUpdated, Old: obj, New: obj}
-		if !rule.accepts(event) {
+		if rule != nil && !rule.accepts(event) {
 			continue
 		}
 		if level <= len(c.parents) {

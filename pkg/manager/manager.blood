@@ -57,6 +57,10 @@ pub struct Manager<R> {
     /// Publish aggregate workqueue metrics for built-in concurrent queues
     /// on this manager's metrics listener. Custom drivers must opt in.
     pub concurrent_queue_metrics: bool = false,
+    /// Also enables concurrent queue metrics. Priority queues expose depth
+    /// by rank, FIFO queues keep aggregate depth. A typed concurrent route
+    /// supplies its driver at startup, so the driver selects the final mode.
+    pub concurrent_priority_metrics: bool = false,
     priv application_metrics: Vec<RegisteredMetric> = [],
     priv metrics_targets: Vec<MetricsTarget> = [],
     /// One shared token bucket for ordinary API traffic, including discovery.
@@ -113,6 +117,8 @@ pub struct Manager<R> {
     /// Optional progress notifications on shared watches. None defaults to
     /// enabled. Initial streaming LIST always needs a completion bookmark.
     pub default_enable_watch_bookmarks: Option<bool> = .None,
+    /// Opt in to inherited periodic updates on static caches.
+    pub cache_sync: Option<CacheSyncPolicy> = .None,
     /// Initial cache sync timeout. Zero uses the two-minute default.
     pub cache_sync_timeout_ms: u64 = 0,
     priv sync_timeouts: Map<str, u64> = Map.new<str, u64>(),
@@ -125,6 +131,7 @@ pub struct Manager<R> {
 }
 
 priv struct Entry<R> {
+    priority_queue: bool = false,
     worker_options: Option<ManagedClientOptions> = .None,
     cluster_links: u64 = 0,
     election: Option<ControllerElection> = .None,
@@ -197,11 +204,13 @@ pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
     }
     // Keep this the final fallible operation. A rejected registration
     // must not reserve a queue or release an existing owner's claim.
-    if config.concurrent_requests {
+    let priority_queue = if config.concurrent_requests {
         let claim = reconciler.request_queue(RequestQueueCall { action: .Claim })
         if !claim.enabled || !claim.ok { fail Error { message: "concurrent request queue unavailable" } }
-    }
+        claim.ranked
+    } else { false }
     m.entries.push(Entry {
+        priority_queue,
         name: name.clone(), config, reconciler, children: Vec.new<Resource>(), mappings: Vec.new<FieldMapping>(),
         indexes: Vec.new<RegisteredIndex>(),
     })
@@ -307,6 +316,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         }
     }
     validate_cache_sync(m)?
+    validate_sync_policy(m)?
     validate_api_rate(m.api_qps, m.api_burst)?
     if m.api_max_retries > MAX_API_READ_RETRIES || m.api_watch_retries > MAX_API_READ_RETRIES {
         fail Error { message: "API retry limit must be between 0 and 10" }
@@ -384,6 +394,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         else { Option.None<std.sync.Shared<std.sync.Channel<APITokens>>> }
     defer drop_api_rate(move budget)
     let rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>> = if budget is .Some(bucket) { .Some(bucket) } else { .None }
+    let samples = Map.new<NamespaceSelectorKey, u64>()
     let bindings = Vec.new<Vec<Binding>>()
     for i in 0..m.entries.len() {
         let entry = m.entries[i]
@@ -415,6 +426,9 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         }
         for binding in mut chain {
             configure_managed_binding(mut binding, m, i)
+            if m.cache_sync is .Some(policy) {
+                binding.sync_intervals = sync_intervals(policy, binding.resource, mut samples)?
+            }
             binding.watch_retries = m.api_watch_retries
             binding.watch_errors = watch_sink(m)
         }

@@ -15,6 +15,8 @@ pub struct QueueDuration {
 }
 
 pub struct QueueSnapshot {
+    /// An attached concurrent queue may have no observed priority labels yet.
+    pub attached: bool = false,
     pub aggregate: bool = false,
     pub adds: u64 = 0,
     pub retries: u64 = 0,
@@ -33,6 +35,7 @@ pub struct QueueMetrics {
     priv started: [u64; 32] = [0; 32],
     priv active: u64 = 0,
     priv retired: bool = false,
+    priv by_priority: bool = false,
 }
 
 pub fn QueueMetrics.new() -> QueueMetrics { QueueMetrics {} }

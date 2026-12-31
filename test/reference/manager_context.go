@@ -29,6 +29,12 @@ func (c managerContext) Deadline() (time.Time, bool) {
 }
 
 func (m Manager) withBaseContext(parent context.Context, start func(context.Context) error) error {
+	// Claim the process before either manager entry point can open a listener.
+	if m.priorityQueueMetrics {
+		if err := m.claimPriorityMetrics(&priorityProcessUsed); err != nil {
+			return err
+		}
+	}
 	if m.BaseContext == nil {
 		return m.Handle.run(parent, start)
 	}

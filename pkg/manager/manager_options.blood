@@ -96,8 +96,12 @@ pub fn Manager.options<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R
                 continue
             },
             "--concurrent-queue-metrics" => {
-                if arg != flag { fail Error { message: "unexpected value for --concurrent-queue-metrics" } }
-                m.concurrent_queue_metrics = true
+                if m.concurrent_queue_metrics || m.concurrent_priority_metrics {
+                    fail Error { message: "duplicate --concurrent-queue-metrics" }
+                }
+                if arg == flag { m.concurrent_queue_metrics = true }
+                else if value == "priority" { m.concurrent_priority_metrics = true }
+                else { fail Error { message: "unexpected value for --concurrent-queue-metrics" } }
             },
             "--metrics-bind-address" => {
                 if value.is_empty() { fail Error { message: "empty metrics address" } }

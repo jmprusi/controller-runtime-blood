@@ -223,6 +223,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
             Operator, Requests, HealthChecks, Runnables }
     fails { Error } {
     let metrics = probe_port(m.metrics_address)?
+    validate_concurrent_metrics(m, metrics)?
     validate_metrics_targets(m, metrics)?
     let config = metrics_tls_config(m.metrics_tls, probes, metrics)?
     if m.metrics_auth_filter && (config.is_none() || m.entries.is_empty()) {
@@ -269,14 +270,8 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
         lifecycle.queues = .Some(queues)
         lifecycle.measures = .Some(measures)
     }
-    if m.concurrent_queue_metrics {
-        let any = for i in 0..lifecycle.controllers.len() { if lifecycle.controllers[i].external_queue { break true } } else { false }
-        if metrics == 0 || !any {
-            fail Error { message: "concurrent queue metrics require a metrics listener and a concurrent queue" }
-        }
-        for _i in 0..lifecycle.controllers.len() {
-            concurrent.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.ConcurrentMeter.new()))
-        }
+    if m.concurrent_queue_metrics || m.concurrent_priority_metrics {
+        add_concurrent_meters(mut concurrent, lifecycle.controllers.len(), m.concurrent_priority_metrics)
         lifecycle.concurrent_meters = .Some(concurrent)
     }
     validate_checks(lifecycle.checks.health, lifecycle)?

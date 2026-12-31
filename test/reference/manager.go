@@ -19,6 +19,7 @@ type RunOptions struct {
 	HTTP2                            bool          // Require TLS with negotiated h2 on every API connection.
 	Watch, Cache                     bool
 	SyncPeriod                       time.Duration // optional local cache resync, independent of watch reconnects
+	cachePeriods                     cachePeriods  // inherited static periods for this run
 	ReconciliationTimeout            time.Duration // optional cooperative deadline per worker attempt
 	Workers                          int
 	ListPageSize                     int
@@ -101,7 +102,7 @@ type registration struct {
 	watchFilters        map[Resource]*watchFilter
 	typedWorkers        int  // the second stage of RegisterTyped, if present
 	externalTypedQueue  bool // the queue owner supplies queue-level instrumentation
-	builtinTypedQueue   bool
+	builtinTypedQueue   ConcurrentQueueMode
 	ownerVersions       ownerVersions
 	namespaceSelectors  map[Resource]WatchSelectors // all static partitions, including transform-only overrides
 	namespaceTransforms map[Resource]cacheProjection
@@ -129,6 +130,7 @@ type Manager struct {
 	GracefulShutdownTimeout time.Duration
 	// Zero uses controller-runtime's default of two minutes.
 	CacheSyncTimeout       time.Duration
+	CacheSync              *CacheSyncPolicy // nil keeps inherited resync disabled
 	syncTimeouts           map[string]time.Duration
 	checks                 probeChecks
 	metricsHandlers        map[string]MetricsHandler
@@ -141,6 +143,7 @@ type Manager struct {
 	// ConcurrentQueueMetrics observes built-in concurrent queues only.
 	// External factories retain responsibility for their own telemetry.
 	ConcurrentQueueMetrics bool
+	priorityQueueMetrics   bool // one-shot CLI oracle only, never enabled by the public option
 	// APIQPS limits ordinary API requests across this run. Zero disables it.
 	// APIBurst defaults to one. Watches and election do not spend tokens.
 	APIQPS, APIBurst int
@@ -222,6 +225,14 @@ func (r Resource) kindKey() Resource {
 func (entry *registration) watchesKind(resource Resource) bool {
 	_, found := entry.staticResource(resource)
 	return found
+}
+
+func (entry *registration) staticResources() []Resource {
+	resources := append([]Resource{entry.resource}, entry.owned...)
+	for _, mapping := range entry.mappings {
+		resources = append(resources, mapping.Resource)
+	}
+	return resources
 }
 
 func (entry *registration) staticResource(resource Resource) (Resource, bool) {
@@ -451,6 +462,10 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 	if err := m.validateCacheSync(opts); err != nil {
 		return err
 	}
+	opts.cachePeriods, err = m.resolveCachePeriods(nil)
+	if err != nil {
+		return err
+	}
 	if m.WatchList && !m.ShareInformers {
 		return fmt.Errorf("--watch-list requires shared watched caches")
 	}
@@ -502,7 +517,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 	}
 	enabled := m.MetricsBindAddress != "" && m.MetricsBindAddress != "0"
 	if m.ConcurrentQueueMetrics && (!enabled || !slices.ContainsFunc(m.controllers, func(r registration) bool {
-		return r.builtinTypedQueue || r.policy.BuiltinConcurrent.valid()
+		return r.builtinTypedQueue.valid() || r.policy.BuiltinConcurrent.valid()
 	})) {
 		return fmt.Errorf("concurrent queue metrics require a metrics listener and a built-in concurrent queue")
 	}
@@ -564,7 +579,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 			if !entry.policy.hasConcurrentQueue() {
 				health.controllers[i].queue = &queueMetrics{}
 			} else if m.ConcurrentQueueMetrics && entry.policy.BuiltinConcurrent.valid() {
-				health.controllers[i].queue = newConcurrentMetrics()
+				health.controllers[i].queue = m.concurrentMeter(entry.name, entry.policy.BuiltinConcurrent)
 			}
 			health.controllers[i].runtime = &reconcileMetrics{workers: opts.Workers}
 		}
@@ -574,9 +589,9 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 			target.name = entry.name + "/typed"
 			target.logger = logger
 			if enabled {
-				if entry.builtinTypedQueue && m.ConcurrentQueueMetrics {
-					target.queue = newConcurrentMetrics()
-				} else if !entry.externalTypedQueue && !entry.builtinTypedQueue {
+				if entry.builtinTypedQueue.valid() && m.ConcurrentQueueMetrics {
+					target.queue = m.concurrentMeter(target.name, entry.builtinTypedQueue)
+				} else if !entry.externalTypedQueue && !entry.builtinTypedQueue.valid() {
 					target.queue = &queueMetrics{}
 				}
 				target.runtime = &reconcileMetrics{workers: entry.typedWorkers}
@@ -608,11 +623,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 
 	bindings := make([][]*Binding, len(m.controllers))
 	for i, entry := range m.controllers {
-		resources := append([]Resource{entry.resource}, entry.owned...)
-		for _, mapping := range entry.mappings {
-			resources = append(resources, mapping.Resource)
-		}
-		for _, resource := range resources {
+		for _, resource := range entry.staticResources() {
 			b, err := bindManagerSource(ctx, config, resource, health.rest, rate, m.APIMaxRetries)
 			if err != nil {
 				if cause := context.Cause(ctx); cause != nil {

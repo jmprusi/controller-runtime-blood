@@ -2,6 +2,7 @@
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
+- [Set cache resync periods](#set-cache-resync-periods)
 - [Set manager-wide cache selectors](#set-manager-wide-cache-selectors)
 - [Filter what Kubernetes sends](#filter-what-kubernetes-sends)
 - [Choose projections and bookmarks per namespace](#choose-projections-and-bookmarks-per-namespace)
@@ -37,6 +38,95 @@ label selector uses a separate stream. Each subscriber has room for 128
 updates. If a dispatcher falls behind and fills that buffer, the producer
 waits so it can deliver every update in order. A slow worker can keep
 working while the dispatcher receives updates.
+
+## Set cache resync periods
+
+A quiet watch may still need periodic reconciliation. A cache resync
+presents an update with identical old and new objects from the local cache.
+It does not request another LIST, reconnect a watch or fetch newer data.
+Predicates and secondary mappings still run. A resource-version filter
+alone rejects these synthetic updates.
+
+A manager starts with periodic reconciliation off. Enable a cache policy
+for **cached static watches** to inherit periods for primary and secondary
+resources. The policy controls timers only. It never grants access to a
+namespace, changes a selector or splits a shared watch.
+
+This example runs request controllers for two resources in two namespaces
+on a local fixture.
+
+```sh
+.build/controller-lab manager 8001 --watch --cache --share-informers \
+  --controller=maps,v1,ConfigMap,dev+prod,requests \
+  --controller=roots,lab.example/v1,Greeting,dev+prod,requests \
+  --cache-sync-period-ms=60000 \
+  --cache-sync-period-ms=dev,0 \
+  --cache-sync-period-ms=v1,ConfigMap,0 \
+  --cache-sync-period-ms=v1,ConfigMap,dev,60000 \
+  --cache-sync-period-ms=v1,ConfigMap,prod,inherit
+```
+
+| Resource | `dev` | `prod` |
+| --- | --- | --- |
+| ConfigMap | About a minute from the kind’s namespace rule | Off from the kind default |
+| Greeting | Off from the manager’s namespace rule | About a minute from the cache default |
+
+Pass a `CacheSyncPolicy` to `ctrl.new_manager`. The [SDK test](../pkg/ctrl/config_test.blood)
+uses the same settings as the command above.
+
+```blood
+let defaults = Map.new<str, u64>()
+defaults.insert("dev", 0)
+let rows = Map.new<str, Option<u64>>()
+rows.insert("dev", .Some(60_000))
+rows.insert("prod", .None)
+let policy = controller_runtime.CacheSyncPolicy {
+    period_ms: .Some(60_000), namespaces: move defaults,
+    by_kind: [controller_runtime.KindSyncPolicy {
+        version: "v1", kind: "ConfigMap", period_ms: .Some(0), namespaces: .Some(move rows),
+    }],
+}
+let manager = ctrl.new_manager(ctrl.Options { cache_sync: .Some(move policy) })?
+```
+
+For a directly constructed manager, set `manager.cache_sync` before
+startup. An absent policy leaves inherited timers off. A policy with
+`period_ms: .None` uses the ten-hour fallback. A zero value such as
+`.Some(0)` explicitly disables a period.
+
+Repeat `--cache-sync-period-ms` with one rule per scope. The four forms
+are `MS`, `NAMESPACE,MS`, `VERSION,KIND,MS` and
+`VERSION,KIND,NAMESPACE,MS`. Use `0` to disable a scope or `1` through
+`86400000` for a period in milliseconds. Use `*` for remaining namespaces,
+including namespaces with no objects at startup. Quote a rule containing
+a wildcard to avoid shell expansion. Cluster-scoped kinds ignore namespace
+defaults and reject kind-specific namespace rules. A policy accepts up to
+64 kinds and 32 entries in each namespace map.
+
+**Which rule wins?** An explicit [primary period](controllers.md#periodic-reconciliation)
+or [secondary period](manager.md#revisit-a-quiet-secondary-watch) always
+wins for its registration. Those periods keep their exact millisecond
+timing. For inherited periods, controller-runtime distinguishes two cases.
+
+- A kind with no namespace map inherits the manager’s namespace entries.
+  A matching entry takes precedence over that kind’s period.
+- A kind with its own namespace map uses its matching entry first. For an
+  `inherit` entry it tries the kind period, the matching manager namespace
+  and finally the cache default. An explicit empty map in the SDK bypasses
+  the manager namespace entries.
+
+With the policy enabled, an omitted cache default means ten hours. For a
+positive inherited period the manager draws one interval per API version,
+kind and namespace scope for that run, between 90% inclusive and 110%
+exclusive of the period. It then applies a one-second minimum. A disabled
+scope stays disabled even under a wildcard. Clocks wait for initial sync
+and leadership before starting. Missed ticks during cache recovery
+coalesce. Dynamic listeners keep their own timers.
+
+See the [shared cases](../test/conformance/cache_sync_period_test.go) for
+wildcards and leadership and the [local API comparison](../test/integration/envtest_cache_sync_policy_test.go)
+for the four quiet objects above. That comparison also records the
+jittered periods the pinned Go cache passes to client-go.
 
 ## Set manager-wide cache selectors
 

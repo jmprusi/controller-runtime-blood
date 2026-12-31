@@ -177,7 +177,7 @@ test-metadata: TEST_FLAGS := -run '^Test(ClientMetadataOnly|ManagerMetadata)'
 test-list: TEST_FLAGS := -run '^Test(ListRecovery|ClientAllPages|ClientCollectionOptions|ManagerWatchList)'
 test-streaming: TEST_FLAGS := -run '^Test(ClientCollectionOptions|ManagerWatchList)'
 test-checks: TEST_FLAGS := -run '^Test(ManagerChecks|ProbeCompat|ProbeEndpointNames)'
-test-resync: TEST_FLAGS := -run '^Test(ControllerResync|WatchSyncPeriod|ConcurrentQueue|SnapshotQueue)$$'
+test-resync: TEST_FLAGS := -run '^Test(ControllerResync|WatchSyncPeriod|CacheSyncPeriod|ConcurrentQueue|SnapshotQueue)$$'
 test-transform: TEST_FLAGS := -run '^TestManagerStrip(ManagedFields|Status)'
 test-mixed: TEST_FLAGS := -run '^TestManagerMixed'
 test-rollout: TEST_FLAGS := -run '^TestRollout'
@@ -252,9 +252,9 @@ test-manager: TEST_FLAGS := -run '^TestManager'
 test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)'
 test-warmup: test-go test-unit test-blood
 test-election: TEST_FLAGS := -run '^Test(ManagerElection|LeaderElection|ControllerElection)'
-test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch)|ControllerRuntimeMetrics|WorkqueueMetrics|WebhookMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
-test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
-test-workqueue-metrics: TEST_FLAGS := -run '^Test(WorkqueueMetrics|ConcurrentQueueMetrics)'
+test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch)|ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-workqueue-metrics: TEST_FLAGS := -run '^Test(WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics)'
 test-metrics test-workqueue-metrics test-webhook-metrics test-leader-metrics: test-go test-unit test-blood
 test-manager test-election test-observability test-owns test-results test-informers test-reader test-dynamic: test-go test-unit test-blood
 	go test -C test -tags=parity -count=1 -v $(TEST_FLAGS) ./integration

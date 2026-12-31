@@ -25,7 +25,14 @@ pub fn Manager.watch_sync_period<R: Reconciler + Managed + std.Shareable>(mut m:
     fail Error { message: "unknown watch sync controller" }
 }
 
-priv struct ResyncClock { level: u64, period: u64, next: u64 }
+@derive(Copy)
+priv struct NamespaceTimer { period: u64, next: u64 }
+priv struct ResyncClock {
+    level: u64,
+    period: u64 = 0,
+    next: u64 = 0,
+    scopes: Map<str, NamespaceTimer> = Map.new<str, NamespaceTimer>(),
+}
 priv struct ResyncPlan { timers: Vec<ResyncClock> = [], next: u64 = 0 }
 
 priv fn has_watch_clock(maps: MappingState) -> bool {
@@ -33,27 +40,66 @@ priv fn has_watch_clock(maps: MappingState) -> bool {
     false
 }
 
-priv fn ResyncPlan.add(mut plan: ResyncPlan, level: u64, ms: u64, start: u64) {
-    if ms == 0 { return }
-    let period = ms * 1_000_000
-    let next = start.saturating_add(period)
-    plan.timers.push(ResyncClock { level, period, next })
-    if plan.next == 0 || next < plan.next { plan.next = next }
+priv fn inherited_clocks(bindings: Vec<Binding>) -> bool {
+    for binding in bindings { if !binding.sync_intervals.is_empty() { return true } }
+    false
 }
 
-// Start clocks only after the registration's cache and leader barriers.
-// At a shared deadline route secondaries first to retain the UID check.
-priv fn resync_plan(maps: MappingState, root_ms: u64, start: u64) -> ResyncPlan from {} {
+priv fn ResyncPlan.add(mut plan: ResyncPlan, level: u64, ms: u64, start: u64, bindings: Vec<Binding>) {
+    let clock = ResyncClock { level }
+    if ms != 0 {
+        // Registration timers are exact, even over disabled namespace rules.
+        clock.period = ms * 1_000_000
+        clock.next = start.saturating_add(clock.period)
+    } else if level < bindings.len() {
+        for scope in bindings[level].sync_intervals {
+            let next = if scope.period > 0 { start.saturating_add(scope.period) } else { 0 }
+            if next != 0 && (clock.next == 0 || next < clock.next) { clock.next = next }
+            // Retain zeroes to exclude these namespaces from wildcard ticks.
+            clock.scopes.insert(scope.ns.clone(), NamespaceTimer { period: scope.period, next })
+        }
+    }
+    if clock.next == 0 { return }
+    if plan.next == 0 || clock.next < plan.next { plan.next = clock.next }
+    plan.timers.push(move clock)
+}
+
+// One scan per due level, including when several namespace timers coincide.
+priv fn resync_due(clock: ResyncClock, ns: str, now: u64) -> bool {
+    if clock.scopes.is_empty() { return true }
+    let timer = clock.scopes.get_cloned(ns) ?? clock.scopes.get_cloned("*") ?? return false
+    timer.next != 0 && timer.next <= now
+}
+
+// Start only after the registration's cache and leader barriers. At a
+// shared deadline route secondaries first to retain the UID check.
+priv fn scoped_resync_plan(maps: MappingState, root_ms: u64, start: u64, bindings: Vec<Binding>) -> ResyncPlan from {} {
     let plan = ResyncPlan {}
-    for i in 0..maps.predicates.len() { plan.add(i + 1, maps.predicates[i].sync_period_ms, start) }
-    plan.add(0, root_ms, start)
+    for i in 0..maps.predicates.len() { plan.add(i + 1, maps.predicates[i].sync_period_ms, start, bindings) }
+    plan.add(0, root_ms, start, bindings)
     move plan
+}
+
+priv fn resync_plan(maps: MappingState, root_ms: u64, start: u64) -> ResyncPlan from {} {
+    scoped_resync_plan(maps, root_ms, start, [])
 }
 
 priv fn advance_resync(mut plan: ResyncPlan, due: u64, finished: u64) {
     plan.next = 0
     for clock in mut plan.timers {
-        if due >= clock.next { clock.next = next_resync(clock.next, clock.period, finished) }
+        if due >= clock.next {
+            if clock.period > 0 { clock.next = next_resync(clock.next, clock.period, finished) }
+            else {
+                let earliest = 0u64
+                let rows = clock.scopes.values_view_mut()
+                for row in mut rows {
+                    if row.period == 0 { continue }
+                    if due >= row.next { row.next = next_resync(row.next, row.period, finished) }
+                    if earliest == 0 || row.next < earliest { earliest = row.next }
+                }
+                clock.next = earliest
+            }
+        }
         if plan.next == 0 || clock.next < plan.next { plan.next = clock.next }
     }
 }
@@ -80,12 +126,19 @@ priv fn resync_secondary(mut src: Source, routes: InformerRoutes, level: u64, it
 
 priv fn resync_watch<M: Managed>(managed: M, root: Resource, mut src: Source, routes: InformerRoutes,
     level: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { Error } {
+    resync_watch_at(managed, root, mut src, routes, ResyncClock { level }, 0, token)?
+}
+
+priv fn resync_watch_at<M: Managed>(managed: M, root: Resource, mut src: Source, routes: InformerRoutes,
+    clock: ResyncClock, now: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { Error } {
+    let level = clock.level
     let store = routes.stores[level - 1].objects
     src.sync_tick = true
     for i in 0..store.entries.len() {
         if token.is_cancelled() { fail Error { message: "resync cancelled" } }
         let name = store.entries.keys_view()[i]
         let .Some(item) = store.get_view(name) else { continue }
+        if !resync_due(clock, item.metadata.ns, now) { continue }
         resync_secondary(mut src, routes, level, item)
         // Do not accumulate the combined fan-out of an entire snapshot.
         flush_requests(managed, mut src, root)?

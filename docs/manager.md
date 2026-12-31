@@ -151,7 +151,8 @@ After registering the controller and its watch, call
 `manager.watch_sync_period("requests", "v1", "ServiceAccount", 60_000)?`.
 The [builder](builder.md) offers `builder.watch_sync_period(resource, 60_000)`.
 Set the period once per controller, version and secondary kind. Choose
-1 to 86,400,000 whole milliseconds. Omit the option to disable it.
+1 to 86,400,000 whole milliseconds. Omit the option to inherit a
+[cache policy](cache.md#set-cache-resync-periods) or leave resync off.
 It requires a cached static watch. For the primary resource, use
 [`sync_period_ms`](controllers.md#periodic-reconciliation) independently.
 
@@ -162,10 +163,9 @@ without rewriting the cache. Missed ticks during cache recovery coalesce.
 An active or delayed key keeps its deadline on the default dispatcher.
 Concurrent queues receive an Add and may schedule one follow-up.
 
-All selected namespaces on this registration share its period. Another
-controller using the same informer can choose a different period or none.
-Upstream also supports per-namespace overrides, inherited periods and
-jitter. The [live comparison](../test/integration/envtest_secondary_resync_test.go)
+All selected namespaces on this registration share its explicit period.
+Another controller using the same informer can choose a different period
+or inherit a jittered period for each namespace. The [live comparison](../test/integration/envtest_secondary_resync_test.go)
 checks repeated reads of a missing key, a single primary read and one LIST
 and WATCH per kind. See [shared cases](../test/conformance/watch_sync_period_test.go)
 for interrupted streams, busy keys and independent clocks.

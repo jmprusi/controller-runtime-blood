@@ -91,6 +91,7 @@ pub fn RequestQueueCall.use_priority_queue<Q: ?Discard + std.Shareable +
     let opts = controller_runtime.workqueue.AddOpts { priority: call.priority }
     match call.action {
         .Probe => return RequestQueueReply { ranked: true, ok: queue.queue_ready_for_registration() },
+        .Claim => return RequestQueueReply { ranked: true, ok: queue.queue_claim_registration() },
         .Get => {
             let item = Option.None<controller_runtime.workqueue.PriorityItem<RequestKey>>
             priority_get(queue, mut item)

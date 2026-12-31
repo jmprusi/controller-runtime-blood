@@ -86,7 +86,7 @@ priv fn mature_priority<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K
         let .Some(item) = rank_remove(mut s.waiting, 0) else { break }
         s.sequence += 1
         let rank = Rank { due: 0, priority: item.rank.priority, sequence: s.sequence }
-        concurrent_ready(mut s.observations, item.key)
+        concurrent_ready(mut s.observations, item.key, rank.priority)
         ready_priority(mut s, item.key, rank)
     }
 }
@@ -108,6 +108,7 @@ priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>
     // change the existing priority or its age, even when removing a delay.
     if s.ready.positions.lookup(key) is .Some(i) {
         if opts.priority > s.ready.rows[i].rank.priority {
+            concurrent_raise(s.observations, s.ready.rows[i].rank.priority, opts.priority)
             s.sequence += 1
             s.ready.rows[i].rank = Rank { due: 0, priority: opts.priority, sequence: s.sequence }
             rank_up(mut s.ready, i)
@@ -116,6 +117,7 @@ priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>
     }
     if s.dirty.lookup(key) is .Some(old) {
         if opts.priority > old.priority {
+            concurrent_raise(s.observations, old.priority, opts.priority)
             s.sequence += 1
             s.dirty.insert(key.owned_key(), Rank { due: 0, priority: opts.priority, sequence: s.sequence })
         }
@@ -137,7 +139,7 @@ priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>
         rank.sequence = s.sequence
     }
     if rank.due == 0 {
-        concurrent_ready(mut s.observations, key)
+        concurrent_ready(mut s.observations, key, rank.priority)
         ready_priority(mut s, key, rank)
     } else {
         rank_push(mut s.waiting, key, rank)
@@ -163,7 +165,7 @@ priv fn priority_next<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>)
     if s.stopped { return NextKey {} }
     mature_priority(mut s, std.sync.wait_clock_ns())
     if rank_remove(mut s.ready, 0) is .Some(item) {
-        concurrent_begin(mut s.observations, item.key)
+        concurrent_begin(mut s.observations, item.key, item.rank.priority)
         s.active.insert(item.key.owned_key(), true)
         return NextKey { key: .Some(PriorityItem { key: item.key.owned_key(), priority: item.rank.priority }) }
     }

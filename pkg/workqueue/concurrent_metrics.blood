@@ -11,6 +11,12 @@ pub fn ConcurrentMeter.new() -> ConcurrentMeter from {} {
     ConcurrentMeter { shared: std.sync.Shared.new(std.sync.Mutex.new(QueueMetrics.new())) }
 }
 
+/// Request separate depth gauges for the first 25 ready priorities plus
+/// overflow. Attaching to a FIFO queue still produces one aggregate gauge.
+pub fn ConcurrentMeter.by_priority() -> ConcurrentMeter from {} {
+    ConcurrentMeter { shared: std.sync.Shared.new(std.sync.Mutex.new(QueueMetrics { by_priority: true })) }
+}
+
 pub fn ConcurrentMeter.snapshot(m: ConcurrentMeter) -> QueueSnapshot from {} {
     m.shared.with { slot => slot.with { mut value => value.snapshot() } }
 }
@@ -40,13 +46,14 @@ priv fn release_observation<K>(move rows: Vec<ConcurrentObservation<K>>) {
     }
 }
 
-priv fn attach_observation<K: Eq + std.Hash>(mut rows: Vec<ConcurrentObservation<K>>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
+priv fn attach_observation<K: Eq + std.Hash>(mut rows: Vec<ConcurrentObservation<K>>, slot: std.sync.Mutex<ConcurrentMeter>, ranked: bool) -> bool {
     if !rows.is_empty() { return false }
     let meter = slot.with { mut value => ConcurrentMeter { shared: value.shared.share() } }
     let attached = meter.shared.with { lock => lock.with { mut value =>
-        if value.retired || value.stats.aggregate { return false }
-        value.stats.aggregate = true
-        value.stats.classes = 1
+        if value.retired || value.stats.attached { return false }
+        value.stats.attached = true
+        value.stats.aggregate = !ranked || !value.by_priority
+        if value.stats.aggregate { value.stats.classes = 1 }
         true
     } }
     if !attached { ConcurrentMeter.close(move meter); return false }
@@ -54,15 +61,37 @@ priv fn attach_observation<K: Eq + std.Hash>(mut rows: Vec<ConcurrentObservation
     true
 }
 
-priv fn concurrent_ready<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K) {
+// Keep the first 25 labels stable for both increments and decrements.
+// v0.25.3 redirects even existing classes to overflow after saturation,
+// which can leave old gauges positive and the overflow gauge negative.
+priv fn concurrent_class(mut stats: QueueSnapshot, priority: i32) -> u64 {
+    if stats.aggregate { return 0 }
+    depth_class(mut stats, priority)
+}
+
+priv fn concurrent_ready<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K, priority: i32) {
     if rows.is_empty() { return }
     let accepted = rows[0].meter.shared.with { lock => lock.with { mut value =>
         if value.retired { return false }
+        let index = concurrent_class(mut value.stats, priority)
         value.stats.adds += 1
-        value.stats.depth[0] += 1
+        value.stats.depth[index] += 1
         true
     } }
     if accepted { rows[0].queued.insert(key.owned_key(), std.sync.wait_clock_ns()) }
+}
+
+// Move the ready gauge under a single meter lock, preserving the original
+// wait timestamp, including when a dirty item is locked behind its worker.
+priv fn concurrent_raise<K>(rows: Vec<ConcurrentObservation<K>>, old: i32, priority: i32) {
+    if rows.is_empty() { return }
+    rows[0].meter.shared.with { lock => lock.with { mut value =>
+        if value.retired || value.stats.aggregate { return }
+        let prior = depth_class(mut value.stats, old)
+        let next = depth_class(mut value.stats, priority)
+        value.stats.depth[prior] -= 1
+        value.stats.depth[next] += 1
+    } }
 }
 
 priv fn concurrent_delay<K>(rows: Vec<ConcurrentObservation<K>>) {
@@ -72,12 +101,13 @@ priv fn concurrent_delay<K>(rows: Vec<ConcurrentObservation<K>>) {
     } }
 }
 
-priv fn concurrent_begin<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K) {
+priv fn concurrent_begin<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K, priority: i32) {
     if rows.is_empty() { return }
     let .Some(since) = rows[0].queued.remove(key) else { return }
     let slot = rows[0].meter.shared.with { lock => lock.with { mut value =>
         if value.retired { return 32u64 }
-        value.stats.depth[0] -= 1
+        let class = concurrent_class(mut value.stats, priority)
+        value.stats.depth[class] -= 1
         let now = std.sync.wait_clock_ns()
         duration_observe(mut value.stats.wait, now.saturating_sub(since))
         let index = 0u64

@@ -11,10 +11,12 @@ import (
 // The dispatcher or concurrent driver reports transitions. Scrapes snapshot under
 // the same lock, then releases it before formatting or sending any bytes.
 type queueMetrics struct {
-	mu      sync.Mutex
-	s       queueSnapshot
-	started [32]time.Time // maximum configured workers
-	retired bool          // ignore late provider samples after shutdown
+	priorityLen  func() int // public flush for the reference priority queue only
+	registryName string     // immutable, only on the one-shot priority oracle
+	mu           sync.Mutex
+	s            queueSnapshot
+	started      [32]time.Time // maximum configured workers
+	retired      bool          // ignore late provider samples after shutdown
 }
 
 const prioritySeries = 25
@@ -24,7 +26,7 @@ type queueSnapshot struct {
 	aggregate           bool
 	classes             int
 	priorities          [prioritySeries]int32
-	depth               [prioritySeries + 1]uint64
+	depth               [prioritySeries + 1]int64
 	wait, work          queueHistogram
 	unfinished, longest float64
 }
@@ -139,11 +141,19 @@ func (m *queueMetrics) retire() {
 	if m == nil {
 		return
 	}
+	live := m.registrySnapshot()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.retired {
+		return
+	}
+	if live != nil {
+		m.s = *live
+	}
 	clear(m.s.depth[:])
 	clear(m.started[:])
 	m.s.unfinished, m.s.longest = 0, 0
+	m.priorityLen = nil
 	m.retired = true
 }
 
@@ -151,8 +161,15 @@ func (m *queueMetrics) snapshot() queueSnapshot {
 	if m == nil {
 		return queueSnapshot{}
 	}
+	return m.snapshotFrom(m.registrySnapshot())
+}
+
+func (m *queueMetrics) snapshotFrom(live *queueSnapshot) queueSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.retired && live != nil {
+		m.s = *live
+	}
 	s := m.s
 	now := time.Now()
 	for _, t := range m.started {
@@ -165,7 +182,7 @@ func (m *queueMetrics) snapshot() queueSnapshot {
 	return s
 }
 
-func (l *lifecycle) workqueueMetrics(w io.Writer, family func(string, string, string)) {
+func (l *lifecycle) workqueueMetrics(w io.Writer, family func(string, string, string), samples []queueSnapshot) {
 	rows := make([]queueSnapshot, 0, len(l.controllers))
 	labels := make([]string, 0, len(l.controllers))
 	for i := range l.controllers {
@@ -174,7 +191,7 @@ func (l *lifecycle) workqueueMetrics(w io.Writer, family func(string, string, st
 		if c.queue == nil {
 			continue
 		}
-		rows = append(rows, c.queue.snapshot())
+		rows = append(rows, samples[i])
 		labels = append(labels, fmt.Sprintf("controller=%q,name=%q", c.name, c.name))
 	}
 	family("workqueue_depth", "gauge", "Current depth of workqueue by workqueue and priority")

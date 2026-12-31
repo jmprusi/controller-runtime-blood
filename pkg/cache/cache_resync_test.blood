@@ -1,0 +1,165 @@
+namespace controller_runtime
+
+test "cache sync policy distinguishes omitted and empty maps and explicit inheritance" {
+    let policy = CacheSyncPolicy { period_ms: .Some(2000) }
+    policy.namespaces.insert("dev", 0)
+    policy.namespaces.insert("*", 3000)
+    let kind = KindSyncPolicy { version: "v1", kind: "Pod", period_ms: .Some(4000) }
+    assert scoped_sync_ms(policy, .Some(kind), "dev") == 0
+    assert scoped_sync_ms(policy, .Some(kind), "prod") == 3000
+    assert scoped_sync_ms(policy, .Some(kind), "") == 4000
+    assert scoped_sync_ms(policy, .None, "") == 2000
+    assert scoped_sync_ms(CacheSyncPolicy {}, .None, "") == 36_000_000
+    kind.namespaces = .Some(Map.new<str, Option<u64>>())
+    assert scoped_sync_ms(policy, .Some(kind), "dev") == 4000
+    kind.period_ms = .None
+    assert scoped_sync_ms(policy, .Some(kind), "dev") == 2000
+    let rows = Map.new<str, Option<u64>>()
+    rows.insert("dev", .None)
+    rows.insert("prod", .None)
+    rows.insert("qa", .Some(5000))
+    rows.insert("*", .None)
+    kind.namespaces = .Some(move rows)
+    assert scoped_sync_ms(policy, .Some(kind), "dev") == 0
+    assert scoped_sync_ms(policy, .Some(kind), "prod") == 2000
+    assert scoped_sync_ms(policy, .Some(kind), "qa") == 5000
+    assert scoped_sync_ms(policy, .Some(kind), "left") == 3000
+    kind.period_ms = .Some(4000)
+    assert scoped_sync_ms(policy, .Some(kind), "dev") == 4000
+    assert scoped_sync_ms(policy, .Some(kind), "left") == 4000
+}
+
+test "cache sync policy samples once per scope with stable bounds opt out and floor" {
+    provide { std.sys.Random.Fixed } {
+        assert cache_sync_jitter(0)? == 0
+        assert cache_sync_jitter(1)? == 1_000_000_000
+        for ms in [2000u64, 3_600_000, 86_400_000] {
+            let period = cache_sync_jitter(ms)?
+            assert period >= ms * 900_000 && period < ms * 1_100_000
+        }
+        let policy = CacheSyncPolicy { period_ms: .Some(5000) }
+        policy.namespaces.insert("dev", 3000)
+        policy.namespaces.insert("prod", 0)
+        let samples = Map.new<NamespaceSelectorKey, u64>()
+        let target = Resource { version: "v1", kind: "Pod", ns: "*" }
+        let all = sync_intervals(policy, target, mut samples)?
+        assert all.len() == 3 && samples.len() == 3
+        assert samples.get_cloned(namespace_selector_key(target, "prod")) == .Some(0)
+        // Pre-seeding a distinctive in-range value proves the next
+        // subscriber reuses the sample even with a fixed random source.
+        let prior = 3_000_000_017u64
+        samples.insert(namespace_selector_key(target, "dev"), prior)
+        target.ns = "dev+prod"
+        let group = sync_intervals(policy, target, mut samples)?
+        assert group.len() == 2 && group[0].period == prior && group[1].period == 0 && samples.len() == 3
+        target.ns = "prod"
+        assert sync_intervals(policy, target, mut samples)?.is_empty()
+        target.ns = ""
+        let global = sync_intervals(policy, target, mut samples)?
+        assert global.len() == 1 && global[0].ns.is_empty() && samples.len() == 4
+    }
+}
+
+priv fn policy_test_binding(kind: str) -> Binding from {} {
+    Binding {
+        resource: Resource { version: "v1", kind: kind.clone(), ns: "*" }, legacy: false, collection: "/api/v1/test",
+        endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
+        sync_intervals: [
+            SyncInterval { ns: "dev", period: 0 },
+            SyncInterval { ns: "prod", period: 30 },
+            SyncInterval { ns: "*", period: 10 },
+        ],
+    }
+}
+
+test "cache sync policy coalesces missed ticks and retains exact registration overrides" {
+    let bindings: Vec<Binding> = [policy_test_binding("Pod"), policy_test_binding("ConfigMap")]
+    let maps = empty_mappings()
+    maps.predicates.push(SecondaryPredicate {})
+    let clocks = scoped_resync_plan(maps, 0, 100, bindings)
+    assert clocks.timers.len() == 2 && clocks.next == 110 && clocks.timers[0].level == 1
+    assert !resync_due(clocks.timers[0], "dev", 200) && !resync_due(clocks.timers[0], "prod", 110)
+    assert resync_due(clocks.timers[0], "qa", 110) && resync_due(clocks.timers[0], "prod", 130)
+    advance_resync(mut clocks, 110, 125)
+    assert clocks.next == 130
+    advance_resync(mut clocks, 130, 176)
+    assert clocks.next == 180
+    assert !resync_due(clocks.timers[1], "prod", 180) && resync_due(clocks.timers[1], "prod", 190)
+    maps.predicates[0].sync_period_ms = 9
+    let explicit = scoped_resync_plan(maps, 4, 100, bindings)
+    assert explicit.next == 4_000_100 && explicit.timers[0].next == 9_000_100
+    assert explicit.timers[0].scopes.is_empty() && explicit.timers[1].scopes.is_empty()
+}
+
+priv fn scoped_sync_key(event: ObjectEvent) -> Vec<RequestKey> from {} {
+    let .Some(item) = event.current else { return [] }
+    [RequestKey { ns: item.metadata.ns.clone(), name: "update-${item.metadata.version}" }]
+}
+
+test "cache sync policy restricts synthetic roots and secondary updates without rewriting the store" {
+    provide { std.tasks.PoolTasks } {
+        let bindings: Vec<Binding> = [policy_test_binding("Pod"), policy_test_binding("ConfigMap")]
+        let maps = MappingState {
+            pairs: [], routes: [.Handler { handler: .Callback { handle: scoped_sync_key } }],
+            predicates: [SecondaryPredicate { custom: .Some(synthetic_root) }],
+        }
+        let plan = scoped_resync_plan(maps, 0, 0, bindings)
+        let routes = InformerRoutes { maps, parents: [], stores: [IndexedStore.new(bindings[1].resource)] }
+        let src = Source {
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("*", false), cached: true, keyed: true, watching: true,
+            policy: Predicate.operator(|_obj| true),
+        }
+        for ns in ["dev", "prod", "qa"] {
+            let root = reader_item("same", "1", "null")
+            root.metadata.ns = ns.clone()
+            let _ = src.store.update(move root)?
+            let child = dynamic_item("secondary", "2")
+            child.metadata.ns = ns.clone()
+            let _ = routes.stores[0].objects.update(move child)?
+        }
+        scope {
+            let token = std.tasks.scope_token()
+            resync_roots_at(mut src, plan.timers[1], 10, token)?
+            assert src.queue.priority("qa/same").is_some() && src.queue.pending() == 1
+            resync_watch_at(EventRouting {}, bindings[0].resource, mut src, routes, plan.timers[0], 10, token)?
+            assert src.queue.priority("qa/update-2").is_some() && src.queue.pending() == 2
+            resync_roots_at(mut src, plan.timers[1], 30, token)?
+            assert src.queue.priority("prod/same").is_some() && src.queue.pending() == 3
+            assert src.store.entries.len() == 3 && routes.stores[0].objects.entries.len() == 3
+        }
+    }
+}
+
+test "cache sync policy preflight rejects invalid intervals duplicates and nonstatic kinds" {
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let pods = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let cfg = Registration.requests("8001", pods, "")
+    cfg.watching = true
+    manager.register_request("work", move cfg)?
+    let pod = KindSyncPolicy { version: "v1", kind: "Pod" }
+    manager.cache_sync = .Some(CacheSyncPolicy { by_kind: [pod.clone()] })
+    validate_sync_policy(manager)?
+    manager.cache_sync = .Some(CacheSyncPolicy { by_kind: [pod.clone(), pod.clone()] })
+    assert (try validate_sync_policy(manager)).is_err()
+    manager.cache_sync = .Some(CacheSyncPolicy { by_kind: [KindSyncPolicy { version: "v1", kind: "Secret" }] })
+    assert (try validate_sync_policy(manager)).is_err()
+    manager.cache_sync = .Some(CacheSyncPolicy { period_ms: .Some(86_400_001) })
+    assert (try validate_sync_policy(manager)).is_err()
+    let rows = Map.new<str, Option<u64>>()
+    rows.insert("dev", .Some(86_400_001))
+    pod.namespaces = .Some(move rows)
+    manager.cache_sync = .Some(CacheSyncPolicy { by_kind: [move pod] })
+    assert (try validate_sync_policy(manager)).is_err()
+    let cluster = Manager.requests()
+    cluster.share_informers = true
+    let target = Resource { version: "v1", kind: "Namespace" }
+    let ns = Registration.requests("8001", target, "")
+    ns.watching = true
+    cluster.register_request("ns", move ns)?
+    cluster.cache_sync = .Some(CacheSyncPolicy { by_kind: [
+        KindSyncPolicy { version: "v1", kind: "Namespace", namespaces: .Some(Map.new<str, Option<u64>>()) },
+    ] })
+    assert (try validate_sync_policy(cluster)).is_err()
+}

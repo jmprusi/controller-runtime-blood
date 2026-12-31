@@ -570,10 +570,42 @@ concurrent registrations expose only the controller series by default.
 
 All seven queue families use the registration name. A typed stage gets
 its own row, such as `assignments/typed`, separate from the
-`assignments` projection. Depth uses one `priority=""` series for all
-ready classes, matching the public client-go metrics provider. Upstream's
-default priority provider also distinguishes classes. To compare depth,
-sum that provider's series by controller and name.
+`assignments` projection. The bare flag reports depth in a single
+`priority=""` series, matching the public client-go metrics provider.
+
+To see separate priority classes, run a concurrent priority queue and
+select `--concurrent-queue-metrics=priority`. For example, on a local fixture
+run this command.
+
+```sh
+.build/requests 8001 v1 ConfigMap dev --watch \
+  --concurrent-priority-queue=requests --concurrent-queue-metrics=priority \
+  --metrics-bind-address=127.0.0.1:8080
+```
+
+In the Blood SDK set `manager.concurrent_priority_metrics = true` with
+a metrics listener and a built-in priority queue. This enables the queue
+families and selects per-priority depth in one step. The setting is local
+to that manager. Leave it off and use `manager.concurrent_queue_metrics`
+alone for aggregate depth.
+
+A manager configured this way needs a priority queue on a primary
+controller or a concurrent typed stage. The typed stage supplies its
+driver when it starts. A typed FIFO then reports aggregate depth, while
+a custom driver that never attaches a meter exports no queue series.
+
+An initial object normally starts at `priority="-100"` and a live event
+at `priority="0"`. A promotion moves one item between those gauges.
+It adds no second arrival and preserves the original wait time.
+Previously observed labels remain visible at zero after a drain.
+FIFO drivers in the same manager retain aggregate depth.
+
+Blood keeps 25 distinct priority labels and groups additional priorities
+under `exceeded_cardinality_limit`. It remembers where each item was
+counted, so draining an earlier class cannot drive the overflow gauge
+negative. The pinned upstream provider switches all subsequent operations
+to the overflow label after that limit, including decrements for earlier
+classes. Compare individual classes within the supported range.
 
 Adding an active key reserves one follow-up. The first such offer
 increases depth immediately, even when a worker still holds the key.
@@ -583,6 +615,16 @@ every worker is busy. A FIFO queue also counts an explicit `AddAfter(0)`
 as a retry. A priority queue counts only positive delays.
 [Shared cases](../test/conformance/concurrent_queue_metrics_test.go)
 check blocked workers, typed stages, coalescing and timer delivery.
+The Go comparison host uses the upstream process-wide registry only
+when explicitly testing priority labels. Each such scenario runs in a
+fresh process. The host samples the projection before the driver and
+checks that the ready counts agree with the arrival and dequeue totals.
+Blood tracks depth inside each manager. Managers can reuse controller
+names without inheriting metrics from a previous run.
+
+The [priority cases](../test/conformance/concurrent_priority_metrics_test.go)
+exercise promotions and shutdown. The [live comparison](../test/integration/envtest_queue_metrics_test.go)
+checks the initial and live gauges against the upstream manager.
 
 ### Webhook measurements
 

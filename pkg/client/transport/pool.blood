@@ -99,7 +99,8 @@ priv fn run_pool_workers<R: Reconciler + std.Shareable, M: Managed + std.Shareab
         let error: Option<Error> = try {
             // Discovered watches reconnect independently of queue workers,
             // including while a retry waits on the server's Retry-After.
-            if bindings.len() > 1 || feeds.is_some() || config.sync_period_ms > 0 || activation_for(observer).is_some() ||
+            if bindings.len() > 1 || feeds.is_some() || config.sync_period_ms > 0 || !binding.sync_intervals.is_empty() ||
+                activation_for(observer).is_some() ||
                 (config.watching && (r.schedules() || config.reconcile_qps > 0 || config.retry.qps > 0 || filtered)) {
                 dispatch_informers(managed, bindings, config.selector, pool, policy, move maps, feeds, mut retired)?
             } else { dispatch(managed, binding, config.selector, config.watching, pool, config.cached, policy)? }

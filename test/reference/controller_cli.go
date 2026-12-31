@@ -190,10 +190,9 @@ func managerFlags(m *Manager, args []string) ([]string, error) {
 				return nil, err
 			}
 		case "--concurrent-queue-metrics":
-			if assigned {
-				return nil, fmt.Errorf("unexpected value for %s", key)
+			if err := m.concurrentMetricsFlag(arg); err != nil {
+				return nil, err
 			}
-			m.ConcurrentQueueMetrics = true
 		case "--metrics-bind-address":
 			if value == "" {
 				return nil, fmt.Errorf("empty metrics address")
@@ -442,6 +441,10 @@ func runManager(ctx context.Context, args []string) error {
 		} else if strings.HasPrefix(flag, "--strip-managed-fields=") || strings.HasPrefix(flag, "--strip-status=") ||
 			strings.HasPrefix(flag, "--retain-managed-fields=") || strings.HasPrefix(flag, "--namespace-transform=") {
 			transforms = append(transforms, flag)
+		} else if spec, ok := strings.CutPrefix(flag, "--cache-sync-period-ms="); ok {
+			if err := m.cachePeriodFlag(spec); err != nil {
+				return err
+			}
 		} else if spec, ok := strings.CutPrefix(flag, "--watch-sync-period-ms="); ok {
 			watchPeriods = append(watchPeriods, spec)
 		} else if spec, ok := strings.CutPrefix(flag, "--watch-filter="); ok {

@@ -58,7 +58,7 @@ func RegisterTypedBuiltinConcurrent[K comparable](m *Manager, name string, resou
 	if err := registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch, logs...); err != nil {
 		return err
 	}
-	m.controllers[len(m.controllers)-1].builtinTypedQueue = true
+	m.controllers[len(m.controllers)-1].builtinTypedQueue = mode
 	return nil
 }
 

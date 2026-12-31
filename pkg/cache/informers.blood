@@ -286,7 +286,7 @@ priv fn warmup<M: Managed>(managed: M, resource: Resource, mut src: Source, mut 
 // Wake on an update, a worker completion or the earliest deadline. No stream
 // owns the queue, and an idle watch never blocks unrelated work.
 priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerRoutes, pool: Pool, updates: std.sync.Channel<InformerUpdate>,
-    shared: Option<view SharedFeeds>)
+    bindings: Vec<Binding>, shared: Option<view SharedFeeds>)
     needs { std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     let slot = std.sync.IoSlot.new()
     defer { std.sync.IoSlot.close(move slot) ?? () }
@@ -304,7 +304,7 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
         warmup(managed, pool.config.resource, mut src, mut routes, observer, updates, shared, mut stale, mut slot, input, start)?
     }
     if src.concurrent { std.sync.Channel.close(pool.jobs) }
-    let clocks = resync_plan(routes.maps, pool.config.sync_period_ms, std.sys.Clock.now())
+    let clocks = scoped_resync_plan(routes.maps, pool.config.sync_period_ms, std.sys.Clock.now(), bindings)
     loop {
         if clocks.next != 0 {
             let now = std.sys.Clock.now()
@@ -316,8 +316,8 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
                         let token = std.tasks.scope_token()
                         for clock in clocks.timers {
                             if now < clock.next { continue }
-                            if clock.level == 0 { resync_roots(mut src, token)? }
-                            else { resync_watch(managed, pool.config.resource, mut src, routes, clock.level, token)? }
+                            if clock.level == 0 { resync_roots_at(mut src, clock, now, token)? }
+                            else { resync_watch_at(managed, pool.config.resource, mut src, routes, clock, now, token)? }
                             flush_requests(managed, mut src, pool.config.resource)?
                         }
                     }
@@ -405,11 +405,13 @@ priv fn dispatch_sources<M: Managed + std.Shareable>(managed: M, bindings: Vec<B
     let warming = activation_for(pool.observer).is_some()
     if !warming { set_ready(pool.observer.lifecycle, pool.observer.id, true) }
     if shared is .Some(feeds) {
-        multiplex(managed, mut src, mut routes, pool, feed_channel(feeds, pool.observer.id), shared)?
+        multiplex(managed, mut src, mut routes, pool, feed_channel(feeds, pool.observer.id), bindings, shared)?
         return
     }
     // A held initial worker must not block periodic work on other keys.
-    if !warming && pool.config.sync_period_ms == 0 && !has_watch_clock(routes.maps) { drain(mut src, pool, true)? }
+    if !warming && pool.config.sync_period_ms == 0 && !has_watch_clock(routes.maps) && !inherited_clocks(bindings) {
+        drain(mut src, pool, true)?
+    }
     let updates = std.sync.Channel.new<InformerUpdate>(128)
     defer std.sync.Channel.release(move updates)
     let result = scope {
@@ -423,7 +425,7 @@ priv fn dispatch_sources<M: Managed + std.Shareable>(managed: M, bindings: Vec<B
             }
         }
         let outcome: Option<Error> = try {
-            multiplex(managed, mut src, mut routes, pool, updates, .None)?
+            multiplex(managed, mut src, mut routes, pool, updates, bindings, .None)?
             Option.None
         } catch {
             std.sys.IoError { path, kind } => Option.Some(Error { message: "$path: $kind" }),

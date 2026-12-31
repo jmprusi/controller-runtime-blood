@@ -28,16 +28,20 @@ import (
 func upstreamCacheDefaults(ctx context.Context, cfg *rest.Config, left, right string) error {
 	team := func(value string) labels.Selector { return labels.SelectorFromSet(labels.Set{"team": value}) }
 	except := func(name string) fields.Selector { return fields.OneTermNotEqualSelector("metadata.name", name) }
+	return upstreamCacheReaders(ctx, cfg, cache.Options{
+		NewInformer: listFirstInformer, DefaultLabelSelector: team("global"), DefaultFieldSelector: except("global-hide"),
+		DefaultNamespaces: map[string]cache.Config{left: {}, right: {}},
+		ByObject: map[client.Object]cache.ByObject{
+			&core.ConfigMap{}:  {Namespaces: map[string]cache.Config{left: {}, right: {FieldSelector: except("right-hide")}}},
+			upstreamGreeting(): {Label: team("kind"), Field: except("kind-hide"), Namespaces: map[string]cache.Config{left: {}, right: {LabelSelector: team("local")}}},
+		},
+	})
+}
+
+func upstreamCacheReaders(ctx context.Context, cfg *rest.Config, options cache.Options) error {
 	mgr, err := manager.New(cfg, manager.Options{
 		Metrics: metrics.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
-		Cache: cache.Options{
-			NewInformer: listFirstInformer, DefaultLabelSelector: team("global"), DefaultFieldSelector: except("global-hide"),
-			DefaultNamespaces: map[string]cache.Config{left: {}, right: {}},
-			ByObject: map[client.Object]cache.ByObject{
-				&core.ConfigMap{}:  {Namespaces: map[string]cache.Config{left: {}, right: {FieldSelector: except("right-hide")}}},
-				upstreamGreeting(): {Label: team("kind"), Field: except("kind-hide"), Namespaces: map[string]cache.Config{left: {}, right: {LabelSelector: team("local")}}},
-			},
-		},
+		Cache: options,
 	})
 	if err != nil {
 		return err

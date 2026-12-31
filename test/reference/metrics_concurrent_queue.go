@@ -5,11 +5,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 )
 
-// Supply a run-local provider to the real drivers. An empty name disables
-// their metrics. Never register process-global collectors on behalf of a run.
+// Use run-local providers unless the one-shot priority oracle has claimed
+// the default registry. Empty names disable all driver metrics.
 func builtinQueue[K comparable](name string, mode ConcurrentQueueMode, metrics *controllerMetrics) workqueue.TypedRateLimitingInterface[K] {
 	var provider workqueue.MetricsProvider
 	if metrics != nil && metrics.queue != nil {
+		if mode == ConcurrentPriority && metrics.queue.registryName != "" {
+			q := priorityqueue.New[K](metrics.queue.registryName)
+			metrics.queue.mu.Lock()
+			metrics.queue.priorityLen = q.Len
+			metrics.queue.mu.Unlock()
+			return q
+		}
 		provider = concurrentProvider{metrics.queue}
 	} else {
 		name = ""

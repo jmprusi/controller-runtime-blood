@@ -26,7 +26,7 @@ func TestQueueMetricPriorityCardinality(t *testing.T) {
 		k := q.popReady()
 		m.done(k, time.Now())
 	}
-	if s := m.snapshot(); s.depth != [26]uint64{} || s.unfinished != 0 || s.longest != 0 {
+	if s := m.snapshot(); s.depth != [26]int64{} || s.unfinished != 0 || s.longest != 0 {
 		t.Fatalf("underflow or unfinished: %+v", s)
 	}
 }
@@ -40,7 +40,7 @@ func TestQueueMetricTimeline(t *testing.T) {
 	m.raise(&k)
 	m.get(&k, start.Add(10*time.Microsecond))
 	s := m.snapshot()
-	if s.depth != [26]uint64{} || s.adds != 1 || s.wait.counts[4] != 1 || s.unfinished < .99 || s.longest != s.unfinished {
+	if s.depth != [26]int64{} || s.adds != 1 || s.wait.counts[4] != 1 || s.unfinished < .99 || s.longest != s.unfinished {
 		t.Fatalf("queue timing: %+v", s)
 	}
 	m.done(&k, start.Add(110*time.Microsecond))
@@ -67,7 +67,7 @@ func TestQueueMetricAdmissionAndSkip(t *testing.T) {
 		if err := q.complete(completion{key: key, result: reconcile.Result{RequeueAfter: time.Second}}, now); err != nil {
 			t.Fatal(err)
 		}
-		if s := m.snapshot(); s.retries != want || s.adds != 2 || s.depth[0] != 1-want {
+		if s := m.snapshot(); s.retries != want || s.adds != 2 || s.depth[0] != int64(1-want) {
 			t.Fatalf("ready vs delayed: %+v", s)
 		}
 		if want == 0 {

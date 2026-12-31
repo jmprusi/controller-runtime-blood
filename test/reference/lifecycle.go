@@ -80,7 +80,9 @@ func (d diagnostics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		d.state.metrics(w)
+		if err := d.state.metrics(w); err != nil {
+			http.Error(w, "could not gather queue metrics", http.StatusInternalServerError)
+		}
 		return
 	case d.probes:
 		d.state.probe(w, r)
