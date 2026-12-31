@@ -132,6 +132,32 @@ once and waits for establishment and discovery of every served version.
 An existing definition produces an error. The development checkout
 provides the launcher and a working example through `make test-live-blood`.
 
+## Combine in-memory definitions with files
+
+Supply each generated resource as one complete v1 JSON object. Set
+`CRDInstallOptions.definitions` for CRDs and
+`WebhookInstallOptions.configurations` for mutating and validating
+webhook configurations. The installer reads the strings directly. It
+does not create temporary manifest files. The HTTPS listener still uses
+a temporary serving key and certificate.
+
+```blood
+let options = controller_runtime.envtest.CRDInstallOptions {
+    definitions: [meter_json],
+    paths: ["config/crd/tags.yaml"],
+    error_if_path_missing: true,
+}
+let installed = controller_runtime.envtest.install_crds(mut api, options)?
+```
+
+An empty `paths` list selects only the supplied objects. In a mixed
+CRD batch, inline definitions keep their order and come before the
+file results. Avoid specifying an inline identity twice or repeating it
+on disk. Both fail before installation. File-only overrides still follow
+the rules below. The 8 MiB per object and 64 MiB total input limits
+apply across both sources. In-memory CRDs use the same conversion checks,
+discovery waits and cleanup rules as file input.
+
 ## Install CRDs from files
 
 Pass one or more local paths to [install_crds](install.blood). Use
@@ -206,8 +232,11 @@ reusing the name, poll GET with a deadline as in the native fixture.
 
 ## Install local admission webhooks
 
-[`prepare_webhooks`](webhook_tls.blood) reads trusted manifest files or
-directories using the same format and size limits as the CRD reader.
+[`prepare_webhooks`](webhook_tls.blood) accepts
+[in-memory JSON](#combine-in-memory-definitions-with-files) alongside
+trusted files and directories using the same size limits as the CRD reader.
+Inline and file-based service targets are rewritten to the same loopback
+endpoint and CA. Use the same options with `prepared.reload`.
 Missing paths fail unless `ignore_error_if_path_missing` is set. Supply
 named `admissionregistration.k8s.io/v1` mutating and validating webhook
 configurations. A duplicate kind and name is an error.

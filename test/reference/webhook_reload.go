@@ -33,7 +33,7 @@ func (s WebhookServer) loadIdentity() (*tls.Certificate, error) {
 	return &pair, nil
 }
 
-func (s WebhookServer) tlsConfig() (*tls.Config, error) {
+func (s WebhookServer) tlsConfig(reads *certificateReads) (*tls.Config, error) {
 	if err := s.validateService(); err != nil {
 		return nil, err
 	}
@@ -41,7 +41,7 @@ func (s WebhookServer) tlsConfig() (*tls.Config, error) {
 		s.ReloadInterval > 0 && s.ReloadInterval < time.Millisecond {
 		return nil, fmt.Errorf("expected a TLS reload interval from 1ms to 24h")
 	}
-	active, err := s.loadIdentity()
+	active, err := reads.load(s)
 	if err != nil {
 		return nil, fmt.Errorf("unable to load webhook TLS certificate and key")
 	}
@@ -78,7 +78,7 @@ func (s WebhookServer) tlsConfig() (*tls.Config, error) {
 		if !loading && !time.Now().Before(next) {
 			loading = true
 			mu.Unlock()
-			updated, err := s.loadIdentity()
+			updated, err := reads.load(s)
 			mu.Lock()
 			if err == nil {
 				active = updated

@@ -8,7 +8,7 @@ import (
 
 func TestMetricsTLSConfiguration(t *testing.T) {
 	const addr = "127.0.0.1:8000"
-	if cfg, err := (MetricsTLS{}).tlsConfig(addr, addr); cfg != nil || err != nil {
+	if cfg, err := (MetricsTLS{}).tlsConfig(addr, addr, nil); cfg != nil || err != nil {
 		t.Fatal("plain shared listener unexpectedly required TLS")
 	}
 	m := Manager{}
@@ -33,7 +33,7 @@ func TestMetricsTLSConfiguration(t *testing.T) {
 		{MetricsTLS{KeyFile: "test-key=private"}, "", addr},
 		{MetricsTLS{CertFile: "test-cert", KeyFile: "test-key=private", ReloadInterval: -1}, "", addr},
 	} {
-		cfg, err := tt.config.tlsConfig(tt.probes, tt.metrics)
+		cfg, err := tt.config.tlsConfig(tt.probes, tt.metrics, nil)
 		if cfg != nil || err == nil || strings.Contains(err.Error(), "test-") {
 			t.Fatal("metrics TLS configuration accepted invalid options or disclosed a path")
 		}

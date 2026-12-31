@@ -22,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -81,12 +82,29 @@ func fixtureReview(w http.ResponseWriter, r *http.Request) {
 // Wait for both admission caches, not just the presence of the objects.
 // Both successful and denied probes are dry runs with the same name.
 func TestKubernetesEnvtestWebhookInstall(t *testing.T) {
+	exerciseWebhookInstallation(t, false)
+}
+
+func TestKubernetesEnvtestInlineWebhookInstall(t *testing.T) {
+	exerciseWebhookInstallation(t, true)
+}
+
+func exerciseWebhookInstallation(t *testing.T, inline bool) {
+	t.Helper()
 	cfg, _ := startDisposableAPI(t, nil)
 	dir := t.TempDir()
-	raw := fmt.Sprintf(fixtureWebhookManifest, "Validating", "validate") + "---\n" + fmt.Sprintf(fixtureWebhookManifest, "Mutating", "mutate")
+	opts := envtest.WebhookInstallOptions{LocalServingHost: "127.0.0.1", Paths: []string{filepath.Join(dir, "missing"), dir}, IgnoreErrorIfPathMissing: true}
+	raw := fmt.Sprintf(fixtureWebhookManifest, "Validating", "validate")
+	mutation := fmt.Sprintf(fixtureWebhookManifest, "Mutating", "mutate")
+	if inline {
+		var item registration.MutatingWebhookConfiguration
+		checkAPI(t, yaml.NewYAMLOrJSONDecoder(strings.NewReader(mutation), 4096).Decode(&item))
+		opts.MutatingWebhooks = []*registration.MutatingWebhookConfiguration{&item}
+	} else {
+		raw += "---\n" + mutation
+	}
 	checkAPI(t, os.WriteFile(filepath.Join(dir, "fixtures.yaml"), []byte(raw), 0600))
 	checkAPI(t, os.WriteFile(filepath.Join(dir, "ignored.txt"), []byte("malformed: ["), 0600))
-	opts := envtest.WebhookInstallOptions{LocalServingHost: "127.0.0.1", Paths: []string{filepath.Join(dir, "missing"), dir}, IgnoreErrorIfPathMissing: true}
 	t.Cleanup(func() { checkAPI(t, opts.Cleanup()) })
 	checkAPI(t, opts.PrepWithoutInstalling())
 	if len(opts.ValidatingWebhooks) != 1 || len(opts.MutatingWebhooks) != 1 || len(opts.LocalServingCAData) == 0 {

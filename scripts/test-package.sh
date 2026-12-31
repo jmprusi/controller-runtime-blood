@@ -67,7 +67,8 @@ cd "$sdk/app"
     -k "fake generated" -k "application metrics" -k "provided watch" \
     -k "provided logs" -k "snapshot queue" -k "cache defaults" \
     -k "concurrent priority" -k "requeue priority" -k "request queue registration" -k "controller builder queue rollback" \
-    -k "secondary resync" -k "API warnings" \
+    -k "release on timeout" -k "concurrent FIFO metrics" -k "concurrent priority metrics" \
+    -k "secondary resync" -k "API warnings" -k "certwatcher" \
     -k "admission target" -k "client field validation" \
     -k "admission constructor" -k "admission logs" -k "token review"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"

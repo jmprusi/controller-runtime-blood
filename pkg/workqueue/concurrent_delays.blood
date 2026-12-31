@@ -50,6 +50,8 @@ priv fn promote_due<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>,
 priv fn offer_after<K: Eq + std.Hash + ConcurrentKey>(mut s: ConcurrentState<K>, key: K, now: u64, delay_ns: u64) {
     if s.stopped { return }
     promote_due(mut s, now)
+    // client-go counts every AddAfter before deduplication, including zero.
+    concurrent_delay(s.observations)
     if delay_ns == 0 { offer_key(mut s, key) }
     else { schedule_alarm(mut s, key, now.saturating_add(delay_ns)) }
 }

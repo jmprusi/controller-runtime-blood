@@ -36,7 +36,8 @@ func (m Manager) runWebhookRequests(ctx context.Context, server WebhookServer, r
 	if err != nil {
 		return err
 	}
-	listener, config, err := server.listen(review)
+	reads := &certificateReads{}
+	listener, config, err := server.listen(review, reads)
 	if err != nil {
 		return err
 	}
@@ -62,7 +63,7 @@ func (m Manager) runWebhookRequests(ctx context.Context, server WebhookServer, r
 		}
 	}()
 	var release leaseRelease
-	err = m.runManaged(ctx, &release, metrics, drain, shutdown)
+	err = m.runManaged(ctx, &release, metrics, reads, drain, shutdown)
 	cancel(err)
 	<-ended
 	err = shutdown.finish(err)
@@ -70,7 +71,11 @@ func (m Manager) runWebhookRequests(ctx context.Context, server WebhookServer, r
 		return webhookErr
 	}
 	if drain != nil {
-		if cause := context.Cause(drain.active); cause != nil && cause != context.Canceled {
+		// Global timeout also cancels the HTTP drain. Pass that exact
+		// outcome through the post-join release guard without masking a
+		// distinct controller or renewal failure.
+		if cause := context.Cause(drain.active); cause != nil && cause != context.Canceled &&
+			cause != errGracefulShutdownTimeout {
 			return cause
 		}
 	}

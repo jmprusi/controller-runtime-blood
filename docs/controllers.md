@@ -576,8 +576,9 @@ history. Leave controller retry, storage and reconcile-rate settings at
 their defaults. The FIFO path rejects priority flags. Neither concurrent
 driver applies a server retry floor.
 [Periodic resync](#periodic-reconciliation), attempt deadlines and
-reconcile metrics still work. Supply queue metrics in the
-driver if needed. The [shared tests](../test/conformance/concurrent_queue_test.go)
+reconcile metrics still work. With a metrics listener enabled,
+`--concurrent-queue-metrics` also exports [queue measurements](observability.md#measure-concurrent-queues)
+for built-in drivers. Custom drivers supply their own metrics. The [shared tests](../test/conformance/concurrent_queue_test.go)
 cover cancellation, duplicate offers, retries and startup validation.
 
 ### Prioritize concurrent work

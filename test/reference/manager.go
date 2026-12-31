@@ -101,6 +101,7 @@ type registration struct {
 	watchFilters        map[Resource]*watchFilter
 	typedWorkers        int  // the second stage of RegisterTyped, if present
 	externalTypedQueue  bool // the queue owner supplies queue-level instrumentation
+	builtinTypedQueue   bool
 	ownerVersions       ownerVersions
 	namespaceSelectors  map[Resource]WatchSelectors // all static partitions, including transform-only overrides
 	namespaceTransforms map[Resource]cacheProjection
@@ -137,6 +138,9 @@ type Manager struct {
 	ReadinessEndpointName  string // empty defaults to /readyz
 	ProbeCompat            bool   // controller-runtime healthz response format and check exclusions
 	MetricsBindAddress     string
+	// ConcurrentQueueMetrics observes built-in concurrent queues only.
+	// External factories retain responsibility for their own telemetry.
+	ConcurrentQueueMetrics bool
 	// APIQPS limits ordinary API requests across this run. Zero disables it.
 	// APIBurst defaults to one. Watches and election do not spend tokens.
 	APIQPS, APIBurst int
@@ -395,14 +399,14 @@ func (m Manager) Run(ctx context.Context) error {
 		}
 		var release leaseRelease
 		shutdown, _ := m.shutdownBudget(ctx, 0, nil)
-		err := m.runManaged(ctx, &release, nil, nil, shutdown)
+		err := m.runManaged(ctx, &release, nil, &certificateReads{}, nil, shutdown)
 		err = shutdown.finish(err)
 		release.onCancel(ctx, err)
 		return err
 	})
 }
 
-func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks *webhookMetrics, drain *webhookDrain, shutdown *managerShutdown) error {
+func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks *webhookMetrics, reads *certificateReads, drain *webhookDrain, shutdown *managerShutdown) error {
 	if m.Handle != nil {
 		if cap(m.Handle.arrivals)+len(m.runnables) > 32 {
 			return fmt.Errorf("manager supports at most 32 runnables")
@@ -497,6 +501,11 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		}
 	}
 	enabled := m.MetricsBindAddress != "" && m.MetricsBindAddress != "0"
+	if m.ConcurrentQueueMetrics && (!enabled || !slices.ContainsFunc(m.controllers, func(r registration) bool {
+		return r.builtinTypedQueue || r.policy.BuiltinConcurrent.valid()
+	})) {
+		return fmt.Errorf("concurrent queue metrics require a metrics listener and a built-in concurrent queue")
+	}
 	if !enabled && m.RESTMetrics != (RESTMetricOptions{}) {
 		return fmt.Errorf("REST metrics require a metrics listener")
 	}
@@ -518,7 +527,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	health := &lifecycle{
-		webhooks: webhooks, checks: m.checks, probeCompat: m.ProbeCompat, all: (uint64(1) << len(m.controllers)) - 1,
+		webhooks: webhooks, certificates: reads, checks: m.checks, probeCompat: m.ProbeCompat, all: (uint64(1) << len(m.controllers)) - 1,
 		probes: m.probeNames(), metricsHandlers: m.metricsHandlers,
 	}
 	if drain != nil || shutdown != nil {
@@ -554,6 +563,8 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		if enabled {
 			if !entry.policy.hasConcurrentQueue() {
 				health.controllers[i].queue = &queueMetrics{}
+			} else if m.ConcurrentQueueMetrics && entry.policy.BuiltinConcurrent.valid() {
+				health.controllers[i].queue = newConcurrentMetrics()
 			}
 			health.controllers[i].runtime = &reconcileMetrics{workers: opts.Workers}
 		}
@@ -563,7 +574,9 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 			target.name = entry.name + "/typed"
 			target.logger = logger
 			if enabled {
-				if !entry.externalTypedQueue {
+				if entry.builtinTypedQueue && m.ConcurrentQueueMetrics {
+					target.queue = newConcurrentMetrics()
+				} else if !entry.externalTypedQueue && !entry.builtinTypedQueue {
 					target.queue = &queueMetrics{}
 				}
 				target.runtime = &reconcileMetrics{workers: entry.typedWorkers}

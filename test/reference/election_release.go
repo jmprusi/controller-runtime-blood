@@ -19,15 +19,22 @@ type leaseRelease struct {
 
 func (r leaseRelease) onCancel(parent context.Context, result error) {
 	cause := context.Cause(parent)
+	// Only the manager's own graceful deadline is eligible. A caller
+	// deadline, a failed shutdown hook, or an expired Lease stays disarmed.
+	timedOut := r.election.ReleaseOnTimeout && result == errGracefulShutdownTimeout
 	if r.api == nil || !r.election.ReleaseOnCancel || parent.Err() != context.Canceled ||
-		!errors.Is(cause, context.Canceled) || !errors.Is(result, cause) {
+		!errors.Is(cause, context.Canceled) || (!errors.Is(result, cause) && !timedOut) {
 		return
 	}
-	budget := min(2*time.Second, time.Until(r.until))
-	if budget <= 0 {
+	now := time.Now()
+	if !now.Before(r.until) {
 		return
 	}
-	ctx, stop := context.WithTimeout(context.Background(), budget)
+	deadline := now.Add(2 * time.Second)
+	if r.until.Before(deadline) {
+		deadline = r.until
+	}
+	ctx, stop := context.WithDeadline(context.Background(), deadline)
 	defer stop()
 	defer r.api.http.CloseIdleConnections()
 
@@ -38,12 +45,15 @@ func (r leaseRelease) onCancel(parent context.Context, result error) {
 	}
 	path := e.path() + "/" + e.ID
 	for range 2 {
+		if checkLeaseWindow(ctx, time.Now()) != nil {
+			return
+		}
 		data, err := r.api.call(ctx, http.MethodGet, path, "", nil, nil)
 		if err != nil {
 			return
 		}
 		body := e.releasePatch(data, time.Now())
-		if body == nil || ctx.Err() != nil {
+		if body == nil || checkLeaseWindow(ctx, time.Now()) != nil {
 			return
 		}
 		_, err = r.api.call(ctx, http.MethodPatch, path, "application/merge-patch+json", body, nil)

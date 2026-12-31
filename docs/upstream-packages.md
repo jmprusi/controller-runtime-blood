@@ -57,7 +57,7 @@ for individual features and tests.
 | `metrics/server` | [Metrics listener and handlers](../pkg/metrics/metrics_handlers.blood) | Use the manager listener, including optional TLS, and register literal paths. |
 | `metrics/filters` | [Kubernetes authentication and authorization](../pkg/metrics/metrics_auth.blood) | Enable TokenReview and SubjectAccessReview for scrapes. Arbitrary filter chains are unsupported. |
 | `certwatcher` | [Serving identity reload](../pkg/webhook/webhook_reload.blood) | Webhook and metrics servers check for rotation at handshake time. There is no independent file watcher with arbitrary change callbacks. |
-| `certwatcher/metrics` | [TLS reload behavior](observability.md) | Serving identities can rotate, but the upstream read and read-error counters are absent. |
+| `certwatcher/metrics` | [Certificate read counters](observability.md#watch-serving-certificate-reloads) | Monitor reads and failed refreshes across the manager’s reload-enabled webhook and metrics listeners. |
 | `webhook` | [`WebhookServer` and `WebhookMux`](webhooks.md) | Choose the routes and supply the review handler. Check the HTTP and TLS limits. |
 | `webhook/admission` | [`AdmissionTarget.decode`](webhooks.md#match-an-admission-subresource) | Match the submitted kind and REST target separately. Use `admission_request` for simpler same-version policies. |
 | `webhook/authentication` | [`token_review`](webhooks.md#review-bearer-tokens) | Supply the token verifier. This is separate from authentication for metrics. |

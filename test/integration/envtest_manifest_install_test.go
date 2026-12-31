@@ -119,6 +119,24 @@ spec:
 	discovered("lab.example/v1", "notes")
 	discovered("lab.example/v1beta1", "notes")
 
+	// Supply a new in-memory CRD before a file defining an existing
+	// resource. Both must become discoverable in a single install.
+	inline := find(opts.CRDs, "tags.lab.example").DeepCopy()
+	inline.Name = "meters.lab.example"
+	inline.Spec.Names.Kind, inline.Spec.Names.Plural = "Meter", "meters"
+	mixed, err := envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{
+		CRDs:  []*ext.CustomResourceDefinition{inline},
+		Paths: []string{filepath.Join(dir, "30-extra.json")}, ErrorIfPathMissing: true,
+	})
+	checkAPI(t, err)
+	if len(mixed) != 2 || mixed[0].Name != "meters.lab.example" || mixed[0].UID == "" ||
+		mixed[1].Name != "tags.lab.example" || mixed[1].UID != find(created, "tags.lab.example").UID {
+		t.Fatal("expected an inline creation followed by an in-place update from disk")
+	}
+	discovered("lab.example/v1", "meters")
+	discovered("lab.example/v1", "tags")
+	checkAPI(t, envtest.UninstallCRDs(cfg, envtest.CRDInstallOptions{CRDs: mixed[:1]}))
+
 	// Delete only the selected definition. A second call after the object
 	// has gone must succeed without touching the other installation.
 	remove := envtest.CRDInstallOptions{CRDs: changed}

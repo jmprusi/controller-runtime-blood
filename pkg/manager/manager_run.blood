@@ -105,6 +105,25 @@ priv fn run_subscription<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
     lifecycle: Lifecycle, i: u64, feeds: Option<view SharedFeeds>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
     defer retire_queue(lifecycle, i)
+    if m.entries[i].config.concurrent_requests && lifecycle.concurrent_meters is .Some(rows) {
+        let managed = m.entries[i].reconciler
+        let reply = managed.request_queue(RequestQueueCall { action: .AttachMeter { slot: rows[i] } })
+        if !reply.ok { fail Error { message: "concurrent queue metrics already attached or queue active" } }
+        let result = scope {
+            let timers = fork { let _ = managed.request_queue(RequestQueueCall { action: .WaitTimers }) }
+            let outcome = try run_subscription_body(m, bindings, lifecycle, i, feeds)
+            std.tasks.Task.cancel(move timers)
+            outcome
+        }
+        if move result is .Err(err) { fail err }
+    } else {
+        run_subscription_body(m, bindings, lifecycle, i, feeds)?
+    }
+}
+
+priv fn run_subscription_body<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
+    lifecycle: Lifecycle, i: u64, feeds: Option<view SharedFeeds>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
     let entry = m.entries[i]
     if entry.config.keyed && feeds is .Some(shared) {
         // All shared snapshots have completed. A finite source

@@ -726,7 +726,9 @@ promote the pending offer.
 
 The FIFO driver ignores priorities. A custom [concurrent driver](../pkg/workqueue/README.md#concurrent-queue-drivers)
 can opt in by implementing `queue_offer` and `queue_take`. The manager
-reports reconcile metrics for either queue. The driver owns queue metrics.
+reports reconcile metrics for either queue. To measure a built-in typed
+queue and its projection separately, enable [concurrent queue metrics](observability.md#measure-concurrent-queues).
+Custom drivers supply their own queue metrics.
 See the [ShardAssignment example](../examples/stream/README.md#watch-shardassignments)
 for a working registration.
 

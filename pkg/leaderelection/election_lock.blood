@@ -73,12 +73,14 @@ priv fn custom_lock_write(e: LeaderElection, write: LeaseWrite)
     confirm_lease(write, confirmed)?
 }
 
-priv fn release_custom_lock(e: LeaderElection)
+priv fn release_custom_lock(e: LeaderElection, until: u64)
     needs { ElectionLocks, std.sys.Clock } fails { Error } {
     for _ in 0..2 {
+        check_lease_window(.Some(until), std.sys.Clock.now())?
         let .Some(current) = custom_lock_read(e)? else { return }
         if current.holder != e.identity || e.identity.is_empty() || std.tasks.scope_cancelled() { return }
         let write = release_write(current, e, micro_time(std.sys.Clock.wall()))
+        check_lease_window(.Some(until), std.sys.Clock.now())?
         try {
             custom_lock_write(e, write)?
             return

@@ -4,6 +4,9 @@ namespace controller_runtime.envtest
 /// in Go envtest, missing paths are optional unless explicitly required.
 /// Zero timing values select the defaults (10 seconds and 100 ms).
 pub struct CRDInstallOptions {
+    /// Complete v1 CRD JSON objects, processed before paths. A supplied
+    /// identity must be unique across both in-memory and file inputs.
+    pub definitions: Vec<str> = [],
     pub paths: Vec<str> = [],
     pub error_if_path_missing: bool = false,
     pub max_time_ms: u64 = 10_000,
@@ -19,6 +22,7 @@ priv const BATCH_LIMIT: u64 = 64 * 1024 * 1024
 priv struct ManifestFiles {
     webhooks: bool = false,
     positions: Map<str, u64> = Map.new<str, u64>(),
+    inline_count: u64 = 0,
     bodies: Vec<str> = [],
     bytes: u64 = 0,
 }
@@ -76,11 +80,37 @@ priv fn manifest_json(doc: yaml.Doc, id: yaml.NodeId, mut out: std.text.Builder)
     if out.len() > FILE_LIMIT { fail controller_runtime.Error { message: "manifest exceeds 8 MiB" } }
 }
 
+priv fn account_manifest(mut defs: ManifestFiles, size: u64) fails { controller_runtime.Error } {
+    if size > FILE_LIMIT { fail controller_runtime.Error { message: "manifest exceeds 8 MiB" } }
+    if size > BATCH_LIMIT - defs.bytes { fail controller_runtime.Error { message: "manifest inputs exceed 64 MiB" } }
+    defs.bytes += size
+}
+
+// In-memory input is one complete JSON object, never a YAML document
+// stream. Validate decoded keys (including nested and escaped duplicates)
+// while keeping the original spelling of defaults and extension values.
+priv fn inline_manifest(mut defs: ManifestFiles, raw: str)
+    fails { controller_runtime.Error, std.json.Bad } {
+    account_manifest(mut defs, raw.len())?
+    let _ = controller_runtime.Unstructured.new(raw)?
+    exact_fields(raw, ["apiVersion", "kind", "metadata", "spec"])?
+    let meta = std.json.Cursor.new(raw).field("metadata")?
+    let metadata = std.bytes.to_str(meta.raw()?) ?? fail controller_runtime.Error { message: "invalid manifest metadata" }
+    exact_fields(metadata, ["name", "namespace"])?
+    if !defs.webhooks {
+        let parsed = definition(raw)?
+        let name = parsed.metadata.name
+        if defs.positions.contains(name) { fail controller_runtime.Error { message: "duplicate inline CRD" } }
+        defs.positions.insert(name.clone(), defs.bodies.len())
+    }
+    defs.bodies.push(raw.clone())
+    defs.inline_count += 1
+}
+
 priv fn read_manifest(mut defs: ManifestFiles, path: str)
     needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT)?
-    defs.bytes += bytes.len()
-    if defs.bytes > BATCH_LIMIT { fail controller_runtime.Error { message: "manifest inputs exceed 64 MiB" } }
+    account_manifest(mut defs, bytes.len())?
     let options = yaml.Options {
         max_depth: 128, max_nodes: 524288, max_input_bytes: FILE_LIMIT, max_decoded_bytes: FILE_LIMIT,
         allow_duplicate_keys: false, max_alias_expansions: 0,
@@ -111,8 +141,12 @@ priv fn read_manifest(mut defs: ManifestFiles, path: str)
         }
         let parsed = definition(raw) ?? fail controller_runtime.Error { message: "invalid v1 CRD in $path document ${i+1}" }
         let name = parsed.metadata.name
-        if defs.positions.get_cloned(name) is .Some(index) { defs.bodies[index] = move raw }
-        else {
+        if defs.positions.get_cloned(name) is .Some(index) {
+            if index < defs.inline_count {
+                fail controller_runtime.Error { message: "CRD supplied both in memory and on disk" }
+            }
+            defs.bodies[index] = move raw
+        } else {
             defs.positions.insert(name.clone(), defs.bodies.len())
             defs.bodies.push(move raw)
         }
@@ -123,18 +157,24 @@ priv fn manifest_extension(path: str) -> bool {
     path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".json")
 }
 
-/// Read trusted local fixtures. Accept YAML and JSON document streams,
-/// ignore unrelated resources and nested directories. The last definition
-/// for a given name wins, retaining its original slot in the returned list.
+/// Read in-memory definitions first, then trusted local YAML and JSON
+/// streams. Ignore unrelated file resources and nested directories. Only
+/// file-to-file duplicates use the last definition in the original slot.
 /// Explicit files must be regular manifests, not symlinks. No API calls.
 pub fn read_crd_files(options: CRDInstallOptions) -> Vec<str> from {}
     needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
-    read_manifests(options.paths, options.error_if_path_missing, false)?
+    read_manifests(options.definitions, options.paths, options.error_if_path_missing, false)?
 }
 
-priv fn read_manifests(paths: Vec<str>, required: bool, webhooks: bool) -> Vec<str> from {}
+priv fn read_manifests(objects: Vec<str>, paths: Vec<str>, required: bool, webhooks: bool) -> Vec<str> from {}
     needs { std.sys.Fs } fails { controller_runtime.Error, std.sys.IoError } {
     let defs = ManifestFiles { webhooks }
+    for raw in objects {
+        try { inline_manifest(mut defs, raw)? } catch {
+            std.json.Bad { .. } => fail controller_runtime.Error { message: "invalid in-memory manifest JSON" },
+            err => fail err,
+        }
+    }
     for path in paths {
         if path.is_empty() || path.contains("\0") || path.contains("\n") || path.contains("\r") {
             fail controller_runtime.Error { message: "invalid manifest path" }

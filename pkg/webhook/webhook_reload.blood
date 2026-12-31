@@ -10,6 +10,7 @@ priv linear struct ActiveIdentity {
 
 priv linear struct ServingIdentity {
     settings: view WebhookServer,
+    reads: Option<view CertificateReads>,
     admission_sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     clients: Option<tls.ClientRoots>,
     active: std.sync.Mutex<ActiveIdentity>,
@@ -19,8 +20,9 @@ priv fn reload_deadline(cfg: WebhookServer) -> u64 {
     std.sync.wait_clock_ns().saturating_add(cfg.reload_ms * 1_000_000)
 }
 
-priv fn serving_identity(cfg: WebhookServer, move server: tls.TlsServer, move clients: Option<tls.ClientRoots>) -> ServingIdentity from { cfg } {
-    ServingIdentity { settings: cfg, clients, active: std.sync.Mutex.new(ActiveIdentity { server, next: reload_deadline(cfg) }) }
+priv fn serving_identity(cfg: WebhookServer, move server: tls.TlsServer, move clients: Option<tls.ClientRoots>,
+    reads: Option<view CertificateReads>) -> ServingIdentity from { cfg, reads } {
+    ServingIdentity { settings: cfg, clients, reads, active: std.sync.Mutex.new(ActiveIdentity { server, next: reload_deadline(cfg) }) }
 }
 
 priv fn close_serving_identity(move identity: ServingIdentity) {
@@ -31,7 +33,7 @@ priv fn close_serving_identity(move identity: ServingIdentity) {
 
 // One worker reopens the configured paths for each interval. Other workers
 // may continue to use the current pair while file I/O and validation run.
-priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdentity>)
+priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdentity>, reads: Option<view CertificateReads>)
     needs { std.sys.Fs, std.sys.Clock } {
     let needed = active.with { mut item =>
         if item.loading || std.sync.wait_clock_ns() < item.next { return false }
@@ -39,7 +41,7 @@ priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdenti
         true
     }
     if !needed { return }
-    let fresh = try { webhook_identity(cfg)? } catch {
+    let fresh = try { read_serving_pair(cfg, reads)? } catch {
         Error { .. } | std.sys.IoError { .. } => {
             active.with { mut item =>
                 item.next = reload_deadline(cfg)
@@ -59,7 +61,7 @@ priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdenti
 
 priv fn start_webhook_handshake(identity: ServingIdentity, seed: [u8; 32]) -> tls.ServerHandshake from {}
     needs { std.sys.Fs, std.sys.Clock } {
-    if identity.settings.reload_ms != 0 { refresh_identity(identity.settings, identity.active) }
+    if identity.settings.reload_ms != 0 { refresh_identity(identity.settings, identity.active, identity.reads) }
     if identity.clients is .Some(roots) {
         let now = std.sys.Clock.wall()
         return identity.active.with { mut item => item.server.handshake_authenticated(seed, roots, now) }

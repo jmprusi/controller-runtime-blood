@@ -35,6 +35,24 @@ impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for Co
     fn queue_rollback_registration(q: ConcurrentPriorityQueue<K>) {
         q.state.with { mut s => s.registered = false }
     }
+    fn queue_attach_metrics(q: ConcurrentPriorityQueue<K>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
+        q.state.with { mut s =>
+            if s.stopped || s.active.len() != 0 || !attach_observation(mut s.observations, slot) { return false }
+            for row in s.ready.rows { concurrent_ready(mut s.observations, row.key) }
+            true
+        }
+    }
+    fn queue_wait_metrics(q: ConcurrentPriorityQueue<K>) {
+        while !std.tasks.scope_cancelled() {
+            let pending = q.state.with { mut s =>
+                if s.stopped || s.observations.is_empty() { return Option.None<MeterWait> }
+                mature_priority(mut s, std.sync.wait_clock_ns())
+                let due: Option<u64> = if s.waiting.rows.is_empty() { .None } else { .Some(s.waiting.rows[0].rank.due) }
+                Option.Some(MeterWait { change: s.changed.share(), due })
+            }
+            if !wait_meter(move pending) { break }
+        }
+    }
     fn queue_add(q: ConcurrentPriorityQueue<K>, key: K) { q.add_with_opts(key, AddOpts {}) }
     fn queue_offer(q: ConcurrentPriorityQueue<K>, key: K, opts: AddOpts) { q.queue_add_with_opts(key, opts) }
     fn queue_take(q: ConcurrentPriorityQueue<K>) -> Option<PriorityItem<K>> { q.queue_get_with_priority() }

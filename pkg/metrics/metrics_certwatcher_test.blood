@@ -1,0 +1,40 @@
+namespace controller_runtime
+
+test "certwatcher metrics combine listener reads without sharing across managers" {
+    let hooks = new_webhook_metrics([], true)?
+    defer close_webhook_metrics(move hooks)
+    let state = new_lifecycle(0)
+    state.webhooks = .Some(hooks)
+    assert metrics_text(state).contains("\ncertwatcher_read_certificate_total 0\n")
+    assert metrics_text(state).contains("\ncertwatcher_read_certificate_errors_total 0\n")
+    increment(state.certificates.attempts)
+    increment(hooks.certificates.attempts)
+    increment(hooks.certificates.failures)
+    let text = metrics_text(state)
+    assert text.contains("\ncertwatcher_read_certificate_total 2\n")
+    assert text.contains("\ncertwatcher_read_certificate_errors_total 1\n")
+    assert metrics_text(new_lifecycle(0)).contains("\ncertwatcher_read_certificate_total 0\n")
+    for name in ["certwatcher_read_certificate_total", "certwatcher_read_certificate_errors_total"] {
+        assert !accepts_metric(name, "docs", [], [1.0])
+    }
+}
+
+test "certwatcher counts missing serving files only for reloadable identities" {
+    let reads = CertificateReads {}
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        for ms in [0u64, 10, 10] {
+            let cfg = WebhookServer { address: "127.0.0.1:8080", cert_file: "absent", key_file: "key", reload_ms: ms }
+            let missing = try {
+                let server = read_serving_pair(cfg, .Some(reads))?
+                tls.TlsServer.close(move server)
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                err => fail err,
+            }
+            assert missing
+        }
+    }
+    let (attempts, failures) = certificate_counts(reads)
+    assert attempts == 2 && failures == 2
+}

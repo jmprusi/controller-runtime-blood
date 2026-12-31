@@ -41,7 +41,7 @@ priv fn save_definition(mut api: controller_runtime.ApiClient, raw: str, name: s
     fail changed
 }
 
-/// Preflight the complete file set, create missing definitions, and update
+/// Preflight all in-memory and file inputs, create missing CRDs, and update
 /// existing definitions using the current resourceVersion. Wait for every
 /// served version and return observed CRDs in read_crd_files order. There
 /// is no rollback or deletion if a later API operation fails.

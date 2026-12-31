@@ -1,5 +1,17 @@
 namespace nativeclient
 
+// The same service-shaped input can also come from a generated definition.
+priv const INLINE_MUTATOR: str = r#"{
+    "apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingWebhookConfiguration",
+    "metadata":{"name":"mutate-fixture","labels":{"revision":"inline"}},
+    "webhooks":[{
+        "name":"mutate.lab.example","sideEffects":"None","admissionReviewVersions":["v1"],
+        "failurePolicy":"Fail","timeoutSeconds":2,"objectSelector":{"matchLabels":{"fixture":"review"}},
+        "clientConfig":{"service":{"namespace":"default","name":"fixture","path":"mutate-fixture"}},
+        "rules":[{"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["configmaps"]}]
+    }]
+}"#
+
 priv const HOOK: str = r#"apiVersion: admissionregistration.k8s.io/v1
 kind: KINDWebhookConfiguration
 metadata:
@@ -123,6 +135,17 @@ priv fn check_webhooks(mut api: controller_runtime.ApiClient, mut stage: u8)
                second[1].metadata.uid != first[1].metadata.uid ||
                controller_runtime.lookup(second[0].metadata.labels, "revision") != .Some("second") { fail invalid }
             check_hook_target(second[0], "https://${server.address}/mutate-fixture", prepared.ca_bundle())?
+            stage = 75
+            fixture_file("validator.yaml", validating)?
+            prepared.reload(controller_runtime.envtest.WebhookInstallOptions {
+                configurations: [INLINE_MUTATOR], paths: ["validator.yaml"],
+            })?
+            let mixed = prepared.install(mut api)?
+            if mixed.len() != 2 || mixed[0].metadata.uid != first[0].metadata.uid ||
+               mixed[1].metadata.uid != first[1].metadata.uid ||
+               controller_runtime.lookup(mixed[0].metadata.labels, "revision") != .Some("inline") { fail invalid }
+            check_hook_target(mixed[0], "https://${server.address}/mutate-fixture", prepared.ca_bundle())?
+            check_hook_target(mixed[1], "https://${server.address}/validate-fixture", prepared.ca_bundle())?
             stage = 55
             let deadline = std.sys.Clock.now() + 10_000_000_000
             while !admissions_ready(mut api)? {

@@ -189,6 +189,11 @@ func managerFlags(m *Manager, args []string) ([]string, error) {
 			if err := m.RESTMetrics.parse(value); err != nil {
 				return nil, err
 			}
+		case "--concurrent-queue-metrics":
+			if assigned {
+				return nil, fmt.Errorf("unexpected value for %s", key)
+			}
+			m.ConcurrentQueueMetrics = true
 		case "--metrics-bind-address":
 			if value == "" {
 				return nil, fmt.Errorf("empty metrics address")
@@ -266,6 +271,11 @@ func managerFlags(m *Manager, args []string) ([]string, error) {
 				return nil, fmt.Errorf("unexpected value for %s", key)
 			}
 			e.ReleaseOnCancel = true
+		case "--leader-election-release-on-timeout":
+			if assigned {
+				return nil, fmt.Errorf("unexpected value for %s", key)
+			}
+			e.ReleaseOnTimeout = true
 		case "--leader-election-kubeconfig", "--leader-election-context":
 			if value == "" {
 				return nil, fmt.Errorf("empty value for %s", key)
@@ -321,6 +331,7 @@ func managerFlags(m *Manager, args []string) ([]string, error) {
 	delete(seen, "--readiness-endpoint-name")
 	delete(seen, "--metrics-bind-address")
 	delete(seen, "--rest-metrics")
+	delete(seen, "--concurrent-queue-metrics")
 	delete(seen, "--metrics-auth-filter")
 	delete(seen, "--metrics-tls-cert-file")
 	delete(seen, "--metrics-tls-key-file")

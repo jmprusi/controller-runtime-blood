@@ -20,6 +20,7 @@ pub struct ConcurrentPriorityQueue<K> {
 }
 
 priv linear struct PriorityState<K> {
+    observations: Vec<ConcurrentObservation<K>>,
     ready: PriorityHeap<K>,
     waiting: PriorityHeap<K>,
     active: Map<K, bool>,
@@ -44,6 +45,7 @@ pub fn ConcurrentPriorityQueue.new<K: Eq + std.Hash + ConcurrentKey + std.Portab
 pub fn ConcurrentPriorityQueue.with_policy<K: Eq + std.Hash + ConcurrentKey + std.Portable>(policy: RetryPolicy)
     -> ConcurrentPriorityQueue<K> {
     let state = PriorityState {
+        observations: Vec.new_linear<ConcurrentObservation<K>>(),
         ready: priority_heap<K>(), waiting: priority_heap<K>(),
         active: Map.new<K, bool>(), dirty: Map.new<K, Rank>(), counts: Map.new<K, u64>(),
         changed: std.sync.Shared.new(std.sync.WaitFlag.new()), policy,
@@ -54,7 +56,8 @@ pub fn ConcurrentPriorityQueue.with_policy<K: Eq + std.Hash + ConcurrentKey + st
 /// Release storage after all producers and workers have joined.
 pub fn ConcurrentPriorityQueue.close<K: std.Portable>(move q: ConcurrentPriorityQueue<K>) {
     let ConcurrentPriorityQueue { state } = move q
-    let PriorityState { changed, .. } = std.sync.Mutex.into_inner(move state)
+    let PriorityState { changed, observations, .. } = std.sync.Mutex.into_inner(move state)
+    release_observation(move observations)
     release_change(move changed)
 }
 
@@ -83,6 +86,7 @@ priv fn mature_priority<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K
         let .Some(item) = rank_remove(mut s.waiting, 0) else { break }
         s.sequence += 1
         let rank = Rank { due: 0, priority: item.rank.priority, sequence: s.sequence }
+        concurrent_ready(mut s.observations, item.key)
         ready_priority(mut s, item.key, rank)
     }
 }
@@ -98,6 +102,7 @@ priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>
         let limit = std.num.max(backoff, reserve_retry(mut s.bucket, now, s.policy))
         if delay == 0 || limit < delay { delay = limit }
     }
+    if delay > 0 { concurrent_delay(s.observations) }
     let due = if delay == 0 { 0u64 } else { now.saturating_add(delay) }
     // A promotion joins the end of the higher class. Lower offers never
     // change the existing priority or its age, even when removing a delay.
@@ -132,6 +137,7 @@ priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>
         rank.sequence = s.sequence
     }
     if rank.due == 0 {
+        concurrent_ready(mut s.observations, key)
         ready_priority(mut s, key, rank)
     } else {
         rank_push(mut s.waiting, key, rank)
@@ -157,6 +163,7 @@ priv fn priority_next<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>)
     if s.stopped { return NextKey {} }
     mature_priority(mut s, std.sync.wait_clock_ns())
     if rank_remove(mut s.ready, 0) is .Some(item) {
+        concurrent_begin(mut s.observations, item.key)
         s.active.insert(item.key.owned_key(), true)
         return NextKey { key: .Some(PriorityItem { key: item.key.owned_key(), priority: item.rank.priority }) }
     }
@@ -179,6 +186,7 @@ pub fn ConcurrentPriorityQueue.done<K: Eq + std.Hash + ConcurrentKey + std.Porta
     q.state.with { mut s =>
         if !s.active.contains(key) { return false }
         if !s.stopped { mature_priority(mut s, std.sync.wait_clock_ns()) }
+        concurrent_end(mut s.observations, key)
         let _ = s.active.remove(key)
         if s.dirty.remove(key) is .Some(rank) && !s.stopped { ready_priority(mut s, key, rank) }
         true

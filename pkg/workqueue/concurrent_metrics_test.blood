@@ -1,0 +1,171 @@
+namespace controller_runtime.workqueue
+
+priv fn concurrent_sample(slot: std.sync.Mutex<ConcurrentMeter>) -> QueueSnapshot from {} {
+    slot.with { mut meter => meter.snapshot() }
+}
+
+priv fn concurrent_observations(h: QueueDuration) -> u64 {
+    let count = 0u64
+    for i in 0..13 { count += h.counts[i] }
+    count
+}
+
+test "concurrent FIFO metrics count dirty before Done separately from Len" {
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    q.add("x")
+    q.add("x")
+    assert q.queue_attach_metrics(m) && !q.queue_attach_metrics(m)
+    assert q.get()? == .Some("x")
+    q.add("x")
+    q.add("x")
+    assert q.len() == 0
+    q.add_after("x", 60_000)
+    q.add_after("x", 120_000)
+    let first = concurrent_sample(m)
+    assert first.aggregate && first.classes == 1 && first.depth[0] == 1 && first.adds == 2 && first.retries == 2
+    assert concurrent_observations(first.wait) == 1 && concurrent_observations(first.work) == 0
+    assert q.done("x") && q.get()? == .Some("x") && q.done("x")
+    let next = concurrent_sample(m)
+    assert next.depth[0] == 0 && next.adds == 2 && next.retries == 2 && next.longest == 0
+    assert concurrent_observations(next.wait) == 2 && concurrent_observations(next.work) == 2
+}
+
+test "concurrent priority metrics count promotion once and retain completed samples after retirement" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    q.add_with_opts("x", AddOpts { after_ms: 60_000 })
+    q.add_with_opts("x", AddOpts { after_ms: 120_000 })
+    assert concurrent_sample(m).adds == 0
+    q.add_with_opts("x", AddOpts { priority: 2 })
+    q.add_with_opts("x", AddOpts { priority: 3 })
+    verify_priority(q, "x", 3)?
+    q.add_with_opts("x", AddOpts { priority: 7 })
+    q.add_with_opts("x", AddOpts { priority: 9, rate_limited: true })
+    let first = concurrent_sample(m)
+    assert first.adds == 2 && first.depth[0] == 1 && first.retries == 3
+    assert q.done("x")
+    verify_priority(q, "x", 9)?
+    assert q.done("x")
+    q.add_with_opts("other", AddOpts {})
+    q.shut_down()
+    m.with { mut slot => slot.retire() }
+    let final = concurrent_sample(m)
+    assert final.adds == 3 && final.depth[0] == 0 && final.retries == 3
+    assert concurrent_observations(final.work) == 2 && concurrent_observations(final.wait) == 2
+}
+
+priv fn wait_for_measured_depth(m: std.sync.Mutex<ConcurrentMeter>) -> bool {
+    let until = std.sync.wait_clock_ns() + 2_000_000_000
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    while std.sync.wait_clock_ns() < until {
+        // This reads the detached meter only. Len would promote timers.
+        if concurrent_sample(m).depth[0] == 1 { return true }
+        let _ = pause.wait_timeout(100_000)
+    }
+    false
+}
+
+test "concurrent FIFO metrics wake on earlier timers during worker saturation and cancel idle waits" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    q.add("busy")
+    assert q.get()? == .Some("busy")
+    q.add_after("busy", 300_000)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { q.queue_wait_metrics() }
+            assert have_waiters(q, 1)
+            q.add_after("busy", 3)
+            assert wait_for_measured_depth(m)
+            assert have_waiters(q, 1)
+            std.tasks.Task.cancel(move task)
+        }
+    }
+    let sample = concurrent_sample(m)
+    assert sample.adds == 2 && sample.retries == 2 && sample.unfinished == sample.longest && sample.longest > 0
+    assert q.done("busy") && q.get()? == .Some("busy") && q.done("busy")
+}
+
+test "concurrent priority metrics mature a delayed locked offer and join on shutdown" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.add_with_opts("active", AddOpts { priority: 2 })
+    assert q.queue_attach_metrics(m)
+    verify_priority(q, "active", 2)?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiter = fork { q.queue_wait_metrics() }
+            q.add_with_opts("active", AddOpts { after_ms: 3 })
+            assert wait_for_measured_depth(m)
+            q.shut_down()
+            std.tasks.Task.join_ok(move waiter)
+        }
+    }
+    assert concurrent_sample(m).adds == 2 && q.done("active")
+}
+
+test "concurrent FIFO metrics freeze before buffered work drains after shutdown" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    q.add("x")
+    assert concurrent_sample(m).depth[0] == 1
+    q.shut_down()
+    m.with { mut slot => slot.retire() }
+    let frozen = concurrent_sample(m)
+    assert frozen.aggregate && frozen.adds == 1 && frozen.depth[0] == 0
+    assert q.get()? == .Some("x")
+    let taken = concurrent_sample(m)
+    assert taken.depth[0] == 0 && taken.adds == 1 && concurrent_observations(taken.wait) == 0
+    assert taken.unfinished == 0 && taken.longest == 0
+    assert q.done("x") && q.get()?.is_none()
+    let after = concurrent_sample(m)
+    assert after.depth[0] == 0 && after.adds == 1 && after.retries == 0
+    assert concurrent_observations(after.wait) == 0 && concurrent_observations(after.work) == 0
+    assert after.unfinished == 0 && after.longest == 0
+}
+
+test "concurrent priority metrics stay retired across late offers and completion" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    assert q.queue_attach_metrics(m)
+    q.add_with_opts("active", AddOpts { priority: 2 })
+    verify_priority(q, "active", 2)?
+    m.with { mut slot => slot.retire() }
+    q.add_with_opts("next", AddOpts { priority: 3 })
+    q.add_with_opts("later", AddOpts { after_ms: 60_000 })
+    assert q.done("active")
+    verify_priority(q, "next", 3)?
+    assert q.done("next")
+    q.shut_down()
+    let final = concurrent_sample(m)
+    assert final.adds == 1 && final.depth[0] == 0 && final.retries == 0
+    assert concurrent_observations(final.wait) == 1 && concurrent_observations(final.work) == 0
+    assert final.unfinished == 0 && final.longest == 0
+}
+
+test "concurrent FIFO metrics cannot attach to a retired slot" {
+    let m = std.sync.Mutex.new(ConcurrentMeter.new())
+    defer ConcurrentMeter.close(std.sync.Mutex.into_inner(move m))
+    let q = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move q)
+    m.with { mut slot => slot.retire() }
+    assert !q.queue_attach_metrics(m)
+    assert !concurrent_sample(m).aggregate
+}

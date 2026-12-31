@@ -41,6 +41,27 @@ func RegisterTypedConcurrent[K comparable](m *Manager, name string, resource Res
 	return nil
 }
 
+// RegisterTypedBuiltinConcurrent selects a fresh driver per managed run.
+// Enabling ConcurrentQueueMetrics observes this stage separately from its
+// projection. RegisterTypedConcurrent leaves instrumentation to the factory.
+func RegisterTypedBuiltinConcurrent[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
+	mode ConcurrentQueueMode,
+	project func(Request, *Object) (TypedEvent[K], bool, error),
+	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error),
+	logs ...func(K) ReconcileLogPlan) error {
+	if !mode.valid() {
+		return errors.New("unknown built-in typed concurrent queue")
+	}
+	dispatch := func(ctx context.Context, cfg TypedController, input <-chan TypedEvent[K], h reconcile.TypedReconciler[K], metrics *controllerMetrics) (TypedReport, error) {
+		return runTypedConcurrent(ctx, cfg, input, builtinQueue[K](name+"/typed", mode, metrics), h, metrics)
+	}
+	if err := registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch, logs...); err != nil {
+		return err
+	}
+	m.controllers[len(m.controllers)-1].builtinTypedQueue = true
+	return nil
+}
+
 // RunTypedConcurrent borrows input and takes shutdown responsibility for q
 // after validation. The source calls Add concurrently with the workers' Get,
 // rate and Done calls. The queue must serialize equal keys, coalesce dirty

@@ -7,6 +7,8 @@ impl controller_runtime.workqueue.ConcurrentKey for RequestKey {
 // Keep the generic driver in its application-owned policy. No callback,
 // mutable cache state or client crosses the queue boundary.
 priv enum RequestQueueAction {
+    AttachMeter { slot: view std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter> },
+    WaitTimers,
     Probe, Claim, Rollback, Stop, Get, Add { key: RequestKey }, Done { key: RequestKey },
     Retry { key: RequestKey }, Forget { key: RequestKey }, After { key: RequestKey, delay: u64 },
 }
@@ -43,6 +45,8 @@ pub fn RequestQueueReply.disabled() -> RequestQueueReply { RequestQueueReply { e
 pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<RequestKey>>(
     call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
     match call.action {
+        .AttachMeter { slot } => return RequestQueueReply { ok: queue.queue_attach_metrics(slot) },
+        .WaitTimers => queue.queue_wait_metrics(),
         .Probe => return RequestQueueReply { ok: queue.queue_ready_for_registration() },
         .Claim => return RequestQueueReply { ok: queue.queue_claim_registration() },
         .Rollback => queue.queue_rollback_registration(),

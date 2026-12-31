@@ -2,6 +2,7 @@ namespace controller_runtime
 
 // One bit per registration. A probe reads all 64 possible states in one load.
 priv struct Lifecycle {
+    certificates: CertificateReads = CertificateReads {},
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
     application_metrics: Vec<RegisteredMetric> = [],
     context_values: Map<str, str> = Map.new<str, str>(),
@@ -18,6 +19,7 @@ priv struct Lifecycle {
     activation: Option<view std.sync.Channel<()>> = .None,
     warming: u64 = 0,
     queues: Option<view Vec<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>> = .None,
+    concurrent_meters: Option<view Vec<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>> = .None,
     measures: Option<view Vec<std.sync.Mutex<AttemptMetrics>>> = .None,
     checks: ProbeChecks = ProbeChecks {},
     probe_compat: bool = false,
@@ -228,6 +230,8 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     }
     let queues = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.QueueMetrics>>()
     defer close_queue_measures(move queues)
+    let concurrent = Vec.new_linear<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>()
+    defer close_concurrent_meters(move concurrent)
     let measures = Vec.new_linear<std.sync.Mutex<AttemptMetrics>>()
     defer close_measures(move measures)
     let waits = wait_metrics(metrics != 0 && m.read_your_writes)
@@ -265,6 +269,16 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
         lifecycle.queues = .Some(queues)
         lifecycle.measures = .Some(measures)
     }
+    if m.concurrent_queue_metrics {
+        let any = for i in 0..lifecycle.controllers.len() { if lifecycle.controllers[i].external_queue { break true } } else { false }
+        if metrics == 0 || !any {
+            fail Error { message: "concurrent queue metrics require a metrics listener and a concurrent queue" }
+        }
+        for _i in 0..lifecycle.controllers.len() {
+            concurrent.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.ConcurrentMeter.new()))
+        }
+        lifecycle.concurrent_meters = .Some(concurrent)
+    }
     validate_checks(lifecycle.checks.health, lifecycle)?
     validate_checks(lifecycle.checks.ready, lifecycle)?
     if probes == 0 && metrics == 0 { return run_service_controllers(m, lifecycle, release)? }
@@ -272,7 +286,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
         let reviewers = Vec.new_linear<PreparedEndpoint>()
         defer drop_endpoints(move reviewers)
         if m.metrics_auth_filter { reviewers.push_linear(review_endpoint(m.entries[0].config)?) }
-        let bound = bind_webhook(cfg) ?? fail Error { message: "unable to configure metrics TLS" }
+        let bound = bind_webhook(cfg, .Some(lifecycle.certificates)) ?? fail Error { message: "unable to configure metrics TLS" }
         let BoundWebhook { listener, server } = move bound
         defer close_serving_identity(move server)
         defer std.sys.Net.close_quiet(move listener)

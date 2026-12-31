@@ -98,13 +98,39 @@ func readQueueScrape(t *testing.T, client *http.Client, address, name string) (q
 	return s, true
 }
 
+type queueMetricMode string
+
+const (
+	defaultQueueMetrics  queueMetricMode = ""
+	fifoQueueMetrics     queueMetricMode = "--concurrent-queue=requests"
+	priorityQueueMetrics queueMetricMode = "--concurrent-priority-queue=requests"
+)
+
 func TestKubernetesWorkqueueMetrics(t *testing.T) {
+	compareQueueMetrics(t, defaultQueueMetrics)
+}
+
+func TestKubernetesConcurrentWorkqueueMetrics(t *testing.T) {
+	t.Run("fifo", func(t *testing.T) { compareQueueMetrics(t, fifoQueueMetrics) })
+	t.Run("priority", func(t *testing.T) { compareQueueMetrics(t, priorityQueueMetrics) })
+}
+
+func compareQueueMetrics(t *testing.T, mode queueMetricMode) {
+	t.Helper()
 	cfg, _ := startControlPlane(t)
 	// Run the oracle even when -run selects only one executable.
-	want := exerciseQueueMetrics(t, cfg, "upstream")
+	want := exerciseQueueMetrics(t, cfg, "upstream", mode)
+	// Upstream's native priority provider distinguishes initial (-100)
+	// from live (0) depth. Check both gauges in the oracle first, then
+	// compare their sum with the public MetricsProvider's aggregate gauge.
+	if mode == priorityQueueMetrics {
+		for i, row := range want {
+			want[i].Depth = map[string]float64{"": row.Depth["-100"] + row.Depth["0"]}
+		}
+	}
 	for _, binary := range []string{"reference", controllerLab, "requests"} {
 		t.Run(binary, func(t *testing.T) {
-			got := exerciseQueueMetrics(t, cfg, binary)
+			got := exerciseQueueMetrics(t, cfg, binary, mode)
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("workqueue metrics differ from upstream\n got %+v\nwant %+v", got, want)
 			}
@@ -112,7 +138,7 @@ func TestKubernetesWorkqueueMetrics(t *testing.T) {
 	}
 }
 
-func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queueScrape {
+func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string, mode queueMetricMode) []queueScrape {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -150,12 +176,13 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queue
 		return false
 	})
 	address, httpClient := metricsListener(t)
+	defer httpClient.CloseIdleConnections()
 	name := "requests"
 	var upstream func(context.Context) error
 	if binary == "upstream" {
 		name = fmt.Sprintf("queue-%d", metricsRun.Add(1))
 		upstream = func(ctx context.Context) error {
-			return (observedRequests{workers: 1}).runUpstream(ctx, front, c.ns, address, name)
+			return (observedRequests{workers: 1, fifo: mode == fifoQueueMetrics}).runUpstream(ctx, front, c.ns, address, name)
 		}
 	}
 	configs := c.admin.CoreV1().ConfigMaps(c.ns)
@@ -169,6 +196,9 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queue
 	run := startOperator(t, ctx, func(ctx context.Context) *exec.Cmd {
 		args := []string{"kubeconfig", "v1", "ConfigMap", c.ns, "--kubeconfig-server-options", "--http2", "--workers=1",
 			"--watch", "--event-filter=generation", "--verify-after-ms=60000", "--metrics-bind-address=" + address}
+		if mode != defaultQueueMetrics {
+			args = append(args, string(mode), "--concurrent-queue-metrics")
+		}
 		if binary != "requests" {
 			args = append([]string{"requests"}, args...)
 		}
@@ -196,7 +226,11 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queue
 				return false, "waiting for stable metrics"
 			}
 			observed = sample
-			return len(sample.Types) == 7 && len(sample.Depth) == 2 && sample.Depth["-100"] == initial && sample.Depth["0"] == waiting &&
+			depth := map[string]float64{"-100": initial, "0": waiting}
+			if mode == fifoQueueMetrics || mode == priorityQueueMetrics && binary != "upstream" {
+				depth = map[string]float64{"": initial + waiting}
+			}
+			return len(sample.Types) == 7 && reflect.DeepEqual(sample.Depth, depth) &&
 					sample.Adds == adds && sample.Retries == retries && sample.Busy == busy &&
 					sample.Counts["queue_duration_seconds"] == taken && sample.Counts["work_duration_seconds"] == finished,
 				fmt.Sprintf("queue snapshot %+v", sample)
@@ -206,7 +240,7 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queue
 		}
 		samples = append(samples, observed)
 	}
-	observe("new events ahead of a snapshot backlog", 4, 0, 1, 2, 1, 0, true)
+	observe("new events and the initial backlog share a blocked worker", 4, 0, 1, 2, 1, 0, true)
 	unblock()
 	observe("four delayed verifications outside ready depth", 4, 4, 0, 0, 4, 4, false)
 	checkAPI(t, configs.Delete(ctx, "next", metav1.DeleteOptions{}))
@@ -214,9 +248,12 @@ func exerciseQueueMetrics(t *testing.T, cfg *rest.Config, binary string) []queue
 	seen.Lock()
 	got := append([]string(nil), order...)
 	want := []string{first, "next", "last", backlog, "next"}
+	if mode == fifoQueueMetrics {
+		want = []string{first, backlog, "next", "last", "next"}
+	}
 	seen.Unlock()
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("priority dispatch order %v, want %v", got, want)
+		t.Fatalf("queue dispatch order %v, want %v", got, want)
 	}
 	trace.require(t, "ok GET "+path+"/early-a", "ok GET "+path+"/early-b", "ok GET "+path+"/next", "ok GET "+path+"/last", "missing GET "+path+"/next")
 	return samples

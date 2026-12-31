@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,11 +9,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +86,65 @@ func warningTLS(t *testing.T, s *httptest.Server) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca})
 }
 
+// Legacy RFC 2616 servers may still use RFC 2047 words in warn-text.
+// Include invalid fields and ordinary neighbors on the same connection.
+// Neither obs-text controls nor invalid decoded UTF-8 may reach the inbox.
+func legacyWarningFields() ([]string, []observedWarning) {
+	fields := []string{
+		`299 - "=?utf-8?Q?legacy=2C_text?="`,
+		`299 - "=?UTF-8?b?4piD?=", 199 edge "=?iSo-8859-1?q?caf=e9?=   =?US-ASCII?B?IQ==?="`,
+		`299 - "plain=?UTF-8?q?=C3=A9?=tail", 299 - "=?UTF-8?Q?=C3?= =?utf-8?B?qQ==?="`,
+		`299 - "=?us-ascii?Q?Hi=FF?="`,
+		`299 - "=?utf-8?B?invalid?=", 299 - "=?utf-8?Q?=GG?= =?utf-8?B?b2s=?="`,
+		`299 - "=?utf-8?Q?kept_literal?= =?unknown?B?eA==?="`,
+		`299 - "=?utf-8?Q?bad=0Atext?=", 299 - "discarded"`,
+		`299 - "=?iso-8859-1?B?hQ==?="`,
+		`299 - "=?utf-8?B?/w==?="`,
+		`299 - "=?utf-8?B?AA==?="`,
+		`299 - "=?utf-8?Q?ok?= x =?utf-8?Q?end?="`,
+		`299 - "=?utf-8?Q?=22quoted=22=2C=5C?=" "Tue, 02 Jan 2001 00:00:00 GMT"`,
+	}
+	want := []observedWarning{
+		{299, "-", "legacy, text"}, {299, "-", "☃"}, {199, "edge", "café!"},
+		{299, "-", "plainétail"}, {299, "-", "é"}, {299, "-", "Hi�"},
+		{299, "-", "=?utf-8?B?invalid?="}, {299, "-", "=?utf-8?Q?=GG?= ok"},
+		{299, "-", "=?utf-8?Q?kept_literal?= =?unknown?B?eA==?="},
+		{299, "-", "ok x end"}, {299, "-", `"quoted",\`},
+	}
+	return fields, want
+}
+
+func TestAPIWarningsUpstreamEncoded(t *testing.T) {
+	fields, want := legacyWarningFields()
+	got, errs := utilnet.ParseWarningHeaders(fields)
+	if len(errs) != 4 || len(got) != len(want) {
+		t.Fatalf("got %d warnings and %d errors", len(got), len(errs))
+	}
+	for i, w := range got {
+		if (observedWarning{w.Code, w.Agent, w.Text}) != want[i] {
+			t.Fatalf("warning %d differs", i)
+		}
+	}
+	// The MIME decoder joins fragments before the Warning parser validates
+	// the result. An unsupported charset instead preserves the complete text.
+	d := new(mime.WordDecoder)
+	if text, err := d.DecodeHeader("=?UTF-8?Q?=C3?= =?UTF-8?B?qQ==?="); err != nil || text != "é" {
+		t.Fatal("split UTF-8 word")
+	}
+	if _, err := d.DecodeHeader("=?UTF-8?Q?ok?= =?unknown?Q?x?="); err == nil {
+		t.Fatal("expected unknown charset error")
+	}
+	// The pinned decoder has no inbox limit. A short ASCII input can
+	// expand above the native 2048-byte decoded-text budget.
+	for _, n := range []int{2048, 2049} {
+		raw := "=?US-ASCII?B?" + base64.StdEncoding.EncodeToString(append(bytes.Repeat([]byte{0xff}, n/3), bytes.Repeat([]byte{'x'}, n%3)...)) + "?="
+		entries, err := utilnet.ParseWarningHeaders([]string{`299 - "` + raw + `"`})
+		if len(err) != 0 || len(entries) != 1 || len(entries[0].Text) != n {
+			t.Fatalf("expanded size %d changed", n)
+		}
+	}
+}
+
 // Both clients must see only final API responses, including an exhausted
 // retry and a watch handshake. No connection or event-level deduplication.
 func checkAPIWarnings(t *testing.T, run warningsRunner) {
@@ -98,6 +160,7 @@ func checkAPIWarnings(t *testing.T, run warningsRunner) {
 				page := func(next string) string {
 					return fmt.Sprintf(`{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"4","continue":%q},"items":[%s]}`, next, warningIdentity)
 				}
+				legacy, decoded := legacyWarningFields()
 				steps := []step{
 					{"GET", warningRoot, "", 200, `{"apiVersion":"v1","kind":"APIResourceList","groupVersion":"v1","resources":[{"name":"configmaps","namespaced":true,"kind":"ConfigMap"}]}`, []string{`299 - "discovery"`}},
 					{"GET", warningObject, "", 429, warningBusy, []string{`299 - "discarded"`}},
@@ -107,7 +170,7 @@ func checkAPIWarnings(t *testing.T, run warningsRunner) {
 					}},
 					{"POST", warningCollection, "", 201, warningIdentity, []string{`299 - "created"`}},
 					{"PUT", warningObject, "", 200, warningIdentity, []string{`299 - "écrit"`}},
-					{"PATCH", warningObject, "", 200, warningIdentity, []string{`299 - "patched"`}},
+					{"PATCH", warningObject, "", 200, warningIdentity, append([]string{`299 - "patched"`}, legacy...)},
 					{"GET", warningCollection, "limit=1", 200, page("more"), []string{`299 - "page 1"`}},
 					{"GET", warningCollection, "continue=more&limit=1", 200, strings.Replace(page(""), "demo", "next", 1), []string{`299 - "page 2"`}},
 					{"DELETE", warningObject, "", 200, warningIdentity, []string{`299 - "deleted"`}},
@@ -117,7 +180,9 @@ func checkAPIWarnings(t *testing.T, run warningsRunner) {
 					{"GET", warningCollection, "watch=true", 429, warningBusy, []string{`299 - "discarded watch"`}},
 				}
 				want := []observedWarning{{299, "-", "discovery"}, {299, "host:80", `a, b "quoted" \ ok`}, {199, "-", "first"}, {299, "-", "first"}, {299, "-", "first"}, {299, "-", ""},
-					{299, "-", "created"}, {299, "-", "écrit"}, {299, "-", "patched"}, {299, "-", "page 1"}, {299, "-", "page 2"}, {299, "-", "deleted"}, {299, "-", "denied"}, {299, "-", "exhausted"}}
+					{299, "-", "created"}, {299, "-", "écrit"}, {299, "-", "patched"}}
+				want = append(want, decoded...)
+				want = append(want, []observedWarning{{299, "-", "page 1"}, {299, "-", "page 2"}, {299, "-", "deleted"}, {299, "-", "denied"}, {299, "-", "exhausted"}}...)
 				if denied {
 					steps = append(steps, step{"GET", warningCollection, "watch=true", 403, warningStatus, []string{`299 - "watch denied"`}})
 					want = append(want, observedWarning{299, "-", "watch denied"})

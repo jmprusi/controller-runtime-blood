@@ -65,7 +65,7 @@ priv fn attached_session<T>(mut api: controller_runtime.ApiClient, files: Vec<st
 /// Own only the client for this scope. No server, credentials or user
 /// identities are created, selected implicitly, or stopped here. The
 /// callback receives a normal client and its writes reach the supplied API.
-/// Opt in to CRD installation via crds.paths and to deletion via cleanup.
+/// Opt in to CRD installation via crds.definitions or crds.paths and deletion via cleanup.
 /// Updates are never rolled back. Cleanup requests UID-guarded deletion on
 /// ordinary return or error and does not wait for finalizers.
 pub fn with_attached<T>(config: ctrl.Config, options: AttachOptions,

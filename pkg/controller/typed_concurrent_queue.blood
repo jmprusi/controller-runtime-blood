@@ -129,6 +129,17 @@ priv fn concurrent_disposition<K, Q: ?Discard + controller_runtime.workqueue.Con
     }
 }
 
+priv fn attach_typed_meter<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    queue: Q, observer: Option<view Observer>) -> bool fails { Error } {
+    if observer is .Some(o) && o.lifecycle.concurrent_meters is .Some(rows) {
+        if !queue.queue_attach_metrics(rows[o.id]) {
+            fail Error { message: "concurrent queue metrics already attached or queue active" }
+        }
+        return true
+    }
+    false
+}
+
 priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
     config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q, observer: Option<view Observer>,
     construct: K -> ReconcileLogPlan from {}, contextual: bool, callback: K -> Result<ReconcileResult, Error>,
@@ -136,6 +147,26 @@ priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + cont
     needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
     let workers = typed_workers(concurrent_config(config))?
     if queue.queue_shutting_down() { fail Error { message: "typed queue already stopped" } }
+    if !attach_typed_meter<K, Q>(queue, observer)? {
+        return run_concurrent_pool(workers, config, input, queue, observer, construct, contextual, callback, with_context)?
+    }
+    let outcome = scope {
+        let task = fork { queue.queue_wait_metrics() }
+        let result = try run_concurrent_pool(workers, config, input, queue, observer, construct, contextual, callback, with_context)
+        std.tasks.Task.cancel(move task)
+        result
+    }
+    match move outcome {
+        .Ok(report) => return move report,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn run_concurrent_pool<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    workers: u64, config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q, observer: Option<view Observer>,
+    construct: K -> ReconcileLogPlan from {}, contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>) -> TypedReport
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
     let failure = std.sync.Mutex.new(Option.None<Error>)
     let total = TypedReport {}
     scope {

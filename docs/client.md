@@ -484,8 +484,7 @@ when the operation fails. Cache hits and synthetic interceptor replies
 have no response headers. This subscription only covers the calling
 client, so it leaves the manager’s own traffic alone.
 
-Discovery
-and each list page can also produce warnings. A final error response can
+Discovery and each list page can also produce warnings. A final error response can
 produce a warning even when the operation fails. Intermediate attempts
 handled by the read retry loop, informational responses and trailers
 do not deliver records.
@@ -493,9 +492,15 @@ do not deliver records.
 Choose a capacity of 1 through 1,024 records. A full inbox drops additional
 records without blocking the request. Per response, the client limits
 warning headers to 8 KiB and 16 records, with at most 256 bytes of agent
-and 2 KiB of text per record. Malformed or oversized warnings leave the
-operation result intact. The parser accepts quoted UTF-8 and escapes.
-Legacy RFC 2047 encoded words are unsupported.
+and 2 KiB of text per record. The text limit applies both before and
+after decoding encoded words. A malformed field drops its remaining
+members. Oversized records are skipped without changing the operation
+result. The parser accepts quoted UTF-8 and escapes.
+Legacy RFC 2047 encoded words support Q and Base64 encoding with UTF-8,
+ISO-8859-1 or US-ASCII. Adjacent words can form one UTF-8 message.
+Unsupported charsets and malformed words follow the upstream parser's
+literal fallback. The client checks the decoded message for control
+characters and invalid UTF-8 before delivery.
 
 See the [wire comparison](../test/reference/api_warnings_contract_test.go)
 for HTTP/1.1 and HTTP/2. The [live case](../test/integration/envtest_api_warnings_test.go)

@@ -7,6 +7,9 @@ priv const VALIDATING: str = "ValidatingWebhookConfiguration"
 /// Files are read in path and filename order. Missing paths fail unless
 /// explicitly ignored. Zero timing values select 10 seconds and 100 ms.
 pub struct WebhookInstallOptions {
+    /// Complete v1 webhook configuration JSON objects. They precede files
+    /// within each kind and use the same local URL and trust rewrites.
+    pub configurations: Vec<str> = [],
     pub paths: Vec<str> = [],
     pub ignore_error_if_path_missing: bool = false,
     pub max_time_ms: u64 = 10_000,
@@ -115,7 +118,7 @@ priv fn webhook_plan(options: WebhookInstallOptions, address: str, bundle: str) 
         timeout_ms: if options.max_time_ms == 0 { 10_000 } else { options.max_time_ms },
         interval_ms: if options.poll_interval_ms == 0 { 100 } else { options.poll_interval_ms },
     }
-    let files = read_manifests(options.paths, !options.ignore_error_if_path_missing, true)?
+    let files = read_manifests(options.configurations, options.paths, !options.ignore_error_if_path_missing, true)?
     let seen = Map.new<str, bool>()
     let bytes: u64 = 0
     for raw in files {

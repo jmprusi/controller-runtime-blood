@@ -30,6 +30,12 @@ priv fn remember_lease(release: Option<view std.sync.Mutex<LeaseHandoff>>, bindi
     }
 }
 
+// If renewal observes a fatal error concurrently with forced shutdown,
+// cancellation can mask its return value. Retire the handoff before returning.
+priv fn disarm_handoff(release: Option<view std.sync.Mutex<LeaseHandoff>>) {
+    if release is .Some(handoff) { handoff.with { mut state => state.until = 0 } }
+}
+
 priv fn release_budget(until: u64, now: u64) -> u64 {
     let remaining = until.saturating_sub(now)
     if remaining < 2_000_000_000 { remaining } else { 2_000_000_000 }
@@ -40,11 +46,12 @@ priv fn release_budget(until: u64, now: u64) -> u64 {
 priv fn release_after_join(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElection) -> bool
     needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let until = handoff.with { mut state => state.until }
-    let budget = release_budget(until, std.sys.Clock.now())
+    let now = std.sys.Clock.now()
+    let budget = release_budget(until, now)
     if budget == 0 { return false }
     // A failed handoff falls back to normal expiry, preserving a clean stop.
     try {
-        with_timeout(std.time.nanos(budget)) { release_current(handoff, e)? }
+        with_timeout(std.time.nanos(budget)) { release_current(handoff, e, now + budget)? }
         true
     } catch {
         std.tasks.Timeout { .. } => false,
@@ -54,19 +61,21 @@ priv fn release_after_join(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElect
     }
 }
 
-priv fn release_current(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElection)
+priv fn release_current(handoff: std.sync.Mutex<LeaseHandoff>, e: LeaderElection, until: u64)
     needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
-    if e.lock is .Custom { return release_custom_lock(e)? }
+    if e.lock is .Custom { return release_custom_lock(e, until)? }
     let .Some(endpoint) = handoff.with { mut state => state.endpoint.take() } else { return }
     let identity = handoff.with { mut state => state.identity.take() }
     let client = connect_identity(move endpoint, move identity)
     defer close_client(move client)
     let path = "${lease_path(e)}/${e.id}"
     for _ in 0..2 {
+        check_lease_window(.Some(until), std.sys.Clock.now())?
         let reply = exchange(mut client, "get", path, "")?
         let body = checked_body(move reply)?
         let .Some(patch) = release_patch(body, e, micro_time(std.sys.Clock.wall()))? else { return }
+        check_lease_window(.Some(until), std.sys.Clock.now())?
         let updated = exchange(mut client, "patch", path, patch)?
         if updated.http_code != 409 { return }
         let status = response_error(updated.http_code, updated.body, 0)
@@ -126,4 +135,30 @@ test "manager release option requires election and an unassigned unique flag" {
                             "--leader-election-namespace=dev", arg], mut flags)?
     let .Some(e) = manager.election else { assert false; return }
     assert e.release_on_cancel && flags.is_empty()
+}
+
+test "release on timeout requires a clean stop policy and an armed handoff" {
+    let e = LeaderElection { ns: "dev", id: "lease", identity: "replica" }
+    assert !e.release_on_timeout
+    e.release_on_timeout = true
+    assert (try validate_election(e)).is_err()
+    e.release_on_cancel = true
+    validate_election(e)?
+    let handoff = std.sync.Mutex.new(LeaseHandoff { until: 400 })
+    defer close_handoff(move handoff)
+    disarm_handoff(.Some(handoff))
+    assert handoff.with { mut state => state.until } == 0
+}
+
+test "release on timeout is an unassigned single manager flag" {
+    let manager = Manager.operators()
+    let flags = Vec.new<str>()
+    let arg = "--leader-election-release-on-timeout"
+    assert (try manager.options([arg.clone()], mut flags)).is_err()
+    assert (try manager.options(["--leader-election-release-on-timeout=true"], mut flags)).is_err()
+    assert (try manager.options([arg.clone(), arg.clone()], mut flags)).is_err()
+    let _ = manager.options(["--leader-elect", "--leader-election-id=lease", "--leader-election-identity=me",
+                            "--leader-election-namespace=dev", arg, "--leader-election-release-on-cancel"], mut flags)?
+    let .Some(e) = manager.election else { assert false; return }
+    assert e.release_on_timeout && e.release_on_cancel && flags.is_empty()
 }

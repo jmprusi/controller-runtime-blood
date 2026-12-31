@@ -93,6 +93,22 @@ calls from `queue_shut_down` without waiting for workers to finish.
 Report only ready keys from `queue_len`. Exclude running and delayed work.
 The caller owns the queue and releases its storage after all workers join.
 
+### Measure work in a managed queue
+
+Set `manager.concurrent_queue_metrics = true` with the manager’s metrics
+listener enabled to observe built-in concurrent drivers. FIFO and priority
+queues each publish a single aggregate depth with `priority=""`. A delayed
+item enters ready depth when its timer matures. A dirty key waiting for a
+busy worker counts once. The manager retires running gauges after workers
+join and keeps totals for the run.
+
+A wrapper around a built-in queue must forward `queue_attach_metrics` and
+`queue_wait_metrics` to the same queue to share that instrumentation.
+The wait hook runs in a cancellable task and must also return on shutdown.
+A custom driver that uses the default hooks continues to supply its own
+measurements. The [operator guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/observability.md#measure-concurrent-queues)
+describes the metric names and labels.
+
 ### Reserve a queue for one registration
 
 A ready length of zero can hide a delayed or checked-out key. Both built-in

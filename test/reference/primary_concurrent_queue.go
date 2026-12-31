@@ -32,23 +32,41 @@ type ConcurrentQueueFactory func(name string) workqueue.TypedRateLimitingInterfa
 // contract, but offers and receipts carry signed 32-bit priorities.
 type ConcurrentPriorityQueueFactory func(name string) priorityqueue.PriorityQueue[client.ObjectKey]
 
+// ConcurrentQueueMode selects a built-in driver. Zero leaves scheduling unchanged.
+type ConcurrentQueueMode uint8
+
+const (
+	ConcurrentFIFO ConcurrentQueueMode = iota + 1
+	ConcurrentPriority
+)
+
+func (mode ConcurrentQueueMode) valid() bool {
+	return mode == ConcurrentFIFO || mode == ConcurrentPriority
+}
+
 func (c Controller) hasConcurrentQueue() bool {
-	return c.NewConcurrentQueue != nil || c.NewConcurrentPriorityQueue != nil
+	return c.BuiltinConcurrent != 0 || c.NewConcurrentQueue != nil || c.NewConcurrentPriorityQueue != nil
+}
+
+func (c Controller) concurrentRanked() bool {
+	return c.BuiltinConcurrent == ConcurrentPriority || c.NewConcurrentPriorityQueue != nil
 }
 
 func (c *Controller) useConcurrentQueue(priority bool) {
+	c.BuiltinConcurrent = ConcurrentFIFO
 	if priority {
-		c.NewConcurrentPriorityQueue = func(string) priorityqueue.PriorityQueue[client.ObjectKey] {
-			// A borrowed queue owns its own instrumentation. Do not register
-			// global workqueue metrics on behalf of this manager.
-			return priorityqueue.New[client.ObjectKey]("")
-		}
-	} else {
-		c.NewConcurrentQueue = concurrentRequestFIFO
+		c.BuiltinConcurrent = ConcurrentPriority
 	}
 }
 
 func (q *workQueue) concurrentFactory(c Controller) ConcurrentQueueFactory {
+	if c.BuiltinConcurrent != 0 {
+		return func(name string) workqueue.TypedRateLimitingInterface[client.ObjectKey] {
+			driver := builtinQueue[client.ObjectKey](name, c.BuiltinConcurrent, q.metrics)
+			q.concurrentPriority, _ = driver.(priorityqueue.PriorityQueue[client.ObjectKey])
+			return driver
+		}
+	}
 	if factory := c.NewConcurrentPriorityQueue; factory != nil {
 		return func(name string) workqueue.TypedRateLimitingInterface[client.ObjectKey] {
 			q.concurrentPriority = factory(name)
@@ -104,7 +122,7 @@ func validateConcurrentQueue(policy Controller, raw RunOptions, shared bool) err
 	if !shared || !raw.Cache || !raw.Watch {
 		return errors.New("concurrent queues require shared watched caches")
 	}
-	if raw.PriorityAnnotation != "" && policy.NewConcurrentPriorityQueue == nil || raw.ReconcileQPS != 0 ||
+	if raw.PriorityAnnotation != "" && !policy.concurrentRanked() || raw.ReconcileQPS != 0 ||
 		raw.MaxAttempts != 0 || raw.RetryBase != 0 || raw.RetryMax != 0 || raw.RetryFastAttempts != 0 || raw.RetryQPS != 0 {
 		return errors.New("concurrent queues cannot use priority, dispatch rate, attempt or retry options")
 	}

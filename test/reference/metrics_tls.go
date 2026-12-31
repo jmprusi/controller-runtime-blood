@@ -15,7 +15,7 @@ type MetricsTLS struct {
 }
 
 // Addresses are canonicalized by listenAddress before this check.
-func (s MetricsTLS) tlsConfig(probes, metrics string) (*tls.Config, error) {
+func (s MetricsTLS) tlsConfig(probes, metrics string, reads *certificateReads) (*tls.Config, error) {
 	if s == (MetricsTLS{}) {
 		return nil, nil
 	}
@@ -25,7 +25,7 @@ func (s MetricsTLS) tlsConfig(probes, metrics string) (*tls.Config, error) {
 	config, err := (WebhookServer{
 		Address: metrics, CertFile: s.CertFile, KeyFile: s.KeyFile,
 		ClientCAFile: s.ClientCAFile, ReloadInterval: s.ReloadInterval,
-	}).tlsConfig()
+	}).tlsConfig(reads)
 	if err != nil {
 		return nil, fmt.Errorf("unable to configure metrics TLS")
 	}

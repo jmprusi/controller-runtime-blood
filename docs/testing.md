@@ -10,15 +10,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,646 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 1,048 | Native tests with the verdict cache disabled |
-| [Isolated queue package](../pkg/workqueue/) | 60 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 204 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
-| [Go reference](../test/reference/) | 719 | Reference behavior, typed operations and queues, admission targets, field validation and API warnings |
-| [Standalone queues](../scripts/test-contract.py) | 248 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
+| [Shared contract](../test/conformance/) | 4,700 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 1,064 | Native tests with the verdict cache disabled |
+| [Isolated queue package](../pkg/workqueue/) | 67 | Queue tests rerun with no client or transport packages present |
+| [Extracted SDK](../scripts/test-package.sh) | 220 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
+| [Go reference](../test/reference/) | 732 | Reference behavior, typed operations and queues, admission targets, field validation and API warnings |
+| [Standalone queues](../scripts/test-contract.py) | 272 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 378 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Full local API server run | 565 | 560 Kubernetes cases including 48 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
+| Full local API server run | 576 | 571 Kubernetes cases including 48 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 648 in each direction | Encode and decode empty and populated examples of each of 324 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -165,23 +165,23 @@ nor client needs curl at runtime.
 | `make test-leader-metrics` | Check the leader gauge in standby and after acquisition |
 | `make test-snapshot` | Check duplicate revisions, paging and expiry in one-shot cached runs |
 | `make test-metrics` | Compare REST calls, controller results, queue metrics and webhook telemetry on both hosts |
-| `make test-webhook-metrics` | Check registered routes, HTTP codes and in-flight requests |
-| `make test-workqueue-metrics` | Check depth by priority, dispatch delays, work duration and retry totals |
+| `make test-webhook-metrics` | Check registered routes, HTTP codes, in-flight requests and serving certificate reads |
+| `make test-workqueue-metrics` | Check priority and aggregate depth, concurrent FIFO and priority drivers, worker timing and retries |
 | `make test-logs` | Check Pod logs, follow streams, per-key and per-controller logging plans and watch recovery records |
 | `make test-auth` | Exercise explicit kubeconfig selection, certificates, in-cluster credentials and projected token rotation |
 | `make test-client-cert` | Verify TLS client authentication, key and certificate errors, renewal and identity selection |
 | `make test-webhook-client-auth` | Require client certificates on standalone and cohosted webhooks |
 | `make test-admission-target` | Compare strict admission routing on Deployment scale updates with the upstream webhook |
-| `make test-api-warnings` | Compare response warnings on direct HTTP/1.1 and HTTP/2 operations, retries, pages and watches |
+| `make test-api-warnings` | Compare plain and RFC 2047 response warnings on HTTP/1.1 and HTTP/2 operations, retries, pages and watches |
 | `make test-field-validation` | Compare field-validation query parameters on live loopback HTTP requests with the upstream client |
 | `make test-token-review` | Exercise the TokenReview handler with synthetic credentials and compare the responses to upstream |
 | `make test-webhook-tools` | Check HTTP context, routing, custom replies, started checks, warnings and audit annotations |
-| `make test-metrics-tls` | Check dedicated HTTPS metrics, client certificates, rotation and delegated scrape permissions |
+| `make test-metrics-tls` | Check HTTPS metrics, client certificates, reload counters, failed rotations and delegated scrape permissions |
 | `make test-webhook` | Test admission, conversion, Service identity, Secret rotation, standby and shutdown over native TLS |
 | `make test-webhookcert` | Verify offline certificate issuance, permissions, expiry and Service DNS names |
 | `make test-selectors` | Check manager, kind and namespace defaults, server filters, per-controller notifications and local cache selectors |
 | `make test-package` | Rebuild both archives and compile the extracted SDK without fetching dependencies |
-| `make test-native-envtest` | Run a Blood-managed control plane, CRD installation and shutdown checks |
+| `make test-native-envtest` | Run a Blood-managed control plane with inline and file-based CRDs, admission webhooks and shutdown checks |
 | `make test-envtest` | Start disposable local kube-apiserver and etcd processes for the upstream and project tests |
 | `make test-envtest-race` | Run the same inventory with the Go race detector enabled in the harness and upstream manager |
 | `make bench-scale` | Stress one dynamic dependency with 10,000 waiting roots |
@@ -193,7 +193,7 @@ nor client needs curl at runtime.
 | `make test-informers` | Test shared sources, independent queues, indexed event mapping and watch recovery |
 | `make test-results` | Check scheduled verification, backoff, terminal errors and shutdown with pending timers |
 | `make test-warmup` | Check standby source sync, changes before takeover, election gates and cleanup |
-| `make test-election` | Check Lease acquisition, renewal, loss and handoff between pairs of replicas |
+| `make test-election` | Check Lease acquisition, renewal, loss, release after a shutdown timeout and handoff between replicas |
 | `make test-observability` | Scrape Prometheus metrics, check Event contents and test slow and unavailable Event receivers |
 | `make test-reconcile` | Check the discovered controller path in both languages and run the Blood unit tests |
 | `make test-podnode` | Build and run the standalone Blood Pod controller against a local fixture |

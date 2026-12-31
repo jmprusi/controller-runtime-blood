@@ -8,18 +8,20 @@ import (
 	"time"
 )
 
-// The dispatcher is the only writer. A scrape takes a bounded snapshot under
+// The dispatcher or concurrent driver reports transitions. Scrapes snapshot under
 // the same lock, then releases it before formatting or sending any bytes.
 type queueMetrics struct {
 	mu      sync.Mutex
 	s       queueSnapshot
 	started [32]time.Time // maximum configured workers
+	retired bool          // ignore late provider samples after shutdown
 }
 
 const prioritySeries = 25
 
 type queueSnapshot struct {
 	adds, retries       uint64
+	aggregate           bool
 	classes             int
 	priorities          [prioritySeries]int32
 	depth               [prioritySeries + 1]uint64
@@ -44,7 +46,10 @@ var queueBounds = func() [12]float64 {
 }()
 
 func (h *queueHistogram) observe(elapsed time.Duration) {
-	seconds := max(elapsed, 0).Seconds()
+	h.observeSeconds(max(elapsed, 0).Seconds())
+}
+
+func (h *queueHistogram) observeSeconds(seconds float64) {
 	i := 0
 	for i < len(queueBounds) && seconds > queueBounds[i] {
 		i++
@@ -138,6 +143,8 @@ func (m *queueMetrics) retire() {
 	defer m.mu.Unlock()
 	clear(m.s.depth[:])
 	clear(m.started[:])
+	m.s.unfinished, m.s.longest = 0, 0
+	m.retired = true
 }
 
 func (m *queueMetrics) snapshot() queueSnapshot {
@@ -175,7 +182,9 @@ func (l *lifecycle) workqueueMetrics(w io.Writer, family func(string, string, st
 		s := &rows[i]
 		for j := 0; j < s.classes; j++ {
 			priority := "exceeded_cardinality_limit"
-			if j < prioritySeries {
+			if s.aggregate {
+				priority = ""
+			} else if j < prioritySeries {
 				priority = strconv.Itoa(int(s.priorities[j]))
 			}
 			fmt.Fprintf(w, "workqueue_depth{%s,priority=%q} %d\n", labels[i], priority, s.depth[j])

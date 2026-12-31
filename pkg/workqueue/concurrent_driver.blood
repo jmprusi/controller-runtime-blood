@@ -27,6 +27,12 @@ pub trait ConcurrentDriver<K> {
     fn queue_claim_registration(q: Self) -> bool { true }
     /// Undo only a successful claim whose builder failed before startup.
     fn queue_rollback_registration(q: Self) {}
+    /// Optional run-local metrics. Custom drivers retain their own
+    /// instrumentation by default and publish no workqueue samples.
+    fn queue_attach_metrics(q: Self, slot: std.sync.Mutex<ConcurrentMeter>) -> bool { true }
+    /// When measured, the controller runs this in a dedicated cancellable
+    /// task. Implementations must also return on queue shutdown.
+    fn queue_wait_metrics(q: Self) {}
     fn queue_add(q: Self, key: K);
     fn queue_get(q: Self) -> Option<K> from {};
     /// Typed workers submit both fresh keys and requeues through this
@@ -71,6 +77,25 @@ impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for Co
     }
     fn queue_rollback_registration(q: ConcurrentQueue<K>) {
         q.state.with { mut s => s.registered = false }
+    }
+    fn queue_attach_metrics(q: ConcurrentQueue<K>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
+        q.state.with { mut s =>
+            if s.stopped || s.running != 0 || !attach_observation(mut s.observations, slot) { return false }
+            // Typed controllers may start with a preloaded queue.
+            for key in s.keys.keys_view() { concurrent_ready(mut s.observations, key) }
+            true
+        }
+    }
+    fn queue_wait_metrics(q: ConcurrentQueue<K>) {
+        while !std.tasks.scope_cancelled() {
+            let pending = q.state.with { mut s =>
+                if s.stopped || s.observations.is_empty() { return Option.None<MeterWait> }
+                promote_due(mut s, std.sync.wait_clock_ns())
+                let due: Option<u64> = if s.alarms.is_empty() { .None } else { .Some(s.alarms[0].due) }
+                Option.Some(MeterWait { change: s.changed.share(), due })
+            }
+            if !wait_meter(move pending) { break }
+        }
     }
     fn queue_add(q: ConcurrentQueue<K>, key: K) { q.add(key) }
     fn queue_get(q: ConcurrentQueue<K>) -> Option<K> { q.get() ?? .None }

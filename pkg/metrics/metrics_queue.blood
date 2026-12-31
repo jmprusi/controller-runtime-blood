@@ -1,8 +1,17 @@
 namespace controller_runtime
 
 priv fn retire_queue(lifecycle: Lifecycle, id: u64) {
+    if lifecycle.concurrent_meters is .Some(rows) {
+        rows[id].with { mut q => q.retire() }
+    }
     if lifecycle.queues is .Some(meters) {
         meters[id].with { mut q => q.retire() }
+    }
+}
+
+priv fn close_concurrent_meters(move rows: Vec<std.sync.Mutex<controller_runtime.workqueue.ConcurrentMeter>>) {
+    for slot in move rows {
+        controller_runtime.workqueue.ConcurrentMeter.close(std.sync.Mutex.into_inner(move slot))
     }
 }
 
@@ -69,52 +78,56 @@ priv fn workqueue_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
     // serializing or sending the response to a slow Prometheus client.
     let samples = Vec.with_capacity<controller_runtime.workqueue.QueueSnapshot>(meters.len())
     for i in 0..meters.len() {
-        samples.push(meters[i].with { mut counts => counts.snapshot() })
+        if state.controllers[i].external_queue && state.concurrent_meters is .Some(rows) {
+            samples.push(rows[i].with { mut meter => meter.snapshot() })
+        } else {
+            samples.push(meters[i].with { mut counts => counts.snapshot() })
+        }
     }
     queue_family(mut out, "depth", "gauge", "Current depth of workqueue by workqueue and priority")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         let name = state.controllers[i].name
         let v = samples[i]
         for j in 0..v.classes {
-            let priority = if j == 25 { "exceeded_cardinality_limit" } else { "${v.priorities[j]}" }
+            let priority = if v.aggregate { "" } else if j == 25 { "exceeded_cardinality_limit" } else { "${v.priorities[j]}" }
             out.push_str("workqueue_depth{controller=\"$name\",name=\"$name\",priority=\"$priority\"} ${v.depth[j]}\n")
         }
     }
     queue_family(mut out, "adds_total", "counter", "Total number of adds handled by workqueue")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         let name = state.controllers[i].name
         out.push_str("workqueue_adds_total{controller=\"$name\",name=\"$name\"} ${samples[i].adds}\n")
     }
     queue_family(mut out, "retries_total", "counter", "Total number of items added to the workqueue with a non-zero delay (rate-limited requeues, explicit RequeueAfter or AddAfter calls)")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         let name = state.controllers[i].name
         out.push_str("workqueue_retries_total{controller=\"$name\",name=\"$name\"} ${samples[i].retries}\n")
     }
     queue_family(mut out, "unfinished_work_seconds", "gauge", "Seconds of work in progress that have not yet been observed by work_duration.")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         let name = state.controllers[i].name
         let age = samples[i].unfinished
         out.push_str("workqueue_unfinished_work_seconds{controller=\"$name\",name=\"$name\"} ${seconds_text(age / 1_000_000_000, age % 1_000_000_000)}\n")
     }
     queue_family(mut out, "longest_running_processor_seconds", "gauge", "How many seconds has the longest running processor for workqueue been running.")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         let name = state.controllers[i].name
         let age = samples[i].longest
         out.push_str("workqueue_longest_running_processor_seconds{controller=\"$name\",name=\"$name\"} ${seconds_text(age / 1_000_000_000, age % 1_000_000_000)}\n")
     }
     queue_family(mut out, "queue_duration_seconds", "histogram", "How long in seconds an item stays in workqueue before being requested")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         queue_histogram(mut out, state.controllers[i].name, "queue_duration_seconds", samples[i].wait)
     }
     queue_family(mut out, "work_duration_seconds", "histogram", "How long in seconds processing an item from workqueue takes.")
     for i in 0..samples.len() {
-        if state.controllers[i].external_queue { continue }
+        if state.controllers[i].external_queue && !samples[i].aggregate { continue }
         queue_histogram(mut out, state.controllers[i].name, "work_duration_seconds", samples[i].work)
     }
 }

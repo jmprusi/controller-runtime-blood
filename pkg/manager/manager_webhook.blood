@@ -113,7 +113,7 @@ priv fn run_service_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>
     let metrics = new_webhook_metrics(paths, probe_port(m.metrics_address)? != 0)?
     metrics.drain = drain
     defer close_webhook_metrics(move metrics)
-    let BoundWebhook { listener, server } = move bind_webhook(cfg)?
+    let BoundWebhook { listener, server } = move bind_webhook(cfg, .Some(metrics.certificates))?
     defer close_serving_identity(move server)
     defer std.sys.Net.close_quiet(move listener)
     // Keep ownership in this scope. The structured group lends the same

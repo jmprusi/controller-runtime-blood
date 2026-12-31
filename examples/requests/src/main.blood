@@ -140,7 +140,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
             read_your_writes = true
             continue
         }
-        if arg.starts_with("--cache-sync-timeout-ms=") || arg.starts_with("--rest-metrics=")
+        if arg == "--concurrent-queue-metrics" || arg.starts_with("--cache-sync-timeout-ms=") || arg.starts_with("--rest-metrics=")
             || arg.starts_with("--api-qps=") || arg.starts_with("--api-burst=")
             || arg.starts_with("--api-max-retries=") || arg.starts_with("--api-watch-retries=")
             || arg.starts_with("--graceful-shutdown-timeout-ms=") {

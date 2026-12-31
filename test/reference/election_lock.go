@@ -81,8 +81,11 @@ func (e LeaderElection) writeLock(ctx context.Context, lock ElectionLock, reques
 
 func (e LeaderElection) releaseLock(ctx context.Context, lock ElectionLock) {
 	for range 2 {
+		if checkLeaseWindow(ctx, time.Now()) != nil {
+			return
+		}
 		old, err := e.readLock(ctx, lock)
-		if err != nil || old == nil || e.Identity == "" || old.Spec.Holder != e.Identity || ctx.Err() != nil {
+		if err != nil || old == nil || e.Identity == "" || old.Spec.Holder != e.Identity || checkLeaseWindow(ctx, time.Now()) != nil {
 			return
 		}
 		stamp := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")

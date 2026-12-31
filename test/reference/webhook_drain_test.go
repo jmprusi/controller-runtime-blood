@@ -63,7 +63,7 @@ func TestWebhookDrainOptions(t *testing.T) {
 	}
 	for _, bad := range []time.Duration{-time.Nanosecond, time.Minute + time.Nanosecond} {
 		cfg.DrainTimeout = bad
-		if _, _, err := cfg.listen(nil); err == nil || err.Error() != "invalid webhook drain timeout" {
+		if _, _, err := cfg.listen(nil, nil); err == nil || err.Error() != "invalid webhook drain timeout" {
 			t.Fatalf("invalid drain accepted: %v", err)
 		}
 	}

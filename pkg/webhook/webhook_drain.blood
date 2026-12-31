@@ -126,6 +126,12 @@ priv fn run_draining_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R
     let failure = drain.gate.with { mut gate => gate.failure.take() }
     if move failure is .Some(err) { fail err }
     if (drain.gate.with { mut gate => gate.timed_out }) {
+        // The structured race has joined all protected tasks. Only the
+        // signal/handle stop path owns this deadline, never a caller abort.
+        if drain.stopping.is_set() && !std.tasks.scope_cancelled() &&
+            m.election is .Some(e) && e.release_on_cancel && e.release_on_timeout {
+            let _ = release_after_join(release, e)
+        }
         fail Error { message: "graceful shutdown timeout" }
     }
 }

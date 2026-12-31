@@ -81,7 +81,7 @@ func (s WebhookServer) ServeRequests(ctx context.Context, review WebhookHTTPHand
 	if s.DrainTimeout != 0 {
 		return fmt.Errorf("webhook drain requires a co-hosted manager")
 	}
-	listener, config, err := s.listen(review)
+	listener, config, err := s.listen(review, nil)
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func (s WebhookServer) ServeRequests(ctx context.Context, review WebhookHTTPHand
 
 // Load the identity and reserve the address before any controller starts.
 // Even a standby must serve conversion and admission traffic.
-func (s WebhookServer) listen(review WebhookHTTPHandler) (net.Listener, *tls.Config, error) {
+func (s WebhookServer) listen(review WebhookHTTPHandler, reads *certificateReads) (net.Listener, *tls.Config, error) {
 	if s.DrainTimeout < 0 || s.DrainTimeout > time.Minute {
 		return nil, nil, fmt.Errorf("invalid webhook drain timeout")
 	}
@@ -101,7 +101,7 @@ func (s WebhookServer) listen(review WebhookHTTPHandler) (net.Listener, *tls.Con
 	if s.CertFile == "" || s.KeyFile == "" || review == nil {
 		return nil, nil, fmt.Errorf("webhook requires a certificate, key and handler")
 	}
-	config, err := s.tlsConfig()
+	config, err := s.tlsConfig(reads)
 	if err != nil {
 		return nil, nil, err
 	}

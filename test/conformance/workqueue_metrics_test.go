@@ -30,7 +30,17 @@ const overflowPriority = "exceeded_cardinality_limit"
 // Sample counts are observed at Get and Done, including a skipped cached key.
 func queueMetrics(t *testing.T, address string, want map[string]queueProgress) map[string]*queueSample {
 	t.Helper()
+	return queueMetricsFor(t, address, want, "")
+}
+
+// Only a named, instrumented concurrent driver exports a single depth
+// series with priority="". The default dispatcher keeps numeric priorities.
+func queueMetricsFor(t *testing.T, address string, want map[string]queueProgress, aggregate string) map[string]*queueSample {
+	t.Helper()
 	until := time.Now().Add(time.Second)
+	if aggregate != "" {
+		until = time.Now().Add(3 * time.Second)
+	}
 	for {
 		r := readRuntimeMetrics(address)
 		if r.err != nil {
@@ -87,7 +97,11 @@ func queueMetrics(t *testing.T, address string, want map[string]queueProgress) m
 					case "depth":
 						p := labels["priority"]
 						value, err := strconv.ParseInt(p, 10, 32)
-						if p != overflowPriority && (err != nil || strconv.FormatInt(value, 10) != p) {
+						if c == aggregate {
+							if _, present := labels["priority"]; !present || p != "" {
+								t.Fatalf("concurrent depth has wrong priority label: %v", labels)
+							}
+						} else if p != overflowPriority && (err != nil || strconv.FormatInt(value, 10) != p) {
 							t.Fatalf("invalid priority %q", p)
 						}
 						if _, ok := s.depth[p]; ok {
@@ -146,6 +160,17 @@ func queueMetrics(t *testing.T, address string, want map[string]queueProgress) m
 			depth := 0
 			for _, n := range s.depth {
 				depth += n
+			}
+			if c == aggregate {
+				if len(s.depth) != 1 {
+					t.Fatalf("expected one aggregate depth series for %s: %v", c, s.depth)
+				}
+				// The driver samples active ages independently of Done. Wait
+				// for a fresh idle sample; never accept stale gauges at rest.
+				if s.taken == s.done && (s.unfinished != 0 || s.longest != 0) && time.Now().Before(until) {
+					ready = false
+					continue
+				}
 			}
 			if s.adds > 0 && len(s.depth) == 0 || depth != s.adds-s.taken || s.taken == s.done && (s.unfinished != 0 || s.longest != 0) {
 				t.Fatalf("inconsistent workqueue %s: %+v", c, s)

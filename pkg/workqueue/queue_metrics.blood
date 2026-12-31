@@ -15,6 +15,7 @@ pub struct QueueDuration {
 }
 
 pub struct QueueSnapshot {
+    pub aggregate: bool = false,
     pub adds: u64 = 0,
     pub retries: u64 = 0,
     pub classes: u64 = 0,
@@ -31,6 +32,7 @@ pub struct QueueMetrics {
     priv stats: QueueSnapshot = QueueSnapshot {},
     priv started: [u64; 32] = [0; 32],
     priv active: u64 = 0,
+    priv retired: bool = false,
 }
 
 pub fn QueueMetrics.new() -> QueueMetrics { QueueMetrics {} }
@@ -38,6 +40,7 @@ pub fn QueueMetrics.new() -> QueueMetrics { QueueMetrics {} }
 /// Call only after the dispatcher and its worker pool have joined. Empty
 /// the gauges without fabricating completions for canceled work.
 pub fn QueueMetrics.retire(mut m: QueueMetrics) {
+    m.retired = true
     m.stats.depth = [0u64; 26]
     m.active = 0
     m.started = [0u64; 32]

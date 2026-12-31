@@ -1,0 +1,69 @@
+namespace controller_runtime.envtest
+
+test "native fixture inline CRDs precede disk, preserve JSON and reject ambiguous input" {
+    provide { std.sys.MemFs() } {
+        let inline = CONVERTIBLE_CRD.replace("notes", "tags").replace("Note", "Tag")
+            .replace(r#""spec":{"#, r#""spec":{"x-precision":9007199254740993,"#)
+        save_manifest("notes.yaml", SAMPLE_CRD)?
+        let opts = CRDInstallOptions { definitions: [inline.clone()], paths: ["notes.yaml"] }
+        let files = read_crd_files(opts)?
+        assert files.len() == 2 && files[0] == inline
+        assert definition(files[1])?.metadata.name == "notes.lab.example"
+        let attached: Option<Vec<str>> = try attachment_files(opts)
+        assert attached.is_none()
+        for bad in [
+            SAMPLE_CRD, "{}", "[]", "$inline {}", inline.replace("v1\"", "v1beta1\""),
+            inline.replace(r#""storage":true"#, r#""storage":true,"st\u006frage":false"#),
+            inline.replace(r#""metadata":{"#, r#""metadata":{"Name":"other","#),
+            inline.replace("tags.lab.example", "other.lab.example"),
+        ] {
+            let rejected: Option<Vec<str>> = try read_crd_files(CRDInstallOptions { definitions: [bad.clone()] })
+            assert rejected.is_none()
+        }
+        opts.definitions.push(inline.clone())
+        let repeated: Option<Vec<str>> = try read_crd_files(opts)
+        assert repeated.is_none()
+        opts.definitions = [CONVERTIBLE_CRD]
+        let duplicate: Option<Vec<str>> = try read_crd_files(opts)
+        assert duplicate.is_none()
+    }
+}
+
+test "native fixture inline webhook configurations are checked and localized with file inputs" {
+    provide { std.sys.MemFs() } {
+        let second = SAMPLE_HOOK.replace("fixture", "second")
+        let validating = SAMPLE_HOOK.replace("Mutating", "Validating")
+        save_manifest("hooks.json", second)?
+        let opts = WebhookInstallOptions { configurations: [validating, SAMPLE_HOOK], paths: ["hooks.json"] }
+        let plan = webhook_plan(opts, TEST_ENDPOINT, "Y2E=")?
+        assert plan.mutating.len() == 2 && plan.validating.len() == 1
+        assert plan.mutating[0].name == "fixture" && plan.mutating[1].name == "second"
+        assert plan.mutating[0].raw.contains("https://127.0.0.1:12345/mutate-fixture")
+        assert plan.validating[0].raw.contains(r#""caBundle":"Y2E=""#)
+        assert !plan.mutating[0].raw.contains("service")
+        for bad in [
+            second, "[]", SAMPLE_HOOK.replace("mutate-fixture", "bad path"),
+            SAMPLE_HOOK.replace(r#""service":"#, r#""url":"https://other.invalid","service":"#),
+            SAMPLE_HOOK.replace(r#""select":"me""#, r#""select":"me","select":"you""#),
+            SAMPLE_HOOK.replace("v1", "v1beta1"),
+        ] {
+            opts.configurations = [bad.clone()]
+            let denied: Option<HookPlan> = try webhook_plan(opts, TEST_ENDPOINT, "Y2E=")
+            assert denied.is_none()
+        }
+    }
+}
+
+test "native fixture inline and file bytes share one manifest budget" {
+    let batch = ManifestFiles {}
+    assert (try account_manifest(mut batch, FILE_LIMIT + 1)).is_err()
+    for _ in 0..8 { account_manifest(mut batch, FILE_LIMIT)? }
+    assert batch.bytes == BATCH_LIMIT
+    assert (try account_manifest(mut batch, 1)).is_err()
+    provide { std.sys.MemFs() } {
+        save_manifest("fixture.yaml", SAMPLE_CRD)?
+        let over = ManifestFiles { bytes: BATCH_LIMIT - SAMPLE_CRD.len() + 1 }
+        let denied: Option<()> = try read_manifest(mut over, "fixture.yaml")
+        assert denied.is_none()
+    }
+}

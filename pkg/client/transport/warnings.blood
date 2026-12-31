@@ -59,7 +59,7 @@ priv fn next_warning(raw: [u8], mut at: u64) -> Option<ApiWarning> from {} {
     let agent = std.bytes.to_str(raw[at..stop]) ?? return .None
     at = stop + 1
     let .Some(text) = move warning_text(raw, mut at) else { return .None }
-    if warning_controls(agent) || warning_controls(text) { return .None }
+    if warning_controls(agent) { return .None }
     warning_spaces(raw, mut at)
     if at < raw.len && raw[at] == '"' {
         // Optional warn-date may itself contain a comma.
@@ -86,10 +86,15 @@ priv fn collect_warnings(mut batch: WarningBatch, line: str) {
     while at < line.len() && batch.entries.len() < 16 {
         // A syntax error invalidates the remainder of this field only.
         let .Some(entry) = move next_warning(line, mut at) else { return }
-        if entry.agent.len() > 256 || entry.text.len() > 2048 { continue }
-        // Unlike client-go's older RFC 2047 compatibility path we accept
-        // plain UTF-8 only. Omit encoded words instead of emitting them raw.
-        if entry.text.contains("=?") && entry.text.contains("?=") { continue }
+        let oversized = entry.text.len() > 2048
+        if entry.text.contains("=?") {
+            let .Some(decoded) = move decode_warning_words(entry.text) else { return }
+            entry.text = move decoded
+        }
+        // Invalid text terminates this field. Local inbox limits only skip
+        // the offending entry, preserving valid siblings in the same field.
+        if warning_controls(entry.text) { return }
+        if entry.agent.len() > 256 || oversized || entry.text.len() > 2048 { continue }
         batch.entries.push(move entry)
     }
 }

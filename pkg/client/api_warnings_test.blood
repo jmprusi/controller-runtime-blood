@@ -16,8 +16,7 @@ test "API warnings isolate malformed fields and parse dates, quoted commas and e
     assert h.warnings.entries[1].code == 199 && h.warnings.entries[1].text == "é"
     assert h.warnings.entries[2].text == "valid" && h.warnings.entries[3].text == "valid"
     for line in ["299", "29x - \"x\"", "299  \"empty\"", "299 - \"tail\\", "299 - \"bad\ttext\"",
-        "299 - \"x\r\nsecret\"", "299 a\tb \"x\"", "299 - \"x\" garbage", "299 - \"x\" \"date",
-        "299 - \"=?utf-8?Q?legacy=2C_text?=\"", "299 - \"=?utf-8?B?invalid?=\""] {
+        "299 - \"x\r\nsecret\"", "299 a\tb \"x\"", "299 - \"x\" garbage", "299 - \"x\" \"date"] {
         collect_warnings(mut h.warnings, line)
     }
     assert h.warnings.entries.len() == 4
@@ -148,4 +147,42 @@ test "API warnings are delivered once before reading the first watch event" {
         assert watch.next()?.is_none() && inbox.try_recv().is_none()
     }
     assert script.verify()?.len() == 2
+}
+
+test "API warnings decode legacy quoted words and preserve malformed words like the pinned MIME decoder" {
+    let batch = warning_batch(true)
+    for line in [
+        "299 - \"=?utf-8?Q?legacy=2C_text?=\"", "299 - \"=?utf-8?B?invalid?=\"",
+        "299 - \"pre=?UTF-8?q?=C3?= \t =?uTf-8?b?qQ==?=post\"",
+        "299 - \"=?iso-8859-1?Q?caf=E9?= =?US-ASCII?B?If8=?=\"",
+        "299 - \"=?UTF-8?Q?ok?= =?other?Q?x?=\"",
+        "299 - \"=?UTF-8?Q?=AAx?= =?other?Q?x?=\"",
+        "299 - \"=?UTF-8?Q?=qz?= =?utf-8?Q?ok?=\"",
+        "299 - \"=?UTF-8?B?eB==?= =?UTF-8?Q?=2C=5C=22?=\"",
+        "299 - \"=?UTF-8?Q?=C0?=\", 299 - \"discarded\"",
+        "299 - \"=?UTF-8?Q?=0D?=\", 299 - \"discarded\"",
+        "299 - \"=?ISO-8859-1?Q?=85?=\"",
+        "299 - \"=?UTF-8?B?AA==?=\"",
+        "299 - \"next field\"",
+    ] { collect_warnings(mut batch, line) }
+    let want = ["legacy, text", "=?utf-8?B?invalid?=", "preépost", "café!�",
+        "=?UTF-8?Q?ok?= =?other?Q?x?=", "=?UTF-8?Q?=AAx?= =?other?Q?x?=",
+        "=?UTF-8?Q?=qz?= ok", "x,\\\"", "next field"]
+    assert batch.entries.len() == want.len()
+    for i in 0..want.len() { assert batch.entries[i].text == want[i] }
+}
+
+test "API warnings enforce both unescaped and decoded byte budgets" {
+    let batch = warning_batch(true)
+    // Each group encodes three non-ASCII bytes, each expanding to three
+    // bytes in UTF-8 via the US-ASCII decoder's replacement character.
+    let groups = std.bytes.Bytes.new()
+    for _ in 0..227 { groups.push_str("////") }
+    let encoded = std.bytes.Bytes.into_str(move groups)?
+    collect_warnings(mut batch, "299 - \"=?US-ASCII?B?$encoded?=12345\"")
+    collect_warnings(mut batch, "299 - \"=?US-ASCII?B?$encoded?=123456\", 199 - \"kept\"")
+    let long = warning_chars(2040)
+    collect_warnings(mut batch, "299 - \"=?UTF-8?Q?$long?=\", 199 - \"after\"")
+    assert batch.entries.len() == 3 && batch.entries[0].text.len() == 2048
+    assert batch.entries[1].text == "kept" && batch.entries[2].text == "after"
 }

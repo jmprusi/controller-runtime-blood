@@ -144,6 +144,22 @@ remain installed, including updates from the test. `uninstall_crds` deletes
 the specified observed definitions explicitly. Removing a CRD also removes
 its instances. Both cleanup paths guard against same-name replacements.
 
+## Use generated manifests directly
+
+Pass complete JSON strings to `CRDInstallOptions.definitions` or
+`WebhookInstallOptions.configurations`. A fixture can mix these with
+paths. This lets a test generate a schema or admission rule in memory
+and use the same local setup and cleanup as a checked-in manifest.
+
+[The CRD fixture](../test/nativeclient/src/manifests.blood) installs a
+generated Meter and an existing Tag from disk. Scoped cleanup removes the
+Meter and preserves the Tag’s UID. [The admission fixture](../test/nativeclient/src/webhooks.blood)
+combines an inline mutator and a validating webhook from disk, then
+checks allowed and rejected dry runs against the same local listener.
+
+Read the [input limits and ordering rules](../pkg/envtest/README.md#combine-in-memory-definitions-with-files)
+before combining sources.
+
 ## Test access with a second identity
 
 ```blood

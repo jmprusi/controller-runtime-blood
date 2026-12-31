@@ -39,6 +39,7 @@ import (
 var metricsRun atomic.Uint64
 
 type observedRequests struct {
+	fifo    bool
 	workers int
 	poll    bool
 	timeout time.Duration
@@ -53,6 +54,10 @@ func (policy observedRequests) runUpstream(ctx context.Context, cfg *rest.Config
 		return err
 	}
 	options := controller.Options{MaxConcurrentReconciles: policy.workers, ReconciliationTimeout: policy.timeout}
+	if policy.fifo {
+		priority := false
+		options.UsePriorityQueue = &priority
+	}
 	if policy.timeout > 0 {
 		options.RateLimiter = workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](100*time.Millisecond, time.Second)
 	}

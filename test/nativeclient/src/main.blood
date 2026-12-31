@@ -120,6 +120,8 @@ priv fn exercise(mut stage: u8)
     if api.get_object(notes, "example")? is .Some(_) { fail invalid }
     stage = 46
     clean_fixtures(mut api, installed, mut stage)?
+    stage = 74
+    check_inline_crds(mut api, installed[1].metadata.uid)?
     stage = 58
     check_attached(config, mut api, mut stage)?
     stage = 51

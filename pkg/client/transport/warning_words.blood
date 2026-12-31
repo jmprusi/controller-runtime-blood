@@ -1,0 +1,87 @@
+namespace controller_runtime
+
+// Legacy RFC 2616 warn-text can contain RFC 2047 words. Decode bytes
+// before validating UTF-8: a character can span two adjacent words.
+priv fn warning_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn warning_content(encoding: u8, text: [u8]) -> Option<Vec<u8>> from {} {
+    if encoding == 'B' || encoding == 'b' {
+        // Go's base64.StdEncoding requires complete groups and terminal
+        // padding but permits nonzero unused bits in the last digit.
+        if text.len % 4 != 0 { return .None }
+        let pad = std.bytes.find_byte(text, 0, text.len, '=')
+        if text.len - pad > 2 || (text.len - pad == 2 && text[pad + 1] != '=') { return .None }
+        return .Some(std.enc.base64_decode_vec_with(text, .Standard, .Lenient) ?? return .None)
+    }
+    if encoding != 'Q' && encoding != 'q' { return .None }
+    let bytes = Vec.with_capacity<u8>(text.len)
+    let i = 0u64
+    while i < text.len {
+        let c = text[i]
+        i += 1
+        if c == '_' { bytes.push(' ') }
+        else if c == '=' {
+            if text.len - i < 2 { return .None }
+            let .Some(hi) = warning_hex(text[i]) else { return .None }
+            let .Some(lo) = warning_hex(text[i + 1]) else { return .None }
+            bytes.push((hi << 4) | lo)
+            i += 2
+        }
+        else if (c >= ' ' && c <= '~') || c == '\t' || c == '\r' || c == '\n' { bytes.push(c) }
+        else { return .None }
+    }
+    .Some(move bytes)
+}
+
+priv fn warning_whitespace(raw: [u8]) -> bool {
+    for c in raw {
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    true
+}
+
+// Like mime.WordDecoder.DecodeHeader, a malformed word stays literal;
+// an unknown charset falls back to the entire original message. Work on
+// disjoint slices of one bounded field. Expansion is at most three bytes
+// per input byte (US-ASCII replacement), then the inbox limit applies.
+priv fn decode_warning_words(text: str) -> Option<str> from {} {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let pos = 0u64
+    let adjacent = false
+    while pos < raw.len {
+        let start = std.bytes.find(raw, pos, raw.len, "=?")
+        if start == raw.len { break }
+        let split = std.bytes.find_byte(raw, start + 2, raw.len, '?')
+        if raw.len - split < 5 || raw[split + 2] != '?' { break }
+        let end = std.bytes.find(raw, split + 3, raw.len, "?=")
+        if end == raw.len { break }
+        let .Some(data) = move warning_content(raw[split + 1], raw[split + 3..end]) else {
+            out.push_bytes(raw[pos..end + 2])
+            pos = end + 2
+            adjacent = false
+            continue
+        }
+        if !adjacent || !warning_whitespace(raw[pos..start]) { out.push_bytes(raw[pos..start]) }
+        match std.text.lower(text[start + 2..split]) {
+            "utf-8" => out.push_bytes(data.view_of()),
+            "iso-8859-1" => { for b in data { let _ = out.push_scalar(b.to_u32()) } },
+            "us-ascii" => {
+                for b in data {
+                    if b < 128 { out.push_byte(b) }
+                    else { let _ = out.push_scalar(0xfffd) }
+                }
+            },
+            _ => return .Some(text.clone()),
+        }
+        pos = end + 2
+        adjacent = true
+    }
+    out.push_bytes(raw[pos..])
+    .Some(std.bytes.Bytes.into_str(move out) ?? return .None)
+}

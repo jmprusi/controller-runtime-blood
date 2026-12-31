@@ -1,0 +1,118 @@
+namespace controller_runtime.workqueue
+
+/// A manager-owned sample slot. Drivers retain only the shared counters:
+/// ready and active timestamps stay behind the driver's queue lock. The
+/// scraper never locks the queue or calls application code.
+pub linear struct ConcurrentMeter {
+    priv shared: std.sync.Shared<std.sync.Mutex<QueueMetrics>>,
+}
+
+pub fn ConcurrentMeter.new() -> ConcurrentMeter from {} {
+    ConcurrentMeter { shared: std.sync.Shared.new(std.sync.Mutex.new(QueueMetrics.new())) }
+}
+
+pub fn ConcurrentMeter.snapshot(m: ConcurrentMeter) -> QueueSnapshot from {} {
+    m.shared.with { slot => slot.with { mut value => value.snapshot() } }
+}
+
+/// Clear gauges and freeze completed samples even if a driver later drains buffered work.
+pub fn ConcurrentMeter.retire(m: ConcurrentMeter) {
+    m.shared.with { slot => slot.with { mut value => value.retire() } }
+}
+
+pub fn ConcurrentMeter.close(move m: ConcurrentMeter) {
+    let ConcurrentMeter { shared } = move m
+    std.sync.Shared.release_with(move shared) { move slot => let _ = std.sync.Mutex.into_inner(move slot) }
+}
+
+// Zero or one per queue. A key may simultaneously be checked out and
+// dirty, hence the independent timestamps for waiting and active work.
+priv linear struct ConcurrentObservation<K> {
+    meter: ConcurrentMeter,
+    queued: Map<K, u64>,
+    active: Map<K, u64>,
+}
+
+priv fn release_observation<K>(move rows: Vec<ConcurrentObservation<K>>) {
+    for row in move rows {
+        let ConcurrentObservation { meter, .. } = move row
+        ConcurrentMeter.close(move meter)
+    }
+}
+
+priv fn attach_observation<K: Eq + std.Hash>(mut rows: Vec<ConcurrentObservation<K>>, slot: std.sync.Mutex<ConcurrentMeter>) -> bool {
+    if !rows.is_empty() { return false }
+    let meter = slot.with { mut value => ConcurrentMeter { shared: value.shared.share() } }
+    let attached = meter.shared.with { lock => lock.with { mut value =>
+        if value.retired || value.stats.aggregate { return false }
+        value.stats.aggregate = true
+        value.stats.classes = 1
+        true
+    } }
+    if !attached { ConcurrentMeter.close(move meter); return false }
+    rows.push_linear(ConcurrentObservation { meter, queued: Map.new<K, u64>(), active: Map.new<K, u64>() })
+    true
+}
+
+priv fn concurrent_ready<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K) {
+    if rows.is_empty() { return }
+    let accepted = rows[0].meter.shared.with { lock => lock.with { mut value =>
+        if value.retired { return false }
+        value.stats.adds += 1
+        value.stats.depth[0] += 1
+        true
+    } }
+    if accepted { rows[0].queued.insert(key.owned_key(), std.sync.wait_clock_ns()) }
+}
+
+priv fn concurrent_delay<K>(rows: Vec<ConcurrentObservation<K>>) {
+    if rows.is_empty() { return }
+    rows[0].meter.shared.with { lock => lock.with { mut value =>
+        if !value.retired { value.stats.retries += 1 }
+    } }
+}
+
+priv fn concurrent_begin<K: Eq + std.Hash + ConcurrentKey>(mut rows: Vec<ConcurrentObservation<K>>, key: K) {
+    if rows.is_empty() { return }
+    let .Some(since) = rows[0].queued.remove(key) else { return }
+    let slot = rows[0].meter.shared.with { lock => lock.with { mut value =>
+        if value.retired { return 32u64 }
+        value.stats.depth[0] -= 1
+        let now = std.sync.wait_clock_ns()
+        duration_observe(mut value.stats.wait, now.saturating_sub(since))
+        let index = 0u64
+        while index < 32 && value.active & (1u64 << index) != 0 { index += 1 }
+        if index < 32 {
+            value.active |= 1u64 << index
+            value.started[index] = now
+        }
+        index
+    } }
+    if slot < 32 { rows[0].active.insert(key.owned_key(), slot) }
+}
+
+priv fn concurrent_end<K: Eq + std.Hash>(mut rows: Vec<ConcurrentObservation<K>>, key: K) {
+    if rows.is_empty() { return }
+    let .Some(slot) = rows[0].active.remove(key) else { return }
+    rows[0].meter.shared.with { lock => lock.with { mut value =>
+        if value.retired { return }
+        duration_observe(mut value.stats.work, std.sync.wait_clock_ns().saturating_sub(value.started[slot]))
+        value.active ^= 1u64 << slot
+    } }
+}
+
+
+// A measured queue wakes at its next deadline even when every worker is
+// busy. Use the same change signal as Get so an earlier offer, shutdown
+// or task cancellation interrupts the wait. No polling or queue reads
+// from the scrape path.
+priv linear struct MeterWait {
+    change: std.sync.Shared<std.sync.WaitFlag>,
+    due: Option<u64>,
+}
+
+priv fn wait_meter(move pending: Option<MeterWait>) -> bool {
+    let .Some(wait) = move pending else { return false }
+    let MeterWait { change, due } = move wait
+    (try park_queue(move change, due)).is_ok()
+}

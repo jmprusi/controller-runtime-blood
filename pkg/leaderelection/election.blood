@@ -6,9 +6,13 @@ pub struct LeaderElection {
     pub ns: str, pub id: str, pub identity: str,
     pub duration: u64 = 15, pub deadline: u64 = 10, pub retry: u64 = 2,
     /// Best-effort early release after a signal and a complete task join.
-    /// Requires a signal-aware Manager.serve* entry point. Low-level run*
-    /// is canceled by its caller and cannot safely start new I/O afterward.
+    /// A signal-aware Manager.serve* or an explicit handle stop authorizes
+    /// the handoff. Cancellation by the outer task alone never does.
     pub release_on_cancel: bool = false,
+    /// Also try to release after a requested stop reaches the manager's
+    /// graceful deadline. Requires release_on_cancel. All protected tasks
+    /// must still join, and the manager still reports a shutdown timeout.
+    pub release_on_timeout: bool = false,
     /// Start static watches, indexes and queues before acquiring the Lease.
     /// Reconciliation and periodic work wait for leadership and cache sync.
     pub warmup: bool = false,
@@ -22,6 +26,9 @@ pub struct LeaderElection {
 }
 
 priv fn validate_election(e: LeaderElection) fails { Error } {
+    if e.release_on_timeout && !e.release_on_cancel {
+        fail Error { message: "--leader-election-release-on-timeout requires --leader-election-release-on-cancel" }
+    }
     if e.lock is .Custom && e.config.is_some() {
         fail Error { message: "custom election locks own their connection" }
     }
@@ -95,6 +102,12 @@ priv fn lock_available(e: LeaderElection, current: Option<ElectionRecord>, until
 
 priv fn obtain_lease(binding: Binding, e: LeaderElection, until: Option<u64>) -> u64
     needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    obtain_for_handoff(binding, e, until, .None)?
+}
+
+priv fn obtain_for_handoff(binding: Binding, e: LeaderElection, until: Option<u64>,
+    release: Option<view std.sync.Mutex<LeaseHandoff>>) -> u64
+    needs { ElectionLocks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let state = Observation {}
     let wait = until.is_some()
     loop {
@@ -108,11 +121,15 @@ priv fn obtain_lease(binding: Binding, e: LeaderElection, until: Option<u64>) ->
         } catch {
             Error { message, code, reason, .. } => {
                 if retryable(code) || (code == 0 && reason == "TransportError") { continue }
+                disarm_handoff(release)
                 if e.config.is_some() || !(e.lock is .Lease) { fail Error { message: "leader election request failed", code } }
                 fail Error { message: "leader election: $message", code, reason }
             },
             std.sys.IoError { .. } => continue,
-            std.json.Bad { .. } => fail Error { message: "leader election: invalid Lease response" },
+            std.json.Bad { .. } => {
+                disarm_handoff(release)
+                fail Error { message: "leader election: invalid Lease response" }
+            },
         }
         if success {
             if std.sys.Clock.now() - start >= e.deadline * 1_000_000_000 { fail lost_lease() }
@@ -134,7 +151,7 @@ priv fn renew_lease(binding: Binding, e: LeaderElection, acquired: u64,
         let budget = until.saturating_sub(std.sys.Clock.now())
         if budget == 0 { fail lost_lease() }
         start = try {
-            with_timeout(std.time.nanos(budget)) { obtain_lease(binding, e, .Some(until))? }
+            with_timeout(std.time.nanos(budget)) { obtain_for_handoff(binding, e, .Some(until), release)? }
         } catch {
             std.tasks.Timeout { .. } => fail lost_lease(),
             err => fail err,

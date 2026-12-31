@@ -19,6 +19,10 @@ type LeaderElection struct {
 	// ReleaseOnCancel permits a successor to start promptly after a graceful
 	// stop. All protected work must finish before its manager callback returns.
 	ReleaseOnCancel bool
+	// ReleaseOnTimeout also opts into voluntary release when a requested
+	// graceful stop exhausts its budget. The manager still returns the timeout
+	// and joins all protected work before trying to release. Requires ReleaseOnCancel.
+	ReleaseOnTimeout bool
 	// Warmup starts static caches, event sources and queues during election.
 	// Reconciliation and periodic work wait for leadership and cache sync.
 	Warmup bool
@@ -37,6 +41,9 @@ type LeaderElection struct {
 }
 
 func (e LeaderElection) validate(watch bool) error {
+	if e.ReleaseOnTimeout && !e.ReleaseOnCancel {
+		return fmt.Errorf("--leader-election-release-on-timeout requires --leader-election-release-on-cancel")
+	}
 	if e.Lock != nil && (e.ConfigMapLock || e.Config != nil) {
 		return fmt.Errorf("custom election lock cannot be combined with a built-in lock or election client")
 	}
@@ -100,11 +107,13 @@ func (e LeaderElection) obtain(ctx context.Context, api *apiClient, renewing boo
 		current, err := e.read(ctx, api)
 		if err == nil {
 			if renewing {
-				if err := checkLeaseWindow(ctx, time.Now()); err != nil {
-					return time.Time{}, err
-				}
+				// A GET that finishes on the same turn as a graceful timeout
+				// must still disarm release if it exposed a different owner.
 				if current == nil || current.Spec.Holder != e.Identity {
 					return time.Time{}, fmt.Errorf("leadership lost: Lease absent or holder changed")
+				}
+				if err := checkLeaseWindow(ctx, time.Now()); err != nil {
+					return time.Time{}, err
 				}
 			} else if current != nil && current.Spec.Holder != "" {
 				if observed == nil || current.Metadata.Version != observed.Metadata.Version || *current.Spec != *observed.Spec {
@@ -152,7 +161,10 @@ func (e LeaderElection) renew(ctx context.Context, api *apiClient, start time.Ti
 		if err != nil {
 			// Only a canceled renewal can hand an unexpired lease to the
 			// manager on shutdown. Loss and validation failures disarm it.
-			if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			// A wait returns context.Cause, whereas an interrupted transport
+			// may return context.Canceled. Never forward a different failure.
+			timeout := e.ReleaseOnTimeout && context.Cause(ctx) == errGracefulShutdownTimeout && errors.Is(err, errGracefulShutdownTimeout)
+			if ctx.Err() == context.Canceled && (errors.Is(err, context.Canceled) || timeout) {
 				return until
 			}
 			cancel(fmt.Errorf("leader election: %w", err))

@@ -95,6 +95,10 @@ pub fn Manager.options<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R
                 add_metrics_target(mut m, value, .None)?
                 continue
             },
+            "--concurrent-queue-metrics" => {
+                if arg != flag { fail Error { message: "unexpected value for --concurrent-queue-metrics" } }
+                m.concurrent_queue_metrics = true
+            },
             "--metrics-bind-address" => {
                 if value.is_empty() { fail Error { message: "empty metrics address" } }
                 m.metrics_address = value.clone()
@@ -146,6 +150,11 @@ pub fn Manager.options<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R
                 if arg != flag { fail Error { message: "unexpected election warmup argument" } }
                 has_timing = true
                 e.warmup = true
+            },
+            "--leader-election-release-on-timeout" => {
+                if arg != flag { fail Error { message: "unexpected release-on-timeout argument" } }
+                has_timing = true
+                e.release_on_timeout = true
             },
             "--leader-election-release-on-cancel" => {
                 if arg != flag { fail Error { message: "unexpected release-on-cancel argument" } }

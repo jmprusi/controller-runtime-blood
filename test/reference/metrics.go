@@ -62,6 +62,7 @@ func (l *lifecycle) metrics(w io.Writer) {
 	l.reconcileMetrics(w, family, snapshots)
 	l.workqueueMetrics(w, family)
 	l.webhooks.write(w, family)
+	l.certificates.write(w, family)
 	l.consistency.write(w, family)
 	l.rest.write(w, family)
 }

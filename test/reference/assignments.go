@@ -8,8 +8,6 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/util/workqueue"
-	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -69,10 +67,7 @@ func runAssignments(ctx context.Context, args []string) error {
 		logs = append(logs, assignmentLogPlan)
 	}
 	if ranked {
-		factory := func(string) workqueue.TypedRateLimitingInterface[assignmentKey] {
-			return priorityqueue.New[assignmentKey]("")
-		}
-		err = RegisterTypedConcurrent(&m, "assignments", resource, cfg, factory, projectAssignment, reconcileAssignment, logs...)
+		err = RegisterTypedBuiltinConcurrent(&m, "assignments", resource, cfg, ConcurrentPriority, projectAssignment, reconcileAssignment, logs...)
 	} else {
 		err = RegisterTyped(&m, "assignments", resource, cfg, projectAssignment, reconcileAssignment, logs...)
 	}

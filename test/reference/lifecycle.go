@@ -21,6 +21,7 @@ type lifecycle struct {
 	handoffs        map[sourceKey]*informerHandoff
 	initial         []*cacheSyncLimit
 	webhooks        *webhookMetrics
+	certificates    *certificateReads
 	warming         uint64
 	activation      <-chan struct{} // warm standby only, closed after acquisition
 	checks          probeChecks
@@ -129,7 +130,7 @@ func (l *lifecycle) serve(probes, metrics string, secure MetricsTLS, cancel cont
 	if err != nil {
 		return nil, fmt.Errorf("metrics: %w", err)
 	}
-	config, err := secure.tlsConfig(probes, metrics)
+	config, err := secure.tlsConfig(probes, metrics, l.certificates)
 	if err != nil {
 		return nil, err
 	}

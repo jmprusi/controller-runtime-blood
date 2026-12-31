@@ -16,6 +16,9 @@ type Controller struct {
 	// NewQueue supplies an independent non-priority scheduler to this
 	// manager registration. Requires shared, watched caches.
 	NewQueue QueueFactory
+	// BuiltinConcurrent selects the manager's FIFO or priority queue.
+	// Only these built-ins participate in ConcurrentQueueMetrics.
+	BuiltinConcurrent ConcurrentQueueMode
 	// NewConcurrentQueue replaces dispatch scheduling only for a watched,
 	// shared manager controller. See ConcurrentQueueFactory for its contract.
 	NewConcurrentQueue ConcurrentQueueFactory
@@ -120,8 +123,11 @@ func (r Mirror) after(ctx context.Context, obj *Object, patched bool) (reconcile
 }
 
 func (c Controller) validate() error {
+	if c.BuiltinConcurrent != 0 && (!c.BuiltinConcurrent.valid() || c.NewConcurrentQueue != nil || c.NewConcurrentPriorityQueue != nil) {
+		return fmt.Errorf("expected a single built-in concurrent queue")
+	}
 	if c.hasConcurrentQueue() && (c.NewQueue != nil || c.RateLimiter != nil || c.RetryDelay != nil ||
-		c.NewConcurrentQueue != nil && (c.Priority != nil || c.NewConcurrentPriorityQueue != nil)) {
+		c.Priority != nil && !c.concurrentRanked() || c.NewConcurrentQueue != nil && c.NewConcurrentPriorityQueue != nil) {
 		return fmt.Errorf("a concurrent queue cannot be combined with another queue, priority or limiter")
 	}
 	if c.RateLimiter != nil && c.RetryDelay != nil {

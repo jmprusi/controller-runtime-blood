@@ -319,6 +319,22 @@ The [control-plane test](../test/integration/envtest_release_test.go) passes
 the same Lease and child through upstream Go, Blood, the Go reference and
 standalone Greeting, then back to upstream Go.
 
+### Release after a timeout
+
+Set both `LeaderElection.release_on_cancel` and
+`LeaderElection.release_on_timeout` to request the same handoff when the
+[manager shutdown deadline](webhooks.md#set-a-manager-shutdown-deadline)
+expires. The CLI accepts `--leader-election-release-on-timeout` only
+alongside `--leader-election-release-on-cancel`. With no shutdown deadline
+the additional option has no effect.
+
+Both settings preserve the manager's timeout error. The second setting
+allows release after the manager joins its cancelled tasks. It does not
+grant authority after leadership loss or an unrelated failure.
+[Shared tests](../test/conformance/election_release_timeout_test.go)
+cover this contract. The [live comparison](../test/integration/envtest_webhook_drain_test.go)
+checks the holder during and after a blocked admission review.
+
 The [leader election protocol](https://pkg.go.dev/k8s.io/client-go/tools/leaderelection)
 cannot prevent a previously submitted write from reaching the API server.
 Keep reconciliation idempotent and use optimistic concurrency.

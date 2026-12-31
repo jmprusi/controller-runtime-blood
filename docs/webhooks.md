@@ -288,7 +288,7 @@ Admitted webhook requests can finish after shared caches close.
 Health checks, metrics and renewal of an acquired Lease continue while
 work finishes. A clean stop can release the Lease after tasks join.
 If the deadline expires, the manager cancels pending I/O, reports
-`graceful shutdown timeout` and leaves the Lease to expire. A callback
+`graceful shutdown timeout` and by default leaves the Lease to expire. A callback
 must still return when cancelled. The runtime cannot safely interrupt
 arbitrary application code. The optional final Lease release has its own
 short network timeout.
@@ -300,13 +300,22 @@ discovery, lost leadership and competing deadlines. The
 normal and expired paths with two simultaneous mTLS admissions and a
 real Kubernetes Lease.
 
-**Allow for a takeover delay after a timeout.** In this test, upstream
-controller-runtime with `LeaderElectionReleaseOnCancel` clears the holder
-and shortens the Lease to one second even after the deadline expires.
-The Blood manager and Go reference retain the holder and the existing
-30-second duration. The next replica may have to wait out the remaining
-duration since the last renewal. On clean shutdown, all three release
-the lock when configured.
+**Choose how a successor takes over.** With only
+`--leader-election-release-on-cancel`, the manager releases on a clean
+stop. After a timeout the next replica may wait for the remaining Lease
+duration. To also request release on timeout, set both flags.
+
+```sh
+--leader-election-release-on-cancel --leader-election-release-on-timeout
+```
+
+This matches the handoff observed with upstream `LeaderElectionReleaseOnCancel`
+when both reviews are still pending at the deadline. The operator still
+exits with an error. It attempts release only after cancelled tasks join.
+A fresh ownership check and a conditional update clear the holder and set
+the duration to one second. A lost Lease, expired renewal budget or
+failed update can leave the next replica waiting for normal expiry.
+See [Lease handoff](lifecycle.md#release-after-a-timeout) for the SDK options.
 
 ## Run a shutdown hook
 

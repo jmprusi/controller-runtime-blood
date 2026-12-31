@@ -161,6 +161,7 @@ priv fn metrics_text(state: Lifecycle) -> str from {} {
     runtime_metrics(mut out, state, samples)
     workqueue_metrics(mut out, state)
     webhook_metrics(mut out, state)
+    certificate_metrics(mut out, state)
     consistency_metrics(mut out, state)
     rest_metrics(mut out, state)
     for registered in state.application_metrics { append_metric_family(mut out, registered.family) }

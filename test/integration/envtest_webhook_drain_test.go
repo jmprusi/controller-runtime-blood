@@ -77,19 +77,37 @@ func holdAdmission(t *testing.T, address string, credentials *tls.Config, ns, ui
 }
 
 func TestKubernetesWebhookDrain(t *testing.T) {
-	compareKubernetesShutdown(t, "--webhook-drain-ms=4000", 4*time.Second, false, false)
+	compareKubernetesShutdown(t, "--webhook-drain-ms=4000", 4*time.Second, shutdownDrained)
 }
 
 func TestKubernetesGracefulShutdown(t *testing.T) {
-	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=4000", 4*time.Second, false, false)
+	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=4000", 4*time.Second, shutdownDrained)
 }
 
 func TestKubernetesGracefulTimeout(t *testing.T) {
-	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=450", 450*time.Millisecond, true, false)
+	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=450", 450*time.Millisecond, shutdownTimeout)
 }
 
-func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration, expire, ordered bool) {
+// The operator can choose upstream's forced-stop handoff. This still
+// returns an error to its supervisor and still holds leadership until
+// the grace period expires.
+func TestKubernetesReleaseOnTimeout(t *testing.T) {
+	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=450", 450*time.Millisecond, shutdownTimeoutRelease)
+}
+
+type shutdownScenario uint8
+
+const (
+	shutdownDrained shutdownScenario = iota
+	shutdownOrdered
+	shutdownTimeout
+	shutdownTimeoutRelease
+)
+
+func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration, scenario shutdownScenario) {
 	t.Helper()
+	ordered := scenario == shutdownOrdered
+	expire := scenario == shutdownTimeout || scenario == shutdownTimeoutRelease
 	cfg, _ := startControlPlane(t)
 	hosts := []string{"upstream", "reference", controllerLab, "greeting"}
 	if ordered {
@@ -162,6 +180,9 @@ func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration,
 					"--lease-duration=30", "--renew-deadline=15", "--retry-period=1", "--leader-election-release-on-cancel",
 					"--webhook-bind-address=" + address, option, "--metrics-bind-address=" + scrape,
 					"--tls-cert-file=" + file("tls.crt"), "--tls-key-file=" + file("tls.key"), "--webhook-client-ca-file=" + file("client-ca.crt")}
+				if scenario == shutdownTimeoutRelease {
+					flags = append(flags, "--leader-election-release-on-timeout")
+				}
 				if ordered {
 					flags = append([]string{"manager", "kubeconfig", "--watch", "--cache", "--share-informers",
 						"--controller=writer,lab.example/v1,Greeting," + c.ns + ",greeting", "--owns=writer,v1,ConfigMap",
@@ -214,6 +235,19 @@ func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration,
 				// deadline must cut the wait short and report the timeout.
 				start := time.Now()
 				run.signal()
+				// One third of the grace interval leaves both requests
+				// pending. A release at signal delivery would be too early.
+				select {
+				case <-run.done:
+					t.Fatalf("premature shutdown after %s: %v", time.Since(start), run.err)
+				case <-time.After(grace / 3):
+				}
+				held, err := leases.Get(ctx, lock, metav1.GetOptions{})
+				checkAPI(t, err)
+				if held.UID != before.UID || held.Spec.HolderIdentity == nil || *held.Spec.HolderIdentity != *holder ||
+					held.Spec.LeaseDurationSeconds == nil || *held.Spec.LeaseDurationSeconds != 30 {
+					t.Fatalf("leadership released while admission reviews were still draining: %+v", held.Spec)
+				}
 				select {
 				case <-run.done:
 					run.once.Do(run.kill)
@@ -224,12 +258,13 @@ func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration,
 				if run.err == nil || elapsed < grace*8/10 {
 					t.Fatalf("expected a grace timeout after %s, got %v after %s", grace, run.err, elapsed)
 				}
-				// Pin the distinct cancellation policies. The project keeps the
-				// original lease on timeout. Upstream cancels its elector and
-				// ReleaseOnCancel also applies to this forced stop.
+				// Preserve the safe default separately from the explicit
+				// upstream-style timeout handoff.
 				wantHolder, wantDuration := *holder, int32(30)
-				if binary == "upstream" {
+				if binary == "upstream" || scenario == shutdownTimeoutRelease {
 					wantHolder, wantDuration = "", 1
+				}
+				if binary == "upstream" {
 					if !strings.Contains(run.err.Error(), "within grace period") {
 						t.Fatalf("unexpected upstream shutdown: %v", run.err)
 					}

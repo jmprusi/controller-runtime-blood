@@ -54,6 +54,9 @@ pub struct Manager<R> {
     /// A shared shutdown deadline for watched work and admitted HTTPS requests. Zero disables it.
     pub graceful_shutdown_timeout_ms: u64 = 0,
     pub metrics_address: str = "0",
+    /// Publish aggregate workqueue metrics for built-in concurrent queues
+    /// on this manager's metrics listener. Custom drivers must opt in.
+    pub concurrent_queue_metrics: bool = false,
     priv application_metrics: Vec<RegisteredMetric> = [],
     priv metrics_targets: Vec<MetricsTarget> = [],
     /// One shared token bucket for ordinary API traffic, including discovery.

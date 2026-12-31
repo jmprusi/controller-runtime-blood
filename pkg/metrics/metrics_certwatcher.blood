@@ -1,0 +1,43 @@
+namespace controller_runtime
+
+// One pair per listener, combined into a single manager-local snapshot.
+// Count the initial load and each actual reload attempt, including failures.
+// Reusing the pinned identity or validating a client does not read the pair.
+priv struct CertificateReads {
+    attempts: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    failures: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+priv fn read_serving_pair(cfg: WebhookServer, reads: Option<view CertificateReads>) -> tls.TlsServer from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if cfg.reload_ms == 0 { return webhook_identity(cfg)? }
+    let .Some(count) = reads else { return webhook_identity(cfg)? }
+    counted_serving_pair(cfg, count)?
+}
+
+priv fn counted_serving_pair(cfg: WebhookServer, count: CertificateReads) -> tls.TlsServer from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let _ = count.attempts.fetch_add(1, .Release)
+    errdefer { let _ = count.failures.fetch_add(1, .Release) }
+    webhook_identity(cfg)?
+}
+
+priv fn certificate_counts(reads: CertificateReads) -> (u64, u64) {
+    // Snapshot failures first. Their release stores follow the corresponding
+    // attempts, so even concurrent reads cannot show more failures than reads.
+    let errors = reads.failures.load(.Acquire)
+    (reads.attempts.load(.Acquire), errors)
+}
+
+priv fn certificate_metrics(mut out: std.bytes.Bytes, state: Lifecycle) {
+    let (total, errors) = certificate_counts(state.certificates)
+    if state.webhooks is .Some(m) {
+        let (reads, failed) = certificate_counts(m.certificates)
+        errors += failed
+        total += reads
+    }
+    out.push_str("# HELP certwatcher_read_certificate_total Total number of certificate reads\n")
+    out.push_str("# TYPE certwatcher_read_certificate_total counter\ncertwatcher_read_certificate_total $total\n")
+    out.push_str("# HELP certwatcher_read_certificate_errors_total Total number of certificate read errors\n")
+    out.push_str("# TYPE certwatcher_read_certificate_errors_total counter\ncertwatcher_read_certificate_errors_total $errors\n")
+}

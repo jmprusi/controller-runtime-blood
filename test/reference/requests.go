@@ -221,6 +221,12 @@ func runRequests(ctx context.Context, args []string) error {
 			}
 			selector = value
 			continue
+		case "--concurrent-queue-metrics":
+			if arg != flag || m.ConcurrentQueueMetrics {
+				return fmt.Errorf("invalid or duplicate --concurrent-queue-metrics")
+			}
+			m.ConcurrentQueueMetrics = true
+			continue
 		case "--concurrent-queue", "--concurrent-priority-queue":
 			if concurrent || value != "requests" {
 				return fmt.Errorf("expected a single concurrent queue for requests")

@@ -104,7 +104,7 @@ test-typed-update: setup-envtest bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed update" -k "interceptor write" -k "interceptor patch"
 	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(TypedUpdate|PatchTransform)$$' -v ./integration
 
-test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
+test-metrics-tls: TEST_FLAGS := -run '^Test(CertWatcherMetrics|Metrics(TLS|AuthFilter|ExtraHandlers))$$'
 test-metrics-tls: test-go test-unit test-blood
 .PHONY: test-admission-target test-field-validation test-api-warnings
 
@@ -147,7 +147,7 @@ test-patch-status: test-go test-unit test-blood
 test-leader-metrics: TEST_FLAGS := -run '^TestLeaderElectionMetrics'
 test-snapshot: TEST_FLAGS := -run '^TestCachedSnapshot'
 test-snapshot: test-go test-unit test-blood
-test-webhook-metrics: TEST_FLAGS := -run '^TestWebhookMetrics'
+test-webhook-metrics: TEST_FLAGS := -run '^Test(WebhookMetrics|CertWatcherMetrics)'
 test-webhook-client-auth: TEST_FLAGS := -run '^TestWebhookClientAuth'
 test-webhook-client-auth: test-go test-unit test-blood
 test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks|GracefulShutdownTimeout|AdmissionLogConstructor)'
@@ -253,8 +253,8 @@ test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)
 test-warmup: test-go test-unit test-blood
 test-election: TEST_FLAGS := -run '^Test(ManagerElection|LeaderElection|ControllerElection)'
 test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch)|ControllerRuntimeMetrics|WorkqueueMetrics|WebhookMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
-test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|WebhookMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
-test-workqueue-metrics: TEST_FLAGS := -run '^TestWorkqueueMetrics'
+test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-workqueue-metrics: TEST_FLAGS := -run '^Test(WorkqueueMetrics|ConcurrentQueueMetrics)'
 test-metrics test-workqueue-metrics test-webhook-metrics test-leader-metrics: test-go test-unit test-blood
 test-manager test-election test-observability test-owns test-results test-informers test-reader test-dynamic: test-go test-unit test-blood
 	go test -C test -tags=parity -count=1 -v $(TEST_FLAGS) ./integration

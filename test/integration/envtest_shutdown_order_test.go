@@ -22,7 +22,7 @@ import (
 // the cache streams disappear. This orders the observations without
 // comparing timestamps or relying on TCP disconnect scheduling.
 func TestKubernetesShutdownOrder(t *testing.T) {
-	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=9000", 9*time.Second, false, true)
+	compareKubernetesShutdown(t, "--graceful-shutdown-timeout-ms=9000", 9*time.Second, shutdownOrdered)
 }
 
 type shutdownRead struct {

@@ -88,7 +88,7 @@ priv fn clean_fixtures(mut api: controller_runtime.ApiClient, installed: Vec<con
     fixture_file("meter.json", INITIAL_TAG.replace("Tag", "Meter").replace("tags", "meters"))?
     let scoped = controller_runtime.envtest.CRDInstallOptions { paths: ["manifests/30-extra.json", "meter.json"], error_if_path_missing: true }
     let uid = controller_runtime.envtest.with_crds<str>(mut api, scoped) { mut client, move fixtures =>
-        try check_meter(mut client, fixtures)
+        try check_meter(mut client, fixtures, 1, 0)
     }?
     if uid != before.metadata.uid { fail lost }
     stage = 48
@@ -97,13 +97,36 @@ priv fn clean_fixtures(mut api: controller_runtime.ApiClient, installed: Vec<con
     if tag.metadata.deleting.is_some() || tag.metadata.uid != before.metadata.uid { fail lost }
 }
 
-priv fn check_meter(mut client: controller_runtime.ApiClient, fixtures: Vec<controller_runtime.Object>) -> str from {}
+// Combine an in-memory definition with a file for an existing resource.
+// The inline CRD must be discovered first. Scoped cleanup owns only that UID.
+priv fn check_inline_crds(mut api: controller_runtime.ApiClient, tag_uid: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected mixed CRD installation" }
+    let crd = controller_runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
+    let options = controller_runtime.envtest.CRDInstallOptions {
+        definitions: [INITIAL_TAG.replace("Tag", "Meter").replace("tags", "meters")],
+        paths: ["manifests/30-extra.json"], error_if_path_missing: true,
+    }
+    let kept = controller_runtime.envtest.with_crds<str>(mut api, options) { mut client, move fixtures =>
+        try check_meter(mut client, fixtures, 0, 1)
+    }?
+    if kept != tag_uid { fail bad }
+    wait_absent(mut api, crd, "meters.lab.example")?
+    let tag = api.get_object(crd, "tags.lab.example")? ?? fail bad
+    if tag.metadata.deleting.is_some() || tag.metadata.uid != tag_uid { fail bad }
+}
+
+priv fn check_meter(mut client: controller_runtime.ApiClient, fixtures: Vec<controller_runtime.Object>, meter_at: u64, tag_at: u64)
+    -> str from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { controller_runtime.Error } {
     let crd = controller_runtime.Resource { version: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition" }
-    let meter = client.get_object(crd, "meters.lab.example") ?? fail controller_runtime.Error { message: "CRD query failed" }
-    if fixtures.len() != 2 || fixtures[1].metadata.name != "meters.lab.example" || meter.is_none() {
-        fail controller_runtime.Error { message: "expected a scoped CRD" }
-    }
-    fixtures[0].metadata.uid.clone()
+    let bad = controller_runtime.Error { message: "unexpected scoped CRD or order" }
+    let found = client.get_object(crd, "meters.lab.example") ?? fail controller_runtime.Error { message: "CRD query failed" }
+    let .Some(meter) = found else { fail bad }
+    if fixtures.len() != 2 || fixtures[meter_at].metadata.name != "meters.lab.example" ||
+       fixtures[meter_at].metadata.uid.is_empty() || fixtures[meter_at].metadata.uid != meter.metadata.uid ||
+       fixtures[tag_at].metadata.name != "tags.lab.example" { fail bad }
+    fixtures[tag_at].metadata.uid.clone()
 }

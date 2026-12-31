@@ -144,7 +144,7 @@ pub fn WebhookServer.run_requests(cfg: WebhookServer)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, WebhookHTTP }
     fails { Error } {
     if cfg.drain_ms != 0 { fail Error { message: "webhook drain requires a co-hosted manager" } }
-    let BoundWebhook { listener, server } = move bind_webhook(cfg)?
+    let BoundWebhook { listener, server } = move bind_webhook(cfg, .None)?
     defer close_serving_identity(move server)
     defer std.sys.Net.close_quiet(move listener)
     run_webhook(listener, server, .None)?
@@ -155,7 +155,7 @@ priv linear struct BoundWebhook {
     listener: std.os.Fd,
 }
 
-priv fn bind_webhook(cfg: WebhookServer) -> BoundWebhook from { cfg }
+priv fn bind_webhook(cfg: WebhookServer, reads: Option<view CertificateReads>) -> BoundWebhook from { cfg, reads }
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Error } {
     if cfg.reload_ms > 86_400_000 { fail Error { message: "TLS reload interval must not exceed 24 hours" } }
     let address = webhook_address(cfg)?
@@ -167,13 +167,13 @@ priv fn bind_webhook(cfg: WebhookServer) -> BoundWebhook from { cfg }
             ?? fail Error { message: "invalid webhook client CA bundle" }
         clients = .Some(roots)
     }
-    let server = try { webhook_identity(cfg)? } catch {
+    let server = try { read_serving_pair(cfg, reads)? } catch {
         std.sys.IoError { .. } => fail Error { message: "unable to read webhook TLS certificate and key" },
         err => fail err,
     }
     errdefer tls.TlsServer.close(move server)
     let listener = listen_webhook(address)?
-    BoundWebhook { server: serving_identity(cfg, move server, move clients), listener }
+    BoundWebhook { server: serving_identity(cfg, move server, move clients, reads), listener }
 }
 
 priv fn run_webhook(listener: std.os.Fd, server: ServingIdentity, metrics: Option<view WebhookMetrics>)

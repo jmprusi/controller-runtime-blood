@@ -81,6 +81,19 @@ shared compiler caches outside the checkout alone. To see the Go cache
 locations, run `go env GOCACHE GOMODCACHE`. Blood can report candidate
 cache removals with `.tools/blood/blood cache prune --dry-run`.
 
+To keep a long Go comparison run’s build cache inside the checkout,
+set `GOCACHE` for that run. Use the same setting for subsequent test
+commands to reuse the compiled packages. The first run starts cold.
+
+```sh
+GOCACHE="$PWD/.build/gocache" make verify
+GOCACHE="$PWD/.build/gocache" make verify-live
+make clean
+```
+
+This removes the project cache along with the other generated outputs.
+It leaves the shared Go build cache and downloaded modules in place.
+
 ## Change a behavior
 
 1. Identify the upstream version and observable behavior being compared.

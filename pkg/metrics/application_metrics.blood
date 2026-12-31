@@ -71,7 +71,7 @@ priv fn new_metric(kind: MetricKind, name: str, help: str, labels: Vec<str>, bou
         fail Error { message: "invalid application metric descriptor" }
     }
     for prefix in ["controller_runtime_", "mirror_", "workqueue_", "leader_election_", "rest_client_",
-                   "client_go_", "process_", "go_", "promhttp_"] {
+                   "certwatcher_", "client_go_", "process_", "go_", "promhttp_"] {
         if name.starts_with(prefix) { fail Error { message: "reserved application metric prefix" } }
     }
     let seen = Map.new<str, bool>()

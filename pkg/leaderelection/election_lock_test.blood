@@ -48,14 +48,15 @@ priv fn exercise_custom_lock(state: std.sync.Mutex<Option<ElectionRecord>>, e: L
         let renewal = lease_body(e, .Some(first), true, "2026-01-02T03:04:06.000000Z")?
         custom_lock_write(e, renewal)?
         assert (try custom_lock_write(e, renewal)).is_err()
-        release_custom_lock(e)?
+        assert (try release_custom_lock(e, 0)).is_err()
+        release_custom_lock(e, std.u64.MAX)?
         let .Some(free) = custom_lock_read(e)? else { assert false; return }
         assert free.holder.is_empty() && free.duration == 1 && free.transitions == 0
         let next = lease_body(e, .Some(free), false, stamp)?
         custom_lock_write(e, next)?
         let successor = e.clone()
         successor.identity = "other"
-        release_custom_lock(successor)?
+        release_custom_lock(successor, std.u64.MAX)?
         let .Some(active) = custom_lock_read(e)? else { assert false; return }
         assert active.holder == "replica" && active.transitions == 1
     }

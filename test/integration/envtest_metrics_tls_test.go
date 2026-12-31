@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -111,6 +112,9 @@ func TestKubernetesMetricsTLS(t *testing.T) {
 			trusted := connection(&good, tls.VersionTLS13)
 			defer trusted.CloseIdleConnections()
 			url := "https://" + address + "/metrics"
+			// A manager may export process-wide counters. Observe deltas
+			// across rotations without assuming a fresh upstream registry.
+			var reads, failures float64
 			scrape := func(want rotationLeaf, requireSuccess bool) (bool, string) {
 				t.Helper()
 				response, err := trusted.Get(url)
@@ -127,6 +131,26 @@ func TestKubernetesMetricsTLS(t *testing.T) {
 				parser := expfmt.NewTextParser(model.LegacyValidation)
 				families, err := parser.TextToMetricFamilies(response.Body)
 				checkAPI(t, err)
+				counter := func(name, help string) float64 {
+					t.Helper()
+					family := families[name]
+					if family == nil || family.GetType().String() != "COUNTER" || family.GetHelp() != help ||
+						len(family.GetMetric()) != 1 || len(family.GetMetric()[0].GetLabel()) != 0 ||
+						family.GetMetric()[0].GetCounter() == nil {
+						t.Fatalf("expected one unlabelled counter %s", name)
+					}
+					n := family.GetMetric()[0].GetCounter().GetValue()
+					if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) {
+						t.Fatalf("invalid certificate counter %s: %v", name, n)
+					}
+					return n
+				}
+				r := counter("certwatcher_read_certificate_total", "Total number of certificate reads")
+				f := counter("certwatcher_read_certificate_errors_total", "Total number of certificate read errors")
+				if r <= 0 || r < reads || f < failures || f > r {
+					t.Fatalf("invalid certificate reads/errors %g/%g after %g/%g", r, f, reads, failures)
+				}
+				reads, failures = r, f
 				workers, success := false, false
 				for _, family := range []string{"max_concurrent_reconciles", "reconcile_total"} {
 					for _, row := range families["controller_runtime_"+family].GetMetric() {
@@ -159,13 +183,25 @@ func TestKubernetesMetricsTLS(t *testing.T) {
 					t.Fatal("failed TLS handshake timed out")
 				}
 			}
+			priorReads, priorFailures := reads, failures
 			publishWebhookSecret(t, dir, "mismatch", replacement.cert, initial.key)
 			time.Sleep(3 * interval)
 			if ok, why := scrape(initial, false); !ok {
 				t.Fatalf("invalid pair displaced working certificate: %s", why)
 			}
+			awaitOperator(t, run, "failed serving identity reload", func() (bool, string) {
+				if ok, why := scrape(initial, false); !ok {
+					return false, why
+				}
+				return reads > priorReads && failures > priorFailures,
+					fmt.Sprintf("reads/errors %g/%g, previously %g/%g", reads, failures, priorReads, priorFailures)
+			})
+			readsAtFailure := reads
 			publishWebhookSecret(t, dir, "v2", replacement.cert, replacement.key)
 			awaitOperator(t, run, "metrics certificate rotation", func() (bool, string) { return scrape(replacement, false) })
+			if reads <= readsAtFailure {
+				t.Fatal("new serving identity without a new certificate read")
+			}
 			root := upstreamGreeting()
 			root.SetName("after-rotation")
 			root.SetNamespace(c.ns)

@@ -3,6 +3,7 @@ namespace controller_runtime
 // Only fixed, trusted routes become label values. The untrusted request
 // path is used for exact lookup and never retained.
 priv struct WebhookMetrics {
+    certificates: CertificateReads = CertificateReads {},
     drain: Option<view WebhookDrain> = .None,
     paths: Vec<str>,
     samples: Vec<std.sync.Mutex<WebhookSample>>,

@@ -68,7 +68,7 @@ func (e LeaderElection) clientError(action string, err error) error {
 	if e.Config == nil && !e.ConfigMapLock && e.Lock == nil {
 		return err
 	}
-	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, errGracefulShutdownTimeout} {
 		if errors.Is(err, cause) {
 			return cause
 		}

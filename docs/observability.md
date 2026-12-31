@@ -328,7 +328,7 @@ accept 1 to 32 strictly increasing finite bounds and supply `+Inf`.
 Metric and label names use ASCII letters, digits and underscores, up to 96
 bytes. A digit or `__` cannot start a name. The histogram label `le` and
 the prefixes `controller_runtime_`, `mirror_`, `workqueue_`, `leader_election_`,
-`rest_client_`, `client_go_`, `process_`, `go_` and `promhttp_` are reserved.
+`rest_client_`, `client_go_`, `certwatcher_`, `process_`, `go_` and `promhttp_` are reserved.
 Help text must contain 1 to 512 bytes. Each label value is limited to 256
 bytes and the combined escaped label pairs to 512 bytes.
 
@@ -377,6 +377,28 @@ A missing or mismatched replacement leaves the last working pair active.
 The [live comparison](../test/integration/envtest_metrics_tls_test.go) rotates
 a projected Secret and checks rejected callers, the new certificate,
 controller progress and Prometheus metrics.
+
+### Watch serving certificate reloads
+
+Use the manager’s metrics endpoint to check whether the serving pair can
+still be read from its mounted files.
+
+| Counter | When it increases |
+| --- | --- |
+| `certwatcher_read_certificate_total` | Each attempted load for a reload-enabled listener, including the initial pair |
+| `certwatcher_read_certificate_errors_total` | A read, parse or validation failure during that load |
+
+The two counters combine the manager’s HTTPS metrics and webhook
+listeners. They have no labels. An invalid replacement increments both
+counters and leaves the previous certificate in use. With no reload-enabled
+listeners both counters stay at zero. A failed client TLS
+handshake alone is not a serving certificate read error.
+
+The native servers check files on the next handshake after the interval.
+An idle listener may show no new reads until a client connects. Upstream
+can also poll in the background. The [live test](../test/integration/envtest_metrics_tls_test.go)
+checks that a mismatched key raises both counters and a corrected
+replacement reaches the next authenticated scrape.
 
 ### Delegate scrape permissions to Kubernetes
 
@@ -505,10 +527,9 @@ histogram_quantile(0.95,
   sum by (controller, le) (rate(controller_runtime_reconcile_time_seconds_bucket[5m])))
 ```
 
-The default dispatcher exports the queue series below. The concurrent
-FIFO and priority drivers keep [controller metrics](../test/conformance/concurrent_priority_test.go)
-and own their queue instrumentation. They do not publish `workqueue_*`
-series through the default dispatcher.
+The default dispatcher exports the queue series below. Concurrent
+drivers keep [controller metrics](../test/conformance/concurrent_priority_test.go)
+and can [opt in to queue measurements](#measure-concurrent-queues).
 
 The [workqueue metrics](../pkg/metrics/metrics_queue.blood) use both
 `controller` and `name` for the registration. `workqueue_depth` also has a
@@ -531,6 +552,39 @@ The two duration histograms each have 12 finite bounds from 10 ns through
 ages at scrape time. Upstream updates those gauges periodically.
 [Live tests](../test/integration/envtest_queue_metrics_test.go) compare all seven
 families, queue order and the effects of a delayed requeue.
+
+### Measure concurrent queues
+
+Enable the metrics listener and pass `--concurrent-queue-metrics` along
+with a built-in concurrent queue. For example, add these flags to the
+watched requests example.
+
+```sh
+--concurrent-queue=requests --metrics-bind-address=127.0.0.1:8080 --concurrent-queue-metrics
+```
+
+In Blood set `manager.concurrent_queue_metrics = true`. The manager
+measures its built-in FIFO and priority drivers. Custom drivers remain
+responsible for their own instrumentation. Without this option,
+concurrent registrations expose only the controller series by default.
+
+All seven queue families use the registration name. A typed stage gets
+its own row, such as `assignments/typed`, separate from the
+`assignments` projection. Depth uses one `priority=""` series for all
+ready classes, matching the public client-go metrics provider. Upstream's
+default priority provider also distinguishes classes. To compare depth,
+sum that provider's series by controller and name.
+
+Adding an active key reserves one follow-up. The first such offer
+increases depth immediately, even when a worker still holds the key.
+Duplicates leave the count and original wait time intact. Delayed offers
+count as retries when requested and enter ready depth when due, even if
+every worker is busy. A FIFO queue also counts an explicit `AddAfter(0)`
+as a retry. A priority queue counts only positive delays.
+[Shared cases](../test/conformance/concurrent_queue_metrics_test.go)
+check blocked workers, typed stages, coalescing and timer delivery.
+
+### Webhook measurements
 
 Cohosted webhooks can expose three additional metric families on the
 manager's metrics listener. Set `WebhookServer.metric_paths` in Blood
