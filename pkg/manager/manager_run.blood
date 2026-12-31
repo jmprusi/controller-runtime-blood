@@ -111,7 +111,7 @@ priv fn run_subscription<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
         // can exit without closing the long-lived watch stream.
         let emitter = RequestEmitter {
             sync_source: entry.config.sync_source, watch_registry: entry.config.watch_registry,
-            context_values: .Some(lifecycle.context_values),
+            context_values: .Some(lifecycle.context_values), source_base: source_context(lifecycle, i),
             name: entry.name, target: entry.config.resource, updates: feed_channel(shared, i),
             reader: if reads_cache(entry.reconciler.predicate()) { .Some(CacheReader { feeds: shared, id: i }) } else { .None },
         }

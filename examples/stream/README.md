@@ -89,6 +89,11 @@ Run the operator as the restricted service account. Stop it with Ctrl+C.
   --kubeconfig="${LAB_WORKER:?set the disposable controller kubeconfig}"
 ```
 
+For a per-attempt shard field, add
+`--log-reconciles --log-constructor=assignments/typed,shard`. The
+[log constructor](src/managed.blood) selects the decimal shard number.
+The typed logger omits the rest of the assignment key.
+
 In a second terminal, submit an assignment and inspect the target.
 
 ```sh

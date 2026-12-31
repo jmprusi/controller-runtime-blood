@@ -1,0 +1,132 @@
+namespace controller_runtime
+
+/// Register list defaulting for an item GVK. Like a generated Kubernetes list
+/// defaulter, this visits each item with the source version's object defaults.
+/// Without this option decode_versioned only defaults standalone objects.
+pub fn Scheme.default_items(mut scheme: Scheme, version: str, kind: str) fails { Error } {
+    let index = scheme_index(scheme, version, kind)?
+    scheme.entries[index].default_items = true
+}
+
+/// Decode one detached self-describing JSON or Kubernetes protobuf document.
+/// Default the source, then convert to the registered target version. A list
+/// uses its registered collection kind and preserves omitted item TypeMeta,
+/// ordering and pagination. The byte limit covers input and output.
+pub fn Scheme.decode_versioned(scheme: Scheme, data: [u8], target: str, limit: u64)
+    -> Unstructured from {} fails { Error, std.json.Bad } {
+    let bound = std.num.min(limit, 64 * 1024 * 1024)
+    let input = Unstructured.from_wire(data, bound)?
+    let source = wire_type(input.json)?
+    for entry in scheme.entries {
+        let t = entry.descriptor
+        if source.version != t.version || (source.kind != t.kind && source.kind != t.list_kind) { continue }
+        // Check the conversion even for an empty list.
+        let end = scheme.entries[scheme_index(scheme, target, t.kind)?]
+        if entry.hub != end.hub { fail Error { message: "unsupported target version" } }
+        let doc = std.json.Cursor.new(input.json)
+        scheme_check_metadata(doc, source.kind == t.list_kind)?
+        if source.kind == t.kind {
+            let raw = scheme_decode_value(scheme, entry, end, input.json, true)?
+            if raw.len() > bound { fail Error { message: "converted object exceeds document limit" } }
+            return Unstructured { json: move raw }
+        }
+        let out = std.text.Builder.new()
+        scheme_decode_list(mut out, scheme, entry, end, doc, bound)?
+        // Recheck combined depth after nesting callback output under items.
+        let raw = std.text.Builder.finish(move out)
+        let _ = document(raw)?
+        return Unstructured { json: move raw }
+    }
+    fail Error { message: "unregistered object or collection type" }
+}
+
+// Detached objects need not be persisted. Check the shape of the identity
+// and paging fields when supplied, without imposing a resource schema.
+priv fn scheme_check_metadata(doc: std.json.Cursor, list: bool) fails { Error, std.json.Bad } {
+    let .Some(meta) = doc.opt_field("metadata")? else { return }
+    if !(meta.kind()? is .Object) { fail Error { message: "expected object metadata" } }
+    let _ = meta.opt_str("resourceVersion")?
+    if list {
+        let _ = meta.opt_str("continue")?
+        if meta.opt_field("remainingItemCount")? is .Some(count) && count.as_u64()? > 9223372036854775807 {
+            fail Error { message: "invalid remainingItemCount" }
+        }
+    } else {
+        let _ = meta.opt_str("uid")?
+        let _ = meta.opt_str("name")?
+        let _ = meta.opt_str("namespace")?
+    }
+}
+
+priv fn scheme_decode_value(scheme: Scheme, entry: SchemeEntry, end: SchemeEntry, raw: str, defaults: bool)
+    -> str from {} fails { Error, std.json.Bad } {
+    if defaults && entry.defaults.is_some() {
+        let first = scheme_step(raw, entry, entry, entry.defaults)?
+        if entry.descriptor.version == end.descriptor.version { return move first }
+        return scheme_convert_checked(scheme, first, entry, end)?
+    }
+    scheme_check(raw, entry)?
+    scheme_convert_checked(scheme, raw, entry, end)?
+}
+
+// The collection supplies only absent fields. Never mask a conflicting or
+// malformed item type; callbacks always receive complete source TypeMeta.
+priv fn scheme_decode_item(scheme: Scheme, entry: SchemeEntry, row: std.json.Cursor, end: SchemeEntry)
+    -> str from {} fails { Error, std.json.Bad } {
+    if !(row.kind()? is .Object) { fail Error { message: "expected a collection item" } }
+    scheme_check_metadata(row, false)?
+    let version = row.get_field("apiVersion")?
+    let kind = row.get_field("kind")?
+    let t = entry.descriptor
+    if version is .Some(v) && v.as_str()? != t.version { fail Error { message: "unexpected list item version" } }
+    if kind is .Some(k) && k.as_str()? != t.kind { fail Error { message: "unexpected list item kind" } }
+    if t.version == end.descriptor.version && entry.validate.is_none() &&
+            (!entry.default_items || entry.defaults.is_none()) { return review_raw(row)? }
+    let item = Unstructured { json: review_raw(row)? }
+    if version.is_none() { item.set_nested_json(["apiVersion"], std.json.encode(t.version))? }
+    if kind.is_none() { item.set_nested_json(["kind"], std.json.encode(t.kind))? }
+    let output = Unstructured { json: scheme_decode_value(scheme, entry, end, item.json, entry.default_items)? }
+    if version.is_none() { let _ = output.remove_nested(["apiVersion"])? }
+    if kind.is_none() { let _ = output.remove_nested(["kind"])? }
+    move output.json
+}
+
+priv fn scheme_append(mut out: std.text.Builder, text: str, limit: u64) fails { Error } {
+    if text.len() > limit - out.len() { fail Error { message: "converted collection exceeds document limit" } }
+    out.push_str(text)
+}
+
+priv fn scheme_decode_list(mut out: std.text.Builder, scheme: Scheme, entry: SchemeEntry,
+    end: SchemeEntry, doc: std.json.Cursor, bound: u64) fails { Error, std.json.Bad } {
+    let target = end.descriptor
+    let cursor = doc
+    let found = false
+    scheme_append(mut out, "{", bound)?
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if out.len() > 1 { scheme_append(mut out, ",", bound)? }
+        scheme_append(mut out, std.json.encode(key), bound)?
+        scheme_append(mut out, ":", bound)?
+        if key == "kind" { scheme_append(mut out, std.json.encode(target.list_kind), bound)? }
+        else if key == "apiVersion" { scheme_append(mut out, std.json.encode(target.version), bound)? }
+        else if key == "items" {
+            found = true
+            let rows = field.value
+            if rows.kind()? is .Null { scheme_append(mut out, "null", bound)?; continue }
+            if !(rows.kind()? is .Array) { fail Error { message: "expected a collection items array" } }
+            scheme_append(mut out, "[", bound)?
+            let comma = false
+            loop {
+                let .Some(row) = rows.next_elem()? else { break }
+                if comma { scheme_append(mut out, ",", bound)? }
+                let value = scheme_decode_item(scheme, entry, row, end)?
+                scheme_append(mut out, value, bound)?
+                comma = true
+            }
+            scheme_append(mut out, "]", bound)?
+        } else { scheme_append(mut out, review_raw(field.value)?, bound)? }
+    }
+    if !found { fail Error { message: "missing collection items" } }
+    scheme_append(mut out, "}", bound)?
+}

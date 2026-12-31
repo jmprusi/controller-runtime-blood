@@ -1,0 +1,69 @@
+namespace controller_runtime
+
+@derive(std.Json)
+priv struct ContextSettings { label: str, tokens: Vec<str> }
+
+test "manager context factory builds each group once and snapshots independent typed values" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let m = Manager.requests()
+    m.set_base_context<RequestController, ContextSettings> { group =>
+        let _ = calls.fetch_add(1, .SeqCst)
+        let label = match group { .AllReplicas => "all", .Leader => "primary", .Warmup => "warm" }
+        ContextSettings { label, tokens: ["first"] }
+    }?
+    let again = try m.set_base_context<RequestController, str> { _ =>
+        let _ = calls.fetch_add(1, .SeqCst)
+        "unexpected"
+    }
+    assert again.is_err()
+    m.register_request("ctx", Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""))?
+    let state = managed_lifecycle(m)
+    let next = managed_lifecycle(m)
+    assert calls.load(.SeqCst) == 3
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        assert api.base_context<ContextSettings>()?.is_none()
+        api.runnable_context = .Some(state)
+        api.runnable_group = .AllReplicas
+        let .Some(first) = api.base_context<ContextSettings>()? else { assert false; return }
+        assert first.label == "all"
+        first.tokens.push("local")
+        let .Some(second) = api.base_context<ContextSettings>()? else { assert false; return }
+        assert second.tokens.len() == 1 && second.tokens[0] == "first"
+        api.runnable_group = .Leader
+        let .Some(leader) = api.base_context<ContextSettings>()? else { assert false; return }
+        assert leader.label == "primary"
+        assert next.group_contexts.is_some()
+        api.runnable_context = .None
+        assert api.base_context<ContextSettings>()?.is_none()
+    }
+}
+
+test "manager context separates warmup sources from leader workers and matches typed observers" {
+    let m = Manager.requests()
+    m.share_informers = true
+    m.add_runnable("unrelated", true)?
+    let _ = m.register_typed<str>("work", route_source("8001"), TypedController {})?
+    m.add_shutdown_hook("cleanup", false)?
+    m.register_request("extra", Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""))?
+    let _ = m.register_typed<str>("hot", route_source("8001"), TypedController {})?
+    m.set_controller_election("work", .All)?
+    m.set_controller_election("hot", .Warm)?
+    m.elect(LeaderElection { identity: "test", ns: "locks", id: "worker" })?
+    m.set_base_context<RequestController, str> { group =>
+        match group { .AllReplicas => "all", .Leader => "primary", .Warmup => "warm" }
+    }?
+    let state = managed_lifecycle(m)
+    assert decode_base<str>(source_context(state, 0))? == .Some("all")
+    assert decode_base<str>(source_context(state, 1))? == .Some("primary")
+    assert decode_base<str>(source_context(state, 2))? == .Some("warm")
+    assert decode_base<str>(worker_context(state, 0))? == .Some("all")
+    assert decode_base<str>(worker_context(state, 1))? == .Some("primary")
+    assert decode_base<str>(worker_context(state, 2))? == .Some("primary")
+    assert decode_base<str>(worker_context(state, 3))? == .Some("all")
+    assert decode_base<str>(worker_context(state, 4))? == .Some("primary")
+    assert worker_context(state, 5).is_none()
+}

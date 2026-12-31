@@ -3,6 +3,7 @@
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
 - [Read admission context and customize the HTTP server](#read-admission-context-and-customize-the-http-server)
+- [Return a custom HTTP response](#return-a-custom-http-response)
 - [Set a manager shutdown deadline](#set-a-manager-shutdown-deadline)
 - [Run a shutdown hook](#run-a-shutdown-hook)
 - [Finish pending admissions during shutdown](#finish-pending-admissions-during-shutdown)
@@ -145,6 +146,39 @@ local executables.
 The independent [`--webhook-files` example](../test/conformance/webhook_files_test.go)
 shows a method fallback, explicit OPTIONS and PROPFIND routes, and a
 single-segment HEAD override. It echoes routing data and never opens a file.
+
+## Return a custom HTTP response
+
+A mux handler returns a `WebhookResponse`. JSON is the default media
+type. To signal temporary backpressure with UTF-8 text, return a bounded
+retry interval in seconds.
+
+```blood
+controller_runtime.WebhookResponse {
+    code: 429, media: .Text, body: "busy\n",
+    headers: [controller_runtime.WebhookField { key: "Retry-After", value: "3" }],
+}
+```
+
+The server accepts 200, 201, 202, 204 and 400–599. A 204 response needs an
+empty body and has no media type or content length. HEAD reports the byte
+length of the corresponding body and sends no body. A custom status, text
+media or application headers limit the response body to 3 MiB. A plain 200
+JSON review keeps its existing behavior.
+
+Use up to 16 distinct fields with a combined limit of 4,096 bytes including
+separators. Names are case-insensitive, up to 64 bytes. Values must be
+nonempty printable ASCII up to 512 bytes, without surrounding spaces.
+Supported fields include `Cache-Control`, `ETag`, `Retry-After` (0–86400
+seconds), `X-Result`, `X-Worker`, `X-Request-ID`, `X-Correlation-ID` and
+`X-App-*`. The transport controls framing. Invalid output produces an empty
+500 response and discards all application headers before writing anything.
+
+Add `--webhook-responses` to the Greeting example's TLS flags and try
+`GET /webhook/responses/text`, `HEAD /webhook/responses/accepted` or
+`GET /webhook/responses/busy`. See the [example](../examples/greeting/src/webhook_responses.blood),
+[validation rules](../pkg/webhook/webhook_response.blood) and
+[mutual TLS comparison](../test/integration/envtest_webhook_responses_test.go).
 
 ## Set a manager shutdown deadline
 

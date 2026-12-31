@@ -45,6 +45,9 @@ priv fn observe_delivery(mut api: controller_runtime.ApiClient, ns: str, key: De
     let index = key.shard
     let tag = if index < 0 { "gone" } else { "$index" }
     try {
+        if api.base_context<ChannelSettings>()?.is_some() {
+            fail controller_runtime.Error.terminal("pooled transport inherited callback context")
+        }
         let _ = api.get_object(root, "gated-$name-$tag")?
         Result.Ok(controller_runtime.ReconcileResult {})
     } catch {
@@ -64,6 +67,10 @@ priv layer DeliveryWorkers(route: controller_runtime.TypedRoute<Delivery>,
         route.run_managed_with_context(api, input, name) { key, logger =>
             try {
                 let ns = logger.context_value("namespace") ?? fail controller_runtime.Error.terminal("missing typed manager context")
+                let base = logger.base_context<ChannelSettings>() ?? .None
+                if !(base is .Some(settings) && settings.namespace_name == ns && settings.group == "leader") {
+                    fail controller_runtime.Error.terminal("missing typed group context")
+                }
                 clients.with_client<Result<controller_runtime.ReconcileResult, controller_runtime.Error>> { mut session =>
                     observe_delivery(mut session, ns, key)
                 }?
@@ -84,6 +91,10 @@ priv fn serve_typed_builder(endpoint: str, ns: str)
     let manager = controller_runtime.Manager.new<SyncFeed>()
     manager.share_informers = true
     manager.context_values.insert("namespace", ns.clone())
+    manager.set_base_context<SyncFeed, ChannelSettings> { group =>
+        let value = match group { .Leader => "leader", .AllReplicas => "replica", .Warmup => "warmup" }
+        ChannelSettings { namespace_name: ns.clone(), group: value }
+    }?
     let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
     let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
     config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?

@@ -16,6 +16,7 @@ priv struct SchemeEntry {
     to_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
     from_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
     defaults: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
+    default_items: bool = false,
 }
 
 /// A local table of resource kinds and pure callbacks. Conversion never
@@ -145,8 +146,16 @@ pub fn Scheme.convert(scheme: Scheme, raw: str, target: str) -> str from {} fail
     let end = scheme.entries[scheme_index(scheme, target, kind)?]
     if start.hub != end.hub { fail Error { message: "unsupported target version" } }
     scheme_check(raw, start)?
+    scheme_convert_checked(scheme, raw, start, end)?
+}
+
+// Both callers have resolved a compatible pair and validated the source.
+priv fn scheme_convert_checked(scheme: Scheme, raw: str, start: SchemeEntry, end: SchemeEntry)
+    -> str from {} fails { Error, std.json.Bad } {
+    let source = start.descriptor.version
+    let target = end.descriptor.version
     if source == target { return raw.clone() }
-    let hub = scheme.entries[scheme_index(scheme, start.hub, kind)?]
+    let hub = scheme.entries[scheme_index(scheme, start.hub, start.descriptor.kind)?]
     if source == start.hub { return scheme_step(raw, hub, end, end.from_hub)? }
     let middle = scheme_step(raw, start, hub, start.to_hub)?
     if target == start.hub { return move middle }

@@ -125,6 +125,7 @@ pub layer GreetingWebhookHTTP: controller_runtime.WebhookHTTP {
             "started" => controller_runtime.WebhookResponse { code: 200, body: r#"{"started":true}"# },
             "check-message" => check_message(body)?,
             "item" => item_response(request, body)?,
+            "response" => example_response(request.path_value("kind")),
             "head" => controller_runtime.WebhookResponse { code: 200, body: r#"{"head":true}"# },
             "get" | "options" | "propfind" | "fallback" => file_response(request, body)?,
             "current" => controller_runtime.WebhookResponse { code: 200, body: r#"{"current":true}"# },

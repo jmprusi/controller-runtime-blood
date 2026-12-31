@@ -1,7 +1,7 @@
 namespace controller_runtime
 
 /// Resource and concrete request key for an object or keyed request attempt.
-/// Opaque typed stages use fixed plans and never supply a LogRequest.
+/// Typed stages have a separate key constructor and never supply a LogRequest.
 pub struct LogRequest {
     pub controller: str,
     pub version: str,
@@ -42,7 +42,7 @@ priv fn log_resource<R>(m: Manager<R>, name: str) -> Resource from {} fails { Er
 }
 
 /// Use a fixed plan for a registered controller or its separate NAME/typed
-/// target. Opaque keys are never sent to constructors. Static plans let
+/// target. A fixed plan bypasses any per-key constructor. Static plans let
 /// Manager.requests users route records without a custom Managed policy.
 pub fn Manager.set_log_plan<R>(mut m: Manager<R>, name: str, move plan: ReconcileLogPlan) fails { Error } {
     let _ = log_resource(m, name)?

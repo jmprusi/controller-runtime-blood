@@ -31,13 +31,17 @@ priv layer Assignments(route: controller_runtime.TypedRoute<Assignment>,
 }
 
 priv layer Partitions(route: controller_runtime.TypedRoute<Assignment>,
-    input: std.sync.Channel<controller_runtime.TypedRequest<Assignment>>): controller_runtime.Runnables
+    input: std.sync.Channel<controller_runtime.TypedRequest<Assignment>>, shard_logs: bool): controller_runtime.Runnables
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn run(name: str, mut api: controller_runtime.ApiClient) fails { controller_runtime.Error } {
         let pool = route.pool(api)?
         defer controller_runtime.ApiClientPool.close(move pool)
         let clients = pool.borrow()
-        route.run_managed_with_context(api, input, name) { key, logger =>
+        route.run_managed_with_log_constructor(api, input, name, { key =>
+            let plan = controller_runtime.ReconcileLogPlan {}
+            if shard_logs { plan.fields.insert("shard", "${key.shard}") }
+            plan
+        }) { key, logger =>
             let _ = logger.log_reconcile("assignment-reconcile", Map.new<str, str>())
             assign(clients, key)
         }?
@@ -49,7 +53,33 @@ priv layer Partitions(route: controller_runtime.TypedRoute<Assignment>,
 pub fn managed(args: Vec<str>, start: u64)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
-    managed_with_logs(args, start, .None)?
+    managed_with_logs(args, start, .None, false)?
+}
+
+// Only this host knows which portion of its opaque key is public. Reserve
+// one field and one stage, leaving all other options to the common parser.
+priv fn shard_options(args: Vec<str>, mut options: Vec<str>) -> bool fails { controller_runtime.Error } {
+    let selected = false
+    let enabled = false
+    let conflict = false
+    let fields = 0u64
+    for arg in args {
+        if arg == "--log-constructor=assignments/typed,shard" {
+            if selected { conflict = true }
+            selected = true
+            continue
+        }
+        if arg == "--log-reconciles" { enabled = true }
+        if arg.starts_with("--log-field=") { fields += 1 }
+        if arg.starts_with("--log-constructor=assignments/typed,") || arg.starts_with("--log-field=shard=") {
+            conflict = true
+        }
+        options.push(arg.clone())
+    }
+    if selected && (!enabled || conflict || fields >= 16) {
+        fail controller_runtime.Error { message: "invalid shard log options" }
+    }
+    selected
 }
 
 /// Optionally direct managed projection and typed worker logs to stderr.
@@ -60,15 +90,17 @@ pub fn managed_cli(args: Vec<str>, start: u64)
     let remaining = Vec.new<str>()
     let logs = std.sync.Channel.new<controller_runtime.ManagerLog>(256)
     defer std.sync.Channel.release(move logs)
-    let options = controller_runtime.manager_log_options(args, mut remaining, logs)?
+    let flags = Vec.new<str>()
+    let shard_logs = shard_options(args, mut flags)?
+    let options = controller_runtime.manager_log_options(flags, mut remaining, logs)?
     scope {
         let writer = fork { controller_runtime.write_manager_logs(logs) }
         defer { std.sync.Channel.close(logs); std.tasks.Task.join_ok(move writer) }
-        managed_with_logs(remaining, start, .Some(options))?
+        managed_with_logs(remaining, start, .Some(options), shard_logs)?
     }
 }
 
-priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view controller_runtime.ManagerLogs>)
+priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view controller_runtime.ManagerLogs>, shard_logs: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 2 || !controller_runtime.valid_dns_label(args[start + 1]) {
@@ -94,7 +126,7 @@ priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view controll
     let route = manager.register_typed<Assignment>("assignments", move source, controller)?
     let input = route.input()
     defer std.sync.Channel.release(move input)
-    provide { Assignments(route, input), Partitions(route, input) } {
+    provide { Assignments(route, input), Partitions(route, input, shard_logs) } {
         controller_runtime.Manager.serve_requests_with_runnables(move manager, address)?
     }
 }

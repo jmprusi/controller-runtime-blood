@@ -1,0 +1,50 @@
+namespace bloodclient
+
+// Deliberately different source and target defaults expose ordering errors.
+priv fn deployment_fields(item: controller_runtime.ConversionItem, convert: bool)
+    -> str from {} fails { controller_runtime.Error, std.json.Bad } {
+    let obj = controller_runtime.Unstructured.new(item.raw)?
+    let seconds: Vec<str> = ["spec", "minReadySeconds"]
+    if convert {
+        let .Some(count) = obj.nested_i64(["spec", "replicas"])? else {
+            fail controller_runtime.Error { message: "expected defaulted replicas" }
+        }
+        if obj.nested_i64(seconds)? != .Some(1) || count < 0 || count > 2147483637 {
+            fail controller_runtime.Error { message: "invalid defaulted deployment" }
+        }
+        obj.set_nested_json(seconds, std.json.encode(count + 10))?
+    } else if item.source == "apps/v1" {
+        obj.set_nested_json(seconds, "99")?
+    } else {
+        if obj.nested_i64(["spec", "replicas"])?.is_none() {
+            obj.set_nested_json(["spec", "replicas"], "3")?
+        }
+        if (obj.nested_i64(seconds)? ?? 0) != 0 { fail controller_runtime.Error { message: "unexpected default" } }
+        obj.set_nested_json(seconds, "1")?
+    }
+    obj.raw()
+}
+
+priv fn deployment_defaults(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    let raw = deployment_fields(item, false) ?? return .Err(controller_runtime.Error { message: "default failed" })
+    .Ok(move raw)
+}
+
+priv fn deployment_conversion(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    let raw = deployment_fields(item, true) ?? return .Err(controller_runtime.Error { message: "conversion failed" })
+    .Ok(move raw)
+}
+
+priv fn scheme_versioned(data: [u8]) needs { std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let scheme = controller_runtime.Scheme.new()
+    let deployment = controller_runtime.SchemeType { version: "apps/v1", kind: "Deployment", namespaced: true }
+    scheme.register_hub(deployment, .None)?
+    scheme.set_default(deployment.version, deployment.kind, deployment_defaults)?
+    deployment.version = "apps/v1beta1"
+    scheme.register_spoke(deployment, .None, deployment_conversion, |item| Result.Ok(item.raw.clone()))?
+    scheme.set_default(deployment.version, deployment.kind, deployment_defaults)?
+    scheme.default_items(deployment.version, deployment.kind)?
+    let obj = scheme.decode_versioned(data, "apps/v1", 8388608)?
+    std.sys.Stdio.write_out(obj.raw())?
+}

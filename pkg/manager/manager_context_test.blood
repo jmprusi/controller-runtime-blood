@@ -9,6 +9,7 @@ test "manager context values are isolated per run, preserve missing vs empty and
     manager.register_request("context", Registration.requests("8001", resource, ""))?
     manager.context_values.insert("tenant", "private-tenant")
     manager.context_values.insert("optional", "")
+    manager.set_base_context<RequestController, str> { _ => "private-base" }?
     let lifecycle = managed_lifecycle(manager)
     lifecycle.log_sink = .Some(.Direct { sink })
     lifecycle.log_fields.insert("tenant", "public")
@@ -22,10 +23,13 @@ test "manager context values are isolated per run, preserve missing vs empty and
         let api = script.client()
         defer ApiClient.close(move api)
         assert api.context_value("tenant").is_none()
+        assert api.base_context<str>()?.is_none()
         api.observer = .Some(observer)
         assert api.context_value("missing").is_none()
         assert api.context_value("optional") == .Some("")
         assert api.context_value("tenant") == .Some("private-tenant")
+        assert api.base_context<str>()? == .Some("private-base")
+        assert (try api.base_context<u64>()).is_err()
         api.log_context = start_attempt_log(observer, "dev", "key", 22)
         assert api.log_reconcile("visible", Map.new<str, str>())
     }
@@ -34,6 +38,7 @@ test "manager context values are isolated per run, preserve missing vs empty and
         assert record.event == event
         assert record.fields.get_cloned("tenant") == .Some("public")
         assert !std.json.encode(record).contains("private-tenant")
+        assert !std.json.encode(record).contains("private-base")
     }
 }
 
@@ -41,6 +46,7 @@ test "manager context values reach typed retries without logs or metrics" {
     let manager = Manager.requests()
     manager.share_informers = true
     manager.context_values.insert("tenant", "dev")
+    manager.set_base_context<RequestController, u64> { group => if group == .Leader { 23u64 } else { 42u64 } }?
     let route = manager.register_typed<str>("partition", route_source("8001"), TypedController {})?
     let lifecycle = managed_lifecycle(manager)
     let observer = Observer { lifecycle, id: 1, name: "partition" }
@@ -56,7 +62,8 @@ test "manager context values reach typed retries without logs or metrics" {
         defer ApiClient.close(move api)
         api.typed_observer = .Some(observer)
         let result = try route.run_managed_with_context(api, input, "partition") { _key, logger =>
-            if logger.context_value("tenant") != .Some("dev") || logger.context_value("missing").is_some() ||
+            let base = logger.base_context<u64>() ?? .None
+            if base != .Some(23u64) || logger.context_value("tenant") != .Some("dev") || logger.context_value("missing").is_some() ||
                 logger.reconcile_context().is_some() { Result.Err(Error.terminal("unexpected scoped values")) }
             else if count.fetch_add(1, .SeqCst) == 0 { Result.Ok(ReconcileResult { requeue_after_ms: 1 }) }
             else { Result.Ok(ReconcileResult {}) }

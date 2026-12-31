@@ -96,7 +96,7 @@ priv fn run_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
                     loop {
                         let item = jobs.recv() ?? break
                         if token.is_cancelled() { break }
-                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, false, callback) {
+                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, { _key => ReconcileLogPlan {} }, false, callback) {
                             _key, _logger => Result.Ok(ReconcileResult {})
                         }
                         if completions.send(TypedCompletion { item, outcome }).is_err() { break }

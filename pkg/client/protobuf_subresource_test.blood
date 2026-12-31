@@ -39,13 +39,16 @@ test "protobuf scale requires discovered GVK and separate read or write preferen
     op.subresource = "custom"
     assert !protobuf_subresource(op, put, true, true)
     op.subresource = "scale"
-    for verb in ["create", "apply", "delete"] {
+    op.verb = "apply"
+    assert protobuf_subresource(op, put, true, false)
+    assert !protobuf_subresource(op, put, false, true)
+    for verb in ["create", "delete"] {
         op.verb = verb.clone()
         assert !protobuf_subresource(op, put, true, true)
     }
 }
 
-test "protobuf status requires matching discovery and only negotiates responses for merge patches" {
+test "protobuf status requires matching discovery for all patch response formats" {
     let list = Discovery { version: "apps/v1", resources: [
         APIResource { name: "deployments", namespaced: true, kind: "Deployment" },
         APIResource { name: "deployments/status", namespaced: true, kind: "Deployment",
@@ -65,9 +68,13 @@ test "protobuf status requires matching discovery and only negotiates responses 
     assert !protobuf_subresource(op, patch, false, true)
     for kind in ["", "merge", "json", "strategic"] {
         op.patch_type = kind.clone()
-        assert protobuf_subresource(op, patch, true, false) == (kind == "" || kind == "merge")
+        assert protobuf_subresource(op, patch, true, false)
     }
     op.patch_type = ""
+    op.verb = "apply"
+    assert protobuf_subresource(op, patch, true, false)
+    assert !protobuf_subresource(op, patch, false, true)
+    op.verb = "patch"
     list.resources[1].group = "apps"
     list.resources[1].version = "v1"
     assert protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)

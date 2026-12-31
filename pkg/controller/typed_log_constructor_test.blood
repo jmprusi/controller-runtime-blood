@@ -1,0 +1,143 @@
+namespace controller_runtime
+
+test "typed log constructor selects an attempt destination, rebuilds on retry and hides private keys" {
+    let sink = std.sync.Channel.new<ReconcileLog>(6)
+    defer std.sync.Channel.release(move sink)
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let config = TypedController { retry: controller_runtime.workqueue.RetryPolicy { base_ms: 1 } }
+    let route = manager.register_typed<str>("partition", route_source("8001"), config)?
+    manager.add_log_sink("workers", sink)?
+    manager.log_fields.insert("component", "public")
+    let state = managed_lifecycle(manager)
+    configure_attempt_logs(manager, mut state)?
+    state.controllers.push(controller_metrics("partition/typed"))
+    state.typed_stages = 1
+    let observer = Observer { lifecycle: state, id: 1, name: "partition" }
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    assert input.send(TypedRequest { key: "private-key" }).is_ok()
+    std.sync.Channel.close(input)
+    let plans = std.sync.Atomic.new<u64>(0)
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.typed_observer = .Some(observer)
+        let result = try route.run_managed_with_log_constructor(api, input, "partition", { key =>
+            let plan = ReconcileLogPlan { destination: if key == "private-key" { "workers" } else { "wrong" } }
+            let n = plans.fetch_add(1, .SeqCst)
+            plan.fields.insert("sequence", "$n")
+            plan
+        }) { key, logger =>
+            let tags = Map.new<str, str>()
+            if logger.reconcile_context() is .Some(context) { tags.insert("attempt", context.reconcile_id.clone()) }
+            let _ = logger.log_reconcile("working", tags)
+            if calls.fetch_add(1, .SeqCst) == 0 { Result.Err(Error { message: key.clone() }) }
+            else { Result.Ok(ReconcileResult {}) }
+        }
+        assert result is .Err(err) && err.message == "typed input closed while manager running"
+    }
+    assert calls.load(.SeqCst) == 2 && plans.load(.SeqCst) == 2
+    let id = ""
+    for n in 0..2 {
+        for event in ["start", "application", "finish"] {
+            let .Ok(record) = sink.try_recv() else { assert false; return }
+            if event == "start" {
+                assert !record.reconcile_id.is_empty() && record.reconcile_id != id
+                id = record.reconcile_id.clone()
+            }
+            assert record.controller == "partition/typed" && record.name.is_empty() && record.ns.is_empty()
+            assert record.event == event && record.reconcile_id == id
+            assert record.fields.lookup("component") == .Some("public")
+            assert record.fields.lookup("sequence") == .Some("$n")
+            assert !std.json.encode(record).contains("private-key")
+            if event == "application" { assert record.fields.get_cloned("attempt") == .Some(id.clone()) }
+            if event == "finish" { assert record.result == (if n == 0 { "error" } else { "success" }) }
+        }
+    }
+    assert sink.try_recv().is_err()
+}
+
+test "typed log constructor respects fixed stage plans and disabled logging" {
+    let sink = std.sync.Channel.new<ReconcileLog>(2)
+    defer std.sync.Channel.release(move sink)
+    let calls = std.sync.Atomic.new<u64>(0)
+    for enabled in [false, true] {
+        let state = new_lifecycle(1)
+        state.controllers.push(controller_metrics("partition/typed"))
+        if enabled {
+            state.log_sink = .Some(.Direct { sink })
+            let fixed = ReconcileLogPlan {}
+            fixed.fields.insert("stage", "fixed")
+            state.log_plans.insert("partition/typed", move fixed)
+        }
+        let observer = Observer { lifecycle: state, id: 0 }
+        let info = start_typed_log(observer, 1, "private-key") { _key =>
+            count_log_construction(calls)
+            ReconcileLogPlan { disabled: true }
+        }
+        assert info.is_some() == enabled
+        assert calls.load(.SeqCst) == 0
+    }
+    let .Ok(first) = sink.try_recv() else { assert false; return }
+    assert first.event == "start" && first.fields.lookup("stage") == .Some("fixed")
+    assert sink.try_recv().is_err()
+}
+
+test "typed log constructor handles concurrent keys and suppresses bad plans without dropping callbacks" {
+    let sink = std.sync.Channel.new<ReconcileLog>(3)
+    defer std.sync.Channel.release(move sink)
+    let state = new_lifecycle(1)
+    state.controllers.push(controller_metrics("partition"))
+    state.controllers.push(controller_metrics("partition/typed"))
+    state.typed_stages = 1
+    state.log_sink = .Some(.Direct { sink })
+    state.log_fields.insert("component", "public")
+    let observer = Observer { lifecycle: state, id: 1, name: "partition" }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let route = manager.register_typed_concurrent<str>("partition", route_source("8001"), TypedController {})?
+    let input = std.sync.Channel.new<TypedRequest<str>>(4)
+    defer std.sync.Channel.release(move input)
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<str>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    for key in ["missing", "collision", "quiet", "private-key"] {
+        assert input.send(TypedRequest { key: key.clone() }).is_ok()
+    }
+    let plans = std.sync.Atomic.new<u64>(0)
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.typed_observer = .Some(observer)
+        let result = try route.run_managed_concurrent_with_log_constructor(api, input, "partition", queue, { key =>
+            count_log_construction(plans)
+            let plan = ReconcileLogPlan { disabled: key == "quiet" }
+            if key == "collision" { plan.fields.insert("component", "conflict") }
+            if key == "missing" { plan.destination = "unregistered" }
+            plan.fields.insert("tag", "safe")
+            plan
+        }) { _key, logger =>
+            let _ = logger.log_reconcile("working", Map.new<str, str>())
+            if calls.fetch_add(1, .SeqCst) == 3 { std.sync.Channel.close(input) }
+            Result.Ok(ReconcileResult {})
+        }
+        assert result is .Err(err) && err.message == "typed input closed while running"
+    }
+    assert calls.load(.SeqCst) == 4 && plans.load(.SeqCst) == 4
+    assert queue.shutting_down() && !queue.done("private-key")
+    let id = ""
+    for event in ["start", "application", "finish"] {
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        if event == "start" { id = record.reconcile_id.clone() }
+        assert !id.is_empty() && record.reconcile_id == id && record.event == event
+        assert record.fields.lookup("tag") == .Some("safe") && record.fields.lookup("component") == .Some("public")
+        assert !std.json.encode(record).contains("private-key")
+    }
+    assert sink.try_recv().is_err()
+}

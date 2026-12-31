@@ -1,6 +1,12 @@
 namespace controller_runtime
 
-priv struct WebhookField { key: str, value: str }
+/// Optional response fields. Allow Retry-After (0..86400 decimal seconds),
+/// Cache-Control, quoted strong or weak ETag, X-Result, X-Worker,
+/// X-Request-ID, X-Correlation-ID and X-App- followed by hyphen-separated
+/// alphanumeric components. Names are case-insensitive and unique.
+/// Maximum 16 fields, 64-byte names, 512-byte nonempty printable ASCII
+/// values without edge spaces, 4096 bytes including ": " and CRLF.
+pub struct WebhookField { pub key: str, pub value: str }
 
 /// HTTP context for one request. The transport only retains selected headers.
 /// Treat these fields and the raw query as untrusted. For admission decisions

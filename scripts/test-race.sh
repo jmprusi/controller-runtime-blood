@@ -19,7 +19,9 @@ exec "$dir/reference" "$@"
 SH
 chmod +x "$work/controller"
 status=0
-CONTROLLER="$work/controller" go test -C test -count=1 -race "$@" ./conformance || status=$?
+# Thousands of instrumented subprocesses can exceed the Go package default
+# of ten minutes. Individual request and shutdown deadlines stay unchanged.
+CONTROLLER="$work/controller" go test -C test -count=1 -race -timeout=30m "$@" ./conformance || status=$?
 for file in "$work"/report.*; do
     [ -s "$file" ] || continue
     cat "$file" >&2

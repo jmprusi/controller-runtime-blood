@@ -35,7 +35,7 @@ pub fn TypedController.run_concurrent<K: std.Portable, Q: ?Discard + std.Shareab
     config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q,
     callback: K -> Result<ReconcileResult, Error>) -> TypedReport
     needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
-    run_concurrent_queue(config, input, queue, .None, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+    run_concurrent_queue(config, input, queue, .None, { _key => ReconcileLogPlan {} }, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
 }
 
 /// Use from the registered leader runnable with a fresh queue for that
@@ -45,7 +45,7 @@ pub fn TypedRoute.run_managed_concurrent<K: std.Portable, Q: ?Discard + std.Shar
     callback: K -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
     require_concurrent_route(route, api, name)?
-    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, false, callback) {
+    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, { _key => ReconcileLogPlan {} }, false, callback) {
         _key, _logger => Result.Ok(ReconcileResult {})
     }?
 }
@@ -56,8 +56,18 @@ pub fn TypedRoute.run_managed_concurrent_with_context<K: std.Portable, Q: ?Disca
     route: TypedRoute<K>, api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str, queue: Q,
     callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    route.run_managed_concurrent_with_log_constructor(api, input, name, queue, { _key => ReconcileLogPlan {} }, callback)?
+}
+
+/// Like run_managed_with_log_constructor for a concurrent queue. A fixed
+/// NAME/typed plan overrides construct. Otherwise each logged attempt,
+/// including a retry, computes one plan without serializing the typed key.
+pub fn TypedRoute.run_managed_concurrent_with_log_constructor<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    route: TypedRoute<K>, api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str, queue: Q,
+    construct: K -> ReconcileLogPlan from {}, callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
     require_concurrent_route(route, api, name)?
-    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
+    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, construct, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
 }
 
 priv fn require_concurrent_route<K>(route: TypedRoute<K>, api: ApiClient, name: str) fails { Error } {
@@ -107,7 +117,7 @@ priv fn concurrent_disposition<K, Q: ?Discard + controller_runtime.workqueue.Con
 
 priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
     config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q, observer: Option<view Observer>,
-    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    construct: K -> ReconcileLogPlan from {}, contextual: bool, callback: K -> Result<ReconcileResult, Error>,
     with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>) -> TypedReport
     needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
     let workers = typed_workers(concurrent_config(config))?
@@ -137,7 +147,7 @@ priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + cont
                             break
                         }
                         if !token.is_cancelled() && !queue.queue_shutting_down() {
-                            let outcome = typed_attempt(key, config.reconcile_timeout_ms, observer, contextual, callback, with_context)
+                            let outcome = typed_attempt(key, config.reconcile_timeout_ms, observer, construct, contextual, callback, with_context)
                             if outcome is .Invalid { stop_concurrent(token, failure, "typed callbacks cannot return annotation changes") }
                             concurrent_disposition(queue, key, outcome, token.is_cancelled(), mut report)
                         }

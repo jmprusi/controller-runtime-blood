@@ -57,10 +57,46 @@ The manager takes a read-only snapshot for the run. A missing value returns
 `.None` and an empty value returns `.Some("")`. Values stay out of request
 headers and log fields. Standalone clients and pooled transport sessions
 have no manager context. Use the manager handle or the surrounding task
-scope for cancellation. The Go reference's `Manager.BaseContext` accepts
-a context factory once per run. It preserves caller overrides and honors
-both parents' deadlines and cancellation. The Blood API shares strings
-and uses task cancellation. It does not construct Go contexts per group.
+scope for cancellation.
+
+Use [`set_base_context`](../pkg/manager/group_context.blood) when callbacks
+need a typed value that differs by startup group. The factory runs
+synchronously once for each of the three groups when you register it.
+It can capture application settings. A second registration returns an
+error without invoking the new factory.
+
+```blood
+@derive(std.Json)
+priv struct Settings { region: str, writes: bool }
+
+// For a manager created by Manager.requests().
+manager.set_base_context<controller_runtime.RequestController, Settings> { group =>
+    Settings { region: region.clone(), writes: group == .Leader }
+}?
+```
+
+Read `api.base_context<Settings>()?`, `emitter.base_context<Settings>()?`
+or `logger.base_context<Settings>()?`. Each read decodes a fresh copy from
+an in-memory JSON snapshot. The value is absent when there is no factory
+or no manager scope. A decode error propagates as `std.json.Bad`. Keep
+these values small and use task cancellation for deadlines.
+
+| Callback | Group |
+| --- | --- |
+| All-replica tasks, shutdown hooks and controllers configured with `.All` | `.AllReplicas` |
+| Sources that start on standby under warmup | `.Warmup` |
+| Other tasks, controllers and typed workers, including workers that start after warmup | `.Leader` |
+
+The group identifies the startup policy. A `.Leader` value can also be
+available when leader election is disabled. Use the manager handle to
+inspect leadership. The [typed builder](../test/bloodclient/src/typed_builder.blood)
+checks that the handler sees the value while a borrowed HTTP session
+stays outside that scope.
+
+Upstream creates additional contexts for internal servers and caches.
+The Go test reference accepts `Manager.BaseContext` once per run,
+preserves caller overrides and honors both parents' cancellation and
+deadlines. Blood uses its task scopes for cancellation.
 
 ## Add tasks to a running manager
 

@@ -1,0 +1,139 @@
+namespace controller_runtime
+
+priv fn codec_field(item: ConversionItem, key: str) -> Result<str, Error> {
+    let output = set_review_field(item.raw, key, std.json.encode(item.source))
+        ?? return .Err(Error { message: "unable to edit fixture" })
+    .Ok(move output)
+}
+
+priv fn codec_default(item: ConversionItem) -> Result<str, Error> { codec_field(item, "defaulted") }
+priv fn codec_to_hub(item: ConversionItem) -> Result<str, Error> { codec_field(item, "toHub") }
+priv fn codec_from_hub(item: ConversionItem) -> Result<str, Error> { codec_field(item, "fromHub") }
+
+priv fn codec_scheme() -> Scheme from {} fails { Error } {
+    let s = Scheme.new()
+    let d = SchemeType { kind: "Sample", version: "lab/v1", list_kind: "Page", namespaced: true }
+    s.register_hub(d, .None)?
+    s.set_default(d.version, d.kind, codec_default)?
+    for version in ["lab/v1beta1", "lab/v2"] {
+        d.version = version.clone()
+        d.list_kind = if version == "lab/v1beta1" { "Inventory" } else { "Records" }
+        s.register_spoke(d, .None, codec_to_hub, codec_from_hub)?
+        s.set_default(d.version, d.kind, codec_default)?
+    }
+    move s
+}
+
+test "scheme versioned codec defaults the source then validates the hub and converts without changing existing APIs" {
+    let s = codec_scheme()?
+    let raw = r#"{"apiVersion":"lab/v1beta1","kind":"Sample","metadata":{"uid":"n","name":"demo"},"value":9223372036854775807}"#
+    let data = wire_text(raw)
+    let obj = s.decode_versioned(data.view_of(), "lab/v2", 1024)?
+    assert obj.nested_string(["apiVersion"])? == .Some("lab/v2")
+    assert obj.nested_string(["kind"])? == .Some("Sample")
+    assert obj.nested_string(["metadata","uid"])? == .Some("n")
+    assert obj.nested_i64(["value"])? == .Some(9223372036854775807)
+    assert obj.nested_string(["defaulted"])? == .Some("lab/v1beta1")
+    assert obj.nested_string(["toHub"])? == .Some("lab/v1beta1")
+    assert obj.nested_string(["fromHub"])? == .Some("lab/v1")
+    assert Unstructured.from_wire(data.view_of(), 1024)?.raw() == raw
+    assert !s.convert(raw, "lab/v2")?.contains("defaulted")
+    assert s.decode_versioned(data.view_of(), "lab/v1beta1", 1024)?.raw() == s.default_object(raw)?
+    let exact = obj.raw().len()
+    assert s.decode_versioned(data.view_of(), "lab/v2", exact)?.raw() == obj.raw()
+    let short: Option<Unstructured> = try s.decode_versioned(data.view_of(), "lab/v2", exact - 1)
+    assert short.is_none()
+}
+
+test "scheme versioned codec follows explicit list defaults and preserves inherited fields and pagination" {
+    let s = codec_scheme()?
+    let raw = r#"{"apiVersion":"lab/v1beta1","kind":"Inventory","metadata":{"resourceVersion":"snapshot","continue":"a+/=","remainingItemCount":9007199254740993},"x":{"unknown":1.50},"items":[{"metadata":{"name":"first"}},{"apiVersion":"lab/v1beta1","kind":"Sample","metadata":{"name":"second"}},{"kind":"Sample"},{"apiVersion":"lab/v1beta1"}]}"#
+    let data = wire_text(raw)
+    let plain = s.decode_versioned(data.view_of(), "lab/v2", 2048)?
+    assert !plain.raw().contains("defaulted")
+    assert (try s.default_items("lab/v1beta1", "Inventory")).is_err()
+    s.default_items("lab/v1beta1", "Sample")?
+    let obj = s.decode_versioned(data.view_of(), "lab/v2", 2048)?
+    assert obj.nested_string(["kind"])? == .Some("Records")
+    assert obj.nested_string(["apiVersion"])? == .Some("lab/v2")
+    assert obj.nested_json(["x"])? == .Some(r#"{"unknown":1.50}"#)
+    assert obj.nested_json(["metadata"])? == plain.nested_json(["metadata"])?
+    assert obj.nested_string(["metadata", "continue"])? == .Some("a+/=")
+    assert obj.nested_i64(["metadata", "remainingItemCount"])? == .Some(9007199254740993)
+    let items = document(obj.json)?.field("items")?
+    for i in 0..4 {
+        let .Some(row) = items.next_elem()? else { assert false; return }
+        assert row.field("defaulted")?.as_str()? == "lab/v1beta1"
+        assert row.field("toHub")?.as_str()? == "lab/v1beta1"
+        assert row.field("fromHub")?.as_str()? == "lab/v1"
+        if i == 1 || i == 2 { assert row.field("kind")?.as_str()? == "Sample" }
+        else { assert row.get_field("kind")?.is_none() }
+        if i == 1 || i == 3 { assert row.field("apiVersion")?.as_str()? == "lab/v2" }
+        else { assert row.get_field("apiVersion")?.is_none() }
+        if i < 2 { assert row.field("metadata")?.field("name")?.as_str()? == (if i == 0 { "first" } else { "second" }) }
+    }
+    assert items.next_elem()?.is_none()
+    let exact = obj.raw().len()
+    assert s.decode_versioned(data.view_of(), "lab/v2", exact)?.raw() == obj.raw()
+    let short: Option<Unstructured> = try s.decode_versioned(data.view_of(), "lab/v2", exact - 1)
+    assert short.is_none()
+}
+
+test "scheme versioned codec rejects unknown or ambiguous types and malformed list entries" {
+    let s = codec_scheme()?
+    let other = SchemeType { kind: "Sample", version: "other/v1", namespaced: true }
+    s.register_hub(other, .None)?
+    for name in ["Page", "Sample"] {
+        let clash = SchemeType { kind: "Different", version: "lab/v1", list_kind: name.clone(), namespaced: true }
+        assert (try s.register_hub(clash, .None)).is_err()
+    }
+    let empty = wire_text(r#"{"apiVersion":"lab/v1","kind":"Page","items":[]}"#)
+    assert s.decode_versioned(empty.view_of(), "lab/v2", 256)?.nested_json(["items"])? == .Some("[]")
+    for target in ["missing/v1", "lab/v9", "other/v1", ""] {
+        let bad: Option<Unstructured> = try s.decode_versioned(empty.view_of(), target, 256)
+        assert bad.is_none()
+    }
+    for raw in [
+        r#"{"apiVersion":"lab/v1","kind":"SampleList","items":[]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page"}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":{}}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","metadata":[],"items":[]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","metadata":{"remainingItemCount":-1},"items":[]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","metadata":{"continue":7},"items":[]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"metadata":{"uid":17}}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Sample","metadata":{"resourceVersion":7}}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},null]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"kind":"Other"}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"kind":"Page"}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"kind":""}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"apiVersion":null}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"apiVersion":"lab/v2"}]}"#,
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"x":0,"x":1}]}"#,
+    ] {
+        let data = wire_text(raw)
+        let bad: Option<Unstructured> = try s.decode_versioned(data.view_of(), "lab/v2", 512)
+        assert bad.is_none()
+    }
+    let data = wire_text(r#"{"apiVersion":"lab/v1","kind":"Page","items":[{},{"metadata":{"name":"kai"}}]}"#)
+    s.set_default("lab/v1", "Sample", scheme_tamper)?
+    s.default_items("lab/v1", "Sample")?
+    let tampered: Option<Unstructured> = try s.decode_versioned(data.view_of(), "lab/v2", 1024)
+    assert tampered.is_none()
+}
+
+test "scheme versioned codec bounds the returned collection without counting inherited item headers" {
+    let s = Scheme.new()
+    let item = SchemeType { kind: "VeryLongUnregisteredPublicObjectName", version: "v1", list_kind: "Page", namespaced: true }
+    s.register_hub(item, .None)?
+    s.set_default(item.version, item.kind, scheme_same)?
+    s.default_items(item.version, item.kind)?
+    for raw in [
+        r#"{"apiVersion":"v1","kind":"Page","items":[{}]}"#,
+        r#"{"apiVersion":"v1","kind":"Page","items":null}"#,
+    ] {
+        let data = wire_text(raw)
+        assert s.decode_versioned(data.view_of(), "v1", data.len())?.raw() == raw
+        let short: Option<Unstructured> = try s.decode_versioned(data.view_of(), "v1", data.len() - 1)
+        assert short.is_none()
+    }
+}

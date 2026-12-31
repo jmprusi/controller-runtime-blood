@@ -28,6 +28,18 @@ priv fn controller_metrics(name: str) -> ControllerMetrics from {} {
 priv fn managed_lifecycle<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> Lifecycle from {} {
     let state = new_lifecycle(m.entries.len())
     if !m.context_values.is_empty() { state.context_values = m.context_values.clone() }
+    if m.group_contexts is .Some(values) {
+        state.group_contexts = .Some(values.clone())
+        // Typed observers follow registration observers in runnable order.
+        for entry in m.entries {
+            state.context_groups.push(if entry.election is .Some(.All) { .AllReplicas } else { .Leader })
+        }
+        for task in m.runnables {
+            if task.typed_workers > 0 {
+                state.context_groups.push(if task.needs_leader { .Leader } else { .AllReplicas })
+            }
+        }
+    }
     state.checks = m.checks.clone()
     state.warming = election_groups(m).warming
     state.probe_compat = m.probe_compat

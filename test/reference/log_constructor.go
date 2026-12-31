@@ -113,17 +113,20 @@ func (m Manager) buildLoggers(ctx context.Context, logger *reconcileLogger) erro
 	return nil
 }
 
-func (l *reconcileLogger) forAttempt(controller string, key client.ObjectKey) *reconcileLogger {
-	binding, ok := l.bindings[controller]
-	if !ok {
+func (l *reconcileLogger) forAttempt(controller string, key client.ObjectKey, construct func() ReconcileLogPlan) *reconcileLogger {
+	var plan ReconcileLogPlan
+	if binding, ok := l.bindings[controller]; ok {
+		request := binding.request
+		request.Namespace, request.Name = key.Namespace, key.Name
+		plan = binding.build(request)
+	} else if construct != nil {
+		plan = construct()
+	} else {
 		if l.cli == nil && l.sink == nil {
 			return nil
 		}
 		return l
 	}
-	request := binding.request
-	request.Namespace, request.Name = key.Namespace, key.Name
-	plan := binding.build(request)
 	if plan.Disabled {
 		return nil
 	}

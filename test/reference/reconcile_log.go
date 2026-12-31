@@ -143,10 +143,14 @@ func offerLog[T any](sink chan<- T, event T) (sent bool) {
 }
 
 func (l *reconcileLogger) start(controller string, key client.ObjectKey) *attemptLog {
+	return l.startWithPlan(controller, key, nil)
+}
+
+func (l *reconcileLogger) startWithPlan(controller string, key client.ObjectKey, plan func() ReconcileLogPlan) *attemptLog {
 	if strings.HasSuffix(controller, "/typed") {
 		key = client.ObjectKey{}
 	}
-	l = l.forAttempt(controller, key)
+	l = l.forAttempt(controller, key, plan)
 	if l == nil {
 		return nil
 	}

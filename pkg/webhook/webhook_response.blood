@@ -1,0 +1,61 @@
+namespace controller_runtime
+
+// Validate the whole response before committing metrics or emitting final
+// headers. Framing and media always belong to the transport.
+priv fn prepare_webhook_response(move response: WebhookResponse) -> (WebhookResponse, str) from {} {
+    if !valid_webhook_response(response) {
+        return (WebhookResponse { code: 500, body: "" }, PLAIN_REPLY)
+    }
+    let media = if response.media == .Text { PLAIN_REPLY } else { "application/json" }
+    (move response, media)
+}
+
+priv fn valid_webhook_response(response: WebhookResponse) -> bool {
+    let code = response.code
+    if code == 204 && !response.body.is_empty() { return false }
+    if code != 200 && code != 201 && code != 202 && code != 204 && (code < 400 || code > 599) { return false }
+    let custom = code != 200 || response.media != .Json || !response.headers.is_empty()
+    if custom && response.body.len() > REVIEW_LIMIT { return false }
+    if response.headers.is_empty() { return true }
+    if response.headers.len() > 16 { return false }
+    let seen = Map.new<str, bool>()
+    let total = 0u64
+    for field in response.headers {
+        if field.key.len() > 64 || field.value.is_empty() || field.value.len() > 512 { return false }
+        total += field.key.len() + field.value.len() + 4
+        if total > 4096 { return false }
+        for i in 0..field.key.len() {
+            let b = field.key.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        }
+        let name = std.text.lower(field.key)
+        if seen.contains(name) || !valid_webhook_field(name, field.value) { return false }
+        seen.insert(move name, true)
+    }
+    true
+}
+
+priv fn valid_webhook_field(name: str, value: str) -> bool {
+    if value.starts_with(" ") || value.ends_with(" ") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b > 126 { return false }
+    }
+    match name {
+        "retry-after" => {
+            let seconds = std.num.parse_u64(value) ?? return false
+            seconds <= 86400 && value == "$seconds"
+        },
+        "cache-control" | "x-result" | "x-worker" | "x-request-id" | "x-correlation-id" => true,
+        "etag" => {
+            let start = if value.starts_with("W/") { 2u64 } else { 0u64 }
+            if value.len() < start + 2 || value.byte(start) != '"' || !value.ends_with("\"") { return false }
+            for i in (start + 1)..(value.len() - 1) {
+                let b = value.byte(i)
+                if b == ' ' || b == '"' { return false }
+            }
+            true
+        },
+        _ => name.starts_with("x-app-") && !name.ends_with("-") && !name.contains("--"),
+    }
+}

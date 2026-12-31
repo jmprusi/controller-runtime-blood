@@ -4,6 +4,8 @@ namespace controller_runtime
 priv struct Lifecycle {
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
     context_values: Map<str, str> = Map.new<str, str>(),
+    group_contexts: Option<GroupContexts> = .None,
+    context_groups: Vec<ContextGroup> = [],
     log_sink: Option<ReconcileSink> = .None,
     log_sinks: Vec<LogDestination> = [],
     log_plans: Map<str, ReconcileLogPlan> = Map.new<str, ReconcileLogPlan>(),

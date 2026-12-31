@@ -1,0 +1,41 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct WirePatchStep { sub: str, format: str, body: str, preview: bool }
+@derive(std.Json)
+priv struct WirePatchPlan { ns: str, steps: Vec<WirePatchStep> }
+@derive(std.Json)
+priv struct WirePatchReply { body: str = "", code: u64 = 0, reason: str = "" }
+
+priv fn protobuf_patches(flag: str, raw: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let kube = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(kube)?
+    defer controller_runtime.ApiClient.close(move api)
+    // Only the response preference is enabled. None of the patches may
+    // be encoded as a Kubernetes object.
+    api.use_protobuf(true)
+    let plan = std.json.decode<WirePatchPlan>(raw)?
+    let replies = Vec.new<WirePatchReply>()
+    for step in plan.steps {
+        let op = controller_runtime.Operation {
+            verb: "patch", version: "apps/v1", kind: "Deployment", ns: plan.ns.clone(), name: "demo",
+            patch_type: step.format.clone(), dry_run: step.preview,
+        }
+        if step.format == "apply" { op.verb = "apply"; op.manager = "wire-tests"; op.patch_type = "" }
+        if step.sub == "status" { op.status = true }
+        if step.sub == "scale" {
+            op.subresource = "scale"
+            op.subresource_contract = .Some(controller_runtime.SubresourceContract {
+                collection: "deployments", version: "autoscaling/v1", kind: "Scale",
+            })
+        }
+        let result = try { WirePatchReply { body: api.execute(op, step.body)? } } catch {
+            controller_runtime.Error { code, reason, .. } => WirePatchReply { code, reason: reason.clone() },
+            err => fail err,
+        }
+        replies.push(move result)
+    }
+    std.sys.Stdio.write_out(std.json.encode(replies))?
+}

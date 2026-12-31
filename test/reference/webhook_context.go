@@ -15,6 +15,7 @@ type WebhookRequest struct {
 	Route, Pattern string
 	headers        http.Header
 	admissions     *admissionLogger
+	response       *WebhookResponse
 }
 
 // Header returns the first value of an available HTTP header.

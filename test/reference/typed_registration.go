@@ -32,16 +32,30 @@ func (event TypedEvent[K]) projected(ctx context.Context) TypedEvent[K] {
 // the request queue. Both callbacks may run concurrently. Handlers must honor
 // cancellation: shutdown discards pending events and joins active callbacks
 // before any optional Lease release.
+//
+// Optionally supply one concurrent-safe, fast log constructor. It runs once
+// per logged attempt, including retries, unless SetLogConstructor has a fixed
+// stage policy. Only the explicitly returned public fields are logged, never
+// the key itself. A disabled or invalid plan suppresses logging only.
 func RegisterTyped[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
 	project func(Request, *Object) (TypedEvent[K], bool, error),
-	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error)) error {
-	return registerTyped(m, name, resource, cfg, project, handler, runTyped[K])
+	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error),
+	logs ...func(K) ReconcileLogPlan) error {
+	return registerTyped(m, name, resource, cfg, project, handler, runTyped[K], logs...)
 }
 
 func registerTyped[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
 	project func(Request, *Object) (TypedEvent[K], bool, error),
 	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error),
-	dispatch func(context.Context, TypedController, <-chan TypedEvent[K], reconcile.TypedReconciler[K], *controllerMetrics) (TypedReport, error)) error {
+	dispatch func(context.Context, TypedController, <-chan TypedEvent[K], reconcile.TypedReconciler[K], *controllerMetrics) (TypedReport, error),
+	logs ...func(K) ReconcileLogPlan) error {
+	if len(logs) > 1 || len(logs) == 1 && logs[0] == nil {
+		return errors.New("expected at most one non-nil typed log constructor")
+	}
+	var construct func(K) ReconcileLogPlan
+	if len(logs) == 1 {
+		construct = logs[0]
+	}
 	if m == nil || !m.ShareInformers || !m.Options.Watch || !m.Options.Cache {
 		return errors.New("typed registration requires shared watched caches")
 	}
@@ -78,9 +92,12 @@ func registerTyped[K comparable](m *Manager, name string, resource Resource, cfg
 		}
 	}
 	run := func(ctx context.Context, api *OperatorClient) error {
-		reconciler := reconcile.TypedFunc[K](func(ctx context.Context, key K) (reconcile.Result, error) {
+		var reconciler reconcile.TypedReconciler[K] = reconcile.TypedFunc[K](func(ctx context.Context, key K) (reconcile.Result, error) {
 			return handler(ctx, key, api)
 		})
+		if construct != nil {
+			reconciler = typedLoggingHandler[K]{reconciler, construct}
+		}
 		metrics, _ := ctx.Value(typedMetricsKey{name}).(*controllerMetrics)
 		if metrics != nil {
 			defer metrics.queue.retire()

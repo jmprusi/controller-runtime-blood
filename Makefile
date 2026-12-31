@@ -84,7 +84,7 @@ test-sources: setup-blood
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cache listener" -k "cache informer"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "source sync" -k "late source" -k "late informer" -k "informer source"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed builder" -k "informer builder"
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "manager context values"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "manager context"
 
 test-builtins: setup-envtest reference controller-lab crdgen
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed actions"
@@ -98,7 +98,7 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
 test-metrics-tls: test-go test-unit test-blood
-test-webhook-tools: TEST_FLAGS := -run '^TestWebhook(AdmissionContext|Tools|Routes)$$'
+test-webhook-tools: TEST_FLAGS := -run '^TestWebhook(AdmissionContext|Tools|Routes|Responses)$$'
 test-webhook-tools: test-go test-unit test-blood
 test-consistency: TEST_FLAGS := -run '^Test(ReadYourWrites|ConsistencyMetrics)'
 test-consistency: test-go test-unit test-blood
@@ -131,7 +131,7 @@ test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks
 test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
 test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
 test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
-test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|WatchErrors|WebhookAdmissionLogs)'
+test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs)'
 .PHONY: test-kubeconfig test-cluster-links
 test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
 test-kubeconfig: test-go test-unit test-blood

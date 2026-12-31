@@ -133,12 +133,7 @@ func runTyped[K comparable](ctx context.Context, cfg TypedController, input <-ch
 				if ctx.Err() != nil {
 					return
 				}
-				// Leave the object key empty. Application-defined keys can contain
-				// confidential fields and belong only to the callback and queue.
-				var attempt completion
-				attempt.executeAttempt(ctx, func(ctx context.Context) (reconcile.Result, error) {
-					return handler.Reconcile(ctx, item.Key)
-				}, cfg.ReconciliationTimeout, metrics)
+				attempt := typedAttempt(ctx, cfg, item.Key, handler, metrics)
 				results <- typedCompletion[K]{item, attempt.result, attempt.err}
 			}
 		})

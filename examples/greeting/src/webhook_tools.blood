@@ -6,6 +6,7 @@ pub fn webhook_options(flags: Vec<str>, mut remaining: Vec<str>) -> Option<contr
     let args = Vec.new<str>()
     let enabled = false
     let files = false
+    let responses = false
     for flag in flags {
         if flag == "--webhook-tools" {
             if enabled { fail controller_runtime.Error { message: "duplicate --webhook-tools" } }
@@ -13,15 +14,19 @@ pub fn webhook_options(flags: Vec<str>, mut remaining: Vec<str>) -> Option<contr
         } else if flag == "--webhook-files" {
             if files { fail controller_runtime.Error { message: "duplicate --webhook-files" } }
             files = true
+        } else if flag == "--webhook-responses" {
+            if responses { fail controller_runtime.Error { message: "duplicate --webhook-responses" } }
+            responses = true
         } else { args.push(flag.clone()) }
     }
     let .Some(cfg) = move controller_runtime.WebhookServer.options(args, mut remaining)? else {
-        if enabled || files { fail controller_runtime.Error { message: "webhook routes require TLS options" } }
+        if enabled || files || responses { fail controller_runtime.Error { message: "webhook routes require TLS options" } }
         return .None
     }
-    if enabled || files {
+    if enabled || files || responses {
         for path in webhook_paths() { cfg.mux.register("POST", path, "review")? }
     } else { cfg.metric_paths = webhook_paths() }
+    if responses { cfg.mux.register("GET", "/webhook/responses/{kind}", "response")? }
     if files {
         let tail = "/webhook/files/{path...}"
         cfg.mux.register("", tail, "fallback")?

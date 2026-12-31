@@ -64,6 +64,7 @@ pub struct Manager<R> {
     /// Application values shared by this run's request sources, workers
     /// and runnables. These are never added to log fields or API headers.
     pub context_values: Map<str, str> = Map.new<str, str>(),
+    priv group_contexts: Option<GroupContexts> = .None,
     /// Application-owned, nonblocking sink. A full or closed channel drops records.
     pub log_sink: Option<view std.sync.Channel<ReconcileLog>> = .None,
     priv log_sinks: Vec<LogDestination> = [],

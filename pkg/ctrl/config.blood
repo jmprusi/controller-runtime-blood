@@ -13,7 +13,7 @@ pub struct Config {
     priv source: Source,
     /// When enabled every API connection must negotiate HTTP/2.
     pub http2: bool = false,
-    /// Prefer Kubernetes Protobuf for supported GET, LIST and WATCH requests.
+    /// Prefer Kubernetes Protobuf for supported reads, watches and PATCH replies.
     pub protobuf: bool = false,
     /// Opt in separately to protobuf CREATE and UPDATE of known built-ins.
     pub protobuf_writes: bool = false,

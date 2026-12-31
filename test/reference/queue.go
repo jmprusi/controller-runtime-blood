@@ -328,18 +328,24 @@ func (done *completion) execute(ctx context.Context, run attemptFunc, limit time
 // Standalone typed workers don't have the object dispatcher's default
 // request deadline. Both worker types use the same explicit deadline policy.
 func (done *completion) executeAttempt(ctx context.Context, run attemptFunc, limit time.Duration, metrics *controllerMetrics) {
-	if limit > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, limit, errReconciliationTimeout)
-		defer cancel()
-	}
+	done.executeWithLogPlan(ctx, run, limit, metrics, nil)
+}
+
+func (done *completion) executeWithLogPlan(ctx context.Context, run attemptFunc, limit time.Duration, metrics *controllerMetrics, plan func() ReconcileLogPlan) {
 	ctx = context.WithValue(ctx, retryDelayKey{}, &done.retryAfter)
 	ctx = context.WithValue(ctx, completionKey{}, done)
 	start := metrics.start()
 	var attempt *attemptLog
 	if metrics != nil && metrics.logger != nil {
-		attempt = metrics.logger.start(metrics.name, done.key)
+		attempt = metrics.logger.startWithPlan(metrics.name, done.key, plan)
 		ctx = context.WithValue(ctx, attemptLogKey{}, attempt)
+	}
+	// Like controller-runtime, include log construction in elapsed metrics
+	// but start the callback deadline only after constructing its logger.
+	if limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, limit, errReconciliationTimeout)
+		defer cancel()
 	}
 	done.result, done.err = run(ctx)
 	timedOut := limit > 0 && ctx.Err() == context.DeadlineExceeded && context.Cause(ctx) == errReconciliationTimeout

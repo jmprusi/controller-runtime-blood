@@ -93,7 +93,7 @@ pub fn TypedRoute.run<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedR
     input: std.sync.Channel<TypedRequest<K>>, name: str,
     callback: K -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
-    run_route(route, input, name, .None, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+    run_route(route, input, name, .None, { _key => ReconcileLogPlan {} }, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
 }
 
 /// Like run, with the manager's dedicated <registration>/typed metrics and logs.
@@ -102,7 +102,7 @@ pub fn TypedRoute.run_managed<K: Eq + std.Hash + std.Clone + std.Portable>(route
     api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
     callback: K -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
-    run_route(route, input, name, api.typed_observer, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+    run_route(route, input, name, api.typed_observer, { _key => ReconcileLogPlan {} }, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
 }
 
 /// Pass the managed worker a per-attempt logging handle. It can obtain a
@@ -111,19 +111,30 @@ pub fn TypedRoute.run_managed_with_context<K: Eq + std.Hash + std.Clone + std.Po
     api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
     callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
-    run_route(route, input, name, api.typed_observer, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
+    route.run_managed_with_log_constructor(api, input, name, { _key => ReconcileLogPlan {} }, callback)?
+}
+
+/// Compute a public log plan from the borrowed key once per logged attempt,
+/// including retries. A fixed NAME/typed plan takes precedence and bypasses
+/// construct, as does disabled logging. Keep construct short and nonblocking.
+/// Invalid plans drop only the attempt's logs. The key is never serialized.
+pub fn TypedRoute.run_managed_with_log_constructor<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
+    api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str,
+    construct: K -> ReconcileLogPlan from {}, callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_route(route, input, name, api.typed_observer, construct, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
 }
 
 priv fn run_route<K: Eq + std.Hash + std.Clone + std.Portable>(route: TypedRoute<K>,
     input: std.sync.Channel<TypedRequest<K>>, name: str, observer: Option<view Observer>,
-    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    construct: K -> ReconcileLogPlan from {}, contextual: bool, callback: K -> Result<ReconcileResult, Error>,
     with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
     needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     if name != route.name { fail Error { message: "wrong typed runnable" } }
     if observer is .Some(o) && o.name != name { fail Error { message: "wrong typed runnable client" } }
     scope {
         let token = std.tasks.scope_token()
-        let result = try run_typed_workers(route.config, input, observer, contextual, callback, with_context)
+        let result = try run_typed_workers(route.config, input, observer, construct, contextual, callback, with_context)
         if !token.is_cancelled() {
             let _ = result?
             fail Error { message: "typed input closed while manager running" }

@@ -150,6 +150,31 @@ unregistered JSON, conflicting types, malformed bytes and duplicate fields.
 For a network operation keep the client's expected-type and HTTP status
 checks. Watch streams use a separate framing protocol.
 
+### Decode into another registered version
+
+Use a [Scheme](../pkg/client/apiutil/scheme.blood) to register a hub,
+the served versions and the functions that convert between them.
+`decode_versioned` runs the source object's defaulting hook first and
+converts through the hub. It does not apply the target's defaults.
+For an input list, enable defaulting explicitly for the source item type.
+
+```blood
+// After registering both versions and the default function.
+scheme.default_items("apps/v1beta1", "Deployment")?
+let current = scheme.decode_versioned(data, "apps/v1", 8388608)?
+```
+
+Without `default_items`, list conversion leaves item defaults alone.
+Conversion retains list metadata, pagination, order and omissions of
+item `apiVersion` or `kind`. An unexpected item type rejects the whole
+document. The size limit applies to the input, decoded JSON and output,
+up to 64 MiB. This API operates on detached documents. It leaves network
+reads and other decoding methods unchanged.
+
+The [example](../test/bloodclient/src/scheme_versioned.blood) and
+[paired tests](../test/integration/scheme_versioned_codec_test.go) cover
+both encodings and both list defaulting modes.
+
 ## Send protobuf creates and updates
 
 Writes have an independent opt-in. Enable it before creating the client
@@ -186,6 +211,20 @@ check both HTTP versions, a body larger than the HTTP/2 flow-control
 window, Unicode and binary fields, stale updates, dry-run generated names
 and a rejected media type.
 
+### Negotiate PATCH responses
+
+Use `api.use_protobuf(true)` or `ctrl.Config.protobuf` to request a protobuf
+response when patching a registered parent. JSON Patch, merge patch,
+strategic merge patch and server-side apply keep their own request media
+types. The client sends the original document unchanged. The server may
+return a protobuf or JSON object, including a failure Status. An error
+does not replay the write. This works independently of `protobuf_writes`.
+
+The [wire comparison](../test/integration/envtest_protobuf_patch_test.go)
+checks each request against its original patch, decodes responses with
+the Kubernetes serializer and compares the stored Deployment after a
+dry run and a conflict.
+
 ### Choose the format for status and scale
 
 For a registered parent resource the client checks discovery before using
@@ -196,7 +235,7 @@ URL. A full custom resource stays on JSON even if its scale kind is known.
 | Operation | Setting | Request | Accepted response |
 | --- | --- | --- | --- |
 | GET | `protobuf` | No body | Protobuf or JSON |
-| Merge PATCH | `protobuf` | JSON merge patch | Protobuf or JSON |
+| PATCH, including apply | `protobuf` | Original patch format | Protobuf or JSON |
 | PUT | `protobuf_writes` | Protobuf | Protobuf or JSON |
 
 The [live Deployment comparison](../test/integration/envtest_protobuf_subresource_test.go)

@@ -52,7 +52,8 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		}
 		if item, ok := strings.CutPrefix(arg, "--log-constructor="); ok {
 			name, mode, found := strings.Cut(item, ",")
-			if !found || name == "" || (mode != "off" && mode != "resource") || opts.constructors[name] != "" {
+			shard := args[0] == "assignments" && name == "assignments/typed" && mode == "shard"
+			if !found || name == "" || (mode != "off" && mode != "resource" && !shard) || opts.constructors[name] != "" {
 				return nil, managerLogOptions{}, fmt.Errorf("invalid log constructor")
 			}
 			opts.constructors[name] = mode
@@ -75,6 +76,9 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		(opts.admissions && (len(flags) == 0 || flags[0] == "assignments" || flags[0] == "webhook" && (opts.reconciles || opts.watches))) {
 		return nil, managerLogOptions{}, fmt.Errorf("invalid reconcile log flags")
 	}
+	if opts.constructors["assignments/typed"] == "shard" && logTags(fields, assignmentLogPlan(assignmentKey{}).Fields) == nil {
+		return nil, managerLogOptions{}, fmt.Errorf("invalid shard log fields")
+	}
 	return flags, opts, nil
 }
 
@@ -87,6 +91,10 @@ func runLogged(args []string) bool {
 	records := make(chan any, 256)
 	ctx := context.Background()
 	if opts.reconciles {
+		if opts.constructors["assignments/typed"] == "shard" {
+			delete(opts.constructors, "assignments/typed")
+			ctx = context.WithValue(ctx, assignmentShardLogs{}, true)
+		}
 		ctx = context.WithValue(ctx, logSamplesKey{}, opts.constructors)
 		ctx = context.WithValue(ctx, cliLoggerKey{}, &reconcileLogger{cli: records, fields: opts.fields})
 	}

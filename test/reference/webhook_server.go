@@ -52,8 +52,8 @@ type WebhookServer struct {
 type WebhookHandler func(path string, body []byte) (int, []byte)
 
 func runWebhook(ctx context.Context, args []string) error {
-	if len(args) < 3 || len(args) > 9 {
-		return fmt.Errorf("usage: webhook IP:PORT --tls-cert-file=PATH --tls-key-file=PATH [--tls-reload-ms=N] [--webhook-service-name=NAME.NAMESPACE.svc --webhook-ca-file=PATH] [--webhook-client-ca-file=PATH] [--webhook-tools] [--webhook-files] [--log-admission]")
+	if len(args) < 3 || len(args) > 10 {
+		return fmt.Errorf("usage: webhook IP:PORT --tls-cert-file=PATH --tls-key-file=PATH [--tls-reload-ms=N] [--webhook-service-name=NAME.NAMESPACE.svc --webhook-ca-file=PATH] [--webhook-client-ca-file=PATH] [--webhook-tools] [--webhook-files] [--webhook-responses] [--log-admission]")
 	}
 	opts := append([]string{"--webhook-bind-address=" + args[0]}, args[1:]...)
 	cfg, rest, err := operatorWebhookFlags(opts)
@@ -167,7 +167,7 @@ func (mux WebhookMux) serveWebhookPeer(ctx, admitted context.Context, raw net.Co
 	input := &io.LimitedReader{R: conn, N: webhookHeaderLimit}
 	req, err := http.ReadRequest(bufio.NewReader(input))
 	if err != nil {
-		writeWebhook(conn, nil, http.StatusBadRequest, "text/plain", nil)
+		writeWebhook(conn, nil, http.StatusBadRequest, http.Header{"Content-Type": {"text/plain"}}, nil)
 		return
 	}
 	input.N = 2*webhookBodyLimit + webhookHeaderLimit
@@ -187,15 +187,19 @@ func (mux WebhookMux) serveWebhookPeer(ctx, admitted context.Context, raw net.Co
 		metric = match.pattern
 	}
 	index, started := metrics.begin(metric)
+	var response WebhookResponse
 	code, media, body := match.handleWebhook(req, conn, func(path, route string, body []byte) (int, []byte) {
 		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		request := webhookRequest(req, path)
 		request.Route, request.Pattern = route, match.pattern
+		request.response = &response
 		return review(ctx, request, body)
 	})
+	response.Code, response.Body = code, body
+	code, headers, body := response.prepare(media)
 	metrics.finish(index, started, code)
-	writeWebhook(conn, req, code, media, body)
+	writeWebhook(conn, req, code, headers, body)
 	if code >= 400 && (req.ContentLength > 0 || len(req.TransferEncoding) > 0) {
 		// The method, route or framing can reject an upload while it is
 		// still in flight. Send the alert and FIN first, then briefly
@@ -258,14 +262,18 @@ func (match webhookMatch) handleWebhook(req *http.Request, peer io.Writer, revie
 	return code, "application/json", result
 }
 
-func writeWebhook(peer net.Conn, req *http.Request, code int, media string, data []byte) {
+func writeWebhook(peer net.Conn, req *http.Request, code int, headers http.Header, data []byte) {
 	if peer.SetWriteDeadline(time.Now().Add(webhookDeadline)) != nil {
 		return
 	}
 	resp := &http.Response{
 		Request: req, StatusCode: code, ProtoMajor: 1, ProtoMinor: 1, Close: true,
-		Header: http.Header{"Content-Type": {media}},
+		Header: headers,
 		Body:   io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)),
+	}
+	if code == http.StatusNoContent {
+		// Response.Write otherwise forces Content-Length: 0 on POST/PUT.
+		resp.ContentLength = -1
 	}
 	_ = resp.Write(peer)
 }

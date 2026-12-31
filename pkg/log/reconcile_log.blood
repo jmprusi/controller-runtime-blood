@@ -95,7 +95,15 @@ priv fn start_object_log<M: Managed>(observer: Observer, resource: Resource, ns:
     begin_attempt_log(observer, ns, name, start, plan)
 }
 
-// Typed application keys are opaque. Resolve a fixed plan by stage only.
+priv fn start_typed_log<K>(observer: Observer, start: u64, key: K, construct: K -> ReconcileLogPlan from {})
+    -> Option<ReconcileContext> from {} {
+    let state = observer.lifecycle
+    if !attempt_logs_enabled(state) { return .None }
+    let controller = state.controllers[observer.id].name
+    if state.log_plans.get_view(controller) is .Some(plan) { return begin_attempt_log(observer, "", "", start, plan) }
+    begin_attempt_log(observer, "", "", start, construct(key))
+}
+
 priv fn start_attempt_log(observer: Observer, ns: str, name: str, start: u64) -> Option<ReconcileContext> from {} {
     let state = observer.lifecycle
     if !attempt_logs_enabled(state) { return .None }

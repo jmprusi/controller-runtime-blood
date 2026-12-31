@@ -20,6 +20,7 @@ priv fn run(args: Vec<str>)
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     if args.len() < 1 || args.len() > 2 { fail controller_runtime.Error { message: "expected a test mode and optional endpoint" } }
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
+    if args.len() == 1 && args[0] == "--scheme-versioned" { return scheme_versioned(bytes.view_of())? }
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
     if args.len() == 1 && args[0] == "--operation-actions" { return operation_actions()? }
     if args.len() == 1 && args[0] == "--operation-interceptor" { return operation_interceptor()? }
@@ -36,6 +37,7 @@ priv fn run(args: Vec<str>)
                 return protobuf_writes(args[1], body, args[0] != "--protobuf-write-http1", args[0] == "--protobuf-reject-write")?
             }
             if args[0] == "--cache-limit" { return cache_limit(args[1], body)? }
+            if args[0] == "--protobuf-patches" { return protobuf_patches(args[1], body)? }
             if args[0] == "--protobuf-subresources" { return protobuf_subresources(args[1], body)? }
             if args[0] == "--protobuf" || args[0] == "--protobuf-metadata" {
                 return read_protobuf(args[1], body, args[0] == "--protobuf-metadata")?

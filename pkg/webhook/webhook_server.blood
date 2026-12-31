@@ -1,7 +1,19 @@
 namespace controller_runtime
 
-/// A review response sent as JSON. Policy errors are converted into 400.
-pub struct WebhookResponse { pub code: u64, pub body: str }
+@derive(Copy, Eq)
+pub enum WebhookMedia { Json, Text }
+
+/// Responses default to application/json. Text is text/plain; charset=utf-8.
+/// Use 200, 201, 202, 204 or 400..599. A 204 requires an empty body.
+/// Custom replies are limited to 3 MiB. An unadorned 200 JSON review
+/// retains the existing admission and conversion response policy.
+/// Invalid output becomes a single empty 500 without any application fields.
+pub struct WebhookResponse {
+    pub code: u64,
+    pub body: str,
+    pub media: WebhookMedia = .Json,
+    pub headers: Vec<WebhookField> = [],
+}
 
 /// Supply an admission or conversion handler without coupling policy to TLS.
 pub shareable service Webhooks {
@@ -21,7 +33,7 @@ pub struct WebhookServer {
     /// Exact routes eligible for manager webhook metrics. An empty list
     /// leaves metrics off, independent of the installed review handler.
     pub metric_paths: Vec<str> = [],
-    /// Explicit method and path registration opts into JSON app dispatch.
+    /// Explicit method and path registration opts into application dispatch.
     pub mux: WebhookMux = WebhookMux {},
     pub started: Option<view WebhookStarted> = .None,
     /// Optional caller-owned channel for AdmissionRequest.respond_with_context.

@@ -1,0 +1,27 @@
+namespace controller_runtime
+
+priv fn protobuf_parent_patch(op: Operation) -> bool {
+    (op.verb == "patch" || op.verb == "apply") && !op.status && op.subresource.is_empty() &&
+        !op.name.is_empty() && !op.metadata_only && registered_storage_type(op)
+}
+
+// A PATCH document has its own format. Never serialize it as a complete
+// object, even when full CREATE and UPDATE writes prefer protobuf.
+priv fn patch_media(op: Operation) -> str from {} fails { Error } {
+    if op.patch_type == "json" { return "application/json-patch+json" }
+    if op.patch_type == "strategic" { return "application/strategic-merge-patch+json" }
+    let (_, media) = request_route(op.verb)?
+    media
+}
+
+priv fn send_patch_request(mut api: ApiClient, op: Operation, path: str, body: str, binary: bool) -> Response from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let media = patch_media(op)?
+    let req = WireRequest { method: "PATCH", path, media, body }
+    if !binary { return api_request(mut api, req)? }
+    let read = protobuf_write_target(op, body)?
+    req.accept = PROTOBUF_ACCEPT
+    req.protobuf = .Some(read)
+    api_request(mut api, req)?
+}

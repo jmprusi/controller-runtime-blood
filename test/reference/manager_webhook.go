@@ -80,7 +80,7 @@ func (m Manager) runWebhookRequests(ctx context.Context, server WebhookServer, r
 
 func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 	var cfg WebhookServer
-	var tools, files bool
+	var tools, files, responses bool
 	rest := make([]string, 0, len(args))
 	for _, arg := range args {
 		flag, value, _ := strings.Cut(arg, "=")
@@ -93,10 +93,12 @@ func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 			}
 			cfg.DrainTimeout = time.Duration(ms) * time.Millisecond
 			continue
-		case "--webhook-tools", "--webhook-files":
+		case "--webhook-tools", "--webhook-files", "--webhook-responses":
 			enabled := &tools
 			if flag == "--webhook-files" {
 				enabled = &files
+			} else if flag == "--webhook-responses" {
+				enabled = &responses
 			}
 			if arg != flag || *enabled {
 				return nil, nil, fmt.Errorf("expected a single %s flag", flag)
@@ -140,8 +142,8 @@ func operatorWebhookFlags(args []string) (*WebhookServer, []string, error) {
 	if err := cfg.validateService(); err != nil {
 		return nil, nil, err
 	}
-	if tools || files {
-		if err := enableGreetingRoutes(&cfg, tools, files); err != nil {
+	if tools || files || responses {
+		if err := enableGreetingRoutes(&cfg, tools, files, responses); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -37,12 +37,19 @@ type liveFanoutEvent struct {
 }
 
 type fanoutContextKey struct{}
+type fanoutGroupKey struct{}
+type fanoutGroup struct {
+	Namespace string
+	Sequence  uint64
+}
 
 func newSourceManager(cfg *rest.Config, ns string) (manager.Manager, error) {
+	var next atomic.Uint64
 	return manager.New(cfg, manager.Options{
 		HealthProbeBindAddress: "0", Metrics: metrics.Options{BindAddress: "0"},
 		BaseContext: func() context.Context {
-			return context.WithValue(context.Background(), fanoutContextKey{}, ns)
+			base := context.WithValue(context.Background(), fanoutContextKey{}, ns)
+			return context.WithValue(base, fanoutGroupKey{}, fanoutGroup{Namespace: ns, Sequence: next.Add(1)})
 		},
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{ns: {}},
@@ -62,14 +69,29 @@ func runUpstreamChannel(ctx context.Context, cfg *rest.Config, ns string) error 
 	if err != nil {
 		return err
 	}
-	check := func(ctx context.Context) error {
+	// The application receives one context per startup group. Do not rely
+	// on the order in which the manager initializes those groups.
+	var leader, replica atomic.Uint64
+	check := func(ctx context.Context, allReplicas bool) error {
 		if ctx.Value(fanoutContextKey{}) != ns {
 			return fmt.Errorf("missing manager namespace")
+		}
+		group, ok := ctx.Value(fanoutGroupKey{}).(fanoutGroup)
+		if !ok || group.Namespace != ns || group.Sequence == 0 {
+			return fmt.Errorf("missing typed manager context")
+		}
+		current, other := &leader, &replica
+		if allReplicas {
+			current, other = other, current
+		}
+		current.CompareAndSwap(0, group.Sequence)
+		if current.Load() != group.Sequence || other.Load() == group.Sequence {
+			return fmt.Errorf("inconsistent manager group context")
 		}
 		return nil
 	}
 	read := func(ctx context.Context, key string) error {
-		if err := check(ctx); err != nil {
+		if err := check(ctx, key == "replica"); err != nil {
 			return err
 		}
 		err := mgr.GetAPIReader().Get(ctx, client.ObjectKey{Namespace: ns, Name: key}, &core.ConfigMap{})
@@ -99,7 +121,7 @@ func runUpstreamChannel(ctx context.Context, cfg *rest.Config, ns string) error 
 	), source.WithBufferSize[liveFanoutEvent, reconcile.Request](1))
 	var attached atomic.Int32
 	events := source.Func(func(ctx context.Context, q queue) error {
-		if err := check(ctx); err != nil {
+		if err := check(ctx, false); err != nil {
 			return err
 		}
 		if err := channel.Start(ctx, q); err != nil {

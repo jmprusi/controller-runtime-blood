@@ -13,8 +13,11 @@ pub fn ApiClient.use_protobuf_writes(mut api: ApiClient, enabled: bool) {
 // The script and fake interfaces continue to exchange the original JSON.
 priv fn protobuf_writable(op: Operation) -> bool {
     (op.verb == "create" || op.verb == "update") && !op.status &&
-        op.subresource.is_empty() && op.create_only_collection.is_empty() &&
-        controller_runtime.protobuf.supports(op.version, op.kind) &&
+        op.subresource.is_empty() && registered_storage_type(op)
+}
+
+priv fn registered_storage_type(op: Operation) -> bool {
+    op.create_only_collection.is_empty() && controller_runtime.protobuf.supports(op.version, op.kind) &&
         controller_runtime.protobuf.supports(op.version, "${op.kind}List")
 }
 
@@ -26,9 +29,16 @@ priv struct ProtobufWrite {
 
 priv fn protobuf_write_target(op: Operation, body: str) -> ProtobufRead from {}
     fails { Error, std.json.Bad } {
-    let obj = document(body)?
+    let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
     let name = op.name.clone()
-    let write = ProtobufWrite { preview_create: op.verb == "create" && op.dry_run }
+    // JSON Patch is an array of operations. Its target comes from the
+    // resolved URL. An object's metadata can carry an additional UID guard.
+    if op.patch_type == "json" {
+        return ProtobufRead { resource, name, kind: op.kind.clone(), write: .Some(ProtobufWrite {}) }
+    }
+    let obj = document(body)?
+    let upsert = op.verb == "apply" && !op.status && op.subresource.is_empty()
+    let write = ProtobufWrite { preview_create: (op.verb == "create" || upsert) && op.dry_run }
     if obj.get_field("metadata")? is .Some(meta) {
         if op.verb == "create" {
             name = meta.str_or("name", "")?
@@ -37,7 +47,6 @@ priv fn protobuf_write_target(op: Operation, body: str) -> ProtobufRead from {}
             write.uid = meta.str_or("uid", "")?
         }
     }
-    let resource = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
     ProtobufRead { resource, name, kind: op.kind.clone(), write: .Some(move write) }
 }
 

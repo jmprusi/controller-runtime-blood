@@ -126,10 +126,26 @@ default sink. Set `disabled: true` to suppress a stage.
 A custom `Managed` policy can implement `log_constructor` to choose a plan
 per object or request. It receives the controller name, API version, kind,
 namespace and name. Workers call it concurrently, once per attempt when
-logging is enabled. A fixed plan overrides the callback. Typed stages use
-fixed plans so arbitrary keys stay private. A missing destination or invalid
+logging is enabled. A fixed plan overrides the callback. A missing destination or invalid
 field in a dynamic plan drops the attempt's logs. There is no fallback sink.
 Invalid fixed plans fail configuration.
+
+For typed work, use `route.run_managed_with_log_constructor` or
+`route.run_managed_concurrent_with_log_constructor`. The constructor gets
+the application key and returns a `ReconcileLogPlan`. It runs once per
+logged attempt, including retries. The runtime never formats the key for
+you. Select only fields safe to record. A fixed `NAME/typed` plan takes
+precedence. Constructors can run concurrently and should return promptly.
+The callback deadline starts after construction, matching upstream.
+Elapsed metrics include construction time. The [timing test](../test/reference/typed_log_test.go)
+checks that a slow constructor leaves the full callback budget available.
+
+The [assignment worker](../examples/stream/src/managed.blood) uses
+`--log-reconciles --log-constructor=assignments/typed,shard` to add a
+decimal `shard` field to typed records. The projection keeps its own
+plan. The [shared cases](../test/conformance/typed_log_constructor_test.go)
+check large adjacent shard numbers, retry and timeout records, and
+redaction.
 
 For a child logger, call `api.reconcile_logger()` in an object callback or
 use the typed worker's `logger`. `logger.with_values(fields)` returns an

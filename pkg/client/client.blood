@@ -223,7 +223,8 @@ priv struct Discovery {
 /// A reusable API client with one connection and one discovery entry per
 /// group/version. Never share a mutable connection between concurrent workers.
 pub linear struct ApiClient {
-    priv runnable_context: Option<view Map<str, str>> = .None,
+    priv runnable_context: Option<view Lifecycle> = .None,
+    priv runnable_group: ContextGroup = .Leader,
     priv manager: Option<ManagerHandle> = .None,
     priv defaults: ClientDefaults = ClientDefaults {},
     priv interceptors: Vec<ClientInterceptor> = Vec.new_linear<ClientInterceptor>(),
@@ -535,11 +536,9 @@ priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget
         op.subresource.is_empty() && (op.verb == "get" || op.verb == "list") {
         return read_object_request(mut api, op, path, op.list_kind)?
     }
-    if op.patch_type == "json" {
-        return api_request(mut api, WireRequest { method: "PATCH", path, media: "application/json-patch+json", body })?
-    }
-    if op.patch_type == "strategic" {
-        return api_request(mut api, WireRequest { method: "PATCH", path, media: "application/strategic-merge-patch+json", body })?
+    if op.verb == "patch" || op.verb == "apply" {
+        let binary = api.script.is_none() && api.connection.endpoint.protobuf && protobuf_parent_patch(op)
+        return send_patch_request(mut api, op, path, body, binary)?
     }
     if has_delete_options(op) {
         let options = delete_options_body(op)

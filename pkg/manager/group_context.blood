@@ -1,0 +1,69 @@
+namespace controller_runtime
+
+/// Startup groups visible to application callbacks. A standby source can
+/// start in Warmup, while its workers always run in Leader.
+@derive(Copy, Eq)
+pub enum ContextGroup { AllReplicas, Leader, Warmup }
+
+priv struct GroupContexts {
+    replicas: str,
+    leader: str,
+    warmup: str,
+}
+
+/// Capture one typed application value for each startup group. The factory
+/// runs synchronously at registration, once per group. Values use std.Json
+/// for in-memory snapshots only. Readers receive independent decoded copies.
+/// This setting is independent of context_values and task cancellation.
+pub fn Manager.set_base_context<R, T: std.Json>(mut m: Manager<R>, build: ContextGroup -> T from {})
+    fails { Error } {
+    if m.group_contexts.is_some() { fail Error { message: "duplicate base context factory" } }
+    m.group_contexts = .Some(GroupContexts {
+        replicas: std.json.encode(build(.AllReplicas)),
+        leader: std.json.encode(build(.Leader)),
+        warmup: std.json.encode(build(.Warmup)),
+    })
+}
+
+priv fn group_context(state: Lifecycle, group: ContextGroup) -> Option<view str> from { state } {
+    let .Some(values) = state.group_contexts else { return .None }
+    match group {
+        .AllReplicas => .Some(values.replicas),
+        .Leader => .Some(values.leader),
+        .Warmup => .Some(values.warmup),
+    }
+}
+
+priv fn worker_context(state: Lifecycle, id: u64) -> Option<view str> from { state } {
+    if id >= state.context_groups.len() { return .None }
+    group_context(state, state.context_groups[id])
+}
+
+priv fn source_context(state: Lifecycle, id: u64) -> Option<view str> from { state } {
+    if id < 64 && state.warming & (1u64 << id) != 0 { return group_context(state, .Warmup) }
+    worker_context(state, id)
+}
+
+priv fn decode_base<T: std.Json>(payload: Option<view str>) -> Option<T> from {} fails { std.json.Bad } {
+    if payload is .Some(raw) { return .Some(std.json.decode<T>(raw)?) }
+    .None
+}
+
+/// Read the group value for this worker or runnable. Use the same T passed
+/// to set_base_context. Standalone and pooled transport clients return None.
+pub fn ApiClient.base_context<T: std.Json>(api: ApiClient) -> Option<T> from {} fails { std.json.Bad } {
+    if api.observer is .Some(o) { return decode_base<T>(worker_context(o.lifecycle, o.id))? }
+    if api.runnable_context is .Some(state) { return decode_base<T>(group_context(state, api.runnable_group))? }
+    .None
+}
+
+/// A source that starts on standby reads the warmup group's value.
+pub fn RequestEmitter.base_context<T: std.Json>(emitter: RequestEmitter) -> Option<T> from {} fails { std.json.Bad } {
+    decode_base<T>(emitter.source_base)?
+}
+
+/// Read the worker group's snapshot even when metrics and logs are off.
+pub fn ReconcileLogger.base_context<T: std.Json>(logger: ReconcileLogger) -> Option<T> from {} fails { std.json.Bad } {
+    if logger.observer is .Some(o) { return decode_base<T>(worker_context(o.lifecycle, o.id))? }
+    .None
+}

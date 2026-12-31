@@ -227,14 +227,14 @@ priv fn timed_typed(timeout_ms: u64, callback: () -> TypedOutcome) -> (TypedOutc
 priv fn run_typed<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController,
     input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>, callback: K -> Result<ReconcileResult, Error>)
     -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
-    run_typed_workers(config, input, observer, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+    run_typed_workers(config, input, observer, { _key => ReconcileLogPlan {} }, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
 }
 
 // Forward callbacks directly into the worker scope. A closure adapting
 // another callback would have to share that captured function across tasks.
 priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: TypedController,
     input: std.sync.Channel<TypedRequest<K>>, observer: Option<view Observer>,
-    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    construct: K -> ReconcileLogPlan from {}, contextual: bool, callback: K -> Result<ReconcileResult, Error>,
     with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
     -> TypedReport needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } fails { Error } {
     let workers = typed_workers(config)?
@@ -256,7 +256,7 @@ priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: T
                     loop {
                         let item = jobs.recv() ?? break
                         if token.is_cancelled() { break }
-                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, contextual, callback, with_context)
+                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, construct, contextual, callback, with_context)
                         if completions.send(TypedCompletion { item, outcome }).is_err() { break }
                     }
                 }
@@ -276,12 +276,13 @@ priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: T
 
 // Use the same attempt identity, deadline, metrics and logger with every
 // queue. The key stays opaque to both telemetry and the manager context.
-priv fn typed_attempt<K>(key: K, timeout: u64, observer: Option<view Observer>, contextual: bool,
+priv fn typed_attempt<K>(key: K, timeout: u64, observer: Option<view Observer>,
+    construct: K -> ReconcileLogPlan from {}, contextual: bool,
     callback: K -> Result<ReconcileResult, Error>,
     with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>) -> TypedOutcome from {}
     needs { std.tasks.Tasks, std.sys.Clock } {
     let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
-    let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
+    let context = if observer is .Some(o) { start_typed_log(o, started, key, construct) } else { Option.None<ReconcileContext> }
     let logger = ReconcileLogger { observer, info: context }
     let (outcome, expired) = timed_typed(timeout) {
         if contextual { typed_outcome(with_context(key, logger)) }

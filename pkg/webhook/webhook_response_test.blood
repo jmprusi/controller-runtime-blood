@@ -1,0 +1,89 @@
+namespace controller_runtime
+
+priv fn check_rejected_response(move value: WebhookResponse) fails { Error } {
+    let (reply, media) = prepare_webhook_response(move value)
+    assert reply.code == 500 && reply.body.is_empty() && reply.headers.is_empty() && media == PLAIN_REPLY
+    let wire = webhook_wire(reply, media, false)
+    let text = wire.to_str() ?? fail Error { message: "invalid error response" }
+    assert text == "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+}
+
+test "webhook responses reject unsafe fields without emitting partial output" {
+    let invalid = [
+        WebhookField { key: "X-App-Test", value: "private\r\nX-Leak: private" },
+        WebhookField { key: "X-App-Test", value: "bad\n" },
+        WebhookField { key: "X-App-Test\r", value: "bad" },
+        WebhookField { key: "X-App-Test", value: "x\tbad" },
+        WebhookField { key: "X-App-Test", value: "✓" },
+        WebhookField { key: "X-App-Test", value: " bad" },
+        WebhookField { key: "X-App-Test", value: "bad " },
+        WebhookField { key: "X-App-Test", value: "" },
+        WebhookField { key: "X-App-", value: "bad" },
+        WebhookField { key: "X-App--A", value: "bad" },
+        WebhookField { key: "X-App-${std.text.repeat("A", 59)}", value: "bad" },
+        WebhookField { key: "X-App-Size", value: std.text.repeat("x", 513) },
+        WebhookField { key: "Retry-After", value: "+1" },
+        WebhookField { key: "Retry-After", value: "-1" },
+        WebhookField { key: "Retry-After", value: "01" },
+        WebhookField { key: "Retry-After", value: "86401" },
+        WebhookField { key: "ETag", value: "unquoted" },
+        WebhookField { key: "ETag", value: "\"bad tag\"" },
+        WebhookField { key: "ETag", value: "\"split\"\"\"" },
+        WebhookField { key: "x-WORKER", value: "duplicate" },
+    ]
+    let good = WebhookField { key: "X-Worker", value: "private" }
+    for field in invalid {
+        check_rejected_response(WebhookResponse { code: 200, body: "private", headers: [good.clone(), field.clone()] })?
+    }
+    for key in ["content-type", "Content-Length", "Transfer-Encoding", "Connection", "Set-Cookie",
+        "Access-Control-Allow-Origin", "X-Accel-Redirect", "X-Frame-Options", "X-Content-Type-Options"] {
+        check_rejected_response(WebhookResponse { code: 202, body: "private",
+            headers: [good.clone(), WebhookField { key: key.clone(), value: "private" }] })?
+    }
+    for code in [0u64, 100u64, 101u64, 204u64, 301u64, 600u64] {
+        check_rejected_response(WebhookResponse { code, body: "private", headers: [good.clone()] })?
+    }
+}
+
+test "webhook responses bound payloads and serialized fields at their inclusive limits" {
+    let text = std.text.repeat("x", REVIEW_LIMIT)
+    let reply = WebhookResponse { code: 200, media: .Text, body: text }
+    assert valid_webhook_response(reply)
+    reply.body.push("x")
+    check_rejected_response(move reply)?
+    let result = WebhookResponse { code: 201, body: "{}", headers: [
+        WebhookField { key: "X-App-${std.text.repeat("A", 58)}", value: std.text.repeat("a", 512) },
+        WebhookField { key: "Retry-After", value: "86400" },
+        WebhookField { key: "ETag", value: "W/\"weak\"" },
+        WebhookField { key: "X-Request-ID", value: "request" },
+        WebhookField { key: "X-Correlation-ID", value: "correlation" },
+    ] }
+    assert valid_webhook_response(result)
+    let limit = WebhookResponse { code: 200, body: "{}" }
+    for i in 0..16 {
+        let key = "X-App-$i"
+        let size = 256 - 4 - key.len()
+        limit.headers.push(WebhookField { key, value: std.text.repeat("a", size) })
+    }
+    assert valid_webhook_response(limit)
+    limit.headers[0].value.push("x")
+    check_rejected_response(move limit)?
+    let count = WebhookResponse { code: 200, body: "{}" }
+    for i in 0..17 { count.headers.push(WebhookField { key: "X-App-$i", value: "ok" }) }
+    check_rejected_response(move count)?
+}
+
+test "webhook responses preserve HEAD byte lengths and omit 204 content headers" {
+    let (reply, media) = prepare_webhook_response(WebhookResponse {
+        code: 200, body: "ready ✓\n", media: .Text, headers: [WebhookField { key: "ETag", value: "\"v1\"" }],
+    })
+    let head = webhook_wire(reply, media, true).to_str()?
+    assert head == "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 10\r\nETag: \"v1\"\r\n\r\n"
+    assert webhook_wire(reply, media, false).to_str()? == "${head}ready ✓\n"
+    let empty = WebhookResponse { code: 204, body: "", headers: [WebhookField { key: "X-Result", value: "empty" }] }
+    assert valid_webhook_response(empty)
+    for suppress in [true, false] {
+        let wire = webhook_wire(empty, "application/json", suppress).to_str()?
+        assert wire == "HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Result: empty\r\n\r\n"
+    }
+}

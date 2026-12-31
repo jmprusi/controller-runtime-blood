@@ -4,7 +4,7 @@ namespace controller_runtime
 /// A standalone client or a pooled transport has no manager scope.
 pub fn ApiClient.context_value(api: ApiClient, key: str) -> Option<str> from {} {
     if api.observer is .Some(o) { return o.lifecycle.context_values.get_cloned(key) }
-    if api.runnable_context is .Some(values) { return values.get_cloned(key) }
+    if api.runnable_context is .Some(state) { return state.context_values.get_cloned(key) }
     .None
 }
 

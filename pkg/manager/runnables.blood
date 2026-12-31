@@ -37,15 +37,17 @@ priv fn check_runnable(tasks: Vec<Runnable>, name: str) fails { Error } {
     }
 }
 
-priv fn invoke_runnable(name: str, binding: Binding, lifecycle: Lifecycle, typed_id: Option<u64>, handle: Option<ManagerHandle>)
+priv fn invoke_runnable(name: str, leader: bool, binding: Binding, lifecycle: Lifecycle, typed_id: Option<u64>, handle: Option<ManagerHandle>)
     needs { std.sys.Net, std.sys.Poll, Runnables } fails { Error } {
     defer { if typed_id is .Some(id) { retire_queue(lifecycle, id) } }
     let observer = Observer { lifecycle, id: typed_id ?? 0, name: name.clone() }
     let api = ApiClient {
         manager: handle, connection: binding_client(binding), discovered: Map.new<str, Discovery>(),
-        runnable_context: .Some(lifecycle.context_values),
+        runnable_context: .Some(lifecycle),
+        runnable_group: if leader { .Leader } else { .AllReplicas },
     }
-    if typed_id.is_some() && (lifecycle.measures.is_some() || attempt_logs_enabled(lifecycle) || !lifecycle.context_values.is_empty()) {
+    if typed_id.is_some() && (lifecycle.measures.is_some() || attempt_logs_enabled(lifecycle) ||
+        !lifecycle.context_values.is_empty() || lifecycle.group_contexts.is_some()) {
         api.typed_observer = .Some(observer)
     }
     defer ApiClient.close(move api)

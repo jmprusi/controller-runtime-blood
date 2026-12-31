@@ -1,0 +1,57 @@
+namespace controller_runtime
+
+test "protobuf negotiated PATCH preserves patch media and uses the resolved target identity" {
+    let op = Operation { version: "v1", kind: "ConfigMap", name: "demo", ns: "dev", verb: "patch" }
+    for format in ["", "merge", "json", "strategic", "apply"] {
+        op.verb = if format == "apply" { "apply" } else { "patch" }
+        op.patch_type = if format == "apply" { "" } else { format.clone() }
+        assert protobuf_parent_patch(op)
+        assert !protobuf_writable(op)
+        let expected = match format {
+            "json" => "application/json-patch+json",
+            "strategic" => "application/strategic-merge-patch+json",
+            "apply" => "application/apply-patch+yaml",
+            _ => "application/merge-patch+json",
+        }
+        assert patch_media(op)? == expected
+        let body = if format == "json" { r#"[{"op":"replace","path":"/data/key","value":"new"}]"# }
+            else { r#"{"metadata":{"uid":"binding"}}"# }
+        let read = protobuf_write_target(op, body)?
+        let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev","uid":"binding","resourceVersion":"42"}}"#
+        let wire = controller_runtime.protobuf.encode(raw, "v1", "ConfigMap", 4096)?
+        let _ = negotiated_payload(move wire, read, true, 200, 4096)?
+        let _ = negotiated_payload(negotiated_test_bytes(raw), read, false, 200, 4096)?
+        for invalid in [raw.replace("dev", "qa"), raw.replace("demo", "other"), raw.replace("42", ""), raw.replace("binding", "")] {
+            assert (try validate_negotiated_body(invalid, read, 200)).is_err()
+        }
+        if format != "json" {
+            assert (try validate_negotiated_body(raw.replace("binding", "other"), read, 200)).is_err()
+        }
+    }
+}
+
+test "protobuf parent patch excludes unregistered types, subresources, collections and actions" {
+    let op = Operation { version: "v1", kind: "ConfigMap", name: "demo", ns: "dev", verb: "apply", dry_run: true }
+    let read = protobuf_write_target(op, "{}")?
+    let preview = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev"}}"#
+    let _ = validate_negotiated_body(preview, read, 201)?
+    op.dry_run = false
+    assert (try validate_negotiated_body(preview, protobuf_write_target(op, "{}")?, 201)).is_err()
+    op.status = true
+    assert !protobuf_parent_patch(op)
+    op.status = false
+    op.subresource = "custom"
+    assert !protobuf_parent_patch(op)
+    op.subresource = ""
+    op.name = ""
+    assert !protobuf_parent_patch(op)
+    op.name = "demo"
+    op.create_only_collection = "reviews"
+    assert !protobuf_parent_patch(op)
+    op.create_only_collection = ""
+    op.version = "lab.example/v1"
+    assert !protobuf_parent_patch(op)
+    op.version = "v1"
+    op.verb = "delete"
+    assert !protobuf_parent_patch(op)
+}

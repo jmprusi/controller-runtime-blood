@@ -1,11 +1,13 @@
 # controller_runtime.protobuf
 
 A pure Blood codec for the Kubernetes protobuf wire format. The runtime
-uses it for GET, paginated LIST and WATCH when `ctrl.Config.protobuf` is
-enabled. Set `ctrl.Config.protobuf_writes` separately for CREATE and UPDATE.
-When the parent and discovered subresource types match, GET and merge PATCH
-can receive protobuf on `/status` and `/scale`. PUT can send protobuf on
-those endpoints. A merge patch body always stays JSON. The scale payload
+uses it for GET, paginated LIST, WATCH and PATCH replies when
+`ctrl.Config.protobuf` is enabled. Set `ctrl.Config.protobuf_writes`
+separately for CREATE and UPDATE. When the parent and discovered
+subresource types match, GET and PATCH can receive protobuf on `/status`
+and `/scale`. PUT can send protobuf on those endpoints. JSON, merge and
+strategic patches and server-side apply keep their original request
+formats. The scale payload
 uses `autoscaling/v1` `Scale`. JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
 shows both options. The SDK needs no Go or schema compiler.
 

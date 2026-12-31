@@ -19,17 +19,20 @@ func concurrentTypedConfig(cfg TypedController) TypedController {
 // as RegisterTyped. The factory supplies a fresh, live queue once per started
 // runnable. It may be invoked concurrently for independent manager runs.
 // RunTypedConcurrent describes the queue contract and applicable options.
+// The optional per-key log constructor has the same precedence and privacy
+// rules as RegisterTyped, independently of queue scheduling or retries.
 func RegisterTypedConcurrent[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
 	factory func(string) workqueue.TypedRateLimitingInterface[K],
 	project func(Request, *Object) (TypedEvent[K], bool, error),
-	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error)) error {
+	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error),
+	logs ...func(K) ReconcileLogPlan) error {
 	if factory == nil {
 		return errors.New("typed registration requires a queue factory")
 	}
 	dispatch := func(ctx context.Context, cfg TypedController, input <-chan TypedEvent[K], h reconcile.TypedReconciler[K], metrics *controllerMetrics) (TypedReport, error) {
 		return runTypedConcurrent(ctx, cfg, input, factory(name), h, metrics)
 	}
-	return registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch)
+	return registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch, logs...)
 }
 
 // RunTypedConcurrent borrows input and takes shutdown responsibility for q
@@ -118,10 +121,7 @@ func runConcurrentKey[K comparable](ctx context.Context, cfg TypedController, q 
 	if ctx.Err() != nil || q.ShuttingDown() {
 		return
 	}
-	var call completion
-	call.executeAttempt(ctx, func(ctx context.Context) (reconcile.Result, error) {
-		return handler.Reconcile(ctx, key)
-	}, cfg.ReconciliationTimeout, metrics)
+	call := typedAttempt(ctx, cfg, key, handler, metrics)
 	report.Attempts++
 	if call.err != nil {
 		report.Errors++

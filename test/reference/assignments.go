@@ -17,6 +17,12 @@ type assignmentKey struct {
 	shard             uint64
 }
 
+type assignmentShardLogs struct{}
+
+func assignmentLogPlan(key assignmentKey) ReconcileLogPlan {
+	return ReconcileLogPlan{Fields: map[string]string{"shard": strconv.FormatUint(key.shard, 10)}}
+}
+
 func runAssignments(ctx context.Context, args []string) error {
 	if len(args) < 2 || len(validation.IsDNS1123Label(args[1])) != 0 {
 		return errors.New("usage: assignments ENDPOINT NAMESPACE --watch [options]")
@@ -37,7 +43,11 @@ func runAssignments(ctx context.Context, args []string) error {
 	m.Options = opts
 	resource := Resource{Version: "lab.example/v1", Kind: "ShardAssignment", Namespace: args[1]}
 	cfg := TypedController{Workers: opts.Workers, MaxPending: 32, Retry: opts, ReconciliationTimeout: opts.ReconciliationTimeout}
-	if err := RegisterTyped(&m, "assignments", resource, cfg, projectAssignment, reconcileAssignment); err != nil {
+	var logs []func(assignmentKey) ReconcileLogPlan
+	if ctx.Value(assignmentShardLogs{}) == true {
+		logs = append(logs, assignmentLogPlan)
+	}
+	if err := RegisterTyped(&m, "assignments", resource, cfg, projectAssignment, reconcileAssignment, logs...); err != nil {
 		return err
 	}
 	return serveManager(ctx, m)

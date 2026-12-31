@@ -11,6 +11,7 @@ pub struct RequestEmitter {
     priv attachment: Option<view LateAttachment> = .None,
     priv paired: Option<view std.sync.Mutex<SourceSlots>> = .None,
     priv context_values: Option<view Map<str, str>> = .None,
+    priv source_base: Option<view str> = .None,
     priv name: view str,
     priv target: view Resource,
     priv updates: view std.sync.Channel<InformerUpdate>,

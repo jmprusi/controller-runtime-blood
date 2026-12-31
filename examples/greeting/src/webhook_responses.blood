@@ -1,0 +1,55 @@
+namespace greeting
+
+// Select fixed outputs. Never interpolate caller data into headers.
+priv fn example_response(kind: str) -> controller_runtime.WebhookResponse from {} {
+    match kind {
+        "text" => controller_runtime.WebhookResponse {
+            code: 200, media: .Text, body: "ready ✓\n",
+            headers: [
+                controller_runtime.WebhookField { key: "Cache-Control", value: "no-store" },
+                controller_runtime.WebhookField { key: "ETag", value: "\"v1\"" },
+                controller_runtime.WebhookField { key: "X-Worker", value: "controller" },
+            ],
+        },
+        "accepted" => controller_runtime.WebhookResponse {
+            code: 202, body: r#"{"accepted":true}"#,
+            headers: [controller_runtime.WebhookField { key: "X-Result", value: "queued" }],
+        },
+        "empty" => controller_runtime.WebhookResponse {
+            code: 204, body: "",
+            headers: [controller_runtime.WebhookField { key: "X-Result", value: "empty" }],
+        },
+        "busy" => controller_runtime.WebhookResponse {
+            code: 429, media: .Text, body: "busy\n",
+            headers: [controller_runtime.WebhookField { key: "Retry-After", value: "3" }],
+        },
+        "unavailable" => controller_runtime.WebhookResponse {
+            code: 503, body: r#"{"ready":false}"#,
+            headers: [controller_runtime.WebhookField { key: "Retry-After", value: "5" }],
+        },
+        _ => invalid_example_response(kind),
+    }
+}
+
+// Demonstrate rejection before any of the application's fields are sent.
+priv fn invalid_example_response(kind: str) -> controller_runtime.WebhookResponse from {} {
+    let reply = controller_runtime.WebhookResponse {
+        code: 200, body: r#"{"private":true}"#,
+        headers: [controller_runtime.WebhookField { key: "X-Result", value: "private" }],
+    }
+    match kind {
+        "inject" => reply.headers.push(controller_runtime.WebhookField { key: "X-App-Unsafe", value: "private\r\nX-Leak: private" }),
+        "reserved" => reply.headers.push(controller_runtime.WebhookField { key: "Content-Length", value: "0" }),
+        "duplicate" => reply.headers.push(controller_runtime.WebhookField { key: "x-result", value: "duplicate" }),
+        "overflow" => {
+            for i in 0..8 {
+                reply.headers.push(controller_runtime.WebhookField { key: "X-App-Item-$i", value: std.text.repeat("x", 512) })
+            }
+        },
+        "oversized" => reply.headers.push(controller_runtime.WebhookField { key: "X-App-Item", value: std.text.repeat("x", 513) }),
+        "invalid-empty" => { reply.code = 204 },
+        "invalid-code" => { reply.code = 999 },
+        _ => return controller_runtime.WebhookResponse { code: 404, body: "" },
+    }
+    move reply
+}

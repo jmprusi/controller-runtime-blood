@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,354 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,395 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -143,7 +143,8 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [x] Generate typed create-only subresources for Pod binding, Pod eviction and ServiceAccount token requests. Validate discovery, honor dry run and decode the server's actual result type. [Generator](cmd/crdgen/src/openapi_subaction.blood) · [Live](test/integration/envtest_generated_subactions_test.go)
 - [x] Generate revision-aware typed operations for 39 JSON subresources in the test server, including scale and status. Deployment scale and status have live GET, PUT, merge and apply comparisons. [Inventory](test/integration/envtest_generated_builtins_test.go) · [Live](test/integration/envtest_generated_subobjects_test.go) · [Native](pkg/client/typed/typed_subresource_test.blood)
 - [x] Decode standalone JSON and registered protobuf envelopes by their own version and kind. Read unstructured objects, lists, metadata and Status, or validate stored objects against a typed binding. [Guide](docs/client.md#decode-a-detached-kubernetes-document) · [Native](pkg/runtime/wire_codec_test.blood) · [Comparison](test/wirecontract/roundtrip_test.go)
-- [ ] Provide the complete Kubernetes scheme, including automatic conversion and defaulting for all served versions and custom binary codecs.
+- [x] Decode detached JSON and protobuf objects and lists into another registered version. Run source defaults before conversion and opt into list traversal. [Guide](docs/client.md#decode-into-another-registered-version) · [Upstream](test/integration/scheme_versioned_codec_test.go)
+- [ ] Supply built-in conversion and defaulting for every served Kubernetes version, custom list-level rewrites and arbitrary binary codecs.
 
 ## Operator helpers
 
@@ -173,7 +174,8 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [x] Add tasks to a running manager and wait for an election notification. [Upstream](test/integration/envtest_manager_add_test.go) · [Shared](test/conformance/manager_add_test.go) · [Native](pkg/manager/manager_handle_test.blood)
 - [x] Stop a running manager through an application handle and join in-flight work before optional Lease release. [Upstream](test/integration/envtest_manager_stop_test.go) · [Shared](test/conformance/manager_stop_test.go)
 - [x] Supply manager-scoped application values to runnables, sources, reconcilers and typed handlers independently of logging. [Upstream](test/integration/envtest_channel_source_test.go) · [Native](pkg/manager/manager_context_test.blood)
-- [ ] Provide arbitrary typed context factories per startup group. Blood shares read-only strings per manager run and uses task cancellation.
+- [x] Build typed application values per startup group for all-replica, warmup and leader callbacks. Each reader receives its own copy. [Guide](docs/lifecycle.md#share-application-values-with-manager-callbacks) · [Native](pkg/manager/group_context_test.blood) · [Upstream](test/integration/envtest_channel_source_test.go)
+- [ ] Support arbitrary non-serializable values, separate deadlines per group and internal cache and server context factories. Blood uses `std.Json` snapshots and task cancellation.
 - [x] Configure all-replica, warm or leader-only startup per controller and share watches across takeover. [Upstream](test/integration/envtest_controller_election_test.go) · [Shared](test/conformance/controller_election_test.go) · [Shared](test/conformance/controller_election_shared_test.go) · [Native](pkg/controller/controller_election_test.blood)
 - [x] Use independent election credentials and a separate cluster, with custom Lease labels. [Upstream](test/integration/envtest_release_test.go) · [Shared](test/conformance/election_client_test.go) · [Shared](test/conformance/election_labels_test.go)
 - [x] Inject a lock provider with application-owned persistence, conflict retries and release after worker shutdown. [Upstream](test/integration/envtest_lock_provider_test.go) · [Blood](test/bloodclient/src/lock_provider.blood) · [Native](pkg/leaderelection/election_lock_test.blood)
@@ -198,6 +200,7 @@ Compare [webhook servers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Access admission identity, original and converted types, options, old object, dry-run presence and selected HTTP headers. Return audit annotations and warnings. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_context_test.go)
 - [x] Route GET, HEAD, DELETE and JSON POST, PUT and PATCH by literal or parameterized path. Preserve literal precedence and bounded metrics. [Shared](test/conformance/webhook_routes_test.go) · [Upstream](test/integration/envtest_webhook_tools_test.go)
 - [x] Route terminal `{path...}` captures, method fallbacks and explicit HEAD overrides. Support bounded extension methods such as PROPFIND. [Shared](test/conformance/webhook_files_test.go) · [Go mux comparison](test/reference/webhook_mux_test.go) · [Native](pkg/webhook/webhook_mux_test.blood)
+- [x] Return JSON or text with a custom status, bounded headers, HEAD framing and bodyless 204 responses. [Guide](docs/webhooks.md#return-a-custom-http-response) · [Shared](test/conformance/webhook_responses_test.go) · [Upstream](test/integration/envtest_webhook_responses_test.go)
 - [ ] Support unrestricted HTTP methods, escaped paths, streaming responses and arbitrary HTTP handlers.
 - [x] Log per-request admission decisions through a bounded structured sink, without payloads or free-form status text. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_logs_test.go)
 - [ ] Recover callbacks after a native panic and inject arbitrary request loggers.
@@ -228,7 +231,8 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 - [ ] Support arbitrary authentication filters, unrestricted HTTP handlers and profiling endpoints.
 - [x] Correlate object and managed typed callback logs with distinct attempt IDs, application fields and outcomes, using a bounded structured sink. [Upstream](test/integration/envtest_reconcile_logs_test.go) · [Shared](test/conformance/reconcile_logs_test.go) · [Shared](test/conformance/typed_reconcile_logs_test.go)
 - [x] Choose log destinations and fields per request or stage. Derive child loggers with the same attempt ID. [Guide](docs/observability.md#choose-a-destination-per-attempt) · [Native](pkg/log/log_constructor_test.blood) · [Shared](test/conformance/log_constructor_test.go)
-- [ ] Accept arbitrary logger implementations across all runtime components. Typed stages currently use fixed log plans.
+- [x] Select a per-key plan for each managed typed attempt on standard and concurrent queues. [Shared](test/conformance/typed_log_constructor_test.go) · [Native](pkg/controller/typed_log_constructor_test.blood)
+- [ ] Accept arbitrary logger implementations across all runtime components.
 
 ## Tests and development tools
 
@@ -282,8 +286,9 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Negotiate protobuf metadata GET and LIST for built-ins and custom resources. Validate the projected type and support JSON fallback. [Live](test/integration/envtest_protobuf_metadata_test.go)
 - [x] Stream framed protobuf watch events, including metadata, bookmarks and Status errors. Validate split frames and handle expired revisions in managed informers. [Wire](test/wirecontract/watch_test.go) · [Direct](test/integration/envtest_protobuf_watch_test.go) · [Managed](test/integration/envtest_protobuf_informer_test.go)
 - [x] Opt into protobuf CREATE and UPDATE for registered parent resources. Validate the returned identity, preserve dry-run semantics and return conflicts without replay. [Encoder](pkg/protobuf/encode.blood) · [Wire](test/wirecontract/encode_test.go) · [Live](test/integration/envtest_protobuf_write_test.go)
-- [x] Negotiate protobuf for GET, PUT and merge PATCH responses on discovered same-kind status and `autoscaling/v1` scale for registered parents. Merge PATCH requests stay JSON. [Client guide](docs/client.md#choose-the-format-for-status-and-scale) · [Live](test/integration/envtest_protobuf_subresource_test.go) · [Native](pkg/client/protobuf_subresource_test.blood)
-- [ ] Load custom binary schemas and negotiate protobuf for additional subresources, patch formats and actions.
+- [x] Negotiate protobuf for GET, PUT and PATCH responses on discovered same-kind status and `autoscaling/v1` scale for registered parents. [Client guide](docs/client.md#choose-the-format-for-status-and-scale) · [Live](test/integration/envtest_protobuf_subresource_test.go) · [Native](pkg/client/protobuf_subresource_test.blood)
+- [x] Request protobuf replies to JSON Patch, merge patch, strategic merge patch and server-side apply. Preserve the request format and dry-run options. [Live](test/integration/envtest_protobuf_patch_test.go) · [Native](pkg/client/protobuf_patch_test.blood)
+- [ ] Load custom binary schemas and negotiate protobuf for additional subresources and actions.
 - [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 
