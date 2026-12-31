@@ -16,7 +16,7 @@ live in their own module.
 is pre-alpha and unaudited. This project targets behavioral compatibility
 with Kubernetes controller-runtime. It has its own Blood API.
 
-[Packages](pkg/) · [Operator guides](docs/) · [Compatibility checklist](COMPATIBILITY.md) · [Benchmarks](BENCHMARKS.md) · [Contributing](CONTRIBUTING.md)
+[Packages](pkg/) · [Operator guides](docs/) · [Port from Go](docs/porting.md) · [Compatibility checklist](COMPATIBILITY.md) · [Benchmarks](BENCHMARKS.md) · [Contributing](CONTRIBUTING.md)
 
 ## Run your first controller test
 
@@ -84,7 +84,7 @@ The source archive adds development tools, comparisons and reports.
 The project tests against **controller-runtime v0.25.3**, **client-go v0.37.4**
 and a disposable **Kubernetes 1.37.0** API server with etcd.
 
-- [x] **4,514 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
+- [x] **4,601 shared cases passed on each host** with the same test names and no skips. The [Go reference](test/reference/) has its own queue and dispatcher. [Upstream comparisons](test/integration/) run separately.
 - [x] Generic and typed clients, CRDs, server-side apply, status and scale, shared caches, indexes, [concurrent queues](docs/controllers.md#concurrent-request-queues), leader election, probes, [application metrics](docs/observability.md#export-application-metrics) and webhooks.
 - [x] [Protobuf reads and watches](docs/client.md#prefer-protobuf-for-built-in-reads) for built-ins and metadata projections, including custom resource metadata. Enable [binary creates and updates](docs/client.md#send-protobuf-creates-and-updates) and [create-only requests](docs/client.md#send-create-only-requests) with `protobuf_writes`. Full custom resources use JSON. The [wire tests](test/wirecontract/) cover 320 registered Kubernetes types.
 - [x] Generated bindings type-checked for 72 top-level built-in resources and 42 named JSON subresources. Live operations cover a subset of those types.

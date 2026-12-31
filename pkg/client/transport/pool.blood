@@ -6,7 +6,7 @@ priv enum Outcome {
     Done,
     Poll { expected: str, priority: Option<i32> },
     Requeue { delay: u64, expected: str, priority: Option<i32> },
-    Retry { code: u64, floor_ms: u64, expected: str },
+    Retry { code: u64, floor_ms: u64, expected: str, priority: Option<i32> },
     Failed { error: Error },
 }
 priv struct Completion { name: str, uid: str, outcome: Outcome }
@@ -182,16 +182,16 @@ priv fn run_attempt<R: Reconciler>(mut api: ApiClient, binding: Binding, observe
         if keyed { reconcile_request(mut api, binding, job.name, job.priority, observer)? }
         else { sync_key(mut api, binding, job, r, observer, operator, mut trace)? }
     } catch {
-        Error { message, code, reason, is_terminal, .. } => {
+        Error { message, code, reason, is_terminal, retry_priority, .. } => {
             if timed && !is_terminal && code == 0 && reason == "CacheWaitCancelled" {
-                return .Retry { code: 0, floor_ms: 0, expected: trace.uid }
+                return .Retry { code: 0, floor_ms: 0, expected: trace.uid, priority: retry_priority }
             }
-            .Failed { error: Error { message, code, reason, is_terminal } }
+            .Failed { error: Error { message, code, reason, is_terminal, retry_priority } }
         },
         std.json.Bad { .. } => Outcome.Failed { error: Error { message: "invalid API response" } },
         std.sys.IoError { path, kind } => {
             if timed && kind is .Other { code } && code == std.os.ECANCELED {
-                return .Retry { code: 0, floor_ms: 0, expected: trace.uid }
+                return .Retry { code: 0, floor_ms: 0, expected: trace.uid, priority: .None }
             }
             .Failed { error: Error { message: "$path: $kind" } }
         },
@@ -202,15 +202,21 @@ priv fn complete(mut src: Source, move result: Completion, observer: Observer) n
     let Completion { name, uid, outcome } = move result
     match outcome {
         .Done => { if !src.queue.finish(name) { fail Error { message: "unexpected worker result for $name" } } },
-        .Requeue { delay, expected, .. } => {
+        .Requeue { delay, expected, priority } => {
+            if priority is .Some(rank) {
+                src.queue.set_running_priority(name, rank)
+                // A dirty event consumes a delay immediately. Keep its higher rank.
+                src.queue.raise_priority(name, rank)
+            }
             if !src.queue.finish_after(name, std.sys.Clock.now(), delay) { fail Error { message: "unexpected worker result for $name" } }
             if !expected.is_empty() && src.queue.is_requeue(name) { src.live.insert(name, expected) }
         },
-        .Poll { expected, .. } => {
+        .Poll { expected, priority } => {
             if !src.watching {
                 let _ = src.queue.finish(name)
                 fail Error { message: "rate-limited Requeue requires a watch" }
             }
+            if priority is .Some(rank) { src.queue.set_running_priority(name, rank) }
             if !src.queue.poll_with(name, std.sys.Clock.now(), src.policy.retry_delay) {
                 fail Error { message: "unexpected worker result for $name" }
             }
@@ -220,7 +226,8 @@ priv fn complete(mut src: Source, move result: Completion, observer: Observer) n
             if !src.queue.finish(name) { fail Error { message: "unexpected worker result for $name" } }
             if !src.isolate && !error.is_terminal { fail Error { message: "$name: ${error.message}", ..error } }
         },
-        .Retry { code, floor_ms, expected } => {
+        .Retry { code, floor_ms, expected, priority } => {
+            if priority is .Some(rank) { src.queue.set_running_priority(name, rank) }
             if !src.queue.retry_with(name, std.sys.Clock.now(), floor_ms, src.policy.retry_delay) {
                 if src.isolate { return }
                 if code == 0 { fail Error { message: "$name: reconciliation timeout after ${src.attempts} attempts" } }
@@ -363,12 +370,12 @@ test "the dispatcher calls a controller delay with its scoped key, except on exh
         let now = std.sys.Clock.now()
         src.queue.add("qa/app")
         assert src.queue.take(now) == .Some("qa/app")
-        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "", priority: .None }
         complete(mut src, Completion { name: "qa/app", uid: "", outcome: retry }, observer)?
         assert src.queue.next_deadline() == .Some(now + 27_000_000)
         assert src.queue.take(now + 27_000_000) == .Some("qa/app")
         src.queue.add("qa/app")
-        let again = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        let again = Outcome.Retry { code: 429, floor_ms: 0, expected: "", priority: .None }
         complete(mut src, Completion { name: "qa/app", uid: "", outcome: again }, observer)?
         assert src.queue.next_deadline().is_none() && !src.queue.is_retry("qa/app")
         assert src.queue.take(now + 27_000_000) == .Some("qa/app")

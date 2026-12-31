@@ -13,8 +13,36 @@ namespace controller_runtime.workqueue
 pub trait ConcurrentDriver<K> {
     /// Number of ready keys. Excludes delayed and running work.
     fn queue_len(q: Self) -> u64;
+    /// Side-effect-free probe for managed request and snapshot registration.
+    /// Override this if a driver can hold timers, active keys or retry state
+    /// when its ready length is zero. This does not claim exclusive ownership.
+    /// Typed workers deliberately allow a preloaded queue and skip this probe.
+    fn queue_ready_for_registration(q: Self) -> bool {
+        !q.queue_shutting_down() && q.queue_len() == 0
+    }
+    /// Commit a managed registration after validation. The default retains
+    /// caller-owned exclusivity. Shared drivers should recheck eligibility
+    /// and reserve the instance atomically, returning false without mutation
+    /// on failure. A successful registration owns the queue through shutdown.
+    fn queue_claim_registration(q: Self) -> bool { true }
+    /// Undo only a successful claim whose builder failed before startup.
+    fn queue_rollback_registration(q: Self) {}
     fn queue_add(q: Self, key: K);
     fn queue_get(q: Self) -> Option<K> from {};
+    /// Typed workers submit both fresh keys and requeues through this
+    /// method. The default preserves the ordinary FIFO contract. A ranked
+    /// driver should forward to queue_add_with_opts and override queue_take.
+    fn queue_offer(q: Self, key: K, opts: AddOpts) {
+        if opts.rate_limited { q.queue_add_rate_limited(key) }
+        else if opts.after_ms > 0 { q.queue_add_after(key, opts.after_ms) }
+        else { q.queue_add(key) }
+    }
+    /// Return a receipt with its dispatch priority. The caller pairs every
+    /// receipt with exactly one queue_done, including during cancellation.
+    fn queue_take(q: Self) -> Option<PriorityItem<K>> from {} {
+        let .Some(key) = move q.queue_get() else { return .None }
+        .Some(PriorityItem { key: move key, priority: 0 })
+    }
     fn queue_done(q: Self, key: K) -> bool;
     fn queue_forget(q: Self, key: K);
     fn queue_add_after(q: Self, key: K, delay_ms: u64);
@@ -23,8 +51,27 @@ pub trait ConcurrentDriver<K> {
     fn queue_shut_down(q: Self);
 }
 
+// keys covers ready, running and dirty. Independent alarms can outlive
+// Done. Inspect them without promoting any due timers.
+priv fn fifo_available<K>(s: ConcurrentState<K>) -> bool {
+    !s.registered && !s.stopped && s.keys.len() == 0 && s.alarms.is_empty() && s.counts.len() == 0
+}
+
 impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for ConcurrentQueue<K> {
     fn queue_len(q: ConcurrentQueue<K>) -> u64 { q.len() }
+    fn queue_ready_for_registration(q: ConcurrentQueue<K>) -> bool {
+        q.state.with { mut s => fifo_available(s) }
+    }
+    fn queue_claim_registration(q: ConcurrentQueue<K>) -> bool {
+        q.state.with { mut s =>
+            if !fifo_available(s) { return false }
+            s.registered = true
+            true
+        }
+    }
+    fn queue_rollback_registration(q: ConcurrentQueue<K>) {
+        q.state.with { mut s => s.registered = false }
+    }
     fn queue_add(q: ConcurrentQueue<K>, key: K) { q.add(key) }
     fn queue_get(q: ConcurrentQueue<K>) -> Option<K> { q.get() ?? .None }
     fn queue_done(q: ConcurrentQueue<K>, key: K) -> bool { q.done(key) }

@@ -15,9 +15,29 @@ impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentPriorityDriver<K
     }
 }
 
+priv fn priority_available<K>(s: PriorityState<K>) -> bool {
+    !s.registered && !s.stopped && s.ready.rows.is_empty() && s.waiting.rows.is_empty() &&
+        s.active.len() == 0 && s.dirty.len() == 0 && s.counts.len() == 0
+}
+
 impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for ConcurrentPriorityQueue<K> {
     fn queue_len(q: ConcurrentPriorityQueue<K>) -> u64 { q.len() }
+    fn queue_ready_for_registration(q: ConcurrentPriorityQueue<K>) -> bool {
+        q.state.with { mut s => priority_available(s) }
+    }
+    fn queue_claim_registration(q: ConcurrentPriorityQueue<K>) -> bool {
+        q.state.with { mut s =>
+            if !priority_available(s) { return false }
+            s.registered = true
+            true
+        }
+    }
+    fn queue_rollback_registration(q: ConcurrentPriorityQueue<K>) {
+        q.state.with { mut s => s.registered = false }
+    }
     fn queue_add(q: ConcurrentPriorityQueue<K>, key: K) { q.add_with_opts(key, AddOpts {}) }
+    fn queue_offer(q: ConcurrentPriorityQueue<K>, key: K, opts: AddOpts) { q.queue_add_with_opts(key, opts) }
+    fn queue_take(q: ConcurrentPriorityQueue<K>) -> Option<PriorityItem<K>> { q.queue_get_with_priority() }
     fn queue_get(q: ConcurrentPriorityQueue<K>) -> Option<K> {
         let .Some(item) = move q.queue_get_with_priority() else { return .None }
         .Some(move item.key)

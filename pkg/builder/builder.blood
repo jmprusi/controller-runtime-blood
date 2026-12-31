@@ -166,6 +166,16 @@ priv fn builder_name(b: ControllerBuilder) -> str from {} {
     if b.name.is_empty() { std.text.lower(b.config.resource.kind) } else { b.name.clone() }
 }
 
+// Installed only after register succeeds. Exclusive manager access keeps
+// the newly claimed queue in the final entry until setup commits or fails.
+priv fn rollback_builder_entry<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>) {
+    let entry = m.entries[m.entries.len() - 1]
+    if entry.config.concurrent_requests {
+        let _ = entry.reconciler.request_queue(RequestQueueCall { action: .Rollback })
+    }
+    let _ = try m.entries.pop()
+}
+
 /// Install one complete registration. Declaration errors leave the manager
 /// unchanged. As with direct registration, discovery and checks involving
 /// the whole manager (such as shared mode) still run at manager startup.
@@ -175,7 +185,7 @@ pub fn ControllerBuilder.complete<R: Reconciler + Managed + std.Shareable>(b: Co
     m.register(name, b.config.clone(), move policy)?
     // Exclusive manager access and the unique name guarantee that all
     // registration-local operations below select only this new last entry.
-    errdefer { let _ = try m.entries.pop() }
+    errdefer { rollback_builder_entry(mut m) }
     configure_builder(b, mut m, name)?
 }
 
@@ -195,7 +205,7 @@ pub fn ControllerBuilder.complete_typed_with<R: Reconciler + Managed + std.Share
     let route = m.register_typed_with<R, K>(name, b.config.clone(), move policy, controller)?
     errdefer {
         let _ = try m.runnables.pop()
-        let _ = try m.entries.pop()
+        rollback_builder_entry(mut m)
     }
     configure_builder(b, mut m, name)?
     route

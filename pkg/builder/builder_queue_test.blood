@@ -1,0 +1,29 @@
+namespace controller_runtime
+
+test "controller builder queue rollback releases only its own successful registration" {
+    let owner = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move owner)
+    let other = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move other)
+    let manager = Manager.new<FifoRegistration>()
+    manager.share_informers = true
+    let original = request_plan()
+    original.name = "owner"
+    original.complete(mut manager, FifoRegistration { queue: owner })?
+    let invalid = request_plan()
+    invalid.name = "other"
+    invalid.watch_metadata(builder_resource("Unwatched"))
+    // The failed claim never reaches builder setup, so its rollback cannot
+    // release the queue owned by the first registration.
+    assert (try invalid.complete(mut manager, FifoRegistration { queue: owner })).is_err()
+    // Setup errors after a successful claim undo that last claim and entry.
+    assert (try invalid.complete(mut manager, FifoRegistration { queue: other })).is_err()
+    assert (try invalid.complete_typed_with<FifoRegistration, str>(
+        mut manager, FifoRegistration { queue: other }, TypedController {})).is_err()
+    assert manager.entries.len() == 1 && manager.runnables.is_empty()
+    let valid = request_plan()
+    valid.name = "other"
+    assert (try valid.complete(mut manager, FifoRegistration { queue: owner })).is_err()
+    valid.complete(mut manager, FifoRegistration { queue: other })?
+    assert manager.entries.len() == 2 && !owner.shutting_down() && !other.shutting_down()
+}

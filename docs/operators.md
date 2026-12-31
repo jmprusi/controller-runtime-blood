@@ -694,9 +694,29 @@ gets its namespace from the callback and borrows one client per request.
 For standalone workers, call `controller.run_concurrent(input, queue, callback)?`.
 
 The controller applies `workers` and `reconcile_timeout_ms`. The queue owns
-capacity, deduplication, delayed work and rate limiting. This interface
-ignores event priority, server retry hints and the controller's retry budget.
-Use the dispatcher-owned factory above if you need those controls.
+capacity, deduplication, delayed work and rate limiting. Server retry hints
+and the controller's retry budget only apply on the dispatcher-owned path.
+
+For priority scheduling, change the queue in the example above. Both
+variants accept the same input channel and callback.
+
+```blood
+let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<str>()
+defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+```
+
+The priority queue receives `TypedRequest.priority`. A promotion joins the
+end of its new priority class. A retry or a poll keeps the priority that
+the worker took from the queue. Set `ReconcileResult.priority` for a poll
+or `Error.retry_priority` for a failed attempt to change the next offer.
+Use `.Some(0)` to reset to zero. A new event for the same key can still
+promote the pending offer.
+
+The FIFO driver ignores priorities. A custom [concurrent driver](../pkg/workqueue/README.md#concurrent-queue-drivers)
+can opt in by implementing `queue_offer` and `queue_take`. The manager
+reports reconcile metrics for either queue. The driver owns queue metrics.
+See the [ShardAssignment example](../examples/stream/README.md#watch-shardassignments)
+for a working registration.
 
 Keep the input open during the run. Cancel the enclosing task to stop.
 The driver must wake every blocked call on shutdown. Workers return each

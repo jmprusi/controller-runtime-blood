@@ -12,7 +12,9 @@ priv fn concurrent_config(config: TypedController) -> TypedController {
 pub fn Manager.register_typed_concurrent<K: Eq + std.Hash + std.Clone + std.Portable>(
     mut m: Manager<RequestController>, name: str, move source: Registration, controller: TypedController)
     -> TypedRoute<K> from {} fails { Error } {
-    m.register_typed<K>(name, move source, concurrent_config(controller))?
+    let route = m.register_typed<K>(name, move source, concurrent_config(controller))?
+    m.runnables[m.runnables.len() - 1].external_queue = true
+    route
 }
 
 /// Complete a builder with the same worker sizing and callback deadline
@@ -20,12 +22,18 @@ pub fn Manager.register_typed_concurrent<K: Eq + std.Hash + std.Clone + std.Port
 pub fn ControllerBuilder.complete_typed_concurrent<K: Eq + std.Hash + std.Clone + std.Portable>(
     b: ControllerBuilder, mut m: Manager<RequestController>, controller: TypedController)
     -> TypedRoute<K> from {} fails { Error } {
-    b.complete_typed<K>(mut m, concurrent_config(controller))?
+    let route = b.complete_typed<K>(mut m, concurrent_config(controller))?
+    m.runnables[m.runnables.len() - 1].external_queue = true
+    route
 }
 
 /// Borrow a fresh concurrent queue and an open channel for one run. Only
 /// workers and reconcile_timeout_ms apply. The queue controls capacity,
-/// retries and delays. Event priority and retry hints are ignored.
+/// retries and delays. Retry time hints are ignored. ConcurrentPriorityQueue
+/// receives each TypedRequest.priority. Retries and subsequent polls or
+/// delayed offers inherit the receipt priority unless Error.retry_priority
+/// or ReconcileResult.priority is present, including an explicit zero.
+/// A plain ConcurrentDriver ignores priorities by default.
 ///
 /// Cancel the enclosing task to stop. Pending work may be dropped. The
 /// controller shuts down the queue, joins all workers and returns their
@@ -89,27 +97,33 @@ priv fn concurrent_get<K, Q: ?Discard + controller_runtime.workqueue.ConcurrentD
     defer { item = queue.queue_get() }
 }
 
+priv fn concurrent_take<K, Q: ?Discard + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    queue: Q, mut item: Option<controller_runtime.workqueue.PriorityItem<K>>) {
+    defer { item = queue.queue_take() }
+}
+
 priv fn concurrent_disposition<K, Q: ?Discard + controller_runtime.workqueue.ConcurrentDriver<K>>(
-    queue: Q, key: K, outcome: TypedOutcome, cancelled: bool, mut report: TypedReport) {
+    queue: Q, key: K, inherited: i32, outcome: TypedOutcome, cancelled: bool, mut report: TypedReport) {
     report.attempts += 1
     match outcome {
-        .Failure { terminal, .. } => {
+        .Failure { terminal, priority, .. } => {
             report.errors += 1
             if terminal {
                 // A terminal result leaves existing rate history intact.
                 report.terminal += 1
             } else if !cancelled && !queue.queue_shutting_down() {
-                queue.queue_add_rate_limited(key)
+                queue.queue_offer(key, controller_runtime.workqueue.AddOpts { priority: priority ?? inherited, rate_limited: true })
                 report.retries += 1
             }
         },
-        .Success { delay_ms, poll } => {
+        .Success { delay_ms, poll, priority } => {
             report.successes += 1
             if delay_ms > 0 {
                 queue.queue_forget(key)
-                queue.queue_add_after(key, delay_ms)
-            } else if poll { queue.queue_add_rate_limited(key) }
-            else { queue.queue_forget(key) }
+                queue.queue_offer(key, controller_runtime.workqueue.AddOpts { priority: priority ?? inherited, after_ms: delay_ms })
+            } else if poll {
+                queue.queue_offer(key, controller_runtime.workqueue.AddOpts { priority: priority ?? inherited, rate_limited: true })
+            } else { queue.queue_forget(key) }
         },
         .Invalid => (),
     }
@@ -131,7 +145,7 @@ priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + cont
                 while !token.is_cancelled() {
                     let event = input.recv() ?? break
                     if token.is_cancelled() { break }
-                    queue.queue_add(event.key)
+                    queue.queue_offer(event.key, controller_runtime.workqueue.AddOpts { priority: event.priority })
                 }
                 stop_concurrent(token, failure, "typed input closed while running")
             }
@@ -140,18 +154,18 @@ priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + cont
                 let worker = fork {
                     let report = TypedReport {}
                     while !token.is_cancelled() {
-                        let item = Option.None<K>
-                        concurrent_get(queue, mut item)
-                        let .Some(key) = move item else {
+                        let item = Option.None<controller_runtime.workqueue.PriorityItem<K>>
+                        concurrent_take(queue, mut item)
+                        let .Some(receipt) = move item else {
                             stop_concurrent(token, failure, "typed queue stopped while running")
                             break
                         }
                         if !token.is_cancelled() && !queue.queue_shutting_down() {
-                            let outcome = typed_attempt(key, config.reconcile_timeout_ms, observer, construct, contextual, callback, with_context)
+                            let outcome = typed_attempt(receipt.key, config.reconcile_timeout_ms, observer, construct, contextual, callback, with_context)
                             if outcome is .Invalid { stop_concurrent(token, failure, "typed callbacks cannot return annotation changes") }
-                            concurrent_disposition(queue, key, outcome, token.is_cancelled(), mut report)
+                            concurrent_disposition(queue, receipt.key, receipt.priority, outcome, token.is_cancelled(), mut report)
                         }
-                        if !queue.queue_done(key) { stop_concurrent(token, failure, "typed queue rejected Done") }
+                        if !queue.queue_done(receipt.key) { stop_concurrent(token, failure, "typed queue rejected Done") }
                     }
                     report
                 }

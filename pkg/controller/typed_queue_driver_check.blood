@@ -84,13 +84,13 @@ priv fn driver_disposition(mut report: TypedReport, outcome: TypedOutcome)
     report.attempts += 1
     match outcome {
         .Invalid => fail Error.terminal("typed callbacks cannot return annotation changes"),
-        .Success { delay_ms, poll } => {
+        .Success { delay_ms, poll, .. } => {
             report.successes += 1
             if delay_ms != 0 { .After { delay_ms } }
             else if poll { .Poll }
             else { .Success }
         },
-        .Failure { floor_ms, terminal } => {
+        .Failure { floor_ms, terminal, .. } => {
             report.errors += 1
             if terminal {
                 report.terminal += 1

@@ -37,8 +37,8 @@ pub fn ApiClient.stream_pod_logs_with<H: PodLogInterceptor>(mut api: ApiClient,
     validate_pod_logs(ns, pod, options)?
     if move hook.before(ns, pod, options) is .Reject { error } { fail error }
     let stream = try { api.stream_pod_logs(ns, pod, options)? } catch {
-        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal } => {
-            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal }
+        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal, retry_priority } => {
+            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal, retry_priority }
             let message = hook.failure_message(err)
             fail stream_diagnostic(move err, move message)
         },

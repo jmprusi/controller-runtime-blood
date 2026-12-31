@@ -63,6 +63,7 @@ func runRequests(ctx context.Context, args []string) error {
 	var bounded, metadataOnly, watchList, readYourWrites, concurrent, priorityQueue, retryBounds bool
 	var metrics string
 	var until *pollLabel
+	var requeuePriority *int
 	var filters []EventPredicate
 	var keys []client.ObjectKey
 	var dependency *requestDependency
@@ -93,6 +94,13 @@ func runRequests(ctx context.Context, args []string) error {
 			if err := m.cacheSyncFlag(value); err != nil {
 				return err
 			}
+			continue
+		case "--requeue-priority":
+			rank, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || value[0] == '+' || requeuePriority != nil {
+				return fmt.Errorf("expected a single signed 32-bit --requeue-priority")
+			}
+			requeuePriority = new(int(rank))
 			continue
 		case "--requeue-until-label":
 			key, want, found := strings.Cut(value, "=")
@@ -236,6 +244,9 @@ func runRequests(ctx context.Context, args []string) error {
 	if opts.PriorityAnnotation != "" && !priorityQueue {
 		return fmt.Errorf("requests priority annotation requires a concurrent priority queue")
 	}
+	if requeuePriority != nil && (!opts.Watch || concurrent && !priorityQueue) {
+		return fmt.Errorf("--requeue-priority requires a watch and a priority-aware queue")
+	}
 	if opts.VerifyAfter != 0 && !opts.Watch {
 		return fmt.Errorf("--verify-after-ms requires --watch")
 	}
@@ -272,6 +283,14 @@ func runRequests(ctx context.Context, args []string) error {
 		return fmt.Errorf("dependency requires --watch")
 	}
 	policy.Request = readKeyWithDependency(opts.VerifyAfter, dependency, until)
+	if requeuePriority != nil {
+		callback := policy.Request
+		policy.Request = func(ctx context.Context, req Request, api *OperatorClient, reader *CacheReader) (reconcile.Result, error) {
+			result, err := callback(ctx, req, api, reader)
+			result.Priority = requeuePriority
+			return result, err
+		}
+	}
 	if err := m.Register("requests", resource, policy); err != nil {
 		return err
 	}

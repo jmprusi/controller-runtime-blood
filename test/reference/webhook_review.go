@@ -41,6 +41,14 @@ func AdmissionWebhook(body []byte, kind metav1.GroupVersionKind, plural string, 
 // AdmissionWebhook additionally sends the completed decision to the server's
 // optional admission log. Rejected envelopes and invalid patches emit nothing.
 func (request WebhookRequest) AdmissionWebhook(body []byte, kind metav1.GroupVersionKind, plural string, decide func(*admission.AdmissionRequest) admission.AdmissionResponse) (int, []byte) {
+	return request.AdmissionWebhookWithLog(body, kind, plural, func(r *admission.AdmissionRequest, _ *AdmissionDecisionLog) admission.AdmissionResponse {
+		return decide(r)
+	})
+}
+
+// AdmissionWebhookWithLog invokes the constructor only after validating
+// the request. The application may enrich or disable its pending decision log.
+func (request WebhookRequest) AdmissionWebhookWithLog(body []byte, kind metav1.GroupVersionKind, plural string, decide func(*admission.AdmissionRequest, *AdmissionDecisionLog) admission.AdmissionResponse) (int, []byte) {
 	var review admission.AdmissionReview
 	if !decodeReview(body, &review) || review.APIVersion != "admission.k8s.io/v1" || review.Kind != "AdmissionReview" ||
 		review.Request == nil || review.Response != nil {
@@ -72,8 +80,10 @@ func (request WebhookRequest) AdmissionWebhook(body []byte, kind metav1.GroupVer
 			}
 		}
 	}
-	uid, operation := r.UID, r.Operation
-	answer := decide(r)
+	uid := r.UID
+	log := request.admissions.start(string(uid), string(r.Operation), version, kind.Kind)
+	defer log.Disable()
+	answer := decide(r, log)
 	answer.UID = uid
 	if len(answer.Patch) != 0 {
 		if !answer.Allowed || validateJSONPatch(answer.Patch) != nil {
@@ -85,8 +95,8 @@ func (request WebhookRequest) AdmissionWebhook(body []byte, kind metav1.GroupVer
 		answer.PatchType = nil
 	}
 	code, data := reviewReply(admission.AdmissionReview{TypeMeta: review.TypeMeta, Response: &answer})
-	if code == http.StatusOK && request.admissions != nil {
-		request.admissions.record(string(uid), string(operation), version, kind.Kind, answer.Allowed, len(answer.Patch) != 0)
+	if code == http.StatusOK {
+		log.record(answer.Allowed, len(answer.Patch) != 0)
 	}
 	return code, data
 }

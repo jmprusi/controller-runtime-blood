@@ -99,7 +99,8 @@ func (o RunOptions) normalized() (RunOptions, error) {
 type registration struct {
 	election            ControllerElection
 	watchFilters        map[Resource]*watchFilter
-	typedWorkers        int // the second stage of RegisterTyped, if present
+	typedWorkers        int  // the second stage of RegisterTyped, if present
+	externalTypedQueue  bool // the queue owner supplies queue-level instrumentation
 	ownerVersions       ownerVersions
 	namespaceSelectors  map[Resource]WatchSelectors // all static partitions, including transform-only overrides
 	namespaceTransforms map[Resource]cacheProjection
@@ -562,7 +563,9 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 			target.name = entry.name + "/typed"
 			target.logger = logger
 			if enabled {
-				target.queue = &queueMetrics{}
+				if !entry.externalTypedQueue {
+					target.queue = &queueMetrics{}
+				}
 				target.runtime = &reconcileMetrics{workers: entry.typedWorkers}
 			}
 			ctx = context.WithValue(ctx, typedMetricsKey{entry.name}, target)

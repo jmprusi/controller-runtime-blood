@@ -48,7 +48,7 @@ test "snapshot queue consumes fresh same-UID images and retires a stale delayed 
     observe(mut src, replacement.clone())?
     flush_requests(policy, mut src, config.resource)?
     assert !schedule_snapshot(snapshots, "row", SnapshotPermit { uid: first.uid.clone(), live: true })
-    complete_snapshot(snapshots, pool, policy, first, .Retry { code: 409, floor_ms: 0, expected: "" })
+    complete_snapshot(snapshots, pool, policy, first, .Retry { code: 409, floor_ms: 0, expected: "", priority: .None })
     assert queue.num_requeues(key) == 0
     let .Some(second) = next_job(pool, policy) else { assert false; return }
     assert second.snapshot is .Some(image) && image.metadata.version == "3" && second.uid == "row-3"

@@ -29,6 +29,7 @@ priv linear struct PriorityState<K> {
     bucket: RetryBucket = RetryBucket {},
     policy: RetryPolicy,
     stopped: bool = false,
+    registered: bool = false,
     changed: std.sync.Shared<std.sync.WaitFlag>,
 }
 

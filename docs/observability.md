@@ -189,6 +189,51 @@ The CLI shares one bounded writer with the other log modes. See the
 [live audit comparison](../test/integration/envtest_admission_context_test.go)
 and [backpressure tests](../test/conformance/webhook_admission_logs_test.go).
 
+### Choose fields for each admission request
+
+Keep `--log-admission` alone to retain the original record format.
+Add `--admission-log-constructor=operation` to include a nested `fields`
+object. A create of a Greeting adds `{"operation":"CREATE","kind":"Greeting"}`
+inside it. Select `off` to suppress these decisions while leaving other
+log streams enabled. Both modes require a webhook and `--log-admission`.
+
+In Blood, `WebhookServer.admission_log_mode` selects `.Standard`, `.Operation`
+or `.Off`. To choose application fields in the handling task, pass a
+constructor to `req.admission_log_with`. Its `AdmissionLogInfo` input contains
+the operation, registered version and kind, and the same sanitized UID
+as a decision record. The plan adds application fields or disables logging
+for that request. Only include public values. A constructor does not
+receive the request headers, payload or decision text.
+
+In a handler with a parsed `req`, the HTTP context `request` and a
+`decision`, a constructor can capture the local policy.
+
+```blood
+let region = "west"
+let entry = req.admission_log_with(request) { info =>
+    let plan = controller_runtime.AdmissionLogPlan {}
+    plan.fields.insert("region", region.clone())
+    plan.fields.insert("verb", info.operation.clone())
+    plan
+}
+let reply = controller_runtime.AdmissionDecisionLog.respond(move entry, decision)?
+```
+
+Call `entry.add_fields(fields)` or `entry.disable()` before responding.
+The response consumes its entry. Without a sink or in `.Off` mode the
+constructor never runs. The [native tests](../pkg/log/admission_log_constructor_test.blood)
+show these cases and what happens when fields collide.
+
+Use up to 16 fields. Keys start with an ASCII letter and contain up to 63
+letters, digits, periods, underscores or hyphens. Values contain 1 to 128
+printable ASCII characters. A duplicate key, invalid field or full channel
+drops the record and leaves the admission result unchanged.
+
+The [upstream comparison](../test/integration/admission_log_constructor_test.go)
+checks which logger the handler receives. The [shared tests](../test/conformance/admission_log_constructor_test.go)
+exercise concurrent requests and the [local API test](../test/integration/envtest_admission_log_constructor_test.go)
+covers actual admission decisions.
+
 ## Watch recovery logs
 
 Use `--log-watch-errors` with `--watch` on `manager`, `operator` or

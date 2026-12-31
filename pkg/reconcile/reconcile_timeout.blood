@@ -34,7 +34,7 @@ priv fn timed_callback<R: Reconciler, M: Managed + std.Shareable>(owner: std.syn
 priv fn deadline_outcome(move completed: Option<Outcome>, job: Job) -> Outcome from {} {
     if move completed is .Some(outcome) { return move outcome }
     let expected = if job.snapshot is .Some(obj) { obj.metadata.uid.clone() } else { job.uid.clone() }
-    .Retry { code: 0, floor_ms: 0, expected }
+    .Retry { code: 0, floor_ms: 0, expected, priority: .None }
 }
 
 priv fn timed_worker<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(move api: ApiClient,

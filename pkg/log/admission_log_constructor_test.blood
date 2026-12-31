@@ -1,0 +1,124 @@
+namespace controller_runtime
+
+priv fn admission_test_request() -> AdmissionRequest from {} fails { Error, std.json.Bad } {
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"private","operation":"DELETE","kind":{"version":"v1","kind":"Pod"},"name":"private","userInfo":{"username":"private"}}}"#
+    admission_request(body, "v1", "Pod", "pods")?
+}
+
+test "admission constructor captures public policy and consumes one decision" {
+    let sink = std.sync.Channel.new<AdmissionLog>(1)
+    defer std.sync.Channel.release(move sink)
+    let next = std.sync.Atomic.new(0u64)
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "", admission_logs: .Some(sink) }
+    let http = WebhookRequest {
+        method: "POST", path: "/private", host: "private", raw_query: "private",
+        admissions: admission_logger(cfg, next),
+    }
+    let req = admission_test_request()?
+    let zone = "west"
+    let entry = req.admission_log_with(http) { info =>
+        assert info.uid.is_empty() && info.version == "v1" && info.kind == "Pod"
+        let plan = AdmissionLogPlan {}
+        plan.fields.insert("region", zone.clone())
+        plan.fields.insert("verb", info.operation.clone())
+        plan
+    }
+    let fields = Map.new<str, str>()
+    fields.insert("policy", "review")
+    assert entry.add_fields(fields)
+    fields.insert("policy", "changed")
+    let decision = AdmissionDecision { allowed: true, warnings: ["private"] }
+    assert sink.try_recv().is_err()
+    let response = AdmissionDecisionLog.respond(move entry, decision)?
+    assert response.code == 200 && response.body.contains("private")
+    let .Ok(log) = sink.try_recv() else { assert false; return }
+    assert log.fields.len() == 3 && log.fields.lookup("region") == .Some("west")
+    assert log.fields.lookup("verb") == .Some("DELETE") && log.fields.lookup("policy") == .Some("review")
+    assert log.allowed && !std.json.encode(log).contains("private")
+    assert req.respond_with_context(decision, http)?.code == 200
+    let .Ok(second) = sink.try_recv() else { assert false; return }
+    assert second.admission_id != log.admission_id && !std.json.encode(second).contains("fields")
+}
+
+test "admission constructor suppresses collisions invalid labels and disabled decisions" {
+    let sink = std.sync.Channel.new<AdmissionLog>(1)
+    defer std.sync.Channel.release(move sink)
+    let next = std.sync.Atomic.new(0u64)
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "", admission_logs: .Some(sink),
+        admission_log_mode: .Operation }
+    let http = WebhookRequest {
+        method: "POST", path: "/", host: "", admissions: admission_logger(cfg, next),
+    }
+    let req = admission_test_request()?
+    let decision = AdmissionDecision { allowed: false }
+    for option in ["off", "collision", "invalid", "oversize", "duplicate", "handler"] {
+        let entry = req.admission_log_with(http) { _info =>
+            let plan = AdmissionLogPlan { disabled: option == "off" }
+            plan.fields.insert("region", if option == "invalid" { "bad\nvalue" } else { "west" })
+            if option == "collision" { plan.fields.insert("kind", "Pod") }
+            if option == "oversize" {
+                for n in 0..14 { plan.fields.insert("tag$n", "yes") }
+            }
+            plan
+        }
+        if option == "duplicate" {
+            let fields = Map.new<str, str>()
+            fields.insert("region", "east")
+            assert !entry.add_fields(fields)
+        }
+        if option == "handler" { entry.disable() }
+        assert AdmissionDecisionLog.respond(move entry, decision)?.code == 200
+        assert sink.try_recv().is_err()
+    }
+    assert next.load(.SeqCst) == 0
+    assert req.respond_with_context(decision, http)?.code == 200
+    let .Ok(log) = sink.try_recv() else { assert false; return }
+    assert log.fields.len() == 2 && log.fields.lookup("operation") == .Some("DELETE")
+    assert log.fields.lookup("kind") == .Some("Pod")
+    let tags = Map.new<str, str>()
+    for n in 0..14 { tags.insert("tag$n", "yes") }
+    let full = req.admission_log(http)
+    assert full.add_fields(tags)
+    assert AdmissionDecisionLog.respond(move full, decision)?.code == 200
+    let .Ok(last) = sink.try_recv() else { assert false; return }
+    assert last.fields.len() == 16 && last.admission_id != log.admission_id
+}
+
+test "admission constructor is never invoked without a sink or under server off" {
+    let sink = std.sync.Channel.new<AdmissionLog>(1)
+    defer std.sync.Channel.release(move sink)
+    let next = std.sync.Atomic.new(0u64)
+    let cfg = WebhookServer { address: "", cert_file: "", key_file: "" }
+    let req = admission_test_request()?
+    for i in 0..2 {
+        if i == 1 {
+            cfg.admission_logs = .Some(sink)
+            cfg.admission_log_mode = .Off
+        }
+        let http = WebhookRequest { method: "POST", path: "/", host: "", admissions: admission_logger(cfg, next) }
+        let entry = req.admission_log_with(http) { _info =>
+            assert false
+            AdmissionLogPlan {}
+        }
+        assert !entry.add_fields(Map.new<str, str>())
+        assert AdmissionDecisionLog.respond(move entry, AdmissionDecision { allowed: true })?.code == 200
+        assert sink.try_recv().is_err()
+    }
+}
+
+test "admission constructor respects explicit opt out when direct and CLI configuration overlap" {
+    let records = std.sync.Channel.new<ManagerLog>(1)
+    defer std.sync.Channel.release(move records)
+    let direct = std.sync.Channel.new<AdmissionLog>(1)
+    defer std.sync.Channel.release(move direct)
+    let next = std.sync.Atomic.new(0u64)
+    for mode in ["off", "operation"] {
+        let rest = Vec.new<str>()
+        let options = manager_log_options(["--admission-log-constructor=$mode", "--log-admission"], mut rest, records)?
+        let cfg = WebhookServer { address: "", cert_file: "", key_file: "", cli_logs: .Some(options),
+            admission_log_mode: if mode == "operation" { .Off } else { .Operation } }
+        assert admission_logger(cfg, next).is_none()
+        cfg.admission_logs = .Some(direct)
+        assert admission_logger(cfg, next).is_none()
+    }
+}

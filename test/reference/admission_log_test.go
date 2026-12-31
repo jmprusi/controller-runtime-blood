@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -41,7 +42,7 @@ func TestAdmissionLogs(t *testing.T) {
 		t.Fatal("missing admission log")
 	}
 	first := <-logs
-	if first != (AdmissionLog{Event: "admission", AdmissionID: "a-1", UID: uid, Operation: "DELETE", APIVersion: "v1", Kind: "Pod"}) {
+	if !reflect.DeepEqual(first, AdmissionLog{Event: "admission", AdmissionID: "a-1", UID: uid, Operation: "DELETE", APIVersion: "v1", Kind: "Pod"}) {
 		t.Fatalf("unexpected record %#v", first)
 	}
 	check("private", 200)

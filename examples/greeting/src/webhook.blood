@@ -107,11 +107,13 @@ priv fn greeting_review(path: str, body: str, context: Option<view controller_ru
     }
     if path == "/validate-greetings" || path == "/mutate-greetings" || path == "/audit-greetings" {
         let req = controller_runtime.admission_request(body, "lab.example/v1", "Greeting", "greetings")?
+        let log: Option<controller_runtime.AdmissionDecisionLog> =
+            if context is .Some(http) { .Some(req.admission_log(http)) } else { .None }
         let decision = if path == "/audit-greetings" {
             let audit_id = if context is .Some(http) { !http.header("Audit-ID").is_empty() } else { false }
             audit_greeting(req, audit_id)?
         } else { admit(req, path == "/mutate-greetings")? }
-        if context is .Some(http) { return req.respond_with_context(decision, http)? }
+        if move log is .Some(entry) { return controller_runtime.AdmissionDecisionLog.respond(move entry, decision)? }
         return req.respond(decision)?
     }
     controller_runtime.WebhookResponse { code: 404, body: "" }

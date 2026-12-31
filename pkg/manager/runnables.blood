@@ -9,7 +9,7 @@ pub shareable service Runnables {
 
 // Ordinary tasks use entry zero. A typed worker pool must use the
 // credentials of its own source even in a multi-cluster manager.
-priv struct Runnable { name: str, needs_leader: bool, shutdown: bool = false, entry: u64 = 0, typed_workers: u64 = 0 }
+priv struct Runnable { name: str, needs_leader: bool, shutdown: bool = false, entry: u64 = 0, typed_workers: u64 = 0, external_queue: bool = false }
 
 priv layer NoRunnables: Runnables {
     fn run(name: str, mut api: ApiClient) fails { Error } {

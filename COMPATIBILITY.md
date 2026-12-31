@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,514 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,601 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -29,6 +29,7 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Project a manager's cached root into an application key and run leader-only typed workers. [Upstream](test/integration/envtest_managed_typed_test.go) · [Shared](test/conformance/assignments_test.go)
 - [x] Prioritize live work over the initial list, preserve FIFO ties and promote queued keys. [Upstream](test/integration/envtest_queue_metrics_test.go)
 - [x] Return success, delayed requeue, rate-limited requeue, retryable error or terminal error. [Upstream](test/integration/envtest_metrics_test.go) · [Shared](test/conformance/results_test.go)
+- [x] Override the priority of a delayed check, rate-limited poll or retry on error. Keep explicit zero distinct from inheritance. [Usage](docs/controllers.md#change-priority-on-requeue) · [Upstream](test/integration/requeue_priority_test.go) · [Shared](test/conformance/requeue_priority_test.go)
 - [x] Configure exponential or fast/slow retry delays, a token bucket and a custom rate limiter. [Shared](test/conformance/retry_bucket_test.go) · [Native](pkg/workqueue/queue_rate_limiter_test.blood)
 - [x] Apply cooperative per-attempt timeouts to ordinary manager reconcilers. [Upstream](test/integration/envtest_timeout_test.go)
 - [x] Periodically reconcile cached keys without a new LIST. [Shared](test/conformance/controller_resync_test.go)
@@ -45,7 +46,9 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Reconcile snapshots on a concurrent request queue. Read the latest eligible image, guard delayed work by UID and coalesce edits during a write. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/snapshot_queue_test.go) · [Live](test/integration/envtest_snapshot_queue_test.go)
 - [x] Deliver periodic cached updates to concurrent request and snapshot queues. Coalesce busy keys and pause on a stale cache. [Guide](docs/controllers.md#periodic-reconciliation) · [Local API](test/integration/envtest_concurrent_resync_test.go) · [Native](pkg/cache/resync_test.blood)
 - [x] Run a concurrent priority queue for request and snapshot callbacks. Promote pending work, merge timers and retain or override priority on requeue. [Usage](docs/controllers.md#prioritize-concurrent-work) · [Upstream](test/integration/concurrent_priority_test.go) · [Shared](test/conformance/concurrent_priority_test.go) · [Live](test/integration/envtest_concurrent_priority_test.go)
-- [ ] Honor server retry floors on concurrent queues. The queue owns scheduling and retry history.
+- [x] Prioritize projected typed keys, including retries, delayed work and explicit zero. Preserve FIFO ties and exact shard identity. [Guide](docs/operators.md#concurrent-typed-queues) · [Upstream](test/integration/typed_concurrent_priority_test.go) · [Shared](test/conformance/typed_concurrent_priority_test.go)
+- [x] Reserve each built-in concurrent queue for one managed registration. Reject delayed or active keys and release a reservation on failed builder setup. [Guide](pkg/workqueue/README.md#reserve-a-queue-for-one-registration) · [Native](pkg/controller/request_queue_start_test.blood) · [Builder](pkg/builder/builder_queue_test.blood)
+- [x] Delegate retry timing and retry history to the concurrent queue. A reconcile error schedules a rate-limited offer even if the API returned `Retry-After`. The [upstream dispatcher](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/internal/controller/controller.go#L482-L495) also passes priority and rate limiting on error. Use the [default dispatcher](docs/controllers.md#priority-and-throughput) for a server delay minimum. [Shared FIFO](test/conformance/concurrent_queue_test.go) · [Shared priority](test/conformance/concurrent_priority_test.go) · [Typed](test/conformance/typed_concurrent_priority_test.go)
 - [x] Build a controller with a primary registration, ownership edges, secondary handlers, filters, projections and indexes. [Upstream](test/integration/controller_builder_test.go) · [Live](test/integration/envtest_cache_listener_test.go) · [Native](pkg/builder/builder_test.blood)
 - [x] Register a typed controller through the builder. Feed it zero or more keys per cached snapshot plus independently filtered raw channel events. [Upstream](test/integration/typed_controller_builder_test.go) · [Live](test/integration/envtest_typed_builder_test.go) · [Native](pkg/builder/builder_typed_test.blood)
 - [x] Register a typed external informer and handler or a late-source registry directly with the builder, including typed worker routes. [Upstream](test/integration/informer_builder_test.go) · [Blood](pkg/builder/builder_sources.blood) · [Tests](pkg/builder/builder_sources_test.blood)
@@ -211,7 +214,8 @@ Compare [webhook servers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Return JSON or text with a custom status, bounded headers, HEAD framing and bodyless 204 responses. [Guide](docs/webhooks.md#return-a-custom-http-response) · [Shared](test/conformance/webhook_responses_test.go) · [Upstream](test/integration/envtest_webhook_responses_test.go)
 - [ ] Support unrestricted HTTP methods, escaped paths, streaming responses and arbitrary HTTP handlers.
 - [x] Log per-request admission decisions through a bounded structured sink, without payloads or free-form status text. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_logs_test.go)
-- [ ] Recover callbacks after a native panic and inject arbitrary request loggers.
+- [x] Add validated fields or suppress admission decision logs per request. [Guide](docs/observability.md#choose-fields-for-each-admission-request) · [Upstream](test/integration/admission_log_constructor_test.go) · [Live](test/integration/envtest_admission_log_constructor_test.go)
+- [ ] Recover callbacks after a native panic and inject arbitrary logger implementations into HTTP handlers.
 - [ ] Expose the same TLS option hooks and protocol choices. The current native webhook transport uses TLS 1.3 and HTTP/1.1.
 
 ## Observability

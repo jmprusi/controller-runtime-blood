@@ -220,6 +220,23 @@ func (q *workQueue) rateLimited(s *keyState, done completion, now time.Time, flo
 	heap.Push(&q.delayed, s)
 }
 
+// Use an explicit priority only when this completion schedules another
+// attempt. A fresh event is independent, so never lower its pending rank.
+func (q *workQueue) overrideRequeue(s *keyState, result reconcile.Result) error {
+	if q.driver != nil || result.Priority == nil {
+		return nil
+	}
+	p := *result.Priority
+	if p < math.MinInt32 || p > math.MaxInt32 {
+		return fmt.Errorf("requeue priority out of range")
+	}
+	s.priority = int32(p)
+	if s.dirty {
+		s.followup = max(s.followup, s.priority)
+	}
+	return nil
+}
+
 func (q *workQueue) complete(done completion, now time.Time) error {
 	s := q.keys[done.key]
 	if m := q.queueStats(); m != nil {
@@ -231,6 +248,9 @@ func (q *workQueue) complete(done completion, now time.Time) error {
 		keyed := q.options.requestController != ""
 		unlimited := keyed && q.options.MaxAttempts == 0
 		if !terminal && (keyed || retryable(done.err)) && (unlimited || s.failures < q.options.MaxAttempts-1) {
+			if err := q.overrideRequeue(s, done.result); err != nil {
+				return err
+			}
 			if s.failures < math.MaxInt {
 				s.failures++
 			}
@@ -255,12 +275,20 @@ func (q *workQueue) complete(done completion, now time.Time) error {
 			q.forget(s)
 			return fmt.Errorf("%s: rate-limited Requeue requires a watch", done.key)
 		}
+		if err := q.overrideRequeue(s, done.result); err != nil {
+			return err
+		}
 		s.failures = 0
 		q.rateLimited(s, done, now, time.Millisecond)
 		q.scheduled++
 		return nil
 	} else {
 		q.forget(s)
+		if done.result.RequeueAfter > 0 {
+			if err := q.overrideRequeue(s, done.result); err != nil {
+				return err
+			}
+		}
 		if !s.dirty && done.result.RequeueAfter > 0 {
 			s.liveUID = done.liveUID
 			s.verify = true

@@ -13,11 +13,21 @@ pub layer ReadKey(verify_ms: u64): controller_runtime.Requests
 priv struct PollLabel { key: str, value: str }
 priv struct Dependency { automatic: bool = false, collection: bool = false, resource: controller_runtime.Resource, name: str }
 
-priv layer ReadWithDependency(verify_ms: u64, dependency: Option<Dependency>, until: Option<PollLabel>): controller_runtime.Requests
+priv layer ReadWithDependency(verify_ms: u64, dependency: Option<Dependency>, until: Option<PollLabel>,
+    requeue_priority: Option<i32>): controller_runtime.Requests
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
         -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
-        read_key(req, mut api, reader, verify_ms, dependency, until)?
+        let .Some(rank) = requeue_priority else { return read_key(req, mut api, reader, verify_ms, dependency, until)? }
+        let result = try { read_key(req, mut api, reader, verify_ms, dependency, until)? } catch {
+            controller_runtime.Error { message, code, http_code, reason, status_message, details, is_terminal, retry_after_ms, .. } =>
+                fail controller_runtime.Error { message, code, http_code, reason, status_message, details, is_terminal, retry_after_ms,
+                    retry_priority: .Some(rank) },
+            std.sys.IoError { .. } | std.json.Bad { .. } =>
+                fail controller_runtime.Error { message: "request read failed", retry_priority: .Some(rank) },
+        }
+        result.priority = .Some(rank)
+        result
     }
 }
 
@@ -111,6 +121,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     let read_your_writes = false
     let dependency: Option<Dependency> = .None
     let until: Option<PollLabel> = .None
+    let requeue_priority: Option<i32> = .None
     let mappings = Vec.new<EventRoute>()
     let watch_filters = Vec.new<str>()
     let static_bypass = false
@@ -153,6 +164,11 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
             "--concurrent-queue" | "--concurrent-priority-queue" => {
                 if concurrent || opt.after != "requests" { fail controller_runtime.Error { message: "expected a single concurrent queue for requests" } }
                 concurrent = true
+            },
+            "--requeue-priority" => {
+                let bad = controller_runtime.Error { message: "expected a single signed 32-bit --requeue-priority" }
+                if opt.after.starts_with("+") || requeue_priority.is_some() { fail bad }
+                requeue_priority = .Some(std.num.parse_i32(opt.after) ?? fail bad)
             },
             "--priority-annotation" => {
                 if priority_queue.is_none() { fail controller_runtime.Error { message: "requests priority annotation requires a concurrent priority queue" } }
@@ -234,6 +250,9 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     config.event_filters = filters
     config.options(flags)?
     let verify = config.verify_after_ms
+    if requeue_priority.is_some() && (!config.watching || queue.is_some()) {
+        fail controller_runtime.Error { message: "--requeue-priority requires a watch and a priority-aware queue" }
+    }
     if until.is_some() && (!config.watching || verify > 0) {
         fail controller_runtime.Error { message: "--requeue-until-label requires --watch without --verify-after-ms" }
     }
@@ -279,7 +298,9 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     if !field.is_empty() {
         manager.select_watch("requests", resource.version, resource.kind, controller_runtime.WatchSelectors { field })?
     }
-    provide { ReadWithDependency(verify, dependency, until) } { controller_runtime.Manager.serve_requests(move manager, "0")? }
+    provide { ReadWithDependency(verify, dependency, until, requeue_priority) } {
+        controller_runtime.Manager.serve_requests(move manager, "0")?
+    }
 }
 
 pub fn main() -> u8 {

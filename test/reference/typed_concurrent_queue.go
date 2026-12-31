@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -32,15 +34,23 @@ func RegisterTypedConcurrent[K comparable](m *Manager, name string, resource Res
 	dispatch := func(ctx context.Context, cfg TypedController, input <-chan TypedEvent[K], h reconcile.TypedReconciler[K], metrics *controllerMetrics) (TypedReport, error) {
 		return runTypedConcurrent(ctx, cfg, input, factory(name), h, metrics)
 	}
-	return registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch, logs...)
+	if err := registerTyped(m, name, resource, concurrentTypedConfig(cfg), project, handler, dispatch, logs...); err != nil {
+		return err
+	}
+	m.controllers[len(m.controllers)-1].externalTypedQueue = true
+	return nil
 }
 
 // RunTypedConcurrent borrows input and takes shutdown responsibility for q
 // after validation. The source calls Add concurrently with the workers' Get,
 // rate and Done calls. The queue must serialize equal keys, coalesce dirty
 // offers, and unblock waiting calls on ShutDown. It controls delay, rate
-// history, retries and capacity. Event priorities, retry hints, cfg.Retry
-// and cfg.MaxPending are ignored. Workers and ReconciliationTimeout apply.
+// history, retries and capacity. Retry hints, cfg.Retry and cfg.MaxPending
+// are ignored. Workers and ReconciliationTimeout apply.
+//
+// A priorityqueue.PriorityQueue receives event priorities. Requeues inherit
+// the receipt priority unless Result.Priority is supplied (including zero,
+// even alongside a retryable error). Ordinary queues ignore all priorities.
 //
 // Keep input open until cancellation. A closed input or early queue stop is
 // an error because this interface cannot guarantee draining delayed offers.
@@ -49,6 +59,34 @@ func RegisterTypedConcurrent[K comparable](m *Manager, name string, resource Res
 func RunTypedConcurrent[K comparable](ctx context.Context, cfg TypedController, input <-chan TypedEvent[K],
 	q workqueue.TypedRateLimitingInterface[K], handler reconcile.TypedReconciler[K]) (TypedReport, error) {
 	return runTypedConcurrent(ctx, concurrentTypedConfig(cfg), input, q, handler, nil)
+}
+
+// Select the protocol once. Keep the same worker loop, deadlines, logging
+// and Done pairing for both queue contracts.
+type concurrentTypedDriver[K comparable] struct {
+	workqueue.TypedRateLimitingInterface[K]
+	ranked priorityqueue.PriorityQueue[K]
+}
+
+func (d concurrentTypedDriver[K]) take() (K, int, bool) {
+	if d.ranked != nil {
+		return d.ranked.GetWithPriority()
+	}
+	key, stopped := d.Get()
+	return key, 0, stopped
+}
+
+func (d concurrentTypedDriver[K]) offer(key K, priority int, delay time.Duration, retry bool) {
+	switch {
+	case d.ranked != nil:
+		d.ranked.AddWithOpts(priorityqueue.AddOpts{Priority: &priority, After: delay, RateLimited: retry}, key)
+	case retry:
+		d.AddRateLimited(key)
+	case delay > 0:
+		d.AddAfter(key, delay)
+	default:
+		d.Add(key)
+	}
 }
 
 func runTypedConcurrent[K comparable](parent context.Context, cfg TypedController, input <-chan TypedEvent[K],
@@ -60,6 +98,8 @@ func runTypedConcurrent[K comparable](parent context.Context, cfg TypedControlle
 	if err != nil {
 		return TypedReport{}, err
 	}
+	ranked, _ := q.(priorityqueue.PriorityQueue[K])
+	driver := concurrentTypedDriver[K]{q, ranked}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	var group sync.WaitGroup
@@ -76,7 +116,7 @@ func runTypedConcurrent[K comparable](parent context.Context, cfg TypedControlle
 				if ctx.Err() != nil {
 					return
 				}
-				q.Add(event.Key)
+				driver.offer(event.Key, int(event.Priority), 0, false)
 			}
 		}
 	})
@@ -86,12 +126,12 @@ func runTypedConcurrent[K comparable](parent context.Context, cfg TypedControlle
 	for i := range reports {
 		group.Go(func() {
 			for ctx.Err() == nil {
-				key, stopped := q.Get()
+				key, priority, stopped := driver.take()
 				if stopped {
 					cancel(errors.New("typed queue stopped while running"))
 					return
 				}
-				runConcurrentKey(ctx, cfg, q, key, handler, metrics, &reports[i])
+				runConcurrentKey(ctx, cfg, driver, key, priority, handler, metrics, &reports[i])
 			}
 		})
 	}
@@ -114,14 +154,17 @@ func runTypedConcurrent[K comparable](parent context.Context, cfg TypedControlle
 	return report, context.Cause(ctx)
 }
 
-func runConcurrentKey[K comparable](ctx context.Context, cfg TypedController, q workqueue.TypedRateLimitingInterface[K],
-	key K, handler reconcile.TypedReconciler[K], metrics *controllerMetrics, report *TypedReport) {
+func runConcurrentKey[K comparable](ctx context.Context, cfg TypedController, q concurrentTypedDriver[K],
+	key K, priority int, handler reconcile.TypedReconciler[K], metrics *controllerMetrics, report *TypedReport) {
 	// Even a successful Get racing cancellation must be paired with Done.
 	defer q.Done(key)
 	if ctx.Err() != nil || q.ShuttingDown() {
 		return
 	}
 	call := typedAttempt(ctx, cfg, key, handler, metrics)
+	if call.result.Priority != nil {
+		priority = *call.result.Priority
+	}
 	report.Attempts++
 	if call.err != nil {
 		report.Errors++
@@ -129,7 +172,7 @@ func runConcurrentKey[K comparable](ctx context.Context, cfg TypedController, q 
 			// The v0.25.3 controller leaves prior rate history intact.
 			report.Terminal++
 		} else if ctx.Err() == nil && !q.ShuttingDown() {
-			q.AddRateLimited(key)
+			q.offer(key, priority, 0, true)
 			report.Retries++
 		}
 		return
@@ -138,9 +181,9 @@ func runConcurrentKey[K comparable](ctx context.Context, cfg TypedController, q 
 	switch {
 	case call.result.RequeueAfter > 0:
 		q.Forget(key)
-		q.AddAfter(key, call.result.RequeueAfter)
+		q.offer(key, priority, call.result.RequeueAfter, false)
 	case call.result.Requeue:
-		q.AddRateLimited(key)
+		q.offer(key, priority, 0, true)
 	default:
 		q.Forget(key)
 	}

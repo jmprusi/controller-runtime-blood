@@ -13,6 +13,10 @@ pub struct Error {
     pub details: Option<StatusDetails> = .None,
     pub is_terminal: bool = false,
     pub retry_after_ms: u64 = 0,
+    /// Set the priority of a retryable failure on a priority-aware queue.
+    /// None inherits the current attempt's priority. Some(0) resets it to zero.
+    /// This field does not change whether the failure can be retried.
+    pub retry_priority: Option<i32> = .None,
 }
 
 /// Retire this attempt without retries or stopping peers. A future event
@@ -171,9 +175,9 @@ priv fn check_key(meta: Metadata, ns: str, legacy: bool) fails { Error } {
 /// Apply changes optimistically. A positive delay requests a new live read
 /// after success, including when there are no changes to apply.
 pub struct ReconcileResult {
-    /// With a concurrent priority queue, override the priority of a
-    /// successful poll or delayed requeue. None inherits this attempt's
-    /// priority. Failures inherit it too. Other queues ignore this field.
+    /// Override the next poll or delayed check on a priority-aware queue.
+    /// None inherits the current priority. Explicit zero and negatives are valid.
+    /// Use Error.retry_priority when the attempt fails.
     pub priority: Option<i32> = .None,
     pub changes: Vec<Annotation> = Vec.new<Annotation>(),
     pub requeue_after_ms: u64 = 0,
@@ -224,7 +228,7 @@ priv fn sync_key<R: Reconciler>(mut api: ApiClient, binding: Binding, job: Job, 
     let current = binding_get(binding, mut api.connection, job.name)?
     if current.code == 404 { return .Done }
     if retryable(current.code) {
-        return .Retry { code: current.code, floor_ms: root_retry_delay(current, binding.legacy), expected: job.uid.clone() }
+        return .Retry { code: current.code, floor_ms: root_retry_delay(current, binding.legacy), expected: job.uid.clone(), priority: .None }
     }
     let data = if binding.legacy { success(move current, job.name)? } else { checked_body(move current)? }
     let obj = if binding.legacy { decode_map(data)? } else {
@@ -247,11 +251,11 @@ priv fn operate(mut api: ApiClient, obj: Object, observer: Observer, policy: Pre
             Operator.reconcile(observer.name, obj, mut api, .Some(bound))?
         } else { Operator.reconcile(observer.name, obj, mut api, .None)? }
     } catch {
-        Error { message, code, reason, is_terminal, retry_after_ms, .. } => {
+        Error { message, code, reason, is_terminal, retry_after_ms, retry_priority, .. } => {
             if !is_terminal && retryable(code) {
-                return .Retry { code, floor_ms: retry_after_ms, expected: obj.metadata.uid.clone() }
+                return .Retry { code, floor_ms: retry_after_ms, expected: obj.metadata.uid.clone(), priority: retry_priority }
             }
-            fail Error { message, code, reason, is_terminal, retry_after_ms }
+            fail Error { message, code, reason, is_terminal, retry_after_ms, retry_priority }
         },
         err => fail err,
     }
@@ -276,7 +280,7 @@ priv fn apply<R: Reconciler>(mut api: ApiClient, binding: Binding, obj: Object, 
     } else { binding_patch(binding, mut api.connection, key, body)? }
     if result.code == 404 { return .Done }
     if retryable(result.code) {
-        return .Retry { code: result.code, floor_ms: root_retry_delay(result, binding.legacy), expected: "" }
+        return .Retry { code: result.code, floor_ms: root_retry_delay(result, binding.legacy), expected: "", priority: .None }
     }
     if binding.legacy { let _ = decode_map(success(move result, obj.metadata.name)?)? }
     else { let _ = checked_body(move result)? }

@@ -10,14 +10,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,514 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 991 | Native tests with the verdict cache disabled |
-| [Isolated queue package](../pkg/workqueue/) | 56 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 142 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 624 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Shared contract](../test/conformance/) | 4,601 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 1,015 | Native tests with the verdict cache disabled |
+| [Isolated queue package](../pkg/workqueue/) | 58 | Queue tests rerun with no client or transport packages present |
+| [Extracted SDK](../scripts/test-package.sh) | 171 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 657 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 306 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Last full local API server run | 545 | 542 Kubernetes cases including 40 protobuf checks, plus two queue checks and a certificate check |
+| Examples and offline integration | 328 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Last full local API server run | 550 | 545 Kubernetes cases including 40 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -79,7 +79,7 @@ The following gaps still matter for operators.
 | Area | Work remaining for broader compatibility |
 | --- | --- |
 | [Kubernetes client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/client) | Arbitrary request and response rewriting, full codec selection and automatic type registration |
-| [Reconciliation](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/reconcile) | Recovery from native traps and arbitrary concurrent queue implementations |
+| [Reconciliation](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/reconcile) | Recovery from native traps and unbounded per-request context values |
 | [Watches](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/builder) and [cache](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cache) | Third-party informer constructors, rebinding a running informer and transparent live bypass with arbitrary projections |
 | [Manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/manager) | Separate cache lifetimes, cluster constructors and the full upstream metric set |
 | [Webhooks](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/webhook) | Streaming handlers, more TLS options and automatic certificate lifecycle management |
@@ -132,7 +132,7 @@ nor client needs curl at runtime.
 | `make test-typed-create` | Check creation, generated names and typed response handling in Go and Blood |
 | `make test-typed-merge` | Compare the Go and Blood typed client helpers on the same Deployment edits |
 | `make test-requeue` | Check rate-limited polling, label readiness, deletion and cancellation |
-| `make test-scheduling` | Check per-controller rate limits, priority, retries and queue coalescing |
+| `make test-scheduling` | Check per-controller rate limits, requeue priority, retries and queue coalescing |
 | `make test-mixed` | Run keyed, object and annotation policies under a single manager |
 | `make test-resync` | Check periodic reconciliation, predicates, delayed work and concurrent request and snapshot queues |
 | `make test-transform` | Check managed-field removal, status projection, custom transforms and cache isolation |
@@ -155,7 +155,7 @@ nor client needs curl at runtime.
 | `make test-managed-client` | Compare worker defaults, dry-run patches and operation hooks with an upstream manager and a disposable API server |
 | `make test-cluster-links` | Run the linked cache and client tests plus the two-cluster replication comparison |
 | `make test-http2` | Require negotiated HTTP/2 for discovery, bounded transfers, watch streams, Pod logs and manager operations |
-| `make test-assignments` | Check shared-cache projection, typed keys, worker conflicts and shutdown |
+| `make test-assignments` | Check shared-cache projection, typed priority ordering, worker conflicts and shutdown |
 | `make test-leader-metrics` | Check the leader gauge in standby and after acquisition |
 | `make test-snapshot` | Check duplicate revisions, paging and expiry in one-shot cached runs |
 | `make test-metrics` | Compare REST calls, controller results, queue metrics and webhook telemetry on both hosts |

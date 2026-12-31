@@ -49,8 +49,8 @@ priv fn open_intercepted_watch<H: WatchInterceptor>(move api: ApiClient, op: Ope
         fail err
     }
     let stream = try { open_api_watch(move api, op, expected)? } catch {
-        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal } => {
-            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal }
+        Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal, retry_priority } => {
+            let err = Error { message, code, http_code, retry_after_ms, details, status_message, reason, is_terminal, retry_priority }
             let message = hook.failure_message(err)
             fail stream_diagnostic(move err, move message)
         },

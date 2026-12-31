@@ -35,6 +35,8 @@ type WebhookServer struct {
 	// An optional caller-owned bounded sink for WebhookRequest.AdmissionWebhook.
 	// Slow consumers drop entries. Keep the channel open until serving returns.
 	AdmissionLogs chan<- AdmissionLog
+	// Optional per-decision settings, evaluated only when logging is enabled.
+	AdmissionLogConstructor AdmissionLogConstructor
 	// Exact routes eligible for manager webhook metrics. An empty list
 	// disables observation, independent of the installed review handler.
 	MetricPaths                []string

@@ -18,7 +18,7 @@ test "terminal outcomes consume no retry bucket capacity" {
         complete(mut src, Completion { name: "bad", uid: "", outcome: failed }, observer)?
         src.queue.add("retry")
         assert src.queue.take(now) == .Some("retry")
-        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "" }
+        let retry = Outcome.Retry { code: 429, floor_ms: 0, expected: "", priority: .None }
         complete(mut src, Completion { name: "retry", uid: "", outcome: retry }, observer)?
         assert src.queue.next_deadline() == .Some(now + 100_000_000)
     }

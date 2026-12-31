@@ -13,6 +13,27 @@ pub struct AdmissionLog {
     pub kind: str,
     pub allowed: bool,
     pub patched: bool,
+    @std.Json(omit_empty) pub fields: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Standard preserves the existing record. Operation includes the operation
+/// and registered kind as structured fields. Off suppresses decisions only.
+@derive(Copy, Eq)
+pub enum AdmissionLogMode { Standard, Operation, Off }
+
+/// Validated public metadata only. Opaque UIDs become empty.
+pub struct AdmissionLogInfo {
+    pub uid: str,
+    pub operation: str,
+    pub version: str,
+    pub kind: str,
+}
+
+/// Application-owned public labels. Invalid or colliding tags suppress
+/// this record without changing the decision or any other request.
+pub struct AdmissionLogPlan {
+    pub disabled: bool = false,
+    pub fields: Map<str, str> = Map.new<str, str>(),
 }
 
 @derive(Copy)
@@ -25,14 +46,23 @@ priv enum AdmissionSink {
 priv struct AdmissionLogger {
     next: view std.sync.Atomic<u64>,
     sink: AdmissionSink,
+    mode: AdmissionLogMode,
 }
 
 priv fn admission_logger(cfg: WebhookServer, next: std.sync.Atomic<u64>) -> Option<AdmissionLogger> from { cfg, next } {
+    // Neither a CLI override nor a second sink can reactivate an explicit
+    // opt-out. Only select the destination after resolving the mode.
+    let mode = cfg.admission_log_mode
+    if mode == .Off { return .None }
+    if cfg.cli_logs is .Some(logs) && logs.admissions {
+        if logs.admission_mode == .Off { return .None }
+        if logs.admission_mode == .Operation { mode = .Operation }
+    }
     if cfg.admission_logs is .Some(sink) {
-        return .Some(AdmissionLogger { next, sink: .Direct { sink } })
+        return .Some(AdmissionLogger { next, sink: .Direct { sink }, mode })
     }
     if cfg.cli_logs is .Some(logs) && logs.admissions {
-        return .Some(AdmissionLogger { next, sink: .Combined { sink: logs.sink } })
+        return .Some(AdmissionLogger { next, sink: .Combined { sink: logs.sink }, mode })
     }
     .None
 }
@@ -52,29 +82,87 @@ priv fn admission_uuid(uid: str) -> str from {} {
 
 priv fn next_admission(sequence: std.sync.Atomic<u64>) -> u64 { sequence.fetch_add(1, .Relaxed) + 1 }
 
-priv fn record_admission(logger: AdmissionLogger, req: AdmissionRequest, decision: AdmissionDecision) {
-    if req.operation != "CREATE" && req.operation != "UPDATE" && req.operation != "DELETE" { return }
+/// Borrow one validated request. Respond consumes the scope so the decision
+/// and its log always belong to the same review, even when UIDs are reused.
+pub struct AdmissionDecisionLog {
+    priv req: view AdmissionRequest,
+    priv logger: Option<AdmissionLogger> = .None,
+    priv info: Option<AdmissionLogInfo> = .None,
+    priv fields: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Bind the server's admission logging policy to this request.
+pub fn AdmissionRequest.admission_log(req: AdmissionRequest, request: WebhookRequest) -> AdmissionDecisionLog from { req, request } {
+    req.admission_log_with(request) { _info => AdmissionLogPlan {} }
+}
+
+/// Call inside WebhookHTTP before invoking application policy. The constructor
+/// runs in the request task and receives only bounded public metadata. No
+/// constructor runs when the listener has no sink or logging is disabled.
+pub fn AdmissionRequest.admission_log_with(req: AdmissionRequest, request: WebhookRequest,
+    construct: AdmissionLogInfo -> AdmissionLogPlan from {}) -> AdmissionDecisionLog from { req, request } {
+    let scope_log = AdmissionDecisionLog { req }
+    let .Some(logger) = request.admissions else { return scope_log }
+    if req.operation != "CREATE" && req.operation != "UPDATE" && req.operation != "DELETE" { return scope_log }
     let gvk = req.kind
-    if gvk.group.len() > 253 || gvk.version.len() > 63 || gvk.kind.len() > 63 { return }
+    if gvk.group.len() > 253 || gvk.version.len() > 63 || gvk.kind.len() > 63 { return scope_log }
     let version = if gvk.group.is_empty() { gvk.version.clone() } else { "${gvk.group}/${gvk.version}" }
     let resource = Resource { version, kind: gvk.kind.clone(), ns: "" }
-    if (try resource.validate_collection()).is_err() { return }
-    let n: u64 = next_admission(logger.next)
-    let record = AdmissionLog {
-        admission_id: "a-$n", uid: admission_uuid(req.uid), operation: req.operation.clone(),
-        version: resource.version, kind: resource.kind, allowed: decision.allowed, patched: !decision.patch.is_empty(),
+    if (try resource.validate_collection()).is_err() { return scope_log }
+    let info = AdmissionLogInfo {
+        uid: admission_uuid(req.uid), operation: req.operation.clone(), version: resource.version, kind: resource.kind,
     }
-    match logger.sink {
+    let plan = construct(info)
+    if plan.disabled || !valid_log_fields(plan.fields) { return scope_log }
+    if logger.mode == .Operation {
+        if plan.fields.len() > 14 || plan.fields.contains("operation") || plan.fields.contains("kind") { return scope_log }
+        plan.fields.insert("operation", info.operation.clone())
+        plan.fields.insert("kind", info.kind.clone())
+    }
+    scope_log.fields = move plan.fields
+    scope_log.logger = .Some(logger)
+    scope_log.info = .Some(move info)
+    scope_log
+}
+
+/// Add public labels only. The constructor and handler together can use up
+/// to 16 distinct tags, with the same limits as reconcile log fields.
+pub fn AdmissionDecisionLog.add_fields(mut log: AdmissionDecisionLog, fields: Map<str, str>) -> bool {
+    if log.logger.is_none() { return false }
+    let .Some(tags) = move join_log_fields(log.fields, fields) else {
+        log.disable()
+        return false
+    }
+    log.fields = move tags
+    true
+}
+
+pub fn AdmissionDecisionLog.disable(mut log: AdmissionDecisionLog) { log.logger = .None }
+
+/// Emit at most one decision after encoding succeeds. A full or closed
+/// channel cannot block or change the wire response.
+pub fn AdmissionDecisionLog.respond(move log: AdmissionDecisionLog, decision: AdmissionDecision)
+    -> WebhookResponse from {} fails { Error, std.json.Bad } {
+    let AdmissionDecisionLog { req, logger, info, fields } = move log
+    let reply = req.respond(decision)?
+    let .Some(target) = logger else { return reply }
+    let .Some(public) = move info else { return reply }
+    let n: u64 = next_admission(target.next)
+    let record = AdmissionLog {
+        admission_id: "a-$n", uid: public.uid, operation: public.operation, version: public.version, kind: public.kind,
+        allowed: decision.allowed, patched: !decision.patch.is_empty(), fields,
+    }
+    match target.sink {
         .Direct { sink } => { let _ = sink.try_send(move record) },
         .Combined { sink } => { let _ = sink.try_send(ManagerLog.Admission { record }) },
     }
+    reply
 }
 
 /// Respond using the validated admission_request and the current WebhookHTTP
 /// context. Emit only after encoding succeeds, before sending the HTTP reply.
 pub fn AdmissionRequest.respond_with_context(req: AdmissionRequest, decision: AdmissionDecision, request: WebhookRequest)
     -> WebhookResponse from {} fails { Error, std.json.Bad } {
-    let reply = req.respond(decision)?
-    if request.admissions is .Some(logger) { record_admission(logger, req, decision) }
-    reply
+    let log = req.admission_log(request)
+    AdmissionDecisionLog.respond(move log, decision)?
 }

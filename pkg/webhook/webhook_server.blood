@@ -39,6 +39,9 @@ pub struct WebhookServer {
     /// Optional caller-owned channel for AdmissionRequest.respond_with_context.
     /// Full or closed channels drop records without delaying requests.
     pub admission_logs: Option<view std.sync.Channel<AdmissionLog>> = .None,
+    /// Per-request decision log defaults. The application can add its
+    /// own constructor inside WebhookHTTP with AdmissionRequest.admission_log_with.
+    pub admission_log_mode: AdmissionLogMode = .Standard,
     /// Host-provided combined output for CLI logging.
     pub cli_logs: Option<view ManagerLogs> = .None,
     /// Reopen both paths on the first new handshake after each interval.

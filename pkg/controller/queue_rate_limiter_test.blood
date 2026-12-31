@@ -43,7 +43,7 @@ test "stateful registration rejects conflicting schedules and forgets on a termi
         src.queue.add("app")
         assert src.queue.take(now) == .Some("app")
         for _ in 0..2 {
-            let retry = Outcome.Retry { code: 409, floor_ms: 0, expected: "" }
+            let retry = Outcome.Retry { code: 409, floor_ms: 0, expected: "", priority: .None }
             complete(mut src, Completion { name: "app", uid: "", outcome: retry }, observer)?
             assert src.queue.num_requeues("app") == 42
             assert src.queue.next_deadline() == .Some(now + 16_000_000)

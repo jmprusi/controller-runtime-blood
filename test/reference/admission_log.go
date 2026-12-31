@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strconv"
+	"sync"
 	"sync/atomic"
 )
 
@@ -11,22 +12,78 @@ import (
 // Only canonical UUIDs are copied to UID. Other opaque UIDs become empty.
 // No object identity, transport metadata or free-form decision text is logged.
 type AdmissionLog struct {
-	Event       string `json:"event"`
-	AdmissionID string `json:"admissionID"`
-	UID         string `json:"uid"`
-	Operation   string `json:"operation"`
-	APIVersion  string `json:"apiVersion"`
-	Kind        string `json:"kind"`
-	Allowed     bool   `json:"allowed"`
-	Patched     bool   `json:"patched"`
+	Event       string            `json:"event"`
+	AdmissionID string            `json:"admissionID"`
+	UID         string            `json:"uid"`
+	Operation   string            `json:"operation"`
+	APIVersion  string            `json:"apiVersion"`
+	Kind        string            `json:"kind"`
+	Allowed     bool              `json:"allowed"`
+	Patched     bool              `json:"patched"`
+	Fields      map[string]string `json:"fields,omitempty"`
+}
+
+// AdmissionLogInfo is limited to the validated operation, registered GVK
+// and a canonical UID, if available. Constructors may run concurrently.
+type AdmissionLogInfo struct {
+	UID, Operation, APIVersion, Kind string
+}
+
+// AdmissionLogPlan contains only application-owned, non-sensitive labels.
+// Invalid labels suppress this log without affecting the admission decision.
+type AdmissionLogPlan struct {
+	Disabled bool
+	Fields   map[string]string
+}
+
+type AdmissionLogConstructor func(AdmissionLogInfo) AdmissionLogPlan
+
+// AdmissionDecisionLog is owned by a single AdmissionWebhookWithLog invocation.
+// No request, response or raw logging function is exposed through it.
+type AdmissionDecisionLog struct {
+	mu     sync.Mutex
+	logger *admissionLogger
+	info   AdmissionLogInfo
+	fields map[string]string
+}
+
+// AddFields attaches trusted tags to this decision. The combined set must
+// pass the normal log tag limits. Never pass user data to this method.
+func (d *AdmissionDecisionLog) AddFields(fields map[string]string) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.logger == nil {
+		return false
+	}
+	d.fields = logTags(d.fields, fields)
+	if d.fields == nil {
+		d.logger = nil
+		return false
+	}
+	return true
+}
+
+// Disable suppresses this decision only. Safe even if no sink is installed.
+func (d *AdmissionDecisionLog) Disable() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.logger = nil
+	d.mu.Unlock()
 }
 
 type admissionLogsKey struct{}
+type admissionConstructorKey struct{}
 
 type admissionLogger struct {
-	next atomic.Uint64
-	sink chan<- AdmissionLog
-	cli  chan<- any
+	next      atomic.Uint64
+	sink      chan<- AdmissionLog
+	cli       chan<- any
+	construct AdmissionLogConstructor
 }
 
 func (s WebhookServer) withAdmissionLogs(ctx context.Context, next WebhookHTTPHandler) WebhookHTTPHandler {
@@ -34,7 +91,13 @@ func (s WebhookServer) withAdmissionLogs(ctx context.Context, next WebhookHTTPHa
 	if s.AdmissionLogs == nil && cli == nil {
 		return next
 	}
-	logger := &admissionLogger{sink: s.AdmissionLogs, cli: cli}
+	constructor := s.AdmissionLogConstructor
+	if cli != nil {
+		if c, ok := ctx.Value(admissionConstructorKey{}).(AdmissionLogConstructor); ok {
+			constructor = c
+		}
+	}
+	logger := &admissionLogger{sink: s.AdmissionLogs, cli: cli, construct: constructor}
 	return func(ctx context.Context, req WebhookRequest, body []byte) (int, []byte) {
 		req.admissions = logger
 		return next(ctx, req, body)
@@ -60,15 +123,36 @@ func admissionUUID(uid string) string {
 	return uid
 }
 
-func (l *admissionLogger) record(uid, operation, version, kind string, allowed, patched bool) {
+func (l *admissionLogger) start(uid, operation, version, kind string) *AdmissionDecisionLog {
 	// Only log the GVK passed by the application, never requestKind.
-	if len(version) > 317 || len(kind) > 63 || (Resource{Version: version, Kind: kind}).validate() != nil {
+	if l == nil || len(version) > 317 || len(kind) > 63 || (Resource{Version: version, Kind: kind}).validate() != nil {
+		return nil
+	}
+	d := &AdmissionDecisionLog{logger: l, info: AdmissionLogInfo{UID: admissionUUID(uid), Operation: operation, APIVersion: version, Kind: kind}}
+	if l.construct != nil {
+		plan := l.construct(d.info)
+		if plan.Disabled || !d.AddFields(plan.Fields) {
+			return nil
+		}
+	}
+	return d
+}
+
+func (d *AdmissionDecisionLog) record(allowed, patched bool) {
+	if d == nil {
 		return
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := d.logger
+	if l == nil {
+		return
+	}
+	d.logger = nil
 	event := AdmissionLog{
 		Event: "admission", AdmissionID: "a-" + strconv.FormatUint(l.next.Add(1), 10),
-		UID: admissionUUID(uid), Operation: operation, APIVersion: version, Kind: kind,
-		Allowed: allowed, Patched: patched,
+		UID: d.info.UID, Operation: d.info.Operation, APIVersion: d.info.APIVersion, Kind: d.info.Kind,
+		Allowed: allowed, Patched: patched, Fields: d.fields,
 	}
 	if l.cli != nil {
 		offerLog[any](l.cli, event)

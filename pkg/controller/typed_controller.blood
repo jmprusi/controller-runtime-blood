@@ -35,8 +35,8 @@ pub struct TypedReport {
 
 @derive(Copy)
 priv enum TypedOutcome {
-    Success { delay_ms: u64, poll: bool },
-    Failure { floor_ms: u64, terminal: bool },
+    Success { delay_ms: u64, poll: bool, priority: Option<i32> },
+    Failure { floor_ms: u64, terminal: bool, priority: Option<i32> },
     Invalid,
 }
 
@@ -47,10 +47,10 @@ priv struct TypedCompletion<K> {
 
 priv fn typed_outcome(result: Result<ReconcileResult, Error>) -> TypedOutcome {
     match result {
-        .Err(error) => .Failure { floor_ms: error.retry_after_ms, terminal: error.is_terminal },
+        .Err(error) => .Failure { floor_ms: error.retry_after_ms, terminal: error.is_terminal, priority: error.retry_priority },
         .Ok(value) => {
             if !value.changes.is_empty() { return .Invalid }
-            .Success { delay_ms: value.requeue_after_ms, poll: value.requeue }
+            .Success { delay_ms: value.requeue_after_ms, poll: value.requeue, priority: value.priority }
         },
     }
 }
@@ -60,12 +60,12 @@ priv fn complete_typed<K: Eq + std.Hash>(mut q: controller_runtime.workqueue.Typ
     report.attempts += 1
     match done.outcome {
         .Invalid => fail Error.terminal("typed callbacks cannot return annotation changes"),
-        .Success { delay_ms, poll } => {
+        .Success { delay_ms, poll, .. } => {
             report.successes += 1
             if poll && delay_ms == 0 { let _ = q.poll(done.item, now) }
             else { let _ = q.finish_after(done.item, now, delay_ms) }
         },
-        .Failure { floor_ms, terminal } => {
+        .Failure { floor_ms, terminal, .. } => {
             report.errors += 1
             if terminal {
                 report.terminal += 1
@@ -182,7 +182,7 @@ priv fn report_typed(observer: Observer, outcome: TypedOutcome, started: u64, ex
     context: Option<ReconcileContext>)
     needs { std.sys.Clock } {
     let result = match outcome {
-        .Success { delay_ms, poll } => {
+        .Success { delay_ms, poll, .. } => {
             if delay_ms > 0 { AttemptResult.After }
             else if poll { AttemptResult.Poll }
             else { AttemptResult.Success }

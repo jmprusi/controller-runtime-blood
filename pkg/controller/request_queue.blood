@@ -7,7 +7,7 @@ impl controller_runtime.workqueue.ConcurrentKey for RequestKey {
 // Keep the generic driver in its application-owned policy. No callback,
 // mutable cache state or client crosses the queue boundary.
 priv enum RequestQueueAction {
-    Probe, Stop, Get, Add { key: RequestKey }, Done { key: RequestKey },
+    Probe, Claim, Rollback, Stop, Get, Add { key: RequestKey }, Done { key: RequestKey },
     Retry { key: RequestKey }, Forget { key: RequestKey }, After { key: RequestKey, delay: u64 },
 }
 
@@ -28,8 +28,11 @@ pub struct RequestQueueReply {
 /// Select the ordinary dispatcher on a policy without a concurrent queue.
 pub fn RequestQueueReply.disabled() -> RequestQueueReply { RequestQueueReply { enabled: false } }
 
-/// Borrow a fresh queue for one registration and one run. The controller
-/// stops it before joining blocked workers. Release storage after the run.
+/// Borrow a fresh queue exclusively for one registration and one run.
+/// Built-in drivers claim the queue after registration checks. Custom
+/// drivers must ensure exclusivity or implement the optional claim hooks.
+/// The controller stops it before joining blocked workers. Release storage
+/// after the run.
 /// Add must accept initial and warm-standby offers before any Get. Only Get
 /// may block. The driver owns dirty keys, timers, rate history and telemetry.
 /// A matching local resync is an ordinary Add, including while a key is
@@ -40,7 +43,9 @@ pub fn RequestQueueReply.disabled() -> RequestQueueReply { RequestQueueReply { e
 pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<RequestKey>>(
     call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
     match call.action {
-        .Probe => return RequestQueueReply { ok: !queue.queue_shutting_down() && queue.queue_len() == 0 },
+        .Probe => return RequestQueueReply { ok: queue.queue_ready_for_registration() },
+        .Claim => return RequestQueueReply { ok: queue.queue_claim_registration() },
+        .Rollback => queue.queue_rollback_registration(),
         .Stop => { if !queue.queue_shutting_down() { queue.queue_shut_down() } },
         .Add { key } => {
             if call.promote { return RequestQueueReply {} }
@@ -74,14 +79,14 @@ priv fn priority_get<Q: ?Discard + controller_runtime.workqueue.ConcurrentPriori
 /// Use a priority-aware concurrent driver for one watched cached
 /// registration. The highest pending priority and earliest timer win.
 /// A fresh event may consume a timer. Requeues inherit the receipt's
-/// priority unless the application returns a successful override.
+/// priority unless the result or retryable error explicitly overrides it.
 pub fn RequestQueueCall.use_priority_queue<Q: ?Discard + std.Shareable +
     controller_runtime.workqueue.ConcurrentDriver<RequestKey> +
     controller_runtime.workqueue.ConcurrentPriorityDriver<RequestKey>>(
     call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
     let opts = controller_runtime.workqueue.AddOpts { priority: call.priority }
     match call.action {
-        .Probe => return RequestQueueReply { ranked: true, ok: !queue.queue_shutting_down() && queue.queue_len() == 0 },
+        .Probe => return RequestQueueReply { ranked: true, ok: queue.queue_ready_for_registration() },
         .Get => {
             let item = Option.None<controller_runtime.workqueue.PriorityItem<RequestKey>>
             priority_get(queue, mut item)
@@ -229,7 +234,7 @@ priv fn complete_request<M: Managed>(pool: Pool, managed: M, name: str, inherite
     let .Ok(key) = try pool.config.resource.request_key(name) else { reject_request(pool); return }
     if !std.tasks.scope_cancelled() {
         let priority = match outcome {
-            .Requeue { priority: next, .. } | .Poll { priority: next, .. } => next ?? inherited,
+            .Requeue { priority: next, .. } | .Poll { priority: next, .. } | .Retry { priority: next, .. } => next ?? inherited,
             _ => inherited,
         }
         match outcome {

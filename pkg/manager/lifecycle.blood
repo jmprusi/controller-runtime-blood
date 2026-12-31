@@ -252,7 +252,9 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     if metrics != 0 || attempt_logs_enabled(lifecycle) {
         for task in m.runnables {
             if task.typed_workers == 0 { continue }
-            lifecycle.controllers.push(controller_metrics("${task.name}/typed"))
+            let stage = controller_metrics("${task.name}/typed")
+            stage.external_queue = task.external_queue
+            lifecycle.controllers.push(move stage)
             lifecycle.typed_stages += 1
             if metrics == 0 { continue }
             queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))

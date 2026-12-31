@@ -52,7 +52,7 @@ priv fn check_controller_timers(pool: Pool, binding: Binding, keyed: bool) needs
     let now = std.sys.Clock.now()
     src.queue.add("app")
     assert src.queue.take(now) == .Some("app")
-    let retry = Outcome.Retry { code: 429, floor_ms: 123, expected: "first" }
+    let retry = Outcome.Retry { code: 429, floor_ms: 123, expected: "first", priority: .None }
     complete(mut src, Completion { name: "app", uid: "first", outcome: retry }, pool.observer)?
     assert dispatch_deadline(src) == .Some(now + 128_000_000)
     obj.metadata.uid = "second"

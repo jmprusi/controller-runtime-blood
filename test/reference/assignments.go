@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -32,7 +35,25 @@ func runAssignments(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts, err := controllerFlags(flags, true, nil, func(string) error { return errors.New("unexpected --controller") })
+	// Only the typed stage changes queue. Explicit dispatch or retry knobs
+	// would otherwise be misleading because this queue owns scheduling.
+	ranked := false
+	customPolicy := false
+	remaining := flags[:0]
+	for _, flag := range flags {
+		if flag == "--concurrent-priority-queue=assignments/typed" && !ranked {
+			ranked = true
+			continue
+		}
+		if strings.HasPrefix(flag, "--max-attempts=") || strings.HasPrefix(flag, "--retry-") || strings.HasPrefix(flag, "--reconcile-qps=") || strings.HasPrefix(flag, "--reconcile-burst=") {
+			customPolicy = true
+		}
+		remaining = append(remaining, flag)
+	}
+	if ranked && customPolicy {
+		return errors.New("concurrent typed priority queue controls retries and dispatch")
+	}
+	opts, err := controllerFlags(remaining, true, nil, func(string) error { return errors.New("unexpected --controller") })
 	if err != nil {
 		return err
 	}
@@ -47,7 +68,15 @@ func runAssignments(ctx context.Context, args []string) error {
 	if ctx.Value(assignmentShardLogs{}) == true {
 		logs = append(logs, assignmentLogPlan)
 	}
-	if err := RegisterTyped(&m, "assignments", resource, cfg, projectAssignment, reconcileAssignment, logs...); err != nil {
+	if ranked {
+		factory := func(string) workqueue.TypedRateLimitingInterface[assignmentKey] {
+			return priorityqueue.New[assignmentKey]("")
+		}
+		err = RegisterTypedConcurrent(&m, "assignments", resource, cfg, factory, projectAssignment, reconcileAssignment, logs...)
+	} else {
+		err = RegisterTyped(&m, "assignments", resource, cfg, projectAssignment, reconcileAssignment, logs...)
+	}
+	if err != nil {
 		return err
 	}
 	return serveManager(ctx, m)

@@ -125,3 +125,12 @@ empty value. A successful poll clears the consecutive error count, so
 `--max-attempts` never limits how long the controller can wait for
 readiness. Use one of `--requeue-until-label` and `--verify-after-ms`
 at a time.
+
+Add `--requeue-priority=-10` to let normal live work run ahead of another
+poll or retry. This signed 32-bit value also applies to checks scheduled
+with `--verify-after-ms`. To clear an inherited priority, use
+`--requeue-priority=0`. Omitting the flag keeps the dispatch priority.
+The flag requires `--watch` and either the default queue or
+`--concurrent-priority-queue=requests`. It leaves the retry delay unchanged.
+See [priority on requeue](../../docs/controllers.md#change-priority-on-requeue)
+for the corresponding Blood fields.

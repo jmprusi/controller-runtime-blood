@@ -119,6 +119,16 @@ pub fn Queue.raise_priority(mut q: Queue, name: str, priority: i32) {
     promote_ready(mut q, i)
 }
 
+/// Change only the priority inherited by this attempt's next retry, poll or
+/// delay. Dirty notifications keep their independent priority. No effect on
+/// ready, waiting or missing keys, or on an unranked replacement driver.
+pub fn Queue.set_running_priority(mut q: Queue, name: str, priority: i32) {
+    if q.has_driver() { return }
+    let _ = q.keys.modify(name) { mut state =>
+        if state.running { state.priority = priority }
+    }
+}
+
 /// Retrieve the priority of a ready, running or delayed key.
 pub fn Queue.priority(q: Queue, name: str) -> Option<i32> {
     let state = q.keys.lookup(name) ?? return .None

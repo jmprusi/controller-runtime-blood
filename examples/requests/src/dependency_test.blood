@@ -16,7 +16,7 @@ test "a keyed dependency ignores a live replacement and makes exactly one live r
     provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let api = script.client()
         defer controller_runtime.ApiClient.close(move api)
-        provide { ReadWithDependency(25, .Some(dep), .None) } {
+        provide { ReadWithDependency(25, .Some(dep), .None, .None) } {
             let result = controller_runtime.Requests.reconcile(req, mut api, .None)?
             assert result.changes.is_empty() && result.requeue_after_ms == 25
         }

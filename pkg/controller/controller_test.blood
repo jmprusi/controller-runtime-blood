@@ -38,7 +38,7 @@ test "operator retries preserve the attempted UID and honor the API delay" {
         let _ = src.store.update(item.clone())?
         src.queue.add("example")
         assert src.queue.take(0).is_some()
-        let outcome = Outcome.Retry { code: 429, floor_ms: 1000, expected: item.metadata.uid.clone() }
+        let outcome = Outcome.Retry { code: 429, floor_ms: 1000, expected: item.metadata.uid.clone(), priority: .None }
         let before = std.sys.Clock.now()
         complete(mut src, Completion { name: "example", uid: "", outcome }, observer)?
         let deadline = src.queue.next_deadline() ?? 0

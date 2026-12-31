@@ -1,0 +1,154 @@
+namespace controller_runtime
+
+priv layer RankedRetryRequest: Requests {
+    fn reconcile(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        assert req.priority == 73
+        fail Error { message: "retry", code: 429, retry_after_ms: 730, retry_priority: .Some(-9) }
+    }
+}
+
+priv layer RankedRetryOperator: Operator {
+    fn reconcile(name: str, obj: Object, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        fail Error { message: "retry", code: 429, retry_after_ms: 730, retry_priority: .Some(-9) }
+    }
+}
+
+test "requeue priority replaces active receipt on default keyed and snapshot dispatch with history and floors" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let lifecycle = new_lifecycle(0)
+    let observer = Observer { lifecycle, id: 0 }
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, RankedRetryRequest, RankedRetryOperator } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let req = Request { controller: "pods", resource: sync_registration().resource, name: "row", priority: 73 }
+        for keyed in [false, true] {
+            let now = std.sys.Clock.now()
+            let src = Source {
+                queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+                store: ObjectStore.new("dev", false), cached: true, watching: true, keyed,
+                policy: Predicate.operator(|_obj| true),
+            }
+            defer discard_dispatcher(move src)
+            let root = reader_item("row", "1", "null")
+            src.queue.add_priority("row", 73)
+            assert src.queue.take(now) == .Some("row")
+            let outcome = if keyed { request_outcome(req, mut api, .None)? }
+                else { operate(mut api, root, observer, src.policy)? }
+            complete(mut src, Completion { name: "row", uid: "", outcome }, observer)?
+            assert src.queue.priority("row") == .Some(-9) && src.queue.num_requeues("row") == 1
+            if !keyed { assert src.live.get_cloned("row") == .Some("row-1") }
+            assert src.queue.take(now + 729_999_999).is_none()
+            std.sys.Clock.TestControl.advance(std.time.millis(730))
+            assert src.queue.take(std.sys.Clock.now()) == .Some("row")
+            let poll = scheduled_result("", 0, true, .Some(0))
+            complete(mut src, Completion { name: "row", uid: "", outcome: poll }, observer)?
+            assert src.queue.priority("row") == .Some(0) && src.queue.num_requeues("row") == 2
+            assert src.queue.take(std.sys.Clock.now() + 199_999_999).is_none()
+            std.sys.Clock.TestControl.advance(std.time.millis(200))
+            assert src.queue.take(std.sys.Clock.now()) == .Some("row")
+            let after = scheduled_result("", 15, true, .Some(-31))
+            complete(mut src, Completion { name: "row", uid: "", outcome: after }, observer)?
+            assert src.queue.priority("row") == .Some(-31) && src.queue.num_requeues("row") == 0
+            assert src.queue.take(std.sys.Clock.now() + 14_999_999).is_none()
+            std.sys.Clock.TestControl.advance(std.time.millis(15))
+            assert src.queue.take(std.sys.Clock.now()) == .Some("row")
+            assert src.queue.finish("row")
+        }
+    }
+}
+
+test "requeue priority only affects newly scheduled work and retains higher dirty ranks" {
+    provide { std.sys.Clock.Test } {
+        let lifecycle = new_lifecycle(0)
+        let observer = Observer { lifecycle, id: 0 }
+        let src = Source {
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), cached: true, watching: true, keyed: true,
+            policy: Predicate.operator(|_obj| true),
+        }
+        defer discard_dispatcher(move src)
+        for i in 0..5 {
+            src.queue.add_priority("row", 77)
+            src.queue.set_running_priority("row", -42)
+            assert src.queue.priority("row") == .Some(77)
+            assert src.queue.take(0) == .Some("row")
+            src.queue.add_priority("row", 3)
+            let outcome = match i {
+                0 => Outcome.Retry { code: 503, floor_ms: 0, expected: "", priority: .Some(-1) },
+                1 => scheduled_result("", 0, true, .Some(1)),
+                2 => scheduled_result("", 5000, false, .Some(0)),
+                3 => scheduled_result("", 5000, false, .Some(14)),
+                _ => scheduled_result("", 5000, false, .None),
+            }
+            complete(mut src, Completion { name: "row", uid: "", outcome }, observer)?
+            if i == 3 { assert src.queue.priority("row") == .Some(14) }
+            else { assert src.queue.priority("row") == .Some(3) }
+            if i < 2 { assert src.queue.take(0).is_none() }
+            else { assert src.queue.next_deadline().is_none() }
+            assert src.queue.take(std.sys.Clock.now() + 100_000_000) == .Some("row")
+            assert src.queue.finish("row") && src.queue.pending() == 0
+        }
+    }
+}
+
+test "requeue priority from a concurrent snapshot error reaches the next authorized live receipt" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let policy = RankedRequests { queue }
+    let seed = reader_item("row", "1", "null")
+    let state = new_lifecycle(1)
+    let feeds = dynamic_fixture(state, seed)?
+    defer close_feeds(move feeds)
+    let config = Registration.new("8001", feeds.sources[0].resource, "")
+    config.watching = true
+    config.cached = true
+    config.concurrent_requests = check_request_queue(policy, config, policy.predicate())?
+    let pending = std.sync.Mutex.new(Map.new<str, SnapshotPermit>())
+    defer { let _ = std.sync.Mutex.into_inner(move pending) }
+    let snapshots = SnapshotQueue { feeds, pending }
+    let observer = Observer { lifecycle: state, id: 0 }
+    let active = std.sync.Mutex.new(Map.new<str, bool>())
+    defer release_interrupted(policy, config.resource, move active)
+    let pool = Pool {
+        observer, config, limit: 1, receipts: .Some(active), snapshots: .Some(snapshots),
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(1),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    std.sync.Channel.close(pool.jobs)
+    let key = RequestKey { ns: "dev", name: "row" }
+    assert schedule_snapshot(snapshots, "row", SnapshotPermit { uid: seed.metadata.uid.clone(), live: false })
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts { priority: 73 })
+    let .Some(first) = next_job(pool, policy) else { assert false; return }
+    assert first.priority == 73 && first.snapshot.is_some()
+    complete_snapshot(snapshots, pool, policy, first, .Retry { code: 409, floor_ms: 0, expected: "", priority: .Some(-31) })
+    let .Some(second) = next_job(pool, policy) else { assert false; return }
+    assert second.priority == -31 && second.snapshot.is_none() && second.uid == seed.metadata.uid
+    complete_snapshot(snapshots, pool, policy, second, scheduled_result("", 1, false, .Some(0)))
+    let .Some(last) = next_job(pool, policy) else { assert false; return }
+    assert last.priority == 0 && last.snapshot.is_none() && last.uid == seed.metadata.uid
+    complete_snapshot(snapshots, pool, policy, last, .Done)
+    assert queue.len() == 0 && queue.num_requeues(key) == 0
+}
+
+test "requeue priority is ignored by unranked drivers and exhausted error attempts" {
+    let hooks = controller_runtime.workqueue.ObjectQueueDriver.bounded_fifo(1)
+    let q = controller_runtime.workqueue.Queue.new()
+    assert q.use_driver("rows", "dev", hooks)
+    q.add_priority("row", 10)
+    assert q.take(0) == .Some("row")
+    q.set_running_priority("row", 37)
+    assert q.finish_after("row", 0, 1)
+    assert q.take(1_000_000) == .Some("row") && q.priority("row") == .Some(0)
+    assert q.finish("row") && q.valid()
+    controller_runtime.workqueue.close_queue_driver(.Some(hooks), q.detach_driver())
+    let limited = controller_runtime.workqueue.Queue.with_policy(controller_runtime.workqueue.RetryPolicy { attempts: 1 })
+    limited.add_priority("row", 7)
+    assert limited.take(0) == .Some("row")
+    limited.add_priority("row", -5)
+    limited.set_running_priority("row", 31)
+    assert !limited.retry("row", 0, 0)
+    assert limited.take(0) == .Some("row") && limited.priority("row") == .Some(-5)
+    assert limited.num_requeues("row") == 0 && limited.finish("row")
+}

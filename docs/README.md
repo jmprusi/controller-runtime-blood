@@ -4,6 +4,7 @@ Run shell commands from the repository root unless a guide changes directories.
 For a first controller, start with the [minimal example](../examples/minimal/) or the [standalone SDK](SDK.md).
 
 - [Start a Blood operator](getting-started.md)
+- [Port a Go operator to Blood](porting.md)
 - [Generate a binding from a CRD](generation.md)
 - [Reuse the operator API](operators.md)
 - [Read typed fields and retain the original object](typed-client.md)

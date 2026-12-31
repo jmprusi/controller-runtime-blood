@@ -111,11 +111,11 @@ priv fn bound_request(req: Request, mut api: ApiClient, reader: CacheReader, roo
 priv fn request_outcome(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> Outcome from {}
     needs { Requests } fails { Error } {
     let result = try { Requests.reconcile(req, mut api, reader)? } catch {
-        Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms } => {
-            if is_terminal { fail Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms } }
-            return .Retry { code, floor_ms: retry_after_ms, expected: "" }
+        Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms, retry_priority } => {
+            if is_terminal { fail Error { message, http_code, code, reason, status_message, details, is_terminal, retry_after_ms, retry_priority } }
+            return .Retry { code, floor_ms: retry_after_ms, expected: "", priority: retry_priority }
         },
-        std.sys.IoError { .. } | std.json.Bad { .. } => return .Retry { code: 0, floor_ms: 0, expected: "" },
+        std.sys.IoError { .. } | std.json.Bad { .. } => return .Retry { code: 0, floor_ms: 0, expected: "", priority: .None },
     }
     if !result.changes.is_empty() { fail Error.terminal("request callbacks cannot return annotation changes") }
     scheduled_result("", result.requeue_after_ms, result.requeue, result.priority)

@@ -24,6 +24,7 @@ pub struct ManagerLogs {
     priv reconciles: bool,
     priv watches: bool,
     priv admissions: bool,
+    priv admission_mode: AdmissionLogMode = .Standard,
     priv fields: Map<str, str>,
     priv sink: view std.sync.Channel<ManagerLog>,
 }
@@ -33,12 +34,22 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
     let remaining = Vec.new<str>()
     let constructors = Map.new<str, str>()
     let admissions = false
+    let admission_mode: AdmissionLogMode = .Standard
     let watches = false
     for arg in args {
         if arg == "--log-watch-errors" && !watches { watches = true }
         else if arg.starts_with("--log-watch-errors") { fail Error { message: "invalid watch log option" } }
         else if arg == "--log-admission" && !admissions { admissions = true }
         else if arg.starts_with("--log-admission") { fail Error { message: "invalid admission log option" } }
+        else if arg.starts_with("--admission-log-constructor") {
+            let bad = Error { message: "invalid admission log constructor" }
+            if admission_mode != .Standard { fail bad }
+            admission_mode = match arg {
+                "--admission-log-constructor=operation" => .Operation,
+                "--admission-log-constructor=off" => .Off,
+                _ => fail bad,
+            }
+        }
         else if arg.starts_with("--log-constructor=") {
             let bad = Error { message: "invalid log constructor" }
             let opt = std.text.split_once(arg[18..], ",") ?? fail bad
@@ -48,6 +59,7 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
         }
         else { remaining.push(arg.clone()) }
     }
+    if !admissions && admission_mode != .Standard { fail Error { message: "missing admission logging" } }
     let reconciles = log_requested(remaining)
     if !reconciles {
         if !constructors.is_empty() || (!watches && !admissions) { fail Error { message: "missing log option" } }
@@ -55,9 +67,9 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
             if arg.starts_with("--log-") { fail Error { message: "unexpected log option" } }
             rest.push(arg.clone())
         }
-        return ManagerLogs { reconciles, watches, admissions, fields: Map.new<str, str>(), sink }
+        return ManagerLogs { reconciles, watches, admissions, admission_mode, fields: Map.new<str, str>(), sink }
     }
-    ManagerLogs { constructors, reconciles, watches, admissions, fields: log_options(remaining, mut rest)?, sink }
+    ManagerLogs { constructors, reconciles, watches, admissions, admission_mode, fields: log_options(remaining, mut rest)?, sink }
 }
 
 /// Remove CLI log flags. Only public, bounded tags may be supplied.

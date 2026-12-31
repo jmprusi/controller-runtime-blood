@@ -30,21 +30,39 @@ priv layer Assignments(route: controller_runtime.TypedRoute<Assignment>,
     }
 }
 
+impl controller_runtime.workqueue.ConcurrentKey for Assignment {
+    fn owned_key(key: Assignment) -> Assignment { key.clone() }
+}
+
+priv fn shard_plan(key: Assignment, enabled: bool) -> controller_runtime.ReconcileLogPlan from {} {
+    let plan = controller_runtime.ReconcileLogPlan {}
+    if enabled { plan.fields.insert("shard", "${key.shard}") }
+    plan
+}
+
+priv fn assign_logged(clients: controller_runtime.PooledClients, key: Assignment, logger: controller_runtime.ReconcileLogger)
+    -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = logger.log_reconcile("assignment-reconcile", Map.new<str, str>())
+    assign(clients, key)
+}
+
 priv layer Partitions(route: controller_runtime.TypedRoute<Assignment>,
-    input: std.sync.Channel<controller_runtime.TypedRequest<Assignment>>, shard_logs: bool): controller_runtime.Runnables
+    input: std.sync.Channel<controller_runtime.TypedRequest<Assignment>>, shard_logs: bool, ranked: bool): controller_runtime.Runnables
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn run(name: str, mut api: controller_runtime.ApiClient) fails { controller_runtime.Error } {
         let pool = route.pool(api)?
         defer controller_runtime.ApiClientPool.close(move pool)
         let clients = pool.borrow()
-        route.run_managed_with_log_constructor(api, input, name, { key =>
-            let plan = controller_runtime.ReconcileLogPlan {}
-            if shard_logs { plan.fields.insert("shard", "${key.shard}") }
-            plan
-        }) { key, logger =>
-            let _ = logger.log_reconcile("assignment-reconcile", Map.new<str, str>())
-            assign(clients, key)
-        }?
+        if ranked {
+            let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<Assignment>()
+            defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+            route.run_managed_concurrent_with_log_constructor(api, input, name, queue,
+                { key => shard_plan(key, shard_logs) }) { key, logger => assign_logged(clients, key, logger) }?
+        } else {
+            route.run_managed_with_log_constructor(api, input, name,
+                { key => shard_plan(key, shard_logs) }) { key, logger => assign_logged(clients, key, logger) }?
+        }
     }
 }
 
@@ -111,7 +129,23 @@ priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view controll
     let manager = controller_runtime.Manager.requests()
     manager.cli_logs = logs
     let flags = Vec.new<str>()
-    for i in start + 2..args.len() { flags.push(args[i].clone()) }
+    let ranked = false
+    let custom_policy = false
+    for i in start + 2..args.len() {
+        let arg = args[i]
+        if arg == "--concurrent-priority-queue=assignments/typed" && !ranked {
+            ranked = true
+            continue
+        }
+        if arg.starts_with("--max-attempts=") || arg.starts_with("--retry-") ||
+           arg.starts_with("--reconcile-qps=") || arg.starts_with("--reconcile-burst=") {
+            custom_policy = true
+        }
+        flags.push(arg.clone())
+    }
+    if ranked && custom_policy {
+        fail controller_runtime.Error { message: "concurrent typed priority queue controls retries and dispatch" }
+    }
     let options = Vec.new<str>()
     let address = manager.options(flags, mut options)?
     source.options(options)?
@@ -123,10 +157,14 @@ priv fn managed_with_logs(args: Vec<str>, start: u64, logs: Option<view controll
     let controller = controller_runtime.TypedController {
         workers: source.workers, max_pending: 32, retry: source.retry, reconcile_timeout_ms: source.reconcile_timeout_ms,
     }
-    let route = manager.register_typed<Assignment>("assignments", move source, controller)?
+    let route = if ranked {
+        manager.register_typed_concurrent<Assignment>("assignments", move source, controller)?
+    } else {
+        manager.register_typed<Assignment>("assignments", move source, controller)?
+    }
     let input = route.input()
     defer std.sync.Channel.release(move input)
-    provide { Assignments(route, input), Partitions(route, input, shard_logs) } {
+    provide { Assignments(route, input), Partitions(route, input, shard_logs, ranked) } {
         controller_runtime.Manager.serve_requests_with_runnables(move manager, address)?
     }
 }

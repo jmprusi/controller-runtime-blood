@@ -50,7 +50,7 @@ test "concurrent priority dispatch preserves receipts and honors successful requ
         else if i == 2 { assert job.priority == -4 }
         else { assert job.priority == 0 }
         let outcome = match i {
-            0 => Outcome.Retry { code: 409, floor_ms: 60_000, expected: "" },
+            0 => Outcome.Retry { code: 409, floor_ms: 60_000, expected: "", priority: .None },
             1 => scheduled_result("", 0, true, .Some(-4)),
             2 => scheduled_result("", 1, false, .Some(0)),
             3 => scheduled_result("", 1, false, .None),

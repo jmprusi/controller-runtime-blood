@@ -190,6 +190,12 @@ pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
             fail Error { message: "controller $name overlaps ${entry.name}" }
         }
     }
+    // Keep this the final fallible operation. A rejected registration
+    // must not reserve a queue or release an existing owner's claim.
+    if config.concurrent_requests {
+        let claim = reconciler.request_queue(RequestQueueCall { action: .Claim })
+        if !claim.enabled || !claim.ok { fail Error { message: "concurrent request queue unavailable" } }
+    }
     m.entries.push(Entry {
         name: name.clone(), config, reconciler, children: Vec.new<Resource>(), mappings: Vec.new<FieldMapping>(),
         indexes: Vec.new<RegisteredIndex>(),

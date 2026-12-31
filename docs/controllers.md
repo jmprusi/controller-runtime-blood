@@ -316,9 +316,36 @@ Use `--priority-annotation=KEY` to read a signed 32-bit decimal priority.
 Missing or invalid values default to zero. Larger values run first, with
 FIFO order for ties. The queue stays FIFO while all ready priorities are
 equal and switches to a heap when they diverge. A higher priority can
-raise pending work without
-bypassing an error backoff. Programmatic policies can set
+raise pending work without bypassing an error backoff.
+Programmatic policies can set
 `Predicate.priority` in Blood or `Controller.Priority` in Go instead.
+
+### Change priority on requeue
+
+With the default dispatcher or a concurrent priority queue, a poll,
+delayed check or retry normally keeps the priority of the current attempt.
+Use `ReconcileResult.priority` to change the next scheduled check.
+
+```blood
+return controller_runtime.ReconcileResult { requeue: true, priority: .Some(-10) }
+```
+
+On failure set `Error.retry_priority` instead. Blood returns one outcome.
+Go can return both a result and an error, and upstream takes the priority
+from the result before processing the error. Both APIs distinguish zero
+from an absent override. Use `.Some(0)` to return to normal priority.
+A terminal error never schedules a retry.
+
+Changing priority leaves the backoff and retry budget in place. If a
+new event has already queued the key, the higher pending priority wins.
+A concurrent snapshot retry must still match its original object. A
+superseded attempt cannot promote work for a replacement.
+
+The [requests example](../examples/requests/README.md#poll-until-a-label-matches)
+applies a fixed override with `--requeue-priority=N`. The [shared tests](../test/conformance/requeue_priority_test.go)
+cover both schedulers. FIFO drivers ignore priority.
+
+### Limit throughput
 
 `--reconcile-qps=N` limits worker starts per second for each controller.
 `--reconcile-burst=N` permits a burst after idle time, defaulting to one.
@@ -516,6 +543,13 @@ source sync and leader activation. Shutdown wakes blocked workers. Close
 the queue after the manager returns. A custom queue must accept offers
 before the first worker starts and service every call on the same instance.
 
+Registration checks the two built-in queues for delayed or claimed keys,
+pending work and retry history. It then reserves the queue for one
+controller, even across managers. A builder that fails during setup
+releases its reservation. Custom drivers can [implement the registration
+hooks](../pkg/workqueue/README.md#reserve-a-queue-for-one-registration)
+to enforce the same checks.
+
 This path requires a watched, cached controller with shared informers.
 For an object reconciler, the queue still holds namespace and name. The
 worker reads the latest eligible image from the shared cache. If two edits
@@ -565,11 +599,9 @@ preempted.
 
 Use a `ConcurrentPriorityQueue<controller_runtime.RequestKey>` for the
 policy's queue and forward each request with `call.use_priority_queue(r.queue)`.
-The controller passes the dispatched priority to the callback. Errors
-keep that priority for retry. A successful requeue can override it with
-`ReconcileResult.priority`, including an explicit `.Some(0)`. An absent
-override keeps the priority. This override only affects the concurrent
-priority driver.
+The controller passes the dispatched priority to the callback. See
+[change priority on requeue](#change-priority-on-requeue) to override it
+for a scheduled check or a failed attempt.
 
 See the [workqueue API](../pkg/workqueue/README.md#concurrent-priority-queue),
 [upstream timing comparison](../test/integration/concurrent_priority_test.go)

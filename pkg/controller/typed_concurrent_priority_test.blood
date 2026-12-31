@@ -1,0 +1,150 @@
+namespace controller_runtime
+
+test "concurrent typed priority inherits receipt and honors overrides through retry poll and delay" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<str>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let report = TypedReport {}
+    queue.add_with_opts("unit", controller_runtime.workqueue.AddOpts { priority: 73 })
+    let priorities = [73i32, 73, -4, 0, 42, 42, 0, -4, 0]
+    for i in 0..priorities.len() {
+        // A lower fresh offer matures any pending timer without changing
+        // its priority. No elapsed wall time is assumed.
+        queue.add_with_opts("unit", controller_runtime.workqueue.AddOpts { priority: -100 })
+        let .Some(item) = queue.get_with_priority()? else { assert false; return }
+        assert item.key == "unit" && item.priority == priorities[i]
+        let result: Result<ReconcileResult, Error> = match i {
+            0 => .Err(Error { message: "inherit" }),
+            1 => .Err(Error { message: "lower", retry_priority: .Some(-4) }),
+            2 => .Ok(ReconcileResult { requeue: true, priority: .Some(0) }),
+            3 => .Ok(ReconcileResult { requeue_after_ms: 60_000, priority: .Some(42) }),
+            4 => .Ok(ReconcileResult { requeue_after_ms: 60_000 }),
+            5 => .Ok(ReconcileResult { requeue_after_ms: 60_000, priority: .Some(0) }),
+            6 => .Ok(ReconcileResult { requeue_after_ms: 60_000, priority: .Some(-4) }),
+            7 => .Err(Error { message: "reset", retry_priority: .Some(0) }),
+            _ => .Ok(ReconcileResult {}),
+        }
+        concurrent_disposition(queue, item.key, item.priority, typed_outcome(result), false, mut report)
+        assert queue.done(item.key)
+        assert queue.num_requeues(item.key) == (if i < 3 { i + 1 } else if i == 7 { 1u64 } else { 0u64 })
+    }
+    assert queue.len() == 0
+    assert report == TypedReport { attempts: 9, errors: 3, successes: 6, retries: 3 }
+}
+
+test "concurrent typed priority source promotes queued keys and cancels checked out work" {
+    let input = std.sync.Channel.new<TypedRequest<u64>>(1)
+    defer std.sync.Channel.release(move input)
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<u64>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let started = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move started)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let config = TypedController {}
+    for key in [1u64, 2, 3] {
+        queue.add_with_opts(key, controller_runtime.workqueue.AddOpts { priority: if key == 1 { 1 } else { -100 } })
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let runner = fork {
+                let _ = try config.run_concurrent(input, queue) { key =>
+                    let _ = started.send(key)
+                    if key == 1 || key == 2 { let _ = release.recv() ?? () }
+                    Result.Ok(ReconcileResult {})
+                }
+            }
+            assert started.recv_timeout(2_000_000_000) == .Ok(1)
+            assert input.send(TypedRequest { key: 3u64, priority: 80 }).is_ok()
+            // The input can contain one key. Once a third send completes,
+            // the first offer has reached the queue, even on a slow host.
+            for _i in 0..2 { assert input.send(TypedRequest { key: 2u64, priority: 10 }).is_ok() }
+            assert release.send(()).is_ok()
+            assert started.recv_timeout(2_000_000_000) == .Ok(3)
+            assert started.recv_timeout(2_000_000_000) == .Ok(2)
+            std.tasks.Task.cancel(move runner)
+        }
+    }
+    assert !input.is_closed() && queue.shutting_down() && !queue.done(2)
+}
+
+test "concurrent typed priority hooks default to legacy FIFO and stop on closed input" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let driver = ProbedRequests { queue, takes, dones, stops }
+    let input = std.sync.Channel.new<TypedRequest<RequestKey>>(1)
+    defer std.sync.Channel.release(move input)
+    let seen = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move seen)
+    let first = RequestKey { ns: "dev", name: "first" }
+    let second = RequestKey { ns: "dev", name: "second" }
+    driver.queue_offer(first, controller_runtime.workqueue.AddOpts { priority: -100 })
+    driver.queue_offer(second, controller_runtime.workqueue.AddOpts { priority: 100 })
+    let config = TypedController {}
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let run = try config.run_concurrent(input, driver) { key =>
+            let _ = seen.send(key.name.clone())
+            if key.name == "second" { std.sync.Channel.close(input) }
+            Result.Ok(ReconcileResult {})
+        }
+        assert run is .Err(err) && err.message == "typed input closed while running"
+    }
+    assert queue.shutting_down() && !queue.done(first) && !queue.done(second)
+    assert seen.try_recv() == .Ok("first") && seen.try_recv() == .Ok("second")
+    assert dones.load(.Acquire) == 2 && stops.load(.Acquire) == 1
+}
+
+test "concurrent typed priority managed retry and fixed delay log separate attempts" {
+    let sink = std.sync.Channel.new<ReconcileLog>(6)
+    defer std.sync.Channel.release(move sink)
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let manager = Manager.requests()
+    manager.share_informers = true
+    let route = manager.register_typed_concurrent<str>("partition", route_source("8001"), TypedController {})?
+    assert manager.runnables[0].external_queue
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<str>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let state = new_lifecycle(1)
+    state.controllers.push(controller_metrics("partition"))
+    state.controllers.push(controller_metrics("partition/typed"))
+    state.typed_stages = 1
+    state.log_sink = .Some(.Direct { sink })
+    let observer = Observer { lifecycle: state, id: 1, name: "partition" }
+    let attempts = std.sync.Atomic.new(0u64)
+    assert input.send(TypedRequest { key: "private", priority: 20 }).is_ok()
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.typed_observer = .Some(observer)
+        let result = try route.run_managed_concurrent_with_log_constructor(api, input, "partition", queue, { key =>
+            let plan = ReconcileLogPlan {}
+            plan.fields.insert("sample", if key == "private" { "redacted" } else { "other" })
+            plan
+        }) { _key, _logger =>
+            match attempts.fetch_add(1, .SeqCst) {
+                0 => Result.Err(Error { message: "retry", retry_priority: .Some(0) }),
+                1 => Result.Ok(ReconcileResult { requeue_after_ms: 1, priority: .Some(0) }),
+                _ => {
+                    std.sync.Channel.close(input)
+                    Result.Ok(ReconcileResult {})
+                },
+            }
+        }
+        assert result is .Err(err) && err.message == "typed input closed while running"
+    }
+    assert queue.shutting_down() && !queue.done("private") && attempts.load(.Acquire) == 3
+    let previous = ""
+    for expected in ["error", "requeue_after", "success"] {
+        let .Ok(start) = sink.try_recv() else { assert false; return }
+        let .Ok(finish) = sink.try_recv() else { assert false; return }
+        assert start.event == "start" && finish.event == "finish" && finish.result == expected
+        assert start.reconcile_id != previous && finish.reconcile_id == start.reconcile_id
+        assert start.fields.lookup("sample") == .Some("redacted") && !std.json.encode(start).contains("private")
+        previous = start.reconcile_id.clone()
+    }
+}

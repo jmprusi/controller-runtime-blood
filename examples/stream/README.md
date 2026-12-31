@@ -120,7 +120,7 @@ or a configured periodic resync.
 
 The manager runs the typed workers only while elected if leader election
 is enabled. Each worker uses a session from the registration's own pool.
-Its queue accepts 32 distinct active keys and defaults to three attempts
+Its default queue accepts 32 distinct active keys and allows three attempts
 on error. The manager stops pending sends and joins active callbacks on
 shutdown. The typed callbacks have their own retry policy. Set
 `--reconcile-timeout-ms=1500` for an independent deadline on projection
@@ -133,6 +133,24 @@ counts actual worker attempts, including retries, deadlines and terminal
 outcomes. Initial snapshot keys inherit priority −100 so a live update
 can overtake the still-queued startup keys. The [live comparison](../../test/integration/envtest_typed_timeout_test.go)
 checks worker and queue samples against upstream controller-runtime.
+
+To order typed work by urgency, add these flags to the operator command.
+
+```sh
+--concurrent-priority-queue=assignments/typed --priority-annotation=ops.example/rank
+```
+
+Set `metadata.annotations["ops.example/rank"]` on a ShardAssignment to a
+signed decimal string such as `"20"`. Larger values run first. Two sources
+that project to the same namespace, target and shard share a pending key.
+Its highest priority wins. A running attempt finishes before that key can
+run again. The [shared tests](../../test/conformance/typed_concurrent_priority_test.go)
+exercise ordering under load, retries and shutdown.
+
+This option replaces the typed queue only. It owns retry timing, so omit
+`--max-attempts`, retry and reconcile rate flags. Reconcile counters remain
+available under `assignments/typed`. Built-in workqueue metrics cover the
+projection queue only in this mode.
 
 `make test-assignments` checks the Go and Blood hosts against the same
 fixtures. The [live comparison](../../test/integration/envtest_managed_typed_test.go)

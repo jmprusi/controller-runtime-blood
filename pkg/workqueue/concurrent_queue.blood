@@ -32,6 +32,7 @@ priv linear struct ConcurrentState<K> {
     keys: Map<K, KeyState>,
     running: u64 = 0,
     stopped: bool = false,
+    registered: bool = false,
     drain: bool = false,
     changed: std.sync.Shared<std.sync.WaitFlag>,
     alarms: Vec<Alarm<K>>,

@@ -109,7 +109,7 @@ test-finalizers: setup-blood
 
 test-operator: TEST_FLAGS := -run '^TestOperator'
 test-auth: TEST_FLAGS := -run '^Test(ServiceAccount|Kubeconfig|TokenFile|ClientCertificate)'
-test-assignments: TEST_FLAGS := -run '^TestAssignments'
+test-assignments: TEST_FLAGS := -run '^Test(Assignments|TypedConcurrentPriority)'
 test-assignments: test-go test-unit test-blood
 
 .PHONY: test-cache-sync test-watch-filter test-patch-status
@@ -127,11 +127,11 @@ test-snapshot: test-go test-unit test-blood
 test-webhook-metrics: TEST_FLAGS := -run '^TestWebhookMetrics'
 test-webhook-client-auth: TEST_FLAGS := -run '^TestWebhookClientAuth'
 test-webhook-client-auth: test-go test-unit test-blood
-test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks|GracefulShutdownTimeout)'
+test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks|GracefulShutdownTimeout|AdmissionLogConstructor)'
 test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
 test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheDefaults|ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
 test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
-test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs)'
+test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs|AdmissionLogConstructor)'
 .PHONY: test-kubeconfig test-cluster-links test-managed-client
 test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
 test-kubeconfig: test-go test-unit test-blood
@@ -145,7 +145,7 @@ test-cluster-links: bloodclient setup-envtest
 
 test-http2: TEST_FLAGS := -run '^TestHTTP2'
 test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
-test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel|ConcurrentQueue|ConcurrentPriorityQueue)'
+test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel|RequeuePriority|ConcurrentQueue|ConcurrentPriorityQueue)'
 test-requeue: TEST_FLAGS := -run '^TestRequeue'
 test-timeout: TEST_FLAGS := -run '^TestReconcileTimeout'
 test-requeue test-timeout: test-go test-unit test-blood
@@ -159,7 +159,7 @@ test-transform: TEST_FLAGS := -run '^TestManagerStrip(ManagedFields|Status)'
 test-mixed: TEST_FLAGS := -run '^TestManagerMixed'
 test-rollout: TEST_FLAGS := -run '^TestRollout'
 test-scope: TEST_FLAGS := -run '^Test(AllNamespaces|SelectedNamespaces|ManagerMapFrom|ManagerNamespaceSelectors|WildcardNamespaceSelectors)'
-test-scheduling: TEST_FLAGS := -run '^Test(QueueScheduling|RetryLimiter|RetryBucket|APIRateLimit)'
+test-scheduling: TEST_FLAGS := -run '^Test(QueueScheduling|RequeuePriority|RetryLimiter|RetryBucket|APIRateLimit)'
 test-operator test-auth test-selectors test-webhook test-requests test-request-map test-rollout test-scope test-scheduling: test-go test-unit test-blood
 test-logs test-http2 test-client-cert: test-go test-unit test-blood
 test-field-paths test-metadata test-list test-checks test-mixed test-transform test-resync test-runnables test-streaming: test-go test-unit test-blood
@@ -219,7 +219,7 @@ test-controllers: test-go test-unit test-blood
 test-dynamic: TEST_FLAGS := -run '^TestManagerDynamic(Informer|Cluster|Collection)'
 test-reader: TEST_FLAGS := -run '^Test(Manager(CacheReader|CacheLimit|CallbackIndex)|Request(ReadThrough|ListThrough|StaticBypass))'
 test-informers: TEST_FLAGS := -run '^TestManagerInformer'
-test-results: TEST_FLAGS := -run '^Test(ReconcileResults|RequeueUntilLabel|ReconcileTimeout)'
+test-results: TEST_FLAGS := -run '^Test(ReconcileResults|RequeueUntilLabel|RequeuePriority|ReconcileTimeout)'
 test-owns: TEST_FLAGS := -run '^Test(ManagerOwns|ManagerMatchEveryOwner|OwnerVersion|ClientOwner)'
 test-manager: TEST_FLAGS := -run '^TestManager'
 test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)'
@@ -243,7 +243,7 @@ test-watch: test-go test-blood
 	go test -C test -tags=offline -count=1 -v -run '^TestWatchInterceptor$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "watch interceptor"
 
-test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue|TestConcurrentPriorityQueue|TestSnapshotQueue'
+test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue|TestConcurrentPriorityQueue|TestRequeuePriority|TestTypedConcurrentPriority|TestSnapshotQueue'
 test-queue: test-go test-unit test-blood
 
 test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|WatchBookmarks)'
@@ -263,11 +263,11 @@ test-provided-watch: bloodclient
 
 test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
-	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue" -k "concurrent priority"
-	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver|ConcurrentPriorityOracle)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority"
+	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue" -k "concurrent priority" -k "concurrent registration"
+	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver|ConcurrentPriorityOracle|TypedConcurrentPriorityOracle|RequeuePriorityOracle)$$' ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "concurrent typed priority" -k "requeue priority" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority" -k "request queue registration" -k "controller builder queue rollback"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^Test(DefaultRequeuePriority|RequeuePriorityScope|Typed((Controller|Queue)Library|ConcurrentQueue.*|ConcurrentPriority.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration

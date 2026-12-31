@@ -74,6 +74,13 @@ and join workers before closing it. See the [timing tests](concurrent_priority_t
 
 `ConcurrentQueue<K>` implements [ConcurrentDriver](concurrent_driver.blood).
 Pass it to `TypedController.run_concurrent` or to a managed typed route.
+Pass a `ConcurrentPriorityQueue<K>` in its place to order the work by
+`TypedRequest.priority`. A third-party typed queue can implement
+`queue_offer(q, key, opts)` to accept `AddOpts` and `queue_take(q)` to return
+a `PriorityItem<K>` with the dispatched key and priority. The default methods
+delegate to the FIFO calls and return priority zero. See [typed workers](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/operators.md#concurrent-typed-queues)
+for retries and shutdown.
+
 For a watched, cached request or object controller, pass a fresh empty `ConcurrentQueue<RequestKey>`
 to `RequestQueueCall.use_queue` from `Managed.request_queue`. Supply a separate
 queue for each registration with shared informers. A snapshot worker looks
@@ -85,6 +92,26 @@ exclusive until `queue_done` and coalesce intervening offers. Wake blocked
 calls from `queue_shut_down` without waiting for workers to finish.
 Report only ready keys from `queue_len`. Exclude running and delayed work.
 The caller owns the queue and releases its storage after all workers join.
+
+### Reserve a queue for one registration
+
+A ready length of zero can hide a delayed or checked-out key. Both built-in
+queues [check for hidden work](concurrent_registration_test.blood) before a
+manager reserves them for a request or snapshot controller. The reservation
+lasts for the registration. Do not share that queue with other consumers.
+
+An existing custom `ConcurrentDriver` checks shutdown and length by default.
+To enforce exclusive use, implement three methods on the same queue instance.
+
+| Method | Contract |
+| --- | --- |
+| `queue_ready_for_registration` | Inspect without consuming work. Reject stopped queues, pending timers, active keys, remaining retries and existing reservations. |
+| `queue_claim_registration` | Check again and reserve atomically. Return false on conflict without changing the owner. |
+| `queue_rollback_registration` | Undo a successful reservation if a later builder step fails. Preserve the queued data. |
+
+A wrapper must forward the methods to use its inner queue's reservation.
+Standalone typed workers can consume a preloaded queue and skip these
+registration checks.
 
 ## Single dispatcher
 

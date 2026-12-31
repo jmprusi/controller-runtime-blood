@@ -1,0 +1,48 @@
+namespace controller_runtime.workqueue
+
+test "concurrent registration rechecks intervening offers without maturing a timer" {
+    let fifo = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move fifo)
+    let ranked = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move ranked)
+    assert fifo.queue_ready_for_registration() && ranked.queue_ready_for_registration()
+    // Simulate overdue timers between read-only probing and final claim.
+    // Neither check may advance a timer, wake a waiter or consume the key.
+    fifo.state.with { mut s => schedule_alarm(mut s, "before", std.sync.wait_clock_ns()) }
+    ranked.state.with { mut s =>
+        rank_push(mut s.waiting, "before", Rank { due: std.sync.wait_clock_ns(), priority: 3, sequence: 1 })
+    }
+    assert !fifo.queue_claim_registration() && !ranked.queue_claim_registration()
+    assert !fifo.queue_ready_for_registration() && !ranked.queue_ready_for_registration()
+    assert fifo.state.with { mut s => s.alarms.len() == 1 && s.ready.len() == 0 }
+    assert ranked.state.with { mut s => s.waiting.rows.len() == 1 && s.ready.rows.is_empty() }
+    // Ordinary length inspection still matures both due offers.
+    assert fifo.len() == 1 && ranked.len() == 1
+    assert fifo.get()? == .Some("before") && fifo.done("before")
+    assert ranked.get_with_priority()?.is_some() && ranked.done("before")
+    assert fifo.queue_claim_registration() && ranked.queue_claim_registration()
+}
+
+test "concurrent registration reserves each driver exactly once across competing tasks" {
+    let fifo = ConcurrentQueue.new<str>()
+    defer ConcurrentQueue.close(move fifo)
+    let ranked = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move ranked)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork { fifo.queue_claim_registration() }
+            let b = fork { fifo.queue_claim_registration() }
+            let c = fork { ranked.queue_claim_registration() }
+            let d = fork { ranked.queue_claim_registration() }
+            assert std.tasks.Task.join_ok(move a) != std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move c) != std.tasks.Task.join_ok(move d)
+        }
+    }
+    assert !fifo.queue_ready_for_registration() && !ranked.queue_ready_for_registration()
+    fifo.queue_rollback_registration()
+    ranked.queue_rollback_registration()
+    assert fifo.queue_ready_for_registration() && ranked.queue_ready_for_registration()
+    fifo.shut_down()
+    ranked.shut_down()
+    assert !fifo.queue_claim_registration() && !ranked.queue_claim_registration()
+}

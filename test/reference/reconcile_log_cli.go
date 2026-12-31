@@ -28,6 +28,7 @@ func wantsManagerLogs(args []string) bool {
 type logSamplesKey struct{}
 
 type managerLogOptions struct {
+	admissionConstructor            AdmissionLogConstructor
 	constructors                    map[string]string
 	reconciles, watches, admissions bool
 	fields                          map[string]string
@@ -48,6 +49,18 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		}
 		if arg == "--log-admission" && !opts.admissions {
 			opts.admissions = true
+			continue
+		}
+		if mode, ok := strings.CutPrefix(arg, "--admission-log-constructor="); ok {
+			if opts.admissionConstructor != nil || mode != "operation" && mode != "off" {
+				return nil, managerLogOptions{}, fmt.Errorf("invalid admission log constructor")
+			}
+			opts.admissionConstructor = func(info AdmissionLogInfo) AdmissionLogPlan {
+				if mode == "off" {
+					return AdmissionLogPlan{Disabled: true}
+				}
+				return AdmissionLogPlan{Fields: map[string]string{"operation": info.Operation, "kind": info.Kind}}
+			}
 			continue
 		}
 		if item, ok := strings.CutPrefix(arg, "--log-constructor="); ok {
@@ -72,7 +85,8 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		}
 		flags = append(flags, arg)
 	}
-	if (!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0 || len(opts.constructors) != 0)) || logTags(fields, nil) == nil ||
+	if (opts.admissionConstructor != nil && !opts.admissions) ||
+		(!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0 || len(opts.constructors) != 0)) || logTags(fields, nil) == nil ||
 		(opts.admissions && (len(flags) == 0 || flags[0] == "assignments" || flags[0] == "webhook" && (opts.reconciles || opts.watches))) {
 		return nil, managerLogOptions{}, fmt.Errorf("invalid reconcile log flags")
 	}
@@ -103,6 +117,9 @@ func runLogged(args []string) bool {
 	}
 	if opts.admissions {
 		ctx = context.WithValue(ctx, admissionLogsKey{}, (chan<- any)(records))
+		if opts.admissionConstructor != nil {
+			ctx = context.WithValue(ctx, admissionConstructorKey{}, opts.admissionConstructor)
+		}
 	}
 	done := make(chan struct{})
 	go func() {

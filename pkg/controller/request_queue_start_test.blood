@@ -1,0 +1,162 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv struct FifoRegistration {
+    queue: view controller_runtime.workqueue.ConcurrentQueue<RequestKey>,
+}
+
+impl Managed for FifoRegistration {
+    fn predicate(r: FifoRegistration) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_queue(r: FifoRegistration, call: RequestQueueCall) -> RequestQueueReply {
+        call.use_queue(r.queue)
+    }
+}
+impl Reconciler for FifoRegistration {}
+
+test "request queue registration refuses delayed FIFO work without consuming or stopping" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let manager = Manager.new<FifoRegistration>()
+    manager.share_informers = true
+    let key = RequestKey { ns: "dev", name: "unrelated" }
+    queue.add_after(key, 60_000)
+    assert queue.len() == 0
+    assert (try manager.register("primary", sync_registration(), FifoRegistration { queue })).is_err()
+    assert manager.entries.is_empty() && !queue.shutting_down() && queue.len() == 0
+    // An immediate FIFO offer is independent of the pending timer.
+    queue.add(key)
+    assert queue.get()? == .Some(key.clone()) && queue.done(key)
+    assert (try manager.register("primary", sync_registration(), FifoRegistration { queue })).is_err()
+    assert manager.entries.is_empty() && !queue.shutting_down()
+}
+
+test "request queue registration refuses delayed priority work without consuming or stopping" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let manager = Manager.new<RankedRequests>()
+    manager.share_informers = true
+    let key = RequestKey { ns: "dev", name: "unrelated" }
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts { after_ms: 60_000, priority: 19 })
+    assert queue.len() == 0
+    assert (try manager.register("primary", sync_registration(), RankedRequests { queue })).is_err()
+    let snapshot = Registration.new("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, "")
+    snapshot.watching = true
+    snapshot.cached = true
+    assert (try manager.register("objects", snapshot.clone(), RankedRequests { queue })).is_err()
+    assert manager.entries.is_empty() && !queue.shutting_down() && queue.len() == 0
+    // Immediate priority offers consume the pending delay, retaining its rank.
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts {})
+    let .Some(item) = queue.get_with_priority()? else { assert false; return }
+    assert item.priority == 19 && item.key == key && queue.done(key)
+    manager.register("objects", move snapshot, RankedRequests { queue })?
+    assert manager.entries[0].config.concurrent_requests
+}
+
+test "request queue registration refuses checked out FIFO work" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let probe = RequestQueueCall { action: .Probe }
+    let key = RequestKey { ns: "dev", name: "held" }
+    assert probe.use_queue(queue).ok
+    queue.add(key)
+    assert !probe.use_queue(queue).ok && queue.get()? == .Some(key.clone()) && queue.len() == 0
+    assert !probe.use_queue(queue).ok
+    queue.add(key)
+    assert queue.len() == 0 && !probe.use_queue(queue).ok
+    assert queue.done(key) && queue.get()? == .Some(key.clone()) && queue.done(key)
+    assert probe.use_queue(queue).ok
+    queue.shut_down()
+    assert !probe.use_queue(queue).ok
+}
+
+test "request queue registration refuses checked out priority work" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let probe = RequestQueueCall { action: .Probe }
+    let key = RequestKey { ns: "dev", name: "held" }
+    assert probe.use_priority_queue(queue).ok
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts {})
+    assert !probe.use_priority_queue(queue).ok && queue.get_with_priority()?.is_some() && queue.len() == 0
+    assert !probe.use_priority_queue(queue).ok
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts {})
+    assert queue.len() == 1 && !probe.use_priority_queue(queue).ok
+    assert queue.done(key) && queue.get_with_priority()?.is_some() && queue.done(key)
+    assert probe.use_priority_queue(queue).ok
+    queue.shut_down()
+    assert !probe.use_priority_queue(queue).ok
+}
+
+test "request queue registration refuses unforgotten FIFO retries after Done" {
+    let policy = controller_runtime.workqueue.RetryPolicy { base_ms: 0 }
+    let queue = controller_runtime.workqueue.ConcurrentQueue.with_policy<RequestKey>(policy)
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let key = RequestKey { ns: "dev", name: "failed" }
+    let probe = RequestQueueCall { action: .Probe }
+    queue.add_rate_limited(key)
+    assert queue.get()? == .Some(key.clone()) && queue.done(key) && queue.len() == 0
+    assert !probe.use_queue(queue).ok && queue.num_requeues(key) == 1
+    queue.forget(key)
+    assert probe.use_queue(queue).ok
+}
+
+test "request queue registration refuses unforgotten priority retries after Done" {
+    let policy = controller_runtime.workqueue.RetryPolicy { base_ms: 0 }
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.with_policy<RequestKey>(policy)
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let key = RequestKey { ns: "dev", name: "failed" }
+    let probe = RequestQueueCall { action: .Probe }
+    queue.add_with_opts(key, controller_runtime.workqueue.AddOpts { rate_limited: true })
+    assert queue.get_with_priority()?.is_some() && queue.done(key) && queue.len() == 0
+    assert !probe.use_priority_queue(queue).ok && queue.num_requeues(key) == 1
+    queue.forget(key)
+    assert probe.use_priority_queue(queue).ok
+}
+
+test "request queue registration preserves default custom driver length and shutdown checks" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let policy = ProbedRequests { queue, takes, dones, stops }
+    let probe = RequestQueueCall { action: .Probe }
+    let key = RequestKey { ns: "dev", name: "held" }
+    assert probe.use_queue(policy).ok
+    queue.add(key)
+    assert !probe.use_queue(policy).ok
+    assert queue.get()? == .Some(key.clone()) && queue.done(key)
+    queue.shut_down()
+    assert queue.len() == 0 && !probe.use_queue(policy).ok
+    assert takes.load(.Acquire) == 0 && dones.load(.Acquire) == 0 && stops.load(.Acquire) == 0
+}
+
+test "request queue registration claims FIFO exclusively only after final manager validation" {
+    let owner = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move owner)
+    let other = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move other)
+    let manager = Manager.new<FifoRegistration>()
+    manager.share_informers = true
+    let probe = RequestQueueCall { action: .Probe }
+    assert probe.use_queue(owner).ok && probe.use_queue(owner).ok
+    manager.register("one", sync_registration(), FifoRegistration { queue: owner })?
+    assert (try manager.register("two", sync_registration(), FifoRegistration { queue: owner })).is_err()
+    assert manager.entries.len() == 1 && !owner.shutting_down() && owner.len() == 0
+    // Duplicate controller names fail after a successful queue probe.
+    assert (try manager.register("one", sync_registration(), FifoRegistration { queue: other })).is_err()
+    manager.register("two", sync_registration(), FifoRegistration { queue: other })?
+    let competing = Manager.new<FifoRegistration>()
+    competing.share_informers = true
+    assert (try competing.register("three", sync_registration(), FifoRegistration { queue: owner })).is_err()
+    assert competing.entries.is_empty() && manager.entries.len() == 2
+}
+
+test "request queue registration claims priority queue across different controller names" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let manager = Manager.new<RankedRequests>()
+    manager.share_informers = true
+    manager.register("one", sync_registration(), RankedRequests { queue })?
+    assert (try manager.register("two", sync_registration(), RankedRequests { queue })).is_err()
+    assert manager.entries.len() == 1 && !queue.shutting_down() && queue.len() == 0
+}

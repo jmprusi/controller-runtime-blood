@@ -79,11 +79,11 @@ func (q *workQueue) concurrentGet() (client.ObjectKey, int, bool) {
 	return key, 0, stopped
 }
 
-// A successful requeue can replace this receipt's priority. On failures
-// the native API returns an error alone, so retain the receipt's priority.
+// As in controller-runtime, a non-nil error supersedes the requested
+// delay but retains a result's explicit priority for the retry.
 func (q *workQueue) requeuePriority(call *completion) (int, error) {
-	if q.concurrentPriority != nil && call.err == nil && call.result.Priority != nil &&
-		(call.result.Requeue || call.result.RequeueAfter > 0) {
+	if q.concurrentPriority != nil && call.result.Priority != nil && !errors.Is(call.err, reconcile.TerminalError(nil)) &&
+		(call.err != nil || call.result.Requeue || call.result.RequeueAfter > 0) {
 		p := *call.result.Priority
 		if p < math.MinInt32 || p > math.MaxInt32 {
 			return 0, errors.New("concurrent requeue priority out of range")
