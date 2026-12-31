@@ -15,6 +15,10 @@ tar -xzf "$root/dist/controller-runtime-blood-source.tar.gz"
 src="$work/controller-runtime-blood-source"
 sdk="$work/controller-runtime-blood-sdk"
 python3 "$root/scripts/check-docs.py" --workspace "$sdk"
+# Check the archived source on its own. No git checkout, network or compilers
+# are needed to reproduce the measurements in the tables and charts.
+python3 "$src/scripts/check-docs.py"
+python3 "$src/scripts/test-benchmarks.py"
 for name in scripts/setup-blood.sh scripts/new-operator.sh scripts/test-package.sh; do
     test -x "$src/$name"
 done

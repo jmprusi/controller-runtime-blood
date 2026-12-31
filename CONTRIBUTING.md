@@ -11,7 +11,7 @@ and the [package map](pkg/). The [operator guides](docs/) cover the larger APIs.
 | Host | Apple Silicon macOS, Linux x86-64 or Linux ARM64 |
 | Native tools | Make, Clang 16+, a linker, tar, curl, patch, sha256sum or shasum |
 | Go | 1.26+ for the reference, conformance harness and live comparisons |
-| Python | 3.9+ for release checks, 3.10+ for benchmark reports, standard library only |
+| Python | 3.9+ for release checks and benchmark reports, standard library only |
 | Local control plane | Kubernetes 1.37.0 and etcd, installed by `make setup-envtest` |
 | Container build | Zig for the optional static Linux image targets |
 
@@ -64,6 +64,23 @@ control planes. It never needs a personal kubeconfig. Never put lab tokens,
 private keys, generated issuer directories or real customer resources in
 fixtures. See the [native launcher](docs/envtest.md) for its trust model.
 
+## Reclaim local build space
+
+After the builds and tests finish, inspect the project directories and
+remove generated binaries, image archives, benchmark logs and local caches.
+
+```sh
+du -sh .build .tools dist
+make clean
+```
+
+The clean target preserves offline downloads, the installed compiler and
+dependencies under `.tools/`, published measurements under `benchmarks/`,
+the release archives in `dist/` and unrelated files in `.build/`. It leaves
+shared compiler caches outside the checkout alone. To see the Go cache
+locations, run `go env GOCACHE GOMODCACHE`. Blood can report candidate
+cache removals with `.tools/blood/blood cache prune --dry-run`.
+
 ## Change a behavior
 
 1. Identify the upstream version and observable behavior being compared.
@@ -79,6 +96,11 @@ fixtures. See the [native launcher](docs/envtest.md) for its trust model.
 The [agent instructions](AGENTS.md) describe the same workflow with native
 Codex subagents. Do not edit generated Blood projections by hand. Reproduce
 them using `make test-crdgen` and the [generation guide](docs/generation.md).
+
+When upgrading the pinned Go module, run `make check-upstream-packages`
+after populating the module cache. It compares the [package guide](docs/upstream-packages.md)
+with public imports, including subpackages. Review each new API against
+the [behavior checklist](COMPATIBILITY.md) separately.
 
 ## Prepare a source release
 

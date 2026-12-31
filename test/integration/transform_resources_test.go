@@ -257,6 +257,7 @@ func TestTransformResources(t *testing.T) {
 	}
 	for i, binary := range binaries {
 		for mode, values := range runs[i] {
+			logProcessSamples(t, fmt.Sprintf("stream=%t strip=%t", mode >= 2, mode%2 == 1), binary, values)
 			var wall, cpu, rss []float64
 			for _, m := range values {
 				wall, cpu, rss = append(wall, m.wall), append(cpu, m.cpu), append(rss, m.rss)

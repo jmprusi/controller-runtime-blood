@@ -10,23 +10,23 @@
 <rect x="590" y="134" width="1.00" height="171" rx="0" fill="#ccd7dc"/>
 <text x="39" y="158" font-family="Arial" font-size="21" font-weight="bold" fill="#152b38" text-anchor="start">Peak memory at 10,000 cached objects  ·  MiB</text>
 <text x="39" y="203" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Go</text>
-<rect x="170" y="190" width="284.69" height="16" rx="2" fill="#126890"/>
-<text x="554" y="204" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">46.67</text>
+<rect x="170" y="190" width="280.70" height="16" rx="2" fill="#126890"/>
+<text x="554" y="204" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">46.02</text>
 <text x="39" y="251" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Blood</text>
-<rect x="170" y="238" width="57.83" height="16" rx="2" fill="#c4442e"/>
-<text x="554" y="252" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">9.48</text>
+<rect x="170" y="238" width="59.67" height="16" rx="2" fill="#c4442e"/>
+<text x="554" y="252" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">9.78</text>
 <text x="622" y="158" font-family="Arial" font-size="21" font-weight="bold" fill="#152b38" text-anchor="start">Binary size  ·  MiB</text>
 <text x="622" y="195" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Go</text>
 <rect x="753" y="182" width="305.00" height="16" rx="2" fill="#126890"/>
-<text x="1137" y="196" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">41.34</text>
+<text x="1137" y="196" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">42.07</text>
 <text x="622" y="227" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Go stripped</text>
-<rect x="753" y="214" width="207.69" height="16" rx="2" fill="#126890"/>
-<text x="1137" y="228" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">28.15</text>
+<rect x="753" y="214" width="207.42" height="16" rx="2" fill="#126890"/>
+<text x="1137" y="228" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">28.61</text>
 <text x="622" y="259" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Blood</text>
-<rect x="753" y="246" width="45.08" height="16" rx="2" fill="#c4442e"/>
-<text x="1137" y="260" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">6.11</text>
-<text x="39" y="302" font-family="Arial" font-size="16" font-weight="bold" fill="#152b38" text-anchor="start">Go used 4.92× as much peak memory as Blood.</text>
-<text x="622" y="302" font-family="Arial" font-size="16" font-weight="bold" fill="#152b38" text-anchor="start">Go ÷ Blood     6.77× default    ·    4.61× stripped</text>
+<rect x="753" y="246" width="49.52" height="16" rx="2" fill="#c4442e"/>
+<text x="1137" y="260" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="end">6.83</text>
+<text x="39" y="302" font-family="Arial" font-size="16" font-weight="bold" fill="#152b38" text-anchor="start">Go used 4.70× as much peak memory as Blood.</text>
+<text x="622" y="302" font-family="Arial" font-size="16" font-weight="bold" fill="#152b38" text-anchor="start">Go ÷ Blood     6.16× default    ·    4.19× stripped</text>
 <text x="38" y="378" font-family="Arial" font-size="26" font-weight="bold" fill="#152b38" text-anchor="start">Performance by workload</text>
 <text x="425" y="376" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="start">Multipliers = Go ÷ Blood. Above 1× favors Blood.</text>
 <rect x="941" y="361" width="19.00" height="16" rx="2" fill="#126890"/>
@@ -38,13 +38,13 @@
 <text x="278" y="421" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Elapsed time  ·  ms</text>
 <text x="521" y="449" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="278" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="343.0" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">30</text>
-<text x="408" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">60</text>
+<text x="343.0" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">35</text>
+<text x="408" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">70</text>
 <text x="580" y="421" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">CPU time  ·  ms</text>
 <text x="823" y="449" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="580" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="645.0" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">150</text>
-<text x="710" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">300</text>
+<text x="645.0" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">160</text>
+<text x="710" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">320</text>
 <text x="881" y="421" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Peak RSS  ·  MiB</text>
 <text x="1124" y="449" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="881" y="449" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
@@ -59,29 +59,29 @@
 <rect x="343" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="500" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.09×</text>
-<rect x="278" y="498" width="17.14" height="13" rx="2" fill="#126890"/>
-<text x="474" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">7.91</text>
-<rect x="278" y="519" width="5.55" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">2.56</text>
+<text x="521" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.89×</text>
+<rect x="278" y="498" width="14.45" height="13" rx="2" fill="#126890"/>
+<text x="474" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">7.78</text>
+<rect x="278" y="519" width="5.01" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">2.70</text>
 <rect x="580" y="488" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="500" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.28×</text>
-<rect x="580" y="498" width="3.32" height="13" rx="2" fill="#126890"/>
-<text x="776" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">7.67</text>
-<rect x="580" y="519" width="0.78" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">1.79</text>
+<text x="823" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.10×</text>
+<rect x="580" y="498" width="3.10" height="13" rx="2" fill="#126890"/>
+<text x="776" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">7.62</text>
+<rect x="580" y="519" width="0.75" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">1.86</text>
 <rect x="881" y="488" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="488" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="500" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">5.34×</text>
-<rect x="881" y="498" width="61.41" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">23.62</text>
-<rect x="881" y="519" width="11.49" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">4.42</text>
+<text x="1124" y="521" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.85×</text>
+<rect x="881" y="498" width="59.84" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="510" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">23.02</text>
+<rect x="881" y="519" width="12.35" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="531" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">4.75</text>
 <text x="38" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">100 live</text>
 <text x="247" y="576" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">10</text>
 <rect x="32" y="597" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -89,29 +89,29 @@
 <rect x="343" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="555" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.29×</text>
-<rect x="278" y="553" width="27.21" height="13" rx="2" fill="#126890"/>
-<text x="474" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">12.56</text>
-<rect x="278" y="574" width="11.87" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.48</text>
+<text x="521" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.40×</text>
+<rect x="278" y="553" width="23.13" height="13" rx="2" fill="#126890"/>
+<text x="474" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">12.45</text>
+<rect x="278" y="574" width="9.63" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.18</text>
 <rect x="580" y="543" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="555" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.61×</text>
-<rect x="580" y="553" width="8.04" height="13" rx="2" fill="#126890"/>
-<text x="776" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">18.56</text>
-<rect x="580" y="574" width="2.23" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.14</text>
+<text x="823" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.92×</text>
+<rect x="580" y="553" width="7.98" height="13" rx="2" fill="#126890"/>
+<text x="776" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">19.63</text>
+<rect x="580" y="574" width="2.04" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.01</text>
 <rect x="881" y="543" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="543" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="555" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">5.13×</text>
-<rect x="881" y="553" width="70.85" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">27.25</text>
-<rect x="881" y="574" width="13.81" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.31</text>
+<text x="1124" y="576" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.89×</text>
+<rect x="881" y="553" width="69.31" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="565" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">26.66</text>
+<rect x="881" y="574" width="14.18" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="586" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.45</text>
 <text x="38" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">100 cached</text>
 <text x="247" y="631" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">10</text>
 <rect x="32" y="652" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -119,29 +119,29 @@
 <rect x="343" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="610" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.58×</text>
-<rect x="278" y="608" width="20.82" height="13" rx="2" fill="#126890"/>
-<text x="474" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">9.61</text>
-<rect x="278" y="629" width="8.08" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">3.73</text>
+<text x="521" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.76×</text>
+<rect x="278" y="608" width="17.57" height="13" rx="2" fill="#126890"/>
+<text x="474" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">9.46</text>
+<rect x="278" y="629" width="6.37" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">3.43</text>
 <rect x="580" y="598" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="610" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.13×</text>
-<rect x="580" y="608" width="4.99" height="13" rx="2" fill="#126890"/>
-<text x="776" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">11.51</text>
-<rect x="580" y="629" width="1.21" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">2.79</text>
+<text x="823" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.28×</text>
+<rect x="580" y="608" width="4.63" height="13" rx="2" fill="#126890"/>
+<text x="776" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">11.39</text>
+<rect x="580" y="629" width="1.08" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">2.66</text>
 <rect x="881" y="598" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="598" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="610" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.87×</text>
-<rect x="881" y="608" width="68.25" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">26.25</text>
-<rect x="881" y="629" width="14.01" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.39</text>
+<text x="1124" y="631" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.61×</text>
+<rect x="881" y="608" width="66.10" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="620" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">25.42</text>
+<rect x="881" y="629" width="14.34" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="641" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.52</text>
 <text x="38" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">100 cached</text>
 <text x="247" y="686" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">100</text>
 <rect x="32" y="707" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -149,29 +149,29 @@
 <rect x="343" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="665" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.40×</text>
-<rect x="278" y="663" width="28.38" height="13" rx="2" fill="#126890"/>
-<text x="474" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">13.10</text>
-<rect x="278" y="684" width="11.81" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.45</text>
+<text x="521" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.41×</text>
+<rect x="278" y="663" width="24.80" height="13" rx="2" fill="#126890"/>
+<text x="474" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">13.35</text>
+<rect x="278" y="684" width="10.29" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.54</text>
 <rect x="580" y="653" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="665" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.01×</text>
-<rect x="580" y="663" width="9.21" height="13" rx="2" fill="#126890"/>
-<text x="776" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">21.25</text>
-<rect x="580" y="684" width="2.30" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.30</text>
+<text x="823" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.02×</text>
+<rect x="580" y="663" width="8.79" height="13" rx="2" fill="#126890"/>
+<text x="776" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">21.64</text>
+<rect x="580" y="684" width="2.19" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.39</text>
 <rect x="881" y="653" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="653" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="665" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.88×</text>
-<rect x="881" y="663" width="73.01" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">28.08</text>
-<rect x="881" y="684" width="14.95" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.75</text>
+<text x="1124" y="686" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.65×</text>
+<rect x="881" y="663" width="71.34" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="675" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">27.44</text>
+<rect x="881" y="684" width="15.36" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="696" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.91</text>
 <text x="38" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">1,000 live</text>
 <text x="247" y="741" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">100</text>
 <rect x="32" y="762" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -179,29 +179,29 @@
 <rect x="343" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="720" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.90×</text>
-<rect x="278" y="718" width="108.42" height="13" rx="2" fill="#126890"/>
-<text x="474" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">50.04</text>
-<rect x="278" y="739" width="56.96" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">26.29</text>
+<text x="521" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.81×</text>
+<rect x="278" y="718" width="115.68" height="13" rx="2" fill="#126890"/>
+<text x="474" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">62.29</text>
+<rect x="278" y="739" width="63.79" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">34.35</text>
 <rect x="580" y="708" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="720" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.46×</text>
-<rect x="580" y="718" width="58.45" height="13" rx="2" fill="#126890"/>
-<text x="776" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">134.88</text>
-<rect x="580" y="739" width="16.87" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">38.93</text>
+<text x="823" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.10×</text>
+<rect x="580" y="718" width="68.67" height="13" rx="2" fill="#126890"/>
+<text x="776" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">169.04</text>
+<rect x="580" y="739" width="22.18" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">54.60</text>
 <rect x="881" y="708" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="708" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="720" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">5.51×</text>
-<rect x="881" y="718" width="80.83" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">31.09</text>
-<rect x="881" y="739" width="14.66" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.64</text>
+<text x="1124" y="741" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">5.27×</text>
+<rect x="881" y="718" width="79.42" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="730" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">30.55</text>
+<rect x="881" y="739" width="15.07" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="751" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.80</text>
 <text x="38" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">10,000 cached</text>
 <text x="247" y="796" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
 <rect x="32" y="817" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -209,29 +209,29 @@
 <rect x="343" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="775" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.36×</text>
-<rect x="278" y="773" width="86.84" height="13" rx="2" fill="#126890"/>
-<text x="474" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">40.08</text>
-<rect x="278" y="794" width="63.74" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">29.42</text>
+<text x="521" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.40×</text>
+<rect x="278" y="773" width="90.58" height="13" rx="2" fill="#126890"/>
+<text x="474" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">48.77</text>
+<rect x="278" y="794" width="64.55" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">34.76</text>
 <rect x="580" y="763" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="775" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.85×</text>
-<rect x="580" y="773" width="21.76" height="13" rx="2" fill="#126890"/>
-<text x="776" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">50.21</text>
-<rect x="580" y="794" width="11.75" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">27.11</text>
+<text x="823" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.79×</text>
+<rect x="580" y="773" width="24.20" height="13" rx="2" fill="#126890"/>
+<text x="776" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">59.57</text>
+<rect x="580" y="794" width="13.50" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">33.24</text>
 <rect x="881" y="763" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="763" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="775" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.92×</text>
-<rect x="881" y="773" width="121.34" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">46.67</text>
-<rect x="881" y="794" width="24.65" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">9.48</text>
+<text x="1124" y="796" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.70×</text>
+<rect x="881" y="773" width="119.64" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="785" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">46.02</text>
+<rect x="881" y="794" width="25.43" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="806" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">9.78</text>
 <rect x="27" y="826" width="1126.00" height="28" rx="3" fill="#edf2f4"/>
 <text x="38" y="845" font-family="Arial" font-size="13" font-weight="bold" fill="#475e6c" text-anchor="start">OPEN WATCH</text>
 <text x="38" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">100 events</text>
@@ -241,29 +241,29 @@
 <rect x="343" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="866" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.25×</text>
-<rect x="278" y="864" width="17.96" height="13" rx="2" fill="#126890"/>
-<text x="474" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">8.29</text>
-<rect x="278" y="885" width="7.97" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">3.68</text>
+<text x="521" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.12×</text>
+<rect x="278" y="864" width="16.01" height="13" rx="2" fill="#126890"/>
+<text x="474" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">8.62</text>
+<rect x="278" y="885" width="7.56" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">4.07</text>
 <rect x="580" y="854" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="866" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.78×</text>
-<rect x="580" y="864" width="24.07" height="13" rx="2" fill="#126890"/>
-<text x="776" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">55.55</text>
-<rect x="580" y="885" width="5.03" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">11.61</text>
+<text x="823" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.58×</text>
+<rect x="580" y="864" width="23.13" height="13" rx="2" fill="#126890"/>
+<text x="776" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">56.94</text>
+<rect x="580" y="885" width="6.46" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">15.91</text>
 <rect x="881" y="854" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="854" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="866" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.89×</text>
-<rect x="881" y="864" width="75.27" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">28.95</text>
-<rect x="881" y="885" width="15.39" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">5.92</text>
+<text x="1124" y="887" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.63×</text>
+<rect x="881" y="864" width="73.78" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="876" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">28.38</text>
+<rect x="881" y="885" width="15.93" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="897" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">6.12</text>
 <text x="38" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">1,000 events</text>
 <text x="247" y="942" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">1,000</text>
 <rect x="32" y="963" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -271,29 +271,29 @@
 <rect x="343" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="921" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.71×</text>
-<rect x="278" y="919" width="81.29" height="13" rx="2" fill="#126890"/>
-<text x="474" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">37.52</text>
-<rect x="278" y="940" width="47.64" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">21.99</text>
+<text x="521" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.60×</text>
+<rect x="278" y="919" width="71.04" height="13" rx="2" fill="#126890"/>
+<text x="474" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">38.25</text>
+<rect x="278" y="940" width="44.41" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">23.91</text>
 <rect x="580" y="909" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="921" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.33×</text>
-<rect x="580" y="919" width="59.80" height="13" rx="2" fill="#126890"/>
-<text x="776" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">137.99</text>
-<rect x="580" y="940" width="17.95" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">41.42</text>
+<text x="823" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.28×</text>
+<rect x="580" y="919" width="59.29" height="13" rx="2" fill="#126890"/>
+<text x="776" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">145.96</text>
+<rect x="580" y="940" width="18.09" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">44.53</text>
 <rect x="881" y="909" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="909" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="921" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.21×</text>
-<rect x="881" y="919" width="86.68" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">33.34</text>
-<rect x="881" y="940" width="20.57" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">7.91</text>
+<text x="1124" y="942" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.05×</text>
+<rect x="881" y="919" width="85.52" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="931" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">32.89</text>
+<rect x="881" y="940" width="21.12" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="952" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">8.12</text>
 <rect x="27" y="964" width="1126.00" height="28" rx="3" fill="#edf2f4"/>
 <text x="38" y="983" font-family="Arial" font-size="13" font-weight="bold" fill="#475e6c" text-anchor="start">MANAGER   /   MULTIPLE SUBSCRIPTIONS</text>
 <text x="38" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">1,000 roots</text>
@@ -303,29 +303,29 @@
 <rect x="343" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1004" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.59×</text>
-<rect x="278" y="1002" width="67.86" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">31.32</text>
-<rect x="278" y="1023" width="42.77" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">19.74</text>
+<text x="521" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.58×</text>
+<rect x="278" y="1002" width="57.24" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">30.82</text>
+<rect x="278" y="1023" width="36.17" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">19.48</text>
 <rect x="580" y="992" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1004" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.04×</text>
-<rect x="580" y="1002" width="57.53" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">132.77</text>
-<rect x="580" y="1023" width="18.92" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">43.67</text>
+<text x="823" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.94×</text>
+<rect x="580" y="1002" width="52.12" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">128.31</text>
+<rect x="580" y="1023" width="17.70" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">43.58</text>
 <rect x="881" y="992" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="992" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1004" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.42×</text>
-<rect x="881" y="1002" width="105.87" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">40.72</text>
-<rect x="881" y="1023" width="43.84" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">16.86</text>
+<text x="1124" y="1025" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.35×</text>
+<rect x="881" y="1002" width="104.20" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1014" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">40.08</text>
+<rect x="881" y="1023" width="44.36" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1035" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">17.06</text>
 <rect x="27" y="1055" width="1126.00" height="28" rx="3" fill="#edf2f4"/>
 <text x="38" y="1074" font-family="Arial" font-size="13" font-weight="bold" fill="#475e6c" text-anchor="start">MANAGER   /   ONE CHANGE WAKES 1,000 ROOTS</text>
 <text x="38" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">1,000 roots</text>
@@ -335,29 +335,29 @@
 <rect x="343" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1095" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.56×</text>
-<rect x="278" y="1093" width="106.36" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">49.09</text>
-<rect x="278" y="1114" width="68.08" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">31.42</text>
+<text x="521" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.70×</text>
+<rect x="278" y="1093" width="103.14" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">55.53</text>
+<rect x="278" y="1114" width="60.64" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">32.65</text>
 <rect x="580" y="1083" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1095" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.00×</text>
-<rect x="580" y="1093" width="121.91" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">281.33</text>
-<rect x="580" y="1114" width="40.69" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">93.90</text>
+<text x="823" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.03×</text>
+<rect x="580" y="1093" width="123.99" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">305.20</text>
+<rect x="580" y="1114" width="40.93" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">100.74</text>
 <rect x="881" y="1083" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1083" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1095" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.51×</text>
-<rect x="881" y="1093" width="114.17" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">43.91</text>
-<rect x="881" y="1114" width="45.50" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">17.50</text>
+<text x="1124" y="1116" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.41×</text>
+<rect x="881" y="1093" width="112.33" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1105" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">43.20</text>
+<rect x="881" y="1114" width="46.68" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1126" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">17.95</text>
 <rect x="27" y="1146" width="1126.00" height="28" rx="3" fill="#edf2f4"/>
 <text x="38" y="1165" font-family="Arial" font-size="13" font-weight="bold" fill="#475e6c" text-anchor="start">OPERATOR   /   FINALIZER, OWNED CONFIGMAP AND STATUS</text>
 <text x="38" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">100 roots</text>
@@ -367,29 +367,29 @@
 <rect x="343" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1186" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.95×</text>
-<rect x="278" y="1184" width="61.32" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">28.30</text>
-<rect x="278" y="1205" width="31.37" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">14.48</text>
+<text x="521" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.89×</text>
+<rect x="278" y="1184" width="69.84" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">37.61</text>
+<rect x="278" y="1205" width="36.91" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">19.87</text>
 <rect x="580" y="1174" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1186" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.26×</text>
-<rect x="580" y="1184" width="23.46" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">54.14</text>
-<rect x="580" y="1205" width="7.20" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">16.62</text>
+<text x="823" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">3.07×</text>
+<rect x="580" y="1184" width="29.75" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">73.24</text>
+<rect x="580" y="1205" width="9.69" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">23.84</text>
 <rect x="881" y="1174" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1174" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1186" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.40×</text>
-<rect x="881" y="1184" width="76.62" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">29.47</text>
-<rect x="881" y="1205" width="17.42" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">6.70</text>
+<text x="1124" y="1207" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">4.17×</text>
+<rect x="881" y="1184" width="75.28" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1196" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">28.95</text>
+<rect x="881" y="1205" width="18.04" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1217" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">6.94</text>
 <text x="38" y="1280" font-family="Arial" font-size="26" font-weight="bold" fill="#152b38" text-anchor="start">Large fan-out</text>
 <text x="310" y="1278" font-family="Arial" font-size="17" font-weight="bold" fill="#475e6c" text-anchor="start">One change wakes 10,000 roots   ·   Four workers   ·   Separate scales below</text>
 <text x="38" y="1320" font-family="Arial" font-size="17" font-weight="bold" fill="#475e6c" text-anchor="start">Workload</text>
@@ -397,13 +397,13 @@
 <text x="278" y="1320" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Elapsed time  ·  ms</text>
 <text x="521" y="1348" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="278" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="343.0" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">300</text>
-<text x="408" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">600</text>
+<text x="343.0" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">450</text>
+<text x="408" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">900</text>
 <text x="580" y="1320" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">CPU time  ·  ms</text>
 <text x="823" y="1348" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="580" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="645.0" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">1550</text>
-<text x="710" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">3100</text>
+<text x="645.0" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">2300</text>
+<text x="710" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">4600</text>
 <text x="881" y="1320" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Peak RSS  ·  MiB</text>
 <text x="1124" y="1348" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="881" y="1348" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
@@ -418,29 +418,29 @@
 <rect x="343" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1399" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.59×</text>
-<rect x="278" y="1397" width="123.83" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">571.50</text>
-<rect x="278" y="1418" width="77.75" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">358.84</text>
+<text x="521" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.58×</text>
+<rect x="278" y="1397" width="121.41" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">840.54</text>
+<rect x="278" y="1418" width="77.01" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">533.13</text>
 <rect x="580" y="1387" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1399" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.88×</text>
-<rect x="580" y="1397" width="128.94" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">3074.68</text>
-<rect x="580" y="1418" width="44.82" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">1068.70</text>
+<text x="823" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.70×</text>
+<rect x="580" y="1397" width="128.70" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">4554.04</text>
+<rect x="580" y="1418" width="47.60" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">1684.35</text>
 <rect x="881" y="1387" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1387" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1399" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.53×</text>
-<rect x="881" y="1397" width="102.23" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">157.27</text>
-<rect x="881" y="1418" width="67.03" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">103.12</text>
+<text x="1124" y="1420" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.54×</text>
+<rect x="881" y="1397" width="101.48" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1409" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">156.12</text>
+<rect x="881" y="1418" width="66.04" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1430" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">101.59</text>
 <text x="38" y="1494" font-family="Arial" font-size="26" font-weight="bold" fill="#152b38" text-anchor="start">Cache startup</text>
 <text x="310" y="1492" font-family="Arial" font-size="17" font-weight="bold" fill="#475e6c" text-anchor="start">5,000 ConfigMaps   ·   20 pages or one stream   ·   One worker   ·   Separate scales below</text>
 <text x="38" y="1534" font-family="Arial" font-size="17" font-weight="bold" fill="#475e6c" text-anchor="start">Source, fields</text>
@@ -448,13 +448,13 @@
 <text x="278" y="1534" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Elapsed time  ·  ms</text>
 <text x="521" y="1562" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="278" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="343.0" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">110</text>
-<text x="408" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">220</text>
+<text x="343.0" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">120</text>
+<text x="408" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">240</text>
 <text x="580" y="1534" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">CPU time  ·  ms</text>
 <text x="823" y="1562" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="580" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
-<text x="645.0" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">130</text>
-<text x="710" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">260</text>
+<text x="645.0" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">140</text>
+<text x="710" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">280</text>
 <text x="881" y="1534" font-family="Arial" font-size="18" font-weight="bold" fill="#152b38" text-anchor="start">Peak RSS  ·  MiB</text>
 <text x="1124" y="1562" font-family="Arial" font-size="13" font-weight="bold" fill="#076453" text-anchor="middle">Go ÷ Blood</text>
 <text x="881" y="1562" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="middle">0</text>
@@ -469,29 +469,29 @@
 <rect x="343" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1613" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1634" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.23×</text>
-<rect x="278" y="1611" width="105.12" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">177.90</text>
-<rect x="278" y="1632" width="85.42" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">144.55</text>
+<text x="521" y="1634" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.24×</text>
+<rect x="278" y="1611" width="109.48" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">202.11</text>
+<rect x="278" y="1632" width="88.40" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">163.20</text>
 <rect x="580" y="1601" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1613" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
 <text x="823" y="1634" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.52×</text>
-<rect x="580" y="1611" width="104.34" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">208.69</text>
-<rect x="580" y="1632" width="68.61" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">137.21</text>
+<rect x="580" y="1611" width="110.24" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">237.45</text>
+<rect x="580" y="1632" width="72.56" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">156.28</text>
 <rect x="881" y="1601" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1601" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1613" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1634" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.41×</text>
-<rect x="881" y="1611" width="124.23" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">114.67</text>
-<rect x="881" y="1632" width="88.14" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">81.36</text>
+<text x="1124" y="1634" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.42×</text>
+<rect x="881" y="1611" width="124.82" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1623" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">115.22</text>
+<rect x="881" y="1632" width="88.09" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1644" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">81.31</text>
 <text x="38" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">Paged, strip</text>
 <text x="247" y="1689" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">1</text>
 <rect x="32" y="1710" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -499,29 +499,29 @@
 <rect x="343" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1668" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.38×</text>
-<rect x="278" y="1666" width="116.04" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">196.37</text>
-<rect x="278" y="1687" width="83.84" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">141.89</text>
+<text x="521" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.36×</text>
+<rect x="278" y="1666" width="118.97" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">219.63</text>
+<rect x="278" y="1687" width="87.20" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">160.99</text>
 <rect x="580" y="1656" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1668" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.64×</text>
-<rect x="580" y="1666" width="111.36" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">222.73</text>
-<rect x="580" y="1687" width="67.72" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">135.43</text>
+<text x="823" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.62×</text>
+<rect x="580" y="1666" width="116.02" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">249.88</text>
+<rect x="580" y="1687" width="71.56" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">154.14</text>
 <rect x="881" y="1656" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1656" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1668" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.44×</text>
-<rect x="881" y="1666" width="65.87" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">60.80</text>
-<rect x="881" y="1687" width="45.75" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">42.23</text>
+<text x="1124" y="1689" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.43×</text>
+<rect x="881" y="1666" width="65.30" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1678" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">60.28</text>
+<rect x="881" y="1687" width="45.64" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1699" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">42.12</text>
 <text x="38" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">Stream, keep</text>
 <text x="247" y="1744" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">1</text>
 <rect x="32" y="1765" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -529,29 +529,29 @@
 <rect x="343" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1723" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.94×</text>
-<rect x="278" y="1721" width="111.09" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">188.00</text>
-<rect x="278" y="1742" width="57.16" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">96.74</text>
+<text x="521" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.97×</text>
+<rect x="278" y="1721" width="116.40" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">214.89</text>
+<rect x="278" y="1742" width="59.11" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">109.12</text>
 <rect x="580" y="1711" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1723" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.30×</text>
-<rect x="580" y="1721" width="109.05" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">218.09</text>
-<rect x="580" y="1742" width="47.33" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">94.66</text>
+<text x="823" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.32×</text>
+<rect x="580" y="1721" width="115.15" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">248.02</text>
+<rect x="580" y="1742" width="49.73" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">107.11</text>
 <rect x="881" y="1711" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1711" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1723" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.39×</text>
-<rect x="881" y="1721" width="121.39" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">112.05</text>
-<rect x="881" y="1742" width="87.38" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">80.66</text>
+<text x="1124" y="1744" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.37×</text>
+<rect x="881" y="1721" width="119.93" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1733" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">110.70</text>
+<rect x="881" y="1742" width="87.51" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1754" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">80.78</text>
 <text x="38" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#152b38" text-anchor="start">Stream, strip</text>
 <text x="247" y="1799" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">1</text>
 <rect x="32" y="1820" width="1116.00" height="1" rx="0" fill="#e4e9ec"/>
@@ -559,29 +559,29 @@
 <rect x="343" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="408" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="486" y="1778" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="521" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.39×</text>
-<rect x="278" y="1776" width="122.97" height="13" rx="2" fill="#126890"/>
-<text x="474" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">208.11</text>
-<rect x="278" y="1797" width="51.40" height="13" rx="2" fill="#c4442e"/>
-<text x="474" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">86.99</text>
+<text x="521" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.37×</text>
+<rect x="278" y="1776" width="126.57" height="13" rx="2" fill="#126890"/>
+<text x="474" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">233.68</text>
+<rect x="278" y="1797" width="53.30" height="13" rx="2" fill="#c4442e"/>
+<text x="474" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">98.41</text>
 <rect x="580" y="1766" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="645" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="710" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="788" y="1778" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="823" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.86×</text>
-<rect x="580" y="1776" width="121.56" height="13" rx="2" fill="#126890"/>
-<text x="776" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">243.13</text>
-<rect x="580" y="1797" width="42.49" height="13" rx="2" fill="#c4442e"/>
-<text x="776" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">84.99</text>
+<text x="823" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">2.77×</text>
+<rect x="580" y="1776" width="124.24" height="13" rx="2" fill="#126890"/>
+<text x="776" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">267.59</text>
+<rect x="580" y="1797" width="44.87" height="13" rx="2" fill="#c4442e"/>
+<text x="776" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">96.64</text>
 <rect x="881" y="1766" width="1.00" height="54" rx="0" fill="#ccd7dc"/>
 <rect x="946" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1011" y="1766" width="1.00" height="54" rx="0" fill="#e4e9ec"/>
 <rect x="1089" y="1778" width="70.00" height="31" rx="5" fill="#e1f3ed"/>
-<text x="1124" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.48×</text>
-<rect x="881" y="1776" width="66.39" height="13" rx="2" fill="#126890"/>
-<text x="1077" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">61.28</text>
-<rect x="881" y="1797" width="44.96" height="13" rx="2" fill="#c4442e"/>
-<text x="1077" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">41.50</text>
+<text x="1124" y="1799" font-family="Arial" font-size="17" font-weight="bold" fill="#076453" text-anchor="middle">1.45×</text>
+<rect x="881" y="1776" width="65.47" height="13" rx="2" fill="#126890"/>
+<text x="1077" y="1788" font-family="Arial" font-size="16" font-weight="bold" fill="#126890" text-anchor="end">60.44</text>
+<rect x="881" y="1797" width="45.04" height="13" rx="2" fill="#c4442e"/>
+<text x="1077" y="1809" font-family="Arial" font-size="16" font-weight="bold" fill="#c4442e" text-anchor="end">41.58</text>
 <text x="38" y="1844" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">Elapsed time covers startup through exit except for the watch, subscription and fan-out bursts, which end with the last patch.</text>
 <text x="38" y="1867" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="start">The first 12 workloads use four workers. CPU and peak RSS cover the full process. The local HTTP fixture is excluded.</text>
 </svg>

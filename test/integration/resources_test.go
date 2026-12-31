@@ -204,6 +204,16 @@ func processMeasurement(state *os.ProcessState, elapsed time.Duration) measureme
 	return measurement{wall: float64(elapsed) / 1e6, cpu: float64(state.UserTime()+state.SystemTime()) / 1e6, rss: rss / (1 << 20)}
 }
 
+// Emit each process measurement after timing the whole workload. Keep
+// values together so a reader can recompute medians and inspect outliers.
+func logProcessSamples(t *testing.T, workload, binary string, runs []measurement) {
+	t.Helper()
+	for i, m := range runs {
+		t.Logf("sample workload=%q binary=%q trial=%d wall_ms=%g watch_ms=%g cpu_ms=%g peak_MiB=%g",
+			workload, binary, i+1, m.wall, m.stream, m.cpu, m.rss)
+	}
+}
+
 func TestResources(t *testing.T) {
 	const trials = 11
 	binaries := []string{"../../.build/reference", controllerLabPath}
@@ -227,6 +237,7 @@ func TestResources(t *testing.T) {
 				}
 			}
 			for i, runs := range results {
+				logProcessSamples(t, name, binaries[i], runs)
 				var wall, cpu, rss, stream []float64
 				for _, m := range runs {
 					wall = append(wall, m.wall)

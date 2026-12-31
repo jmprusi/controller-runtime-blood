@@ -52,6 +52,10 @@ test-package: package
 verify-blood: build lint test-unit test-minimal standalone test-crdgen test-package
 	python3 scripts/check-docs.py
 
+.PHONY: check-benchmarks
+check-benchmarks:
+	python3 scripts/test-benchmarks.py
+
 .PHONY: check-upstream-packages
 check-upstream-packages:
 	python3 scripts/check-upstream-packages.py

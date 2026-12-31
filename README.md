@@ -105,19 +105,21 @@ is stripped. CPU and memory exclude the control plane.
 <!-- live-benchmark:start -->
 | Measurement | Upstream Go | Blood | Go ÷ Blood |
 | --- | ---: | ---: | ---: |
-| Startup to Ready (ms) | 345.78 | 151.92 | **2.28×** |
-| 100 updates to Ready (ms) | 85.23 | 78.56 | **1.08×** |
-| Process CPU time (ms) | 277.21 | 79.19 | **3.50×** |
-| Peak memory (MiB) | 37.52 | 10.19 | **3.68×** |
-| Executable size (MiB) | 29.39 | 4.53 | **6.49×** |
+| Startup to Ready (ms) | 372.92 | 161.81 | **2.30×** |
+| 100 updates to Ready (ms) | 116.51 | 118.72 | **0.98×** |
+| Process CPU time (ms) | 376.88 | 144.91 | **2.60×** |
+| Peak memory (MiB) | 36.94 | 10.58 | **3.49×** |
+| Executable size (MiB) | 29.39 | 5.00 | **5.88×** |
 
 The middle 80% of update times overlap. Treat the update ratio as an estimate for this run.
 <!-- live-benchmark:end -->
 
 [Live chart](benchmarks/live.svg) · [Raw runs](benchmarks/live.csv) · [Go reference vs Blood at up to 10,000 objects](BENCHMARKS.md)
 
-With Go and Python 3.10+, run `make bench-live` for the Kubernetes comparison
-or `make bench-report` for the local HTTP fixture.
+Run `make check-benchmarks` to verify the charts and ratios from the
+published measurements with Python 3.9+. To collect fresh data with Go,
+run `make bench-live` for Kubernetes or `make bench-report` for the
+[16 fixture workloads](benchmarks/controller.csv).
 
 ## License
 

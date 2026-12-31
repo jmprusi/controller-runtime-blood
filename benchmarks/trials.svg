@@ -1,0 +1,545 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="700" viewBox="0 0 1180 700" role="img" aria-labelledby="title desc">
+<title id="title">Go and Blood at 10,000 objects, all eleven trials</title>
+<desc id="desc">The upper row shows one converged cached list. The lower row shows repair fan-out. Each panel includes the medians and eleven pairs of vertical bars starting at zero. Go is on the left of each pair. The table in BENCHMARKS.md gives the percentile ranges.</desc>
+<rect x="0" y="0.00" width="1180" height="700.00" rx="0" fill="#ffffff"/>
+<text x="32" y="34" font-family="Arial" font-size="14" font-weight="bold" fill="#475e6c" text-anchor="start">LOCAL HTTP FIXTURE     /     11 TRIALS PER BINARY</text>
+<text x="30" y="80" font-family="Arial" font-size="40" font-weight="bold" fill="#152b38" text-anchor="start">10,000 objects</text>
+<rect x="831" y="58.00" width="15" height="21.00" rx="2" fill="#126890"/>
+<text x="855" y="76" font-family="Arial" font-size="18" font-weight="bold" fill="#126890" text-anchor="start">Go reference</text>
+<rect x="1010" y="58.00" width="15" height="21.00" rx="2" fill="#c4442e"/>
+<text x="1034" y="76" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e" text-anchor="start">Blood</text>
+<text x="1148" y="34" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c" text-anchor="end">Medians and Go ÷ Blood ratios</text>
+<rect x="24" y="108.00" width="1132" height="39.00" rx="5" fill="#edf2f4"/>
+<text x="38" y="134" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Cached ConfigMaps</text>
+<text x="1142" y="134" font-family="Arial" font-size="17" font-weight="normal" fill="#475e6c" text-anchor="end">Already converged, no writes</text>
+<text x="38" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Wall time · ms</text>
+<text x="376" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">1.40×</text>
+<text x="38" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  48.77</text>
+<text x="209" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  34.76</text>
+<rect x="90" y="332.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="81" y="337" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="90" y="283.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="81" y="288.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">32.5</text>
+<rect x="90" y="234.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="81" y="239" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">65</text>
+<g><title>Wall time · ms, trial 1, Go 61.821</title>
+<rect x="94" y="238.79" width="8" height="93.21" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 1, Blood 43.861</title>
+<rect x="104" y="265.87" width="8" height="66.13" rx="1" fill="#c4442e"/>
+</g>
+<text x="103" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>Wall time · ms, trial 2, Go 59.906</title>
+<rect x="120" y="241.68" width="8" height="90.32" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 2, Blood 42.604</title>
+<rect x="130" y="267.77" width="8" height="64.23" rx="1" fill="#c4442e"/>
+</g>
+<text x="129" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>Wall time · ms, trial 3, Go 49.833</title>
+<rect x="146" y="256.87" width="8" height="75.13" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 3, Blood 38.840</title>
+<rect x="156" y="273.44" width="8" height="58.56" rx="1" fill="#c4442e"/>
+</g>
+<text x="155" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>Wall time · ms, trial 4, Go 48.340</title>
+<rect x="172" y="259.12" width="8" height="72.88" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 4, Blood 34.759</title>
+<rect x="182" y="279.59" width="8" height="52.41" rx="1" fill="#c4442e"/>
+</g>
+<text x="181" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>Wall time · ms, trial 5, Go 49.472</title>
+<rect x="198" y="257.41" width="8" height="74.59" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 5, Blood 34.147</title>
+<rect x="208" y="280.52" width="8" height="51.48" rx="1" fill="#c4442e"/>
+</g>
+<text x="207" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>Wall time · ms, trial 6, Go 48.772</title>
+<rect x="224" y="258.47" width="8" height="73.53" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 6, Blood 35.612</title>
+<rect x="234" y="278.31" width="8" height="53.69" rx="1" fill="#c4442e"/>
+</g>
+<text x="233" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>Wall time · ms, trial 7, Go 49.212</title>
+<rect x="250" y="257.80" width="8" height="74.20" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 7, Blood 36.109</title>
+<rect x="260" y="277.56" width="8" height="54.44" rx="1" fill="#c4442e"/>
+</g>
+<text x="259" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>Wall time · ms, trial 8, Go 45.978</title>
+<rect x="276" y="262.68" width="8" height="69.32" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 8, Blood 33.621</title>
+<rect x="286" y="281.31" width="8" height="50.69" rx="1" fill="#c4442e"/>
+</g>
+<text x="285" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>Wall time · ms, trial 9, Go 43.077</title>
+<rect x="302" y="267.05" width="8" height="64.95" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 9, Blood 33.438</title>
+<rect x="312" y="281.59" width="8" height="50.41" rx="1" fill="#c4442e"/>
+</g>
+<text x="311" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>Wall time · ms, trial 10, Go 43.259</title>
+<rect x="328" y="266.78" width="8" height="65.22" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 10, Blood 31.591</title>
+<rect x="338" y="284.37" width="8" height="47.63" rx="1" fill="#c4442e"/>
+</g>
+<text x="337" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>Wall time · ms, trial 11, Go 42.968</title>
+<rect x="354" y="267.22" width="8" height="64.78" rx="1" fill="#126890"/>
+</g>
+<g><title>Wall time · ms, trial 11, Blood 30.697</title>
+<rect x="364" y="285.72" width="8" height="46.28" rx="1" fill="#c4442e"/>
+</g>
+<text x="363" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<rect x="397" y="166.00" width="1" height="194.00" rx="0" fill="#e4e9ec"/>
+<text x="419" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">CPU time · ms</text>
+<text x="757" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">1.79×</text>
+<text x="419" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  59.57</text>
+<text x="590" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  33.24</text>
+<rect x="471" y="332.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="462" y="337" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="471" y="283.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="462" y="288.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">37.5</text>
+<rect x="471" y="234.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="462" y="239" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">75</text>
+<g><title>CPU time · ms, trial 1, Go 74.328</title>
+<rect x="475" y="234.88" width="8" height="97.12" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 1, Blood 41.112</title>
+<rect x="485" y="278.28" width="8" height="53.72" rx="1" fill="#c4442e"/>
+</g>
+<text x="484" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>CPU time · ms, trial 2, Go 71.450</title>
+<rect x="501" y="238.64" width="8" height="93.36" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 2, Blood 40.791</title>
+<rect x="511" y="278.70" width="8" height="53.30" rx="1" fill="#c4442e"/>
+</g>
+<text x="510" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>CPU time · ms, trial 3, Go 60.450</title>
+<rect x="527" y="253.01" width="8" height="78.99" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 3, Blood 36.368</title>
+<rect x="537" y="284.48" width="8" height="47.52" rx="1" fill="#c4442e"/>
+</g>
+<text x="536" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>CPU time · ms, trial 4, Go 58.153</title>
+<rect x="553" y="256.01" width="8" height="75.99" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 4, Blood 33.240</title>
+<rect x="563" y="288.57" width="8" height="43.43" rx="1" fill="#c4442e"/>
+</g>
+<text x="562" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>CPU time · ms, trial 5, Go 60.000</title>
+<rect x="579" y="253.60" width="8" height="78.40" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 5, Blood 32.801</title>
+<rect x="589" y="289.14" width="8" height="42.86" rx="1" fill="#c4442e"/>
+</g>
+<text x="588" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>CPU time · ms, trial 6, Go 59.570</title>
+<rect x="605" y="254.16" width="8" height="77.84" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 6, Blood 33.734</title>
+<rect x="615" y="287.92" width="8" height="44.08" rx="1" fill="#c4442e"/>
+</g>
+<text x="614" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>CPU time · ms, trial 7, Go 61.813</title>
+<rect x="631" y="251.23" width="8" height="80.77" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 7, Blood 33.770</title>
+<rect x="641" y="287.87" width="8" height="44.13" rx="1" fill="#c4442e"/>
+</g>
+<text x="640" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>CPU time · ms, trial 8, Go 55.771</title>
+<rect x="657" y="259.13" width="8" height="72.87" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 8, Blood 31.264</title>
+<rect x="667" y="291.15" width="8" height="40.85" rx="1" fill="#c4442e"/>
+</g>
+<text x="666" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>CPU time · ms, trial 9, Go 51.913</title>
+<rect x="683" y="264.17" width="8" height="67.83" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 9, Blood 31.052</title>
+<rect x="693" y="291.43" width="8" height="40.57" rx="1" fill="#c4442e"/>
+</g>
+<text x="692" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>CPU time · ms, trial 10, Go 51.924</title>
+<rect x="709" y="264.15" width="8" height="67.85" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 10, Blood 29.206</title>
+<rect x="719" y="293.84" width="8" height="38.16" rx="1" fill="#c4442e"/>
+</g>
+<text x="718" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>CPU time · ms, trial 11, Go 51.855</title>
+<rect x="735" y="264.24" width="8" height="67.76" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 11, Blood 29.176</title>
+<rect x="745" y="293.88" width="8" height="38.12" rx="1" fill="#c4442e"/>
+</g>
+<text x="744" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<rect x="778" y="166.00" width="1" height="194.00" rx="0" fill="#e4e9ec"/>
+<text x="800" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Peak RSS · MiB</text>
+<text x="1138" y="184" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">4.70×</text>
+<text x="800" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  46.02</text>
+<text x="971" y="212" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  9.78</text>
+<rect x="852" y="332.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="843" y="337" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="852" y="283.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="843" y="288.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">25</text>
+<rect x="852" y="234.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="843" y="239" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">50</text>
+<g><title>Peak RSS · MiB, trial 1, Go 47.969</title>
+<rect x="856" y="237.98" width="8" height="94.02" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 1, Blood 9.688</title>
+<rect x="866" y="313.01" width="8" height="18.99" rx="1" fill="#c4442e"/>
+</g>
+<text x="865" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>Peak RSS · MiB, trial 2, Go 45.969</title>
+<rect x="882" y="241.90" width="8" height="90.10" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 2, Blood 11.547</title>
+<rect x="892" y="309.37" width="8" height="22.63" rx="1" fill="#c4442e"/>
+</g>
+<text x="891" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>Peak RSS · MiB, trial 3, Go 46.078</title>
+<rect x="908" y="241.69" width="8" height="90.31" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 3, Blood 9.688</title>
+<rect x="918" y="313.01" width="8" height="18.99" rx="1" fill="#c4442e"/>
+</g>
+<text x="917" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>Peak RSS · MiB, trial 4, Go 45.797</title>
+<rect x="934" y="242.24" width="8" height="89.76" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 4, Blood 9.781</title>
+<rect x="944" y="312.83" width="8" height="19.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="943" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>Peak RSS · MiB, trial 5, Go 45.875</title>
+<rect x="960" y="242.08" width="8" height="89.92" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 5, Blood 11.531</title>
+<rect x="970" y="309.40" width="8" height="22.60" rx="1" fill="#c4442e"/>
+</g>
+<text x="969" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>Peak RSS · MiB, trial 6, Go 47.906</title>
+<rect x="986" y="238.10" width="8" height="93.90" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 6, Blood 11.547</title>
+<rect x="996" y="309.37" width="8" height="22.63" rx="1" fill="#c4442e"/>
+</g>
+<text x="995" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>Peak RSS · MiB, trial 7, Go 47.203</title>
+<rect x="1012" y="239.48" width="8" height="92.52" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 7, Blood 9.781</title>
+<rect x="1022" y="312.83" width="8" height="19.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="1021" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>Peak RSS · MiB, trial 8, Go 45.734</title>
+<rect x="1038" y="242.36" width="8" height="89.64" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 8, Blood 9.781</title>
+<rect x="1048" y="312.83" width="8" height="19.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="1047" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>Peak RSS · MiB, trial 9, Go 46.016</title>
+<rect x="1064" y="241.81" width="8" height="90.19" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 9, Blood 9.781</title>
+<rect x="1074" y="312.83" width="8" height="19.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="1073" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>Peak RSS · MiB, trial 10, Go 45.500</title>
+<rect x="1090" y="242.82" width="8" height="89.18" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 10, Blood 9.781</title>
+<rect x="1100" y="312.83" width="8" height="19.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="1099" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>Peak RSS · MiB, trial 11, Go 47.297</title>
+<rect x="1116" y="239.30" width="8" height="92.70" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 11, Blood 9.703</title>
+<rect x="1126" y="312.98" width="8" height="19.02" rx="1" fill="#c4442e"/>
+</g>
+<text x="1125" y="353" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<rect x="24" y="384.00" width="1132" height="39.00" rx="5" fill="#edf2f4"/>
+<text x="38" y="410" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Dependent roots</text>
+<text x="1142" y="410" font-family="Arial" font-size="17" font-weight="normal" fill="#475e6c" text-anchor="end">One change, 10,000 live reads and 10,000 writes</text>
+<text x="38" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Burst time · ms</text>
+<text x="376" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">1.58×</text>
+<text x="38" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  840.54</text>
+<text x="209" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  533.13</text>
+<rect x="90" y="608.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="81" y="613" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="90" y="559.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="81" y="564.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">475</text>
+<rect x="90" y="510.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="81" y="515" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">950</text>
+<g><title>Burst time · ms, trial 1, Go 832.920</title>
+<rect x="94" y="522.08" width="8" height="85.92" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 1, Blood 507.190</title>
+<rect x="104" y="555.68" width="8" height="52.32" rx="1" fill="#c4442e"/>
+</g>
+<text x="103" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>Burst time · ms, trial 2, Go 838.771</title>
+<rect x="120" y="521.47" width="8" height="86.53" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 2, Blood 555.589</title>
+<rect x="130" y="550.69" width="8" height="57.31" rx="1" fill="#c4442e"/>
+</g>
+<text x="129" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>Burst time · ms, trial 3, Go 838.179</title>
+<rect x="146" y="521.54" width="8" height="86.46" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 3, Blood 600.038</title>
+<rect x="156" y="546.10" width="8" height="61.90" rx="1" fill="#c4442e"/>
+</g>
+<text x="155" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>Burst time · ms, trial 4, Go 916.457</title>
+<rect x="172" y="513.46" width="8" height="94.54" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 4, Blood 607.813</title>
+<rect x="182" y="545.30" width="8" height="62.70" rx="1" fill="#c4442e"/>
+</g>
+<text x="181" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>Burst time · ms, trial 5, Go 930.503</title>
+<rect x="198" y="512.01" width="8" height="95.99" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 5, Blood 525.426</title>
+<rect x="208" y="553.80" width="8" height="54.20" rx="1" fill="#c4442e"/>
+</g>
+<text x="207" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>Burst time · ms, trial 6, Go 922.227</title>
+<rect x="224" y="512.87" width="8" height="95.13" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 6, Blood 604.865</title>
+<rect x="234" y="545.60" width="8" height="62.40" rx="1" fill="#c4442e"/>
+</g>
+<text x="233" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>Burst time · ms, trial 7, Go 867.180</title>
+<rect x="250" y="518.54" width="8" height="89.46" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 7, Blood 539.197</title>
+<rect x="260" y="552.38" width="8" height="55.62" rx="1" fill="#c4442e"/>
+</g>
+<text x="259" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>Burst time · ms, trial 8, Go 832.912</title>
+<rect x="276" y="522.08" width="8" height="85.92" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 8, Blood 526.153</title>
+<rect x="286" y="553.72" width="8" height="54.28" rx="1" fill="#c4442e"/>
+</g>
+<text x="285" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>Burst time · ms, trial 9, Go 819.693</title>
+<rect x="302" y="523.44" width="8" height="84.56" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 9, Blood 504.086</title>
+<rect x="312" y="556.00" width="8" height="52.00" rx="1" fill="#c4442e"/>
+</g>
+<text x="311" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>Burst time · ms, trial 10, Go 840.543</title>
+<rect x="328" y="521.29" width="8" height="86.71" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 10, Blood 531.339</title>
+<rect x="338" y="553.19" width="8" height="54.81" rx="1" fill="#c4442e"/>
+</g>
+<text x="337" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>Burst time · ms, trial 11, Go 862.037</title>
+<rect x="354" y="519.07" width="8" height="88.93" rx="1" fill="#126890"/>
+</g>
+<g><title>Burst time · ms, trial 11, Blood 533.135</title>
+<rect x="364" y="553.00" width="8" height="55.00" rx="1" fill="#c4442e"/>
+</g>
+<text x="363" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<rect x="397" y="442.00" width="1" height="194.00" rx="0" fill="#e4e9ec"/>
+<text x="419" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">CPU time · ms</text>
+<text x="757" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">2.70×</text>
+<text x="419" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  4554.04</text>
+<text x="590" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  1684.35</text>
+<rect x="471" y="608.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="462" y="613" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="471" y="559.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="462" y="564.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">2500</text>
+<rect x="471" y="510.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="462" y="515" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">5000</text>
+<g><title>CPU time · ms, trial 1, Go 4433.323</title>
+<rect x="475" y="521.11" width="8" height="86.89" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 1, Blood 1476.138</title>
+<rect x="485" y="579.07" width="8" height="28.93" rx="1" fill="#c4442e"/>
+</g>
+<text x="484" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>CPU time · ms, trial 2, Go 4554.041</title>
+<rect x="501" y="518.74" width="8" height="89.26" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 2, Blood 1684.345</title>
+<rect x="511" y="574.99" width="8" height="33.01" rx="1" fill="#c4442e"/>
+</g>
+<text x="510" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>CPU time · ms, trial 3, Go 4579.392</title>
+<rect x="527" y="518.24" width="8" height="89.76" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 3, Blood 1708.006</title>
+<rect x="537" y="574.52" width="8" height="33.48" rx="1" fill="#c4442e"/>
+</g>
+<text x="536" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>CPU time · ms, trial 4, Go 4855.461</title>
+<rect x="553" y="512.83" width="8" height="95.17" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 4, Blood 1870.289</title>
+<rect x="563" y="571.34" width="8" height="36.66" rx="1" fill="#c4442e"/>
+</g>
+<text x="562" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>CPU time · ms, trial 5, Go 4816.337</title>
+<rect x="579" y="513.60" width="8" height="94.40" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 5, Blood 1587.190</title>
+<rect x="589" y="576.89" width="8" height="31.11" rx="1" fill="#c4442e"/>
+</g>
+<text x="588" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>CPU time · ms, trial 6, Go 4887.667</title>
+<rect x="605" y="512.20" width="8" height="95.80" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 6, Blood 1845.634</title>
+<rect x="615" y="571.83" width="8" height="36.17" rx="1" fill="#c4442e"/>
+</g>
+<text x="614" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>CPU time · ms, trial 7, Go 4501.389</title>
+<rect x="631" y="519.77" width="8" height="88.23" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 7, Blood 1721.744</title>
+<rect x="641" y="574.25" width="8" height="33.75" rx="1" fill="#c4442e"/>
+</g>
+<text x="640" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>CPU time · ms, trial 8, Go 4522.487</title>
+<rect x="657" y="519.36" width="8" height="88.64" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 8, Blood 1620.084</title>
+<rect x="667" y="576.25" width="8" height="31.75" rx="1" fill="#c4442e"/>
+</g>
+<text x="666" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>CPU time · ms, trial 9, Go 4360.683</title>
+<rect x="683" y="522.53" width="8" height="85.47" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 9, Blood 1516.391</title>
+<rect x="693" y="578.28" width="8" height="29.72" rx="1" fill="#c4442e"/>
+</g>
+<text x="692" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>CPU time · ms, trial 10, Go 4546.034</title>
+<rect x="709" y="518.90" width="8" height="89.10" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 10, Blood 1699.558</title>
+<rect x="719" y="574.69" width="8" height="33.31" rx="1" fill="#c4442e"/>
+</g>
+<text x="718" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>CPU time · ms, trial 11, Go 4658.506</title>
+<rect x="735" y="516.69" width="8" height="91.31" rx="1" fill="#126890"/>
+</g>
+<g><title>CPU time · ms, trial 11, Blood 1567.146</title>
+<rect x="745" y="577.28" width="8" height="30.72" rx="1" fill="#c4442e"/>
+</g>
+<text x="744" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<rect x="778" y="442.00" width="1" height="194.00" rx="0" fill="#e4e9ec"/>
+<text x="800" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="start">Peak RSS · MiB</text>
+<text x="1138" y="460" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38" text-anchor="end">1.54×</text>
+<text x="800" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#126890" text-anchor="start">Go  156.12</text>
+<text x="971" y="488" font-family="Arial" font-size="17" font-weight="bold" fill="#c4442e" text-anchor="start">Blood  101.59</text>
+<rect x="852" y="608.00" width="286" height="1.00" rx="0" fill="#ccd7dc"/>
+<text x="843" y="613" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">0</text>
+<rect x="852" y="559.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="843" y="564.0" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">100</text>
+<rect x="852" y="510.00" width="286" height="1.00" rx="0" fill="#e4e9ec"/>
+<text x="843" y="515" font-family="Arial" font-size="14" font-weight="normal" fill="#475e6c" text-anchor="end">200</text>
+<g><title>Peak RSS · MiB, trial 1, Go 157.125</title>
+<rect x="856" y="531.01" width="8" height="76.99" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 1, Blood 102.672</title>
+<rect x="866" y="557.69" width="8" height="50.31" rx="1" fill="#c4442e"/>
+</g>
+<text x="865" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">1</text>
+<g><title>Peak RSS · MiB, trial 2, Go 156.797</title>
+<rect x="882" y="531.17" width="8" height="76.83" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 2, Blood 104.047</title>
+<rect x="892" y="557.02" width="8" height="50.98" rx="1" fill="#c4442e"/>
+</g>
+<text x="891" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">2</text>
+<g><title>Peak RSS · MiB, trial 3, Go 155.859</title>
+<rect x="908" y="531.63" width="8" height="76.37" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 3, Blood 100.422</title>
+<rect x="918" y="558.79" width="8" height="49.21" rx="1" fill="#c4442e"/>
+</g>
+<text x="917" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">3</text>
+<g><title>Peak RSS · MiB, trial 4, Go 156.531</title>
+<rect x="934" y="531.30" width="8" height="76.70" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 4, Blood 102.141</title>
+<rect x="944" y="557.95" width="8" height="50.05" rx="1" fill="#c4442e"/>
+</g>
+<text x="943" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">4</text>
+<g><title>Peak RSS · MiB, trial 5, Go 156.547</title>
+<rect x="960" y="531.29" width="8" height="76.71" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 5, Blood 99.938</title>
+<rect x="970" y="559.03" width="8" height="48.97" rx="1" fill="#c4442e"/>
+</g>
+<text x="969" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">5</text>
+<g><title>Peak RSS · MiB, trial 6, Go 154.922</title>
+<rect x="986" y="532.09" width="8" height="75.91" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 6, Blood 100.750</title>
+<rect x="996" y="558.63" width="8" height="49.37" rx="1" fill="#c4442e"/>
+</g>
+<text x="995" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">6</text>
+<g><title>Peak RSS · MiB, trial 7, Go 155.812</title>
+<rect x="1012" y="531.65" width="8" height="76.35" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 7, Blood 102.141</title>
+<rect x="1022" y="557.95" width="8" height="50.05" rx="1" fill="#c4442e"/>
+</g>
+<text x="1021" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">7</text>
+<g><title>Peak RSS · MiB, trial 8, Go 156.500</title>
+<rect x="1038" y="531.32" width="8" height="76.69" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 8, Blood 100.562</title>
+<rect x="1048" y="558.72" width="8" height="49.28" rx="1" fill="#c4442e"/>
+</g>
+<text x="1047" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">8</text>
+<g><title>Peak RSS · MiB, trial 9, Go 156.125</title>
+<rect x="1064" y="531.50" width="8" height="76.50" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 9, Blood 101.594</title>
+<rect x="1074" y="558.22" width="8" height="49.78" rx="1" fill="#c4442e"/>
+</g>
+<text x="1073" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">9</text>
+<g><title>Peak RSS · MiB, trial 10, Go 155.312</title>
+<rect x="1090" y="531.90" width="8" height="76.10" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 10, Blood 100.312</title>
+<rect x="1100" y="558.85" width="8" height="49.15" rx="1" fill="#c4442e"/>
+</g>
+<text x="1099" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">10</text>
+<g><title>Peak RSS · MiB, trial 11, Go 154.703</title>
+<rect x="1116" y="532.20" width="8" height="75.80" rx="1" fill="#126890"/>
+</g>
+<g><title>Peak RSS · MiB, trial 11, Blood 103.781</title>
+<rect x="1126" y="557.15" width="8" height="50.85" rx="1" fill="#c4442e"/>
+</g>
+<text x="1125" y="629" font-family="Arial" font-size="13" font-weight="normal" fill="#475e6c" text-anchor="middle">11</text>
+<text x="38" y="679" font-family="Arial" font-size="17" font-weight="normal" fill="#475e6c" text-anchor="start">Each pair shows the same trial number. Run order alternates. Each panel starts at zero and uses its own scale.</text>
+</svg>

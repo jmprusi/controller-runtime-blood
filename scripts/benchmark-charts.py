@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Regenerate the comparison figure from the measured tables in BENCHMARKS.md."""
+"""Regenerate the comparison figure from the raw CSV and binary sizes in BENCHMARKS.md."""
 from html import escape
 from math import ceil
 import re
+import runpy
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -16,15 +17,29 @@ def rows(section):
     return table[2:]
 
 
+# Keep the raw precision when scaling bars and dividing the medians.
+benchmark = runpy.run_path(str(root / "scripts" / "benchmark-report.py"))
+samples = benchmark["read_samples"](root / "benchmarks" / "controller.csv")
+medians = benchmark["sample_rows"](samples)
+
+
+def measured(section):
+    labels, cases = rows(section), benchmark["SECTIONS"][section]
+    if len(labels) != len(cases):
+        raise ValueError(f"unexpected table length for {section}")
+    for row, name in zip(labels, cases):
+        yield [*row[:-6], *medians[name]]
+
+
 sizes = [float(row[-1]) for row in rows("Binary sizes")]
 binary_bytes = [int(row[1].replace(",", "")) for row in rows("Binary sizes")]
-runs = [(name, repairs, *map(float, values)) for name, repairs, *values in rows("One-shot runs")]
-watches = [(name + " events", name, *map(float, values)) for name, *values in rows("Open watch")]
-manager = [(name + " roots", name, *map(float, values)) for name, *values in rows("Manager subscriptions")]
-fanout_rows = [(name + " roots", name, *map(float, values)) for name, *values in rows("Manager fan-out")]
+runs = [(name, repairs, *values) for name, repairs, *values in measured("One-shot runs")]
+watches = [(name + " events", name, *values) for name, *values in measured("Open watch")]
+manager = [(name + " roots", name, *values) for name, *values in measured("Manager subscriptions")]
+fanout_rows = [(name + " roots", name, *values) for name, *values in measured("Manager fan-out")]
 fanout, scale_fanout = fanout_rows[:1], fanout_rows[1:]
-operator = [(name + " roots", writes, *map(float, values)) for name, writes, *values in rows("Operator provisioning")]
-cache = [(name, writes, *map(float, values)) for name, writes, *values in rows("Cache field ownership")]
+operator = [(name + " roots", writes, *values) for name, writes, *values in measured("Operator provisioning")]
+cache = [(name, writes, *values) for name, writes, *values in measured("Cache field ownership")]
 large = next(row for row in runs if row[:2] == ("10,000 cached", "0"))
 go_peak, blood_peak = large[-2:]
 
@@ -59,7 +74,9 @@ def label(x, y, value, size=16, color=ink, bold=False, anchor="start"):
 
 def summary(x, title, names, values, colors, maximum):
     label(x, 158, title, 21, ink, True)
-    for i, (name, value, color) in enumerate(zip(names, values, colors, strict=True)):
+    if not len(names) == len(values) == len(colors):
+        raise ValueError(f"unexpected series length for {title}")
+    for i, (name, value, color) in enumerate(zip(names, values, colors)):
         y = 166 + (2 * i + 1) * 48 // len(names)
         label(x, y + 13, name, 16, muted)
         rect(x + 131, y, 305 * value / maximum, 16, color, 2)
@@ -143,5 +160,74 @@ label(38, 1844, "Elapsed time covers startup through exit except for the watch, 
 label(38, 1867, "The first 12 workloads use four workers. CPU and peak RSS cover the full process. The local HTTP fixture is excluded.", 16, muted)
 svg.append("</svg>")
 target = root / "benchmarks" / "controller.svg"
-target.parent.mkdir(exist_ok=True)
-target.write_text("\n".join(svg) + "\n")
+document = "\n".join(svg) + "\n"
+
+
+def trial_chart(sample):
+    """Show every measured pair so a single unusual process stays visible."""
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="700" viewBox="0 0 1180 700" role="img" aria-labelledby="title desc">',
+        '<title id="title">Go and Blood at 10,000 objects, all eleven trials</title>',
+        '<desc id="desc">The upper row shows one converged cached list. The lower row shows repair fan-out. '
+        'Each panel includes the medians and eleven pairs of vertical bars starting at zero. '
+        'Go is on the left of each pair. The table in BENCHMARKS.md gives the percentile ranges.</desc>',
+    ]
+
+    def box(x, y, width, height, color, radius=0):
+        parts.append(f'<rect x="{x}" y="{y:.2f}" width="{width}" height="{height:.2f}" rx="{radius}" fill="{color}"/>')
+
+    def text(x, y, value, size=16, color=ink, bold=False, align="start"):
+        weight = "bold" if bold else "normal"
+        parts.append(f'<text x="{x}" y="{y}" font-family="Arial" font-size="{size}" font-weight="{weight}" '
+                     f'fill="{color}" text-anchor="{align}">{escape(str(value))}</text>')
+
+    box(0, 0, 1180, 700, "#ffffff")
+    text(32, 34, "LOCAL HTTP FIXTURE     /     11 TRIALS PER BINARY", 14, muted, True)
+    text(30, 80, "10,000 objects", 40, ink, True)
+    for x, name, color in [(831, "Go reference", go), (1010, "Blood", blood)]:
+        box(x, 58, 15, 21, color, 2)
+        text(x + 24, 76, name, 18, color, True)
+    text(1148, 34, "Medians and Go ÷ Blood ratios", 16, muted, False, "end")
+
+    for row, (case, heading, detail, clock, title) in enumerate((
+        ("cache-10000-converged", "Cached ConfigMaps", "Already converged, no writes", "wall_ms", "Wall time · ms"),
+        ("fanout-10000", "Dependent roots", "One change, 10,000 live reads and 10,000 writes", "watch_ms", "Burst time · ms"),
+    )):
+        top = 108 + 276 * row
+        box(24, top, 1132, 39, "#edf2f4", 5)
+        text(38, top + 26, heading, 20, ink, True)
+        text(1142, top + 26, detail, 17, muted, False, "end")
+        for col, (metric, caption) in enumerate(((clock, title), ("cpu_ms", "CPU time · ms"), ("peak_MiB", "Peak RSS · MiB"))):
+            values = [[sample[case, binary, i][metric] for i in range(1, 12)] for binary in benchmark["BINS"]]
+            m = [sorted(v)[5] for v in values]
+            bound = max(map(max, values))
+            step = 10 ** (len(str(int(bound))) - 1) if bound >= 10 else 1
+            ceiling = max(1, ceil(bound * 2 / step)) * step / 2
+            x, baseline = 38 + 381 * col, top + 224
+            if col:
+                box(x - 22, top + 58, 1, 194, faint)
+            text(x, top + 76, caption, 20, ink, True)
+            text(x + 338, top + 76, ratio(*m), 20, ink, True, "end")
+            text(x, top + 104, f"Go  {m[0]:.2f}", 17, go, True)
+            text(x + 171, top + 104, f"Blood  {m[1]:.2f}", 17, blood, True)
+            for fraction in (0, 0.5, 1):
+                y = baseline - 98 * fraction
+                box(x + 52, y, 286, 1, rule if fraction == 0 else faint)
+                text(x + 43, y + 5, f"{ceiling * fraction:g}", 14, muted, False, "end")
+            for i in range(11):
+                center = x + 65 + i * 26
+                for j, color in enumerate((go, blood)):
+                    value = values[j][i]
+                    h = 98 * value / ceiling
+                    parts.append(f'<g><title>{caption}, trial {i + 1}, {("Go", "Blood")[j]} {value:.3f}</title>')
+                    box(center - 9 + j * 10, baseline - h, 8, h, color, 1)
+                    parts.append("</g>")
+                text(center, baseline + 21, i + 1, 13, muted, False, "middle")
+    text(38, 679, "Each pair shows the same trial number. Run order alternates. Each panel starts at zero and uses its own scale.", 17, muted)
+    return "\n".join([*parts, "</svg>", ""])
+
+
+trials = trial_chart(samples)
+if __name__ == "__main__":
+    target.write_text(document)
+    (target.parent / "trials.svg").write_text(trials)

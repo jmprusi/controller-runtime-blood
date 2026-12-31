@@ -23,6 +23,20 @@ METRICS = (
 )
 
 
+COLUMNS = ["binary", "roots", "run", *(m[0] for m in METRICS[:-1]), "size_bytes"]
+
+
+def validate_row(row, index):
+    # The first measured pair follows the discarded Go-first warm-up.
+    if (set(row) != set(COLUMNS) or row["roots"] != "100" or int(row["run"]) != index // 2
+            or row["binary"] != BINS[(1 + index // 2 + index % 2) % 2]):
+        raise ValueError(f"unexpected order or population for live sample {index}")
+    for key, _, _ in METRICS[:-1]:
+        value = float(row[key])
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"invalid {key}: {value}")
+
+
 def read(log):
     text = log.read_text()
     if "FAIL" in text or text.count("--- PASS: TestLiveOperatorResources (") != 1:
@@ -36,19 +50,26 @@ def read(log):
         if "live binary=" not in line or " roots=" not in line:
             continue
         row = dict(re.findall(r"(\w+)=([^\s]+)", line))
-        idx = len(samples)
-        # One excluded pair, then eleven pairs with the order alternating.
-        if (row["roots"] != "100" or int(row["run"]) != idx // 2 - 1
-                or row["binary"] != BINS[(idx // 2 + idx % 2) % 2]):
-            raise ValueError(f"unexpected order or population: {line}")
-        for key, _, _ in METRICS[:-1]:
-            value = float(row[key])
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"invalid {key}: {value}")
+        if row.get("binary") not in sizes:
+            raise ValueError(f"unexpected binary: {line}")
+        row["size_bytes"] = sizes[row["binary"]]
+        validate_row(row, len(samples) - 2)
         samples.append(row)
     if len(samples) != 24:
         raise ValueError(f"expected 24 processes, got {len(samples)}")
-    rows = samples[2:]
+    return samples[2:]
+
+
+def summarize(rows):
+    if len(rows) != 22:
+        raise ValueError(f"expected 22 measured processes, got {len(rows)}")
+    sizes = {}
+    for index, row in enumerate(rows):
+        validate_row(row, index)
+        name = row["binary"]
+        size = int(row["size_bytes"])
+        if size <= 0 or sizes.setdefault(name, size) != size:
+            raise ValueError(f"inconsistent live size for {name}")
     results = {}
     for key, _, _ in METRICS:
         pair = []
@@ -59,7 +80,7 @@ def read(log):
                 values = sorted(float(row[key]) for row in rows if row["binary"] == name)
                 pair.append((values[1], values[5], values[9]))
         results[key] = pair
-    return rows, results
+    return results
 
 
 def multiplier(pair):
@@ -108,17 +129,25 @@ def chart(results, host):
             label(819, y + 15, f"{val:.2f}", 18, colors[j], True, "end")
             span = f"{low:.2f} – {high:.2f}" if key != "size_MiB" else "—"
             label(1003, y + 14, span, 16, muted, False, "end")
-        box(1032, top + 26, 107, 39, "#e1f3eb", 7)
-        label(1086, top + 52, multiplier(pair), 21, "#00624d", True, "middle")
+        background, foreground = "#eef4f6", ink
+        if pair[0][1] > pair[1][1]:
+            background, foreground = "#e1f3eb", "#00624d"
+        elif pair[0][1] < pair[1][1]:
+            background, foreground = "#e2eef6", colors[0]
+        box(1032, top + 26, 107, 39, background, 7)
+        label(1086, top + 52, multiplier(pair), 21, foreground, True, "middle")
         box(30, top + 91, 1120, 1, line)
     label(38, 671, "Startup includes discovery and cache sync. Updates include the time to submit the changed specs.", 17, ink)
     label(38, 700, "CPU and peak RSS cover each operator process. Ratios above 1× favor Blood. The Go executable is stripped.", 16, muted)
     svg.append("</svg>")
-    (OUT / "live.svg").write_text("\n".join(svg) + "\n")
+    return "\n".join(svg) + "\n"
 
 
 def publish(log):
-    rows, results = read(log)
+    from benchmark_machine import environment
+
+    rows = read(log)
+    results = summarize(rows)
     info = subprocess.check_output(["go", "version", "-m", BUILD / BINS[0]], text=True)
     go = info.splitlines()[0].split(": go")[-1]
     manager = re.search(r"dep\s+sigs\.k8s\.io/controller-runtime\s+(\S+)", info)[1]
@@ -127,12 +156,23 @@ def publish(log):
     system = "macOS" if platform.system() == "Darwin" else "Linux"
     version = platform.mac_ver()[0] if system == "macOS" else platform.release()
     arch = platform.machine()
-    chart(results, f"{system} {arch}")
+    (OUT / "live.svg").write_text(chart(results, f"{system} {arch}"))
     with (OUT / "live.csv").open("w", newline="") as out:
-        writer = csv.DictWriter(out, ["binary", "roots", "run"] + [m[0] for m in METRICS[:-1]], lineterminator="\n")
+        writer = csv.DictWriter(out, COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
+    text, short = render(results, date, system, version, arch, go, manager, blood, environment(ROOT, info))
+    (OUT / "LIVE.md").write_text(text)
+    readme = ROOT / "README.md"
+    intro, start, body = readme.read_text().partition("<!-- live-benchmark:start -->")
+    _, end, rest = body.partition("<!-- live-benchmark:end -->")
+    if not start or not end:
+        raise ValueError("README benchmark markers missing")
+    readme.write_text(intro + start + short + end + rest)
+
+
+def render(results, date, system, version, arch, go, manager, blood, machine=""):
     table = []
     for key, title, unit in METRICS:
         pair = results[key]
@@ -195,30 +235,25 @@ latency of a remote cluster or isolate the cost of either language.
 
 ## Reproduce
 
-Run `make bench-live` from the repository root with Python 3.10 or newer
+Run `make bench-live` from the repository root with Python 3.9 or newer
 and the [local control-plane tools](../scripts/setup-envtest.sh).
 The first pair warms the control plane and is discarded. The next eleven
 pairs alternate execution order. [All 22 measured runs](live.csv) retain
-their execution order. Regenerate the report and figure from the log
+their execution order and exact binary sizes. Verify both reports offline
+with `make check-benchmarks`. Regenerate the report and figure from the log
 with `python3 scripts/benchmark-live.py .build/benchmark-live.txt` while
 the measured binaries are still in place.
 
 Measured {date} on {system} {version} {arch}, Go {go},
-controller-runtime {manager}, Blood {blood}. For comparisons with
+controller-runtime {manager}, Blood {blood}.{" " + machine if machine else ""} For comparisons with
 the project's Go reference and the local HTTP fixture, see the
 [controller and manager benchmarks](../BENCHMARKS.md).
 """
-    (OUT / "LIVE.md").write_text(text)
-    readme = ROOT / "README.md"
-    intro, start, body = readme.read_text().partition("<!-- live-benchmark:start -->")
-    _, end, rest = body.partition("<!-- live-benchmark:end -->")
-    if not start or not end:
-        raise ValueError("README benchmark markers missing")
     short = ["| Measurement | Upstream Go | Blood | Go ÷ Blood |", "| --- | ---: | ---: | ---: |"]
     for key, title, unit in METRICS:
         pair = results[key]
         short.append(f"| {title} ({unit}) | {pair[0][1]:.2f} | {pair[1][1]:.2f} | **{multiplier(pair)}** |")
-    readme.write_text(intro + start + "\n" + "\n".join(short) + "\n\n" + note + "\n" + end + rest)
+    return text, "\n" + "\n".join(short) + "\n\n" + note + "\n"
 
 
 if __name__ == "__main__":

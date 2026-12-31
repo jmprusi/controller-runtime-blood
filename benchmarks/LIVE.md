@@ -1,8 +1,8 @@
 # Live Kubernetes operator benchmark
 
-Blood brought all 100 Greetings to Ready in **151.92 ms**. The upstream
-Go manager took **345.78 ms**. After startup, the median times for
-100 more changes were **78.56 ms** and **85.23 ms**, respectively.
+Blood brought all 100 Greetings to Ready in **161.81 ms**. The upstream
+Go manager took **372.92 ms**. After startup, the median times for
+100 more changes were **118.72 ms** and **116.51 ms**, respectively.
 The middle 80% of update times overlap. Treat the update ratio as an estimate for this run.
 
 ![Upstream Go and native Blood with a local Kubernetes API server](live.svg)
@@ -13,11 +13,11 @@ A value above one means Blood used less time, memory or disk space.
 
 | Measurement | Upstream Go | Blood | Go ÷ Blood |
 | --- | ---: | ---: | ---: |
-| Startup to Ready (ms) | 345.78 (343.15–352.37) | 151.92 (144.50–157.68) | **2.28×** |
-| 100 updates to Ready (ms) | 85.23 (76.28–87.74) | 78.56 (73.66–86.10) | **1.08×** |
-| Process CPU time (ms) | 277.21 (268.22–289.20) | 79.19 (78.05–80.06) | **3.50×** |
-| Peak memory (MiB) | 37.52 (37.19–37.98) | 10.19 (9.94–10.33) | **3.68×** |
-| Executable size (MiB) | 29.39 | 4.53 | **6.49×** |
+| Startup to Ready (ms) | 372.92 (339.81–401.75) | 161.81 (149.22–240.22) | **2.30×** |
+| 100 updates to Ready (ms) | 116.51 (76.62–146.50) | 118.72 (78.20–162.55) | **0.98×** |
+| Process CPU time (ms) | 376.88 (280.08–444.18) | 144.91 (82.61–229.82) | **2.60×** |
+| Peak memory (MiB) | 36.94 (36.64–37.17) | 10.58 (10.52–10.67) | **3.49×** |
+| Executable size (MiB) | 29.39 | 5.00 | **5.88×** |
 
 ## What ran
 
@@ -54,15 +54,16 @@ latency of a remote cluster or isolate the cost of either language.
 
 ## Reproduce
 
-Run `make bench-live` from the repository root with Python 3.10 or newer
+Run `make bench-live` from the repository root with Python 3.9 or newer
 and the [local control-plane tools](../scripts/setup-envtest.sh).
 The first pair warms the control plane and is discarded. The next eleven
 pairs alternate execution order. [All 22 measured runs](live.csv) retain
-their execution order. Regenerate the report and figure from the log
+their execution order and exact binary sizes. Verify both reports offline
+with `make check-benchmarks`. Regenerate the report and figure from the log
 with `python3 scripts/benchmark-live.py .build/benchmark-live.txt` while
 the measured binaries are still in place.
 
-Measured 2026-12-30 on macOS 27.4 arm64, Go 1.27.5,
-controller-runtime v0.25.3, Blood 0.0.25. For comparisons with
+Measured 2026-12-31 on macOS 27.4 arm64, Go 1.27.5,
+controller-runtime v0.25.3, Blood 0.0.25. The host reported Apple M5, 10 logical CPUs, 16.0 GiB RAM. Operator sources matched Git revision `199277e0f249`. For comparisons with
 the project's Go reference and the local HTTP fixture, see the
 [controller and manager benchmarks](../BENCHMARKS.md).
