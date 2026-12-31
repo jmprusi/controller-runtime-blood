@@ -69,5 +69,6 @@ func (l *lifecycle) metrics(w io.Writer) error {
 	l.certificates.write(w, family)
 	l.consistency.write(w, family)
 	l.rest.write(w, family)
+	writeProcessMetrics(w, family)
 	return nil
 }

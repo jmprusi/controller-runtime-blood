@@ -1,0 +1,87 @@
+namespace controller_runtime
+
+test "reflector recovery jitter doubles to its cap, honors a floor and resets after inactivity" {
+    let state = ReflectorBackoff {}
+    provide { std.sys.Random.Fixed } {
+        for base in [800u64, 1600, 3200, 6400, 12800, 25600, 30000, 30000] {
+            let delay = reflector_delay(mut state, 10, 0)?
+            assert delay >= base && delay < base * 2
+        }
+        assert reflector_delay(mut state, 11, 61000)? == 61000
+        assert reflector_delay(mut state, 120_000_000_010, 0)? >= 30000
+        let reset = reflector_delay(mut state, 240_000_000_010, 0)?
+        assert reset >= 800 && reset < 1600
+    }
+}
+
+test "reflector recovery reports synchronously in physical scope and fails closed on shutdown" {
+    let observer = ReflectorObserver.new()
+    defer ReflectorObserver.close(move observer)
+    let records = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move records)
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let failure = Error { message: "private-token", http_code: 403, code: 410 }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let sink = fork {
+                observer.serve { event => let _ = records.try_send(std.json.encode(event)) }
+            }
+            defer std.tasks.Task.cancel(move sink)
+            report_reflector_error(observer.policy(), resource, "list", watch_error_code(failure))?
+            let .Ok(first) = records.try_recv() else { assert false; return }
+            assert first == r#"{"operation":"list","apiVersion":"v1","kind":"ConfigMap","namespace":"dev","code":403}"#
+            report_reflector_error(observer.policy(), resource, "watch", 503)?
+            let .Ok(second) = records.try_recv() else { assert false; return }
+            assert second == r#"{"operation":"watch","apiVersion":"v1","kind":"ConfigMap","namespace":"dev","code":503}"#
+            scope {
+                std.tasks.scope_token().cancel()
+                assert (try report_reflector_error(observer.policy(), resource, "watch", 401)).is_err()
+            }
+            assert records.try_recv().is_err()
+        }
+        assert (try report_reflector_error(observer.policy(), resource, "watch", 401)).is_err()
+    }
+}
+
+test "reflector recovery cancellation interrupts a long backoff" {
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    provide { std.tasks.PoolTasks, std.sys.Random.Fixed } {
+        scope {
+            let task = fork {
+                let state = ReflectorBackoff {}
+                let _ = started.try_send(())
+                let _ = try reflector_pause(mut state, 60000)
+            }
+            defer std.tasks.Task.cancel(move task)
+            assert started.recv_timeout(1_000_000_000).is_ok()
+        }
+    }
+}
+
+test "reflector recovery rejects incompatible feeds and duplicate observation" {
+    let observer = ReflectorObserver.new()
+    defer ReflectorObserver.close(move observer)
+    let records = std.sync.Channel.new<WatchError>(1)
+    defer std.sync.Channel.release(move records)
+    let manager = Manager.requests()
+    validate_reflector_recovery(manager)?
+    manager.reflector_recovery = .Some(observer.policy())
+    assert (try validate_reflector_recovery(manager)).is_err()
+    manager.cache_sync_timeout_ms = 10000
+    assert (try validate_reflector_recovery(manager)).is_err()
+    manager.share_informers = true
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let config = Registration.requests("8001", resource, "")
+    config.options(["--watch"])?
+    manager.register_request("recovery", move config)?
+    validate_reflector_recovery(manager)?
+    manager.watch_list = true
+    assert (try validate_reflector_recovery(manager)).is_err()
+    manager.watch_list = false
+    manager.watch_errors = .Some(records)
+    assert (try validate_reflector_recovery(manager)).is_err()
+    manager.watch_errors = .None
+    manager.register_request("single", Registration.requests("8002", resource, ""))?
+    assert (try validate_reflector_recovery(manager)).is_err()
+}

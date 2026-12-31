@@ -1,0 +1,148 @@
+namespace controller_runtime
+
+/// One failed LIST or unopened WATCH. No URL, selector, cursor, object,
+/// credential or server diagnostic is passed to the observer.
+@derive(std.Json)
+pub struct ReflectorError {
+    pub operation: str,
+    @std.Json(rename: "apiVersion") pub version: str,
+    pub kind: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub code: u64,
+}
+
+priv linear struct ReflectorCall { record: ReflectorError, ack: std.sync.Sink<()> }
+
+/// Borrowed by a manager for the lifetime of its observer.
+@derive(Copy)
+pub struct ReflectorRecovery { priv calls: view std.sync.Channel<ReflectorCall> }
+
+priv fn discard_reflector_call(move call: ReflectorCall) {
+    let ReflectorCall { ack, .. } = move call
+    std.sync.Sink.release(move ack)
+}
+
+priv fn close_reflector_calls(move calls: std.sync.Channel<ReflectorCall>) {
+    let pending = std.sync.Channel.into_vec(move calls)
+    for call in move pending { discard_reflector_call(move call) }
+}
+
+/// Serve static shared list-first feeds from one scoped task. The manager
+/// borrows policy() for its run. Cancel the observer task when the manager
+/// returns, join the scope, then close the owner. Never wait for manager
+/// progress in a callback. Keep it short and cancellation-aware.
+pub struct ReflectorObserver {
+    priv calls: std.sync.Channel<ReflectorCall>,
+    priv claimed: std.sync.Atomic<bool>,
+}
+
+pub fn ReflectorObserver.new() -> ReflectorObserver from {} {
+    ReflectorObserver { calls: std.sync.Channel.new<ReflectorCall>(128), claimed: std.sync.Atomic.new(false) }
+}
+
+pub fn ReflectorObserver.policy(observer: ReflectorObserver) -> ReflectorRecovery from {observer} {
+    ReflectorRecovery { calls: observer.calls }
+}
+
+pub fn ReflectorObserver.close(move observer: ReflectorObserver) {
+    let ReflectorObserver { calls, .. } = move observer
+    close_reflector_calls(move calls)
+}
+
+pub fn ReflectorObserver.serve(observer: ReflectorObserver, observe: ReflectorError -> () from {}) {
+    if observer.claimed.swap(true, .SeqCst) { return }
+    defer std.sync.Channel.close(observer.calls)
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let call = observer.calls.recv() ?? break
+        let ReflectorCall { record, ack } = move call
+        defer std.sync.Sink.release(move ack)
+        if std.tasks.scope_cancelled() { break }
+        // The first signal detects abandoned callers, the second completes
+        // the rendezvous only after the callback returns.
+        if ack.try_send(()).is_err() { continue }
+        observe(record)
+        let _ = ack.try_send(())
+    }
+}
+
+priv fn validate_reflector_recovery<R: Reconciler + Managed + std.Shareable>(manager: Manager<R>) fails { Error } {
+    if manager.reflector_recovery.is_none() { return }
+    if manager.cache_sync_timeout_ms == 0 { fail Error { message: "reflector recovery needs a cache sync timeout" } }
+    if !manager.share_informers || manager.watch_list || watch_sink(manager).is_some() {
+        fail Error { message: "reflector recovery requires shared list-first feeds without a watch error sink" }
+    }
+    for entry in manager.entries {
+        if entry.config.legacy || !entry.config.watching || !entry.config.cached {
+            fail Error { message: "reflector recovery requires watched, cached registrations" }
+        }
+    }
+}
+
+priv fn reflector_cancelled() -> Error from {} { Error { message: "reflector recovery cancelled" } }
+
+// A single-use reply channel ensures an observer completing after a
+// cancellation can never acknowledge another feed's request.
+priv fn report_reflector_error(policy: ReflectorRecovery, resource: Resource, operation: str, code: u64) fails { Error } {
+    if std.tasks.scope_cancelled() { fail reflector_cancelled() }
+    let record = ReflectorError { operation: operation.clone(), version: resource.version.clone(),
+        kind: resource.kind.clone(), ns: resource.ns.clone(), code }
+    let done = std.sync.Channel.new<()>(2)
+    defer std.sync.Channel.release(move done)
+    let sent = policy.calls.try_send(ReflectorCall { record, ack: done.sink() })
+    if move sent is .Err(reason) {
+        match move reason {
+            .Closed { item } => discard_reflector_call(move item),
+            .Full { item } => discard_reflector_call(move item),
+        }
+        fail reflector_cancelled()
+    }
+    if done.recv_timeout(5_000_000_000).is_err() { fail reflector_cancelled() }
+    if done.recv_timeout(5_000_000_000).is_err() { fail reflector_cancelled() }
+}
+
+// Pinned client-go uses one sliding exponential delay per reflector, from
+// 800ms to 30s with up to 100% jitter and a two minute inactivity reset.
+@derive(Copy)
+priv struct ReflectorBackoff { base: u64 = 0, last: u64 = 0 }
+
+priv fn reflector_delay(mut state: ReflectorBackoff, now: u64, floor: u64) -> u64
+    needs { std.sys.Random } fails { Error } {
+    if now.saturating_sub(state.last) >= 120_000_000_000 { state.base = 0 }
+    state.last = now
+    state.base = if state.base == 0 { 800 } else { std.num.min<u64>(30_000, state.base * 2) }
+    let base = state.base
+    if base == 0 { fail Error { message: "invalid reflector backoff" } }
+    let extra = std.rand.below(base) ?? fail Error { message: "reflector jitter unavailable" }
+    std.num.max<u64>(state.base + extra, floor)
+}
+
+priv fn reflector_pause(mut state: ReflectorBackoff, floor: u64)
+    needs { std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if std.tasks.scope_cancelled() { fail reflector_cancelled() }
+    let ms = reflector_delay(mut state, std.sync.wait_clock_ns(), floor)?
+    std.tasks.sleep(std.time.millis(ms.to_i64())) ?? fail reflector_cancelled()
+    if std.tasks.scope_cancelled() { fail reflector_cancelled() }
+}
+
+// A failed page discards all previously accumulated pages. A rejected
+// resource version gets one cursor-free attempt, just as on expiry upstream.
+priv fn reflector_snapshot(binding: Binding, selector: str, transform: LocalTransform, version: str,
+    mut backoff: ReflectorBackoff) -> Snapshot from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let .Some(policy) = binding.reflector else { return informer_list(binding, selector, transform)? }
+    let cursor = version.clone()
+    loop {
+        if std.tasks.scope_cancelled() { fail reflector_cancelled() }
+        let reply = try informer_list_once(binding, selector, transform, cursor)
+        let error = match move reply {
+            .Ok(snapshot) => return move snapshot,
+            .Err(error) => move error,
+        }
+        let code = watch_error_code(error)
+        if code == 0 && error.reason != "TransportError" { fail error }
+        if code == 410 && !cursor.is_empty() { cursor = ""; continue }
+        report_reflector_error(policy, binding.resource, "list", code)?
+        reflector_pause(mut backoff, error.retry_after_ms)?
+    }
+}

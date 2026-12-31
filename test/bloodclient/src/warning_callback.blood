@@ -1,0 +1,142 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct CallbackFixture {
+    dir: str, ca: str, token: str,
+    outer: Vec<ExpectedWarning>, handler: Vec<ExpectedWarning>, nested: Vec<ExpectedWarning>,
+}
+
+// Emit only fixed protocol markers. The fixture keeps the gate closed while
+// checking that no subsequent API request has reached its HTTP server.
+priv fn warning_gate(dir: str, marker: str) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Stdio.write_out("$marker\n") ?? return false
+    let until = std.sys.Clock.now().saturating_add(4_000_000_000)
+    loop {
+        let bytes = std.sys.Fs.read_regular_bounded("$dir/$marker", 8) ?? std.bytes.Bytes.new()
+        if (std.bytes.Bytes.into_str(move bytes) ?? "") == "continue" { return true }
+        if std.sys.Clock.now() >= until { return false }
+        std.tasks.sleep(std.time.millis(5)) ?? return false
+    }
+}
+
+@derive(Copy)
+priv struct CallbackOrder { count: u64 = 0, invalid: bool = false }
+
+priv fn record_warning(state: std.sync.Mutex<CallbackOrder>, want: Vec<ExpectedWarning>,
+    notice: controller_runtime.ApiWarning, released: bool) {
+    state.with { mut events =>
+        let index = events.count
+        if !released || index >= want.len() || want[index].code != notice.code ||
+            want[index].agent != notice.agent || want[index].text != notice.text {
+            events.invalid = true
+        }
+        events.count += 1
+    }
+}
+
+priv fn warning_count(state: std.sync.Mutex<CallbackOrder>, expected: u64) -> bool {
+    state.with { mut events => !events.invalid && events.count == expected }
+}
+
+priv fn callback_request(mut api: controller_runtime.ApiClient) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let get = controller_runtime.Operation { verb: "get", version: "v1", kind: "ConfigMap", ns: "dev", name: "demo" }
+    try {
+        let _ = api.execute(get, "")?
+        200u64
+    } catch {
+        controller_runtime.Error { http_code: 403, code: 403, reason: "Forbidden", .. } => 403u64,
+        controller_runtime.Error { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => 0u64,
+    }
+}
+
+priv fn perform_callback_requests(mut api: controller_runtime.ApiClient, input: CallbackFixture,
+    main: std.sync.Mutex<CallbackOrder>, nested: std.sync.Mutex<CallbackOrder>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let page: Option<controller_runtime.ObjectList> = try api.list_objects(target, controller_runtime.ListOptions { limit: 1 })
+    let .Some(rows) = move page else { return false }
+    if rows.items.len() != 2 || input.handler.is_empty() || !warning_count(main, input.handler.len() - 1) { return false }
+    let ok = api.with_warning_handler<bool>({ move notice =>
+        record_warning(nested, input.nested, notice, true)
+    }) { mut inner => callback_request(mut inner) == 200 } ?? false
+    if !ok || !warning_count(nested, input.nested.len()) { return false }
+    // Check inside the scope, before joining the observer.
+    callback_request(mut api) == 403 && warning_count(main, input.handler.len())
+}
+
+priv fn check_warning_callback(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<CallbackFixture>(body)?
+    let outer = controller_runtime.ApiWarnings.new(8)?
+    defer controller_runtime.ApiWarnings.close(move outer)
+    let base = if endpoint.starts_with("https://127.0.0.1:") {
+        controller_runtime.ApiClient.open_http2(endpoint, input.ca, input.token)?
+    } else {
+        if (std.num.parse_u16(endpoint) ?? 0) == 0 { fail warning_trace_error() }
+        controller_runtime.ApiClient.open(endpoint, "", "")?
+    }
+    let api = controller_runtime.ApiClient.with_warning_sink(move base, outer)
+    defer controller_runtime.ApiClient.close(move api)
+    let seen = std.sync.Mutex.new(CallbackOrder {})
+    defer { let _ = std.sync.Mutex.into_inner(move seen) }
+    let nested = std.sync.Mutex.new(CallbackOrder {})
+    defer { let _ = std.sync.Mutex.into_inner(move nested) }
+    if callback_request(mut api) != 200 { fail warning_trace_error() }
+    let success = api.with_warning_handler<bool>({ move notice =>
+        let released = if notice.text == "page" { warning_gate(input.dir, "page") }
+            else if notice.text == "status" { warning_gate(input.dir, "status") } else { true }
+        record_warning(seen, input.handler, notice, released)
+    }) { mut scoped => perform_callback_requests(mut scoped, input, seen, nested) }?
+    if !success || callback_request(mut api) != 200 || !warning_count(seen, input.handler.len()) ||
+        !warning_count(nested, input.nested.len()) { fail warning_trace_error() }
+    verify_api_notices(outer, input.outer)?
+    std.sys.Stdio.write_out("ok\n")?
+}
+
+priv fn validation_callback_operations(mut api: controller_runtime.ApiClient, ns: str, seen: std.sync.Atomic<u64>)
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    patch_with_unknown_field(mut api, ns, "")?
+    if seen.load(.SeqCst) != 1 { return false }
+    let rejected = try { patch_with_unknown_field(mut api, ns, "Strict")?; false } catch {
+        controller_runtime.Error { http_code, code, reason, .. } => http_code == 422 && code == 422 && reason == "Invalid",
+        err => fail err,
+    }
+    if !rejected || seen.load(.SeqCst) != 1 { return false }
+    patch_with_unknown_field(mut api, ns, "Ignore")?
+    if seen.load(.SeqCst) != 1 { return false }
+    patch_with_unknown_field(mut api, ns, "")?
+    seen.load(.SeqCst) == 2
+}
+
+priv fn check_validation_callback(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    if !endpoint.starts_with("--kubeconfig=") || endpoint.len() <= 13 { fail warning_trace_error() }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    defer controller_runtime.ApiClient.close(move api)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let accepted = std.sync.Mutex.new(Vec.new<str>())
+    defer { let _ = std.sync.Mutex.into_inner(move accepted) }
+    let defaults = controller_runtime.ClientDefaults { dry_run: true, field_validation: "Warn" }
+    let ok = api.with_warning_handler<bool>({ move warning =>
+        let _ = seen.fetch_add(1, .SeqCst)
+        if warning.code == 299 && warning.text == r#"unknown field "unexpectedField""# {
+            accepted.with { mut events => events.push(move warning.text) }
+        }
+    }) { mut scoped =>
+        let outcome: Option<bool> = try scoped.with_defaults<bool>(defaults) { mut direct =>
+            validation_callback_operations(mut direct, ns, seen)?
+        }
+        outcome == .Some(true)
+    }?
+    let warnings = accepted.with { mut rows => rows.clone() }
+    if !ok || seen.load(.SeqCst) != 2 || warnings.len() != 2 { fail warning_trace_error() }
+    let summary = ValidationWarnings { warnings, strict_rejected: true, other_warnings: 0 }
+    std.sys.Stdio.write_out(std.json.encode(summary))?
+}

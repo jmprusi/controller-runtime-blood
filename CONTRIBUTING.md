@@ -133,9 +133,12 @@ Run `make verify`, `make test-race` and `make verify-live`. Run `make test-image
 for the optional container example. Benchmark on an otherwise idle machine
 with `make bench-report` and `make bench-live`. Inspect the machine details,
 raw runs and spread, then rerun `make test-package` to include the new reports.
+In a Git checkout, stage the files you intend to publish and review
+`git diff --cached` before running the final check.
 
 ```sh
 make test-package
+make check-release
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -145,7 +148,13 @@ also works before Git initialization. It reads the working tree, so review
 untracked source files as well as tracked changes. Generated output stays
 in `dist/`. Both archives include the [Apache License 2.0](LICENSE)
 and [dependency notices](THIRD_PARTY_NOTICES.md).
-There is no publish step in these commands.
+The optional [`make check-release`](scripts/check-release.py) rebuilds the
+two archives in memory and compares them with `dist/`. It also checks
+that each source archive entry matches the exact path, contents and
+executable permissions in the Git index. A missing file, an untracked
+source file included by the packager or an unstaged edit to a packaged
+file will fail the check. It requires a Git checkout and never stages
+or publishes anything.
 
 The repository path is `github.com/jmprusi/controller-runtime-blood`.
 The root [Blood workspace](workspace.blood) defines the runtime and tools.

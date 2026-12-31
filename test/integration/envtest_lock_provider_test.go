@@ -35,26 +35,35 @@ func runUpstreamProvider(ctx context.Context, cfg *rest.Config, ns string) error
 		return err
 	}
 	store := &liveAnnotationLock{maps: api.ConfigMaps(ns), namespace: ns, name: "election", identity: "worker"}
+	mgr, err := providerManager(cfg, ns, store.name, store, 30*time.Second, 15*time.Second, nil)
+	if err != nil {
+		return err
+	}
+	return mgr.Start(ctx)
+}
+
+func providerManager(cfg *rest.Config, ns, id string, store resourcelock.Interface, ttl, renew time.Duration, afterRead func()) (manager.Manager, error) {
 	mgr, err := manager.New(cfg, manager.Options{
-		LeaderElection: true, LeaderElectionID: store.name, LeaderElectionNamespace: ns,
+		LeaderElection: true, LeaderElectionID: id, LeaderElectionNamespace: ns,
 		LeaderElectionResourceLockInterface: store, LeaderElectionReleaseOnCancel: true,
-		LeaseDuration: new(30 * time.Second), RenewDeadline: new(15 * time.Second), RetryPeriod: new(time.Second),
+		LeaseDuration: &ttl, RenewDeadline: &renew, RetryPeriod: new(time.Second),
 		Metrics: metrics.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
 		Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}},
 			ByObject: map[client.Object]cache.ByObject{&core.ConfigMap{}: {Label: labels.SelectorFromSet(labels.Set{"watched": "yes"})}}},
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	err = builder.ControllerManagedBy(mgr).Named("provider").For(&core.ConfigMap{}).
 		WithOptions(controller.Options{SkipNameValidation: new(true)}).
 		Complete(reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-			return reconcile.Result{}, mgr.GetAPIReader().Get(ctx, req.NamespacedName, &core.ConfigMap{})
+			err := mgr.GetAPIReader().Get(ctx, req.NamespacedName, &core.ConfigMap{})
+			if err == nil && afterRead != nil {
+				afterRead()
+			}
+			return reconcile.Result{}, err
 		}))
-	if err != nil {
-		return err
-	}
-	return mgr.Start(ctx)
+	return mgr, err
 }
 
 // Exercise the public provider interface on both runtimes. An external

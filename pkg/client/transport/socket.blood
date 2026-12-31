@@ -2,6 +2,8 @@ namespace controller_runtime
 
 // Share endpoint settings across workers, never a socket or live TLS session.
 priv struct Endpoint {
+    mapper: StaticMapper = StaticMapper {},
+    mapper_locked: bool = false,
     subject: KubeSubject = KubeSubject {},
     protobuf: bool = false,
     protobuf_writes: bool = false,

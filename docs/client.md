@@ -547,7 +547,50 @@ sets `Warn` on the client and overrides it with `Strict` and `Ignore` on
 individual dry-run patches. It checks the warnings and HTTP 422 response
 and confirms the stored object was unchanged.
 
-### Receive manager warnings
+#### Handle a warning before an API call returns
+
+Use `api.with_warning_handler` on a direct client when the next operation
+depends on observing the previous response’s warnings. The callback
+receives an owned `ApiWarning`. Delivery follows wire order and preserves
+duplicates. The next list page waits for observation of the previous
+page’s warnings. A final error also delivers its warnings before the
+caller receives the error.
+
+For example, count code 299 without logging the server’s message.
+
+```blood
+let count = std.sync.Atomic.new<u64>(0)
+let result = api.with_warning_handler<Option<Option<controller_runtime.Object>>>({ move warning =>
+    if warning.code == 299 { let _ = count.fetch_add(1, .SeqCst) }
+}) { mut scoped =>
+    try scoped.get_object(resource, "demo")
+}?
+let warnings = count.load(.SeqCst)
+```
+
+Here `.Some(.Some(obj))` means the request found an object,
+`.Some(.None)` means it was absent and `.None` means the call failed.
+Handle errors inside the work block or return a `Result` to retain error
+details. The [native tests](../pkg/client/warning_callback_test.blood)
+show the same counter with a scripted response.
+
+Run the scope with `std.tasks.PoolTasks`. An inline-only scheduler fails
+at setup. The handler runs in one task, cannot reject the response and
+must cooperate with cancellation, which can interrupt delivery.
+
+The scoped handler temporarily replaces the outer subscription. A nested
+handler receives only its own warnings. On success or failure, the
+previous handler or inbox becomes active again. Keep the callback short
+and avoid waiting for a later request. The client cannot advance until
+the callback finishes. Use [the inbox](#read-kubernetes-api-warnings)
+when the request should continue independently of the observer.
+
+The [paired test](../test/reference/warning_callback_contract_test.go)
+blocks a callback on a paginated read and a forbidden request. The
+[local API test](../test/integration/envtest_api_warnings_test.go)
+compares both observers with client-go on four dry-run patches.
+
+## Receive manager warnings
 
 A manager can send the same `ApiWarning` records to one application inbox.
 Set the destination before starting the manager and keep the inbox open
@@ -871,6 +914,55 @@ clears just that resource list. The equivalent Go methods are
 comparison](../test/integration/envtest_rest_mapping_test.go) checks the upstream
 dynamic REST mapper on core, built-in and custom resources, including an
 irregular plural served only in a non-preferred version.
+
+### Run without discovery
+
+A gateway may allow reads and writes to particular Kubernetes resources
+while blocking discovery endpoints. Build a `RESTMapper` from trusted
+`APIResourceList` documents for the served versions. Include the actual
+plural, whether the resource is namespaced and any subresources the
+application uses. The [detached mapper](#look-up-kinds-and-resources-in-both-directions)
+can import the same documents from a previously populated discovery cache.
+
+Supply the map before the first operation on an `ApiClient`, or before
+passing a registration to the manager.
+
+```blood
+let mapper = controller_runtime.RESTMapper.new()
+mapper.add_discovery(core_list_json, true)?
+mapper.add_discovery(greeting_list_json, true)?
+api.use_mapper(mapper)?
+registration.use_mapper(mapper)?
+```
+
+Each call takes a separate snapshot. Later changes to `mapper` have no
+effect on clients or registrations already using it. A snapshot holds
+1 to 64 versions and at most 4,096 entries, including subresources,
+within 1 MiB of normalized discovery JSON. Put the parent and each
+subresource in the same version document with matching scope.
+
+Install the map on a pool template or registration before creating
+sessions. A borrowed worker or pool session cannot switch maps.
+The registration covers static watches, dynamic informers and direct
+worker requests. Register every type, including those a worker only reads.
+The [example](../test/bloodclient/src/static_mapper.blood) uses this
+approach with both built-in and custom resources.
+
+The mapping chooses an API route. The server still authenticates and
+authorizes each request. When a kind or version is missing, the fixed
+map fails the operation locally. Expiry, invalidation and refresh on a
+miss never trigger network discovery. An explicit aggregated discovery
+refresh returns an error. A conflict response also leaves the map
+unchanged. Read the current object before retrying an optimistic write.
+
+The [client comparison](../test/reference/static_mapper_test.go) uses an
+irregular plural, updates `/status` after a conflict and reads a Node at
+cluster scope. The [manager comparison](../test/integration/envtest_static_mapper_test.go)
+installs a [Go MapperProvider](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/manager#Options)
+and a fixed Blood map. Its gateway accepts only a ConfigMap list and
+watch and named Greeting reads and patches. Each controller copies the
+UID from the cached ConfigMap into a Greeting annotation, once for an
+initial object and again for a new object delivered over the watch.
 
 ### Look up kinds and resources in both directions
 

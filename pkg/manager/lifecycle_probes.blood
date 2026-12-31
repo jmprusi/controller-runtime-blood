@@ -69,13 +69,40 @@ priv fn checked_probe_reply(line: str, state: Lifecycle, routes: Routes, decisio
             body = "404 page not found\n"
         }
     }
+    probe_response(status, media, extra, body, !parts.is_empty() && parts[0] == "HEAD")
+}
+
+priv fn probe_response(status: str, media: str, extra: str, body: str, head: bool) -> str from {} {
     let response = "HTTP/1.1 $status\r\nConnection: close\r\nContent-Type: $media\r\n${extra}Content-Length: ${body.len()}\r\n\r\n"
-    if parts.is_empty() || parts[0] != "HEAD" { response.push(body) }
+    if !head { response.push(body) }
     response
 }
 
+// A local policy may reject before the first review. It can never grant
+// access on behalf of an enabled Kubernetes reviewer.
+priv fn protected_probe_reply(request: str, lifecycle: Lifecycle, routes: Routes, rejected: u64, handlers: Vec<MetricsHandler>,
+    filters: Vec<MetricsFilter>, headers: ScrapeHeaders, review: Option<view PreparedEndpoint>) -> str from {}
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, HealthChecks } {
+    let decision: Option<u64> = .None
+    if routes.metrics && (review.is_some() || !filters.is_empty()) {
+        decision = .Some(500)
+        let parts = request.split(" ")
+        if parts.len() == 3 && parts[0] == "GET" && (parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0") {
+            let path = parts[1].split("?")[0].clone()
+            if metrics_target(path, handlers) {
+                if !filters.is_empty() {
+                    let result = filter_scrape(filters, headers, path, parts[1])
+                    if !(result is .Proceed) { return metrics_rejection(result) }
+                }
+                decision = .Some(if review is .Some(api) { authorize_scrape(api, headers, path) } else { 200u64 })
+            }
+        }
+    }
+    checked_probe_reply(request, lifecycle, routes, decision, rejected, handlers)
+}
+
 priv fn handle_probe(fd: std.os.Fd, lifecycle: Lifecycle, routes: Routes, handlers: Vec<MetricsHandler>,
-    identity: Option<view ServingIdentity>,
+    filters: Vec<MetricsFilter>, identity: Option<view ServingIdentity>,
     review: Option<view PreparedEndpoint>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, HealthChecks } fails { Error, std.sys.IoError } {
     let peer = connectable(Endpoint { authority: "", token: "", addresses: [], config: .None })
@@ -107,27 +134,18 @@ priv fn handle_probe(fd: std.os.Fd, lifecycle: Lifecycle, routes: Routes, handle
                     valid_probe_method(parts[0]) && std.text.lower(parts[0]) != "connect"
             }
         } else if end == start + 1 {
-            let decision: Option<u64> = .None
-            if review is .Some(api) {
-                decision = .Some(500)
-                let parts = request.split(" ")
-                if parts.len() == 3 && parts[0] == "GET" && metrics_target(parts[1].split("?")[0], handlers) &&
-                    (parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0") {
-                    decision = .Some(authorize_scrape(api, headers, parts[1].split("?")[0]))
-                }
-            }
             let rejected = if compat {
                 consume_probe_body(mut peer.slot, fd, upload, buf.view_of()[end + 1..], deadline) ?? 400u64
             } else { 0u64 }
             let response = std.bytes.Bytes.new()
-            response.push_str(checked_probe_reply(request, lifecycle, routes, decision, rejected, handlers))
+            response.push_str(protected_probe_reply(request, lifecycle, routes, rejected, handlers, filters, headers, review))
             if secure { send_server_response(mut peer, fd, response, deadline)? }
             else { send_raw(mut peer.slot, fd, response, deadline)? }
             return
         } else if compat {
             let line = std.bytes.to_str(buf.view_of()[start..end - 1]) ?? return
             probe_header(mut upload, line)
-        } else if review.is_some() {
+        } else if review.is_some() || !filters.is_empty() {
             let line = std.bytes.to_str(buf.view_of()[start..end - 1]) ?? return
             scrape_header(mut headers, line)
         }
@@ -138,7 +156,7 @@ priv fn handle_probe(fd: std.os.Fd, lifecycle: Lifecycle, routes: Routes, handle
 // Bounded concurrency allows a second probe while another client sends a
 // partial header. Only listener failures should stop the manager.
 priv fn probe_worker(listener: std.os.Fd, lifecycle: Lifecycle, routes: Routes, handlers: Vec<MetricsHandler>,
-    identity: Option<view ServingIdentity>,
+    filters: Vec<MetricsFilter>, identity: Option<view ServingIdentity>,
     review: Option<view PreparedEndpoint>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, HealthChecks } fails { Error, std.sys.IoError } {
     let slot = std.sync.IoSlot.new()
@@ -152,7 +170,7 @@ priv fn probe_worker(listener: std.os.Fd, lifecycle: Lifecycle, routes: Routes, 
         defer std.sys.Net.close_quiet(move fd)
         // A malformed request, timeout or disconnected peer affects only
         // this socket. The next wait observes manager cancellation.
-        try { handle_probe(fd, lifecycle, routes, handlers, identity, review)? } catch {
+        try { handle_probe(fd, lifecycle, routes, handlers, filters, identity, review)? } catch {
             std.sys.IoError { .. } => continue,
             Error { .. } => continue,
         }
@@ -166,7 +184,8 @@ priv fn serve_probes<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, lis
     let result = std.tasks.all_n<(), Error>(4, 4) { _ =>
         try {
             let handlers = metrics_handlers(m)?
-            probe_worker(listener, lifecycle, routes, handlers, identity, review)?
+            let filters = if routes.metrics { metrics_filters(m)? } else { Vec.new<MetricsFilter>() }
+            probe_worker(listener, lifecycle, routes, handlers, filters, identity, review)?
             Result.Ok(())
         } catch {
             Error { message, .. } => Result.Err(Error { message: "health probe: $message" }),

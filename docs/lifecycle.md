@@ -258,6 +258,51 @@ The [live handoff test](../test/integration/envtest_warmup_test.go) uses
 changes, deletes and replaces Greetings. The new leader uses the existing
 watch streams and reconciles the current UIDs and generations.
 
+### Test a blocked election
+
+Use `FakeElectionLock` when a test needs to control leadership without
+creating a Lease. Set `LeaderElection.lock` to `.Custom` and configure the
+manager and fixture with the same namespace, lock ID and replica identity.
+Keep the fixture alive across the manager run and share its control handle
+with the test task.
+
+```blood
+let lock = controller_runtime.FakeElectionLock.new(election)?
+defer controller_runtime.FakeElectionLock.close(move lock)
+let control = lock.control()
+control.block()
+run_case(control)?
+```
+
+Pass the copyable `FakeElectionControl` to a helper such as `run_case`
+that sets up the manager. The shareable layer borrows the state from
+that parameter. For a request controller supply
+`controller_runtime.FakeElectionProvider(control.state)` alongside your
+request handler and call `Manager.run_requests_with_lock(move manager)?`.
+See the [complete test application](../test/bloodclient/src/fake_election.blood).
+
+The initial record names this replica and has a one-second duration.
+Blood observes the normal expiry rule before taking over a nonempty
+record. A test should wait for `control.blocked_writes()` to increase
+or for work to begin. Avoid assuming a particular startup delay. Call
+`control.unblock()` to permit acquisition on the next attempt and
+`control.current()` for an owned snapshot. The fixture checks the lock
+name, namespace and revision on writes. It has no Kubernetes metadata
+for storing labels.
+
+Blocking rejects writes immediately. Reads still return the last confirmed
+record. A test can block before startup, wait for a rejected acquisition,
+unblock the fixture and observe the first reconciliation. Blocking again
+during renewal exercises leadership loss after the configured deadline.
+
+The [paired checks](../test/reference/fake_election_test.go) use the
+[upstream fake](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/leaderelection/fake).
+The [live comparison](../test/integration/envtest_fake_election_test.go)
+permits only ConfigMap reads and watches. It checks that a blocked replica
+does no work, the elected one reads its object once and failed renewals
+stop the manager. The fixture lives inside one process and cannot coordinate
+replicas in a deployment.
+
 ### Choose when each controller starts
 
 Set `--controller-election=NAME,MODE` for each exception to the manager

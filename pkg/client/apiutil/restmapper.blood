@@ -20,7 +20,12 @@ priv struct MapperVersion {
 /// Groups and their versions retain registration order for plural lookups.
 /// A single lookup gives priority to core v1, then to the preferred version
 /// in the first matching group. Create a fresh mapper to refresh the snapshot.
-pub struct RESTMapper { priv versions: Vec<MapperVersion> }
+pub struct RESTMapper {
+    priv versions: Vec<MapperVersion>,
+    // Retain full route contracts, including the subresources excluded
+    // from the detached alias index, for use_mapper snapshots.
+    priv documents: Map<str, Discovery> = Map.new<str, Discovery>(),
+}
 
 pub fn RESTMapper.new() -> RESTMapper { RESTMapper { versions: [] } }
 
@@ -53,6 +58,7 @@ priv fn add_mapper_version(mut mapper: RESTMapper, list: Discovery, preferred: b
         position = i + 1
     }
     mapper.versions.insert(position, move index) ?? fail Error { message: "invalid mapper insertion" }
+    mapper.documents.insert(list.version.clone(), list.clone())
 }
 
 priv fn index_mapper_version(list: Discovery, preferred: bool) -> MapperVersion from {} fails { Error } {

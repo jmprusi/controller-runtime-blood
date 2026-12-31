@@ -127,6 +127,10 @@ priv fn webhook_identity(cfg: WebhookServer) -> tls.TlsServer from {}
     defer key.zeroize()
     let identity = tls.ServerIdentity.from_pem(cert, key, move names)
         ?? fail Error { message: "unable to load webhook TLS certificate and key" }
+    webhook_tls_server(move identity, fallback)?
+}
+
+priv fn webhook_tls_server(move identity: tls.ServerIdentity, fallback: Option<u64>) -> tls.TlsServer from {} fails { Error } {
     let identities = Vec.new_linear<tls.ServerIdentity>()
     identities.push_linear(move identity)
     tls.TlsServer.from_config(tls.ServerConfig { identities, fallback, alpn: ["http/1.1"] })
@@ -159,6 +163,18 @@ priv fn bind_webhook(cfg: WebhookServer, reads: Option<view CertificateReads>) -
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Error } {
     if cfg.reload_ms > 86_400_000 { fail Error { message: "TLS reload interval must not exceed 24 hours" } }
     let address = webhook_address(cfg)?
+    let clients = webhook_client_roots(cfg)?
+    let server = try { read_serving_pair(cfg, reads)? } catch {
+        std.sys.IoError { .. } => fail Error { message: "unable to read webhook TLS certificate and key" },
+        err => fail err,
+    }
+    errdefer tls.TlsServer.close(move server)
+    let listener = listen_webhook(address)?
+    BoundWebhook { server: serving_identity(cfg, move server, move clients, reads), listener }
+}
+
+priv fn webhook_client_roots(cfg: WebhookServer) -> Option<tls.ClientRoots> from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let clients: Option<tls.ClientRoots> = .None
     if !cfg.client_ca_file.is_empty() {
         let pem = std.sys.Fs.read_regular_bounded(cfg.client_ca_file, 1_048_576)
@@ -167,13 +183,7 @@ priv fn bind_webhook(cfg: WebhookServer, reads: Option<view CertificateReads>) -
             ?? fail Error { message: "invalid webhook client CA bundle" }
         clients = .Some(roots)
     }
-    let server = try { read_serving_pair(cfg, reads)? } catch {
-        std.sys.IoError { .. } => fail Error { message: "unable to read webhook TLS certificate and key" },
-        err => fail err,
-    }
-    errdefer tls.TlsServer.close(move server)
-    let listener = listen_webhook(address)?
-    BoundWebhook { server: serving_identity(cfg, move server, move clients, reads), listener }
+    move clients
 }
 
 priv fn run_webhook(listener: std.os.Fd, server: ServingIdentity, metrics: Option<view WebhookMetrics>)

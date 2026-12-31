@@ -164,6 +164,7 @@ priv fn metrics_text(state: Lifecycle) -> str from {} {
     certificate_metrics(mut out, state)
     consistency_metrics(mut out, state)
     rest_metrics(mut out, state)
+    process_metrics(mut out, read_process_cpu(state.process_cpu), std.perf.rss_bytes())
     for registered in state.application_metrics { append_metric_family(mut out, registered.family) }
     std.bytes.Bytes.into_str(move out) ?? ""
 }

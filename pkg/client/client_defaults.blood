@@ -99,6 +99,13 @@ priv fn resolve_bound(mut api: ApiClient, requested: Operation) -> (Operation, R
     }
     let prefix = if op.version == "v1" { "/api/v1" } else { "/apis/${op.version}" }
     begin_discovery(mut api)
+    if !api.connection.endpoint.mapper.versions.is_empty() {
+        if !load_static_version(mut api, op.version)? { fail fixed_miss() }
+        let .Some(snapshot) = api.discovered.get_view(op.version) else { fail fixed_miss() }
+        op.ns = bound_namespace(snapshot, api.defaults.ns, requested)?
+        let target = fixed_target(mut api, prefix, op)?
+        return (move op, move target)
+    }
     if api.discovered.get_view(op.version) is .Some(snapshot) {
         op.ns = bound_namespace(snapshot, api.defaults.ns, requested)?
         if cached_resource(api.discovered, prefix, op, api.refresh_on_miss)? is .Some(target) {

@@ -1,0 +1,100 @@
+namespace controller_runtime
+
+/// Opaque backing state for shareable layers. Access it through a control.
+pub struct FakeElectionState {
+    priv ns: str, priv name: str, priv record: ElectionRecord,
+    priv revision: u64 = 1, priv blocked: bool = false, priv denied: u64 = 0,
+}
+
+/// A single in-memory custom lock for manager tests. Keep the owner alive until
+/// the manager and all tasks using its control have joined. No API is contacted.
+pub linear struct FakeElectionLock { priv state: std.sync.Mutex<FakeElectionState> }
+
+/// Borrowed, shareable access to the same simulated lock from tests or workers.
+@derive(Copy)
+pub struct FakeElectionControl {
+    /// Lend this mutex to FakeElectionProvider or another shareable layer.
+    /// Inside that layer, construct FakeElectionControl { state } for access.
+    pub state: view std.sync.Mutex<FakeElectionState>,
+}
+
+/// Like the upstream fake, start with a one-second self-held record. The
+/// manager observes its ordinary expiry interval before the first takeover.
+pub fn FakeElectionLock.new(election: LeaderElection) -> FakeElectionLock from {}
+    needs { std.sys.Clock } fails { Error } {
+    validate_election(election)?
+    if !(election.lock is .Custom) { fail Error { message: "fake election requires a custom lock" } }
+    let now = std.sys.Clock.wall()
+    let next = std.time.add(now, std.time.seconds(1)) ?? fail Error { message: "invalid fake election time" }
+    let record = ElectionRecord {
+        version: "1", holder: election.identity.clone(), duration: 1, transitions: 1,
+        acquired: micro_time(now), renewed: micro_time(next),
+    }
+    FakeElectionLock { state: std.sync.Mutex.new(FakeElectionState {
+        ns: election.ns.clone(), name: election.id.clone(), record,
+    }) }
+}
+
+pub fn FakeElectionLock.control(lock: FakeElectionLock) -> FakeElectionControl from { lock } {
+    FakeElectionControl { state: lock.state }
+}
+
+pub fn FakeElectionLock.close(move lock: FakeElectionLock) {
+    let FakeElectionLock { state } = move lock
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Reject writes with a retryable failure, leaving reads and the current record intact.
+pub fn FakeElectionControl.block(control: FakeElectionControl) {
+    control.state.with { mut item => item.blocked = true }
+}
+
+pub fn FakeElectionControl.unblock(control: FakeElectionControl) {
+    control.state.with { mut item => item.blocked = false }
+}
+
+/// An owned snapshot, independent of concurrent updates.
+pub fn FakeElectionControl.current(control: FakeElectionControl) -> ElectionRecord from {} {
+    control.state.with { mut item => item.record.clone() }
+}
+
+/// Cumulative rejected writes, including attempts in previous blocked intervals.
+pub fn FakeElectionControl.blocked_writes(control: FakeElectionControl) -> u64 {
+    control.state.with { mut item => item.denied }
+}
+
+priv fn check_fake_scope(item: FakeElectionState, ns: str, name: str) fails { Error } {
+    if ns != item.ns || name != item.name { fail Error { message: "unexpected fake election scope" } }
+}
+
+/// Provide around a Manager run ending in _with_lock. The fake enforces the
+/// same optimistic version check as a custom backing store. It has no object
+/// metadata, so labels are not persisted.
+pub layer FakeElectionProvider(state: std.sync.Mutex<FakeElectionState>): ElectionLocks {
+    fn read(ns: str, name: str) -> Option<ElectionRecord> fails { Error } {
+        state.with { mut item =>
+            check_fake_scope(item, ns, name)?
+            Option.Some(item.record.clone())
+        }
+    }
+
+    fn write(ns: str, name: str, record: ElectionRecord, labels: Map<str, str>) -> ElectionRecord fails { Error } {
+        state.with { mut item =>
+            check_fake_scope(item, ns, name)?
+            if item.blocked {
+                item.denied = item.denied.saturating_add(1)
+                fail Error { code: 503, reason: "ServiceUnavailable", message: "fake election blocked" }
+            }
+            if record.version != item.record.version {
+                fail Error { code: 409, reason: "Conflict", message: "stale fake election record" }
+            }
+            validate_lock_record(record)?
+            if item.revision == std.u64.MAX { fail Error { message: "fake election version exhausted" } }
+            item.revision += 1
+            let stored = record.clone()
+            stored.version = "${item.revision}"
+            item.record = stored.clone()
+            stored
+        }
+    }
+}

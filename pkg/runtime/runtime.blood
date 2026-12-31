@@ -54,6 +54,7 @@ pub struct Metadata {
 pub struct Resource { pub version: str, pub kind: str, pub ns: str = "" }
 
 pub struct Registration {
+    priv mapper: StaticMapper = StaticMapper {},
     pub resource: Resource,
     pub endpoint: str,
     pub selector: str,

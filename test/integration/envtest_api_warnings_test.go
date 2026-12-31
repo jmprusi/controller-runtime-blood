@@ -61,11 +61,17 @@ func upstreamValidationWarnings(t *testing.T, ctx context.Context, cfg *rest.Con
 
 func TestKubernetesAPIWarnings(t *testing.T) {
 	cfg, _ := startControlPlane(t)
-	for _, binary := range []string{"upstream", "bloodclient"} {
-		t.Run(binary, func(t *testing.T) {
+	// Both the queued consumer and the synchronous handler must have
+	// observed each warning by the time its dry-run call returns.
+	for _, consumer := range []struct{ name, flag string }{
+		{"upstream", ""},
+		{"bloodclient", "--validation-warnings"},
+		{"callback", "--validation-callback"},
+	} {
+		t.Run(consumer.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			c := provisionScopedOperator(t, cfg, "warnings-"+binary, []rbac.PolicyRule{
+			c := provisionScopedOperator(t, cfg, "warnings-"+consumer.name, []rbac.PolicyRule{
 				{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"watch"}},
 				{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"demo"}, Verbs: []string{"patch"}},
 			})
@@ -74,10 +80,10 @@ func TestKubernetesAPIWarnings(t *testing.T) {
 			checkAPI(t, err)
 			trace, front := proxyKubeconfigProtocol(t, c, true)
 			var seen validationWarnings
-			if binary == "upstream" {
+			if consumer.flag == "" {
 				seen = upstreamValidationWarnings(t, ctx, front, c.ns)
 			} else {
-				cmd := c.configured(ctx, binary, "--validation-warnings")
+				cmd := c.configured(ctx, "bloodclient", consumer.flag)
 				cmd.Stdin = strings.NewReader(c.ns)
 				var stderr bytes.Buffer
 				cmd.Stderr = &stderr

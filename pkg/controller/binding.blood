@@ -11,6 +11,7 @@ priv struct Binding {
     excluded: str = "",
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
     watch_errors: Option<WatchSink> = .None,
+    reflector: Option<ReflectorRecovery> = .None,
     api_warnings: Option<ManagerWarningTarget> = .None,
     identity: Option<view std.sync.Mutex<Option<tls.ClientIdentity>>> = .None,
     owner_versions: Vec<OwnerVersion> = [],
@@ -84,10 +85,17 @@ priv fn worker_client(bindings: Vec<Binding>) -> ApiClient from {} {
 
 priv fn binding_list(binding: Binding, mut client: Client, selector: str, continuation: str) -> Response
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    binding_list_from(binding, mut client, selector, continuation, "")?
+}
+
+priv fn binding_list_from(binding: Binding, mut client: Client, selector: str, continuation: str, version: str) -> Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     if selected_scope(binding.resource.ns) { fail Error { message: "expected a physical namespace binding" } }
     let query = ""
     watch_query(mut query, binding.selectors, selector)
-    if binding.list_page_size > 0 { query_param(mut query, "limit", "${binding.list_page_size}") }
+    let limit = if version == "0" && binding.list_page_size == 0 { 500u64 } else { binding.list_page_size }
+    if limit > 0 { query_param(mut query, "limit", "$limit") }
+    if continuation.is_empty() { query_param(mut query, "resourceVersion", version) }
     query_param(mut query, "continue", continuation)
     if binding.metadata_only {
         let path = "${binding.collection}$query"

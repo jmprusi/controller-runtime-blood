@@ -325,9 +325,11 @@ query.fields.insert("data.role", "worker")
 let workers = remote.list(config_maps, query)?
 ```
 
-The worker receives an `AttachedCache` with `get` and `list` only. A
-miss stays local. The owner keeps the right to create listeners. Workers
-receive no dynamic informer or client credentials through this grant.
+The worker receives an `AttachedCache`. Use `get` and `list` for detached
+objects or [project selected values](cache.md#read-selected-values-without-copying-the-object)
+with `project` and `project_list`. All four operations stay local on a miss.
+Only the owner can create listeners. The worker receives no dynamic
+informer or client credentials through this grant.
 Use a DNS label distinct from the controller names. Each controller can
 use a cache alias once, with up to 64 grants per manager. Client and cache
 grants are independent, even when they use the same alias.

@@ -103,12 +103,18 @@ priv fn emit_warnings(client: Client, code: u64, mut batch: WarningBatch) {
     if batch.entries.is_empty() || code < 200 || (code >= 300 && code < 400) { return }
     let .Some(target) = client.warning_sink else { return }
     let entries = std.mem.replace(mut batch.entries, Vec.new<ApiWarning>())
-    for item in move entries {
-        let sent = match target {
-            .Direct { sink, .. } => sink.try_send(move item).is_ok(),
-            .Combined { sink } => sink.try_send(ManagerLog.ApiWarning { code: item.code }).is_ok(),
-        }
-        if !sent { break }
+    match target {
+        .Callback { sink } => { let _ = deliver_api_warnings(sink, move entries) },
+        .Direct { sink, .. } => {
+            for item in move entries {
+                if sink.try_send(move item).is_err() { break }
+            }
+        },
+        .Combined { sink } => {
+            for item in move entries {
+                if sink.try_send(ManagerLog.ApiWarning { code: item.code }).is_err() { break }
+            }
+        },
     }
 }
 

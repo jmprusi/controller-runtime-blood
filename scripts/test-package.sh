@@ -65,10 +65,10 @@ cd "$sdk/app"
     -k "protobuf" -k "concurrent typed workers" -k "concurrent typed priority" -k "typed result priority" -k "manager context" \
     -k "scheme" -k "managed client" -k "attached client" -k "fake strategic map delete" \
     -k "fake generated" -k "application metrics" -k "provided watch" \
-    -k "provided logs" -k "snapshot queue" -k "cache defaults" -k "scoped cache" \
+    -k "provided logs" -k "snapshot queue" -k "cache defaults" -k "scoped cache" -k "static mapper" -k "reflector recovery" \
     -k "concurrent priority" -k "requeue priority" -k "request queue registration" -k "controller builder queue rollback" \
-    -k "release on timeout" -k "concurrent FIFO metrics" -k "concurrent priority metrics" \
-    -k "secondary resync" -k "cache sync policy" -k "API warnings" -k "certwatcher" \
+    -k "release on timeout" -k "fake election" -k "concurrent FIFO metrics" -k "concurrent priority metrics" -k "process metrics" \
+    -k "secondary resync" -k "cache sync policy" -k "API warnings" -k "warning callback" -k "certwatcher" -k "metrics policy" \
     -k "admission target" -k "client field validation" -k "kubeconfig impersonation" \
     -k "admission constructor" -k "admission logs" -k "token review"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"

@@ -63,6 +63,13 @@ priv fn served_versions(mut api: ApiClient, group: str) -> Vec<str> from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
     if api.groups.get_view(group) is .Some(versions) { return versions.to_owned() }
+    if !api.connection.endpoint.mapper.versions.is_empty() {
+        let local = Vec.new<str>()
+        for item in api.connection.endpoint.mapper.versions {
+            if item.group == group { local.push(item.version.clone()) }
+        }
+        return move local
+    }
     let path = "/apis/$group"
     let reply = api_request(mut api, WireRequest { method: "GET", path })?
     let versions = group_versions(group, checked_body(move reply)?)?
@@ -125,5 +132,6 @@ pub fn ApiClient.resolve_kind(mut api: ApiClient, group: str, kind: str, api_ver
         let .Some(fresh) = api.discovered.get_view(gv) else { fail Error { message: "missing discovery entry" } }
         if lookup_mapping(fresh, group, kind)? is .Some(found) { return move found }
     }
+    if !api.connection.endpoint.mapper.versions.is_empty() { fail fixed_miss() }
     fail Error { message: "kind $kind not found in served versions" }
 }

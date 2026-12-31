@@ -13,7 +13,10 @@ priv linear struct ServingIdentity {
     reads: Option<view CertificateReads>,
     admission_sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     clients: Option<tls.ClientRoots>,
-    active: std.sync.Mutex<ActiveIdentity>,
+    // Exactly one owned identity for normal listeners, or a borrowed
+    // external watcher. The single slot can be borrowed without moving it.
+    active: Vec<std.sync.Mutex<ActiveIdentity>>,
+    watcher: Option<ServingCertificates> = .None,
 }
 
 priv fn reload_deadline(cfg: WebhookServer) -> u64 {
@@ -22,13 +25,17 @@ priv fn reload_deadline(cfg: WebhookServer) -> u64 {
 
 priv fn serving_identity(cfg: WebhookServer, move server: tls.TlsServer, move clients: Option<tls.ClientRoots>,
     reads: Option<view CertificateReads>) -> ServingIdentity from { cfg, reads } {
-    ServingIdentity { settings: cfg, clients, reads, active: std.sync.Mutex.new(ActiveIdentity { server, next: reload_deadline(cfg) }) }
+    let active = Vec.new_linear<std.sync.Mutex<ActiveIdentity>>()
+    active.push_linear(std.sync.Mutex.new(ActiveIdentity { server, next: reload_deadline(cfg) }))
+    ServingIdentity { settings: cfg, clients, reads, active }
 }
 
 priv fn close_serving_identity(move identity: ServingIdentity) {
     let ServingIdentity { active, .. } = move identity
-    let ActiveIdentity { server, .. } = move std.sync.Mutex.into_inner(move active)
-    tls.TlsServer.close(move server)
+    for local in move active {
+        let ActiveIdentity { server, .. } = move std.sync.Mutex.into_inner(move local)
+        tls.TlsServer.close(move server)
+    }
 }
 
 // One worker reopens the configured paths for each interval. Other workers
@@ -60,11 +67,15 @@ priv fn refresh_identity(cfg: WebhookServer, active: std.sync.Mutex<ActiveIdenti
 }
 
 priv fn start_webhook_handshake(identity: ServingIdentity, seed: [u8; 32]) -> tls.ServerHandshake from {}
-    needs { std.sys.Fs, std.sys.Clock } {
-    if identity.settings.reload_ms != 0 { refresh_identity(identity.settings, identity.active, identity.reads) }
-    if identity.clients is .Some(roots) {
-        let now = std.sys.Clock.wall()
-        return identity.active.with { mut item => item.server.handshake_authenticated(seed, roots, now) }
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if identity.watcher is .Some(watcher) { return watched_handshake(watcher, seed, identity.clients) }
+    if !identity.active.is_empty() {
+        if identity.settings.reload_ms != 0 { refresh_identity(identity.settings, identity.active[0], identity.reads) }
+        if identity.clients is .Some(roots) {
+            let now = std.sys.Clock.wall()
+            return identity.active[0].with { mut item => item.server.handshake_authenticated(seed, roots, now) }
+        }
+        return identity.active[0].with { mut item => item.server.handshake(seed) }
     }
-    identity.active.with { mut item => item.server.handshake(seed) }
+    fail Error { message: "no serving identity available" }
 }

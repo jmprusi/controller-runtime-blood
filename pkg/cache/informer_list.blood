@@ -32,6 +32,11 @@ priv fn binding_list_item(binding: Binding, item: std.json.Cursor, transform: Lo
 // indexes, computes owner routes and schedules the shared root queue.
 priv fn informer_list(binding: Binding, selector: str, transform: LocalTransform) -> Snapshot from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    informer_list_once(binding, selector, transform, "")?
+}
+
+priv fn informer_list_once(binding: Binding, selector: str, transform: LocalTransform, version: str) -> Snapshot from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
     if selected_scope(binding.resource.ns) { fail Error { message: "selected scope requires individual namespace lists" } }
     let client = binding_client(binding)
     defer close_client(move client)
@@ -39,7 +44,10 @@ priv fn informer_list(binding: Binding, selector: str, transform: LocalTransform
     let items = Vec.new<Object>()
     try {
         loop {
-            let reply = controller_page(binding, mut client, selector, pages.token)?
+            let reply = if binding.reflector.is_some() {
+                if std.tasks.scope_cancelled() { fail reflector_cancelled() }
+                binding_list_from(binding, mut client, selector, pages.token, version)?
+            } else { controller_page(binding, mut client, selector, pages.token)? }
             if restart_list(mut pages, reply.code) {
                 items = Vec.new<Object>()
                 continue
@@ -63,7 +71,10 @@ priv fn informer_list(binding: Binding, selector: str, transform: LocalTransform
             if pages.token.is_empty() { break }
         }
     } catch {
-        std.sys.IoError { path, kind } => fail Error { message: "$path: $kind" },
+        std.sys.IoError { path, kind } => {
+            if binding.reflector.is_some() && watch_io_failure(kind) { fail interrupted_exchange("list transport failed") }
+            fail Error { message: "$path: $kind" }
+        },
         std.json.Bad { .. } => fail Error { message: "invalid informer list" },
         err => fail err,
     }

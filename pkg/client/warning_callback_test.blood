@@ -1,0 +1,154 @@
+namespace controller_runtime
+
+priv fn callback_test_get(mut api: ApiClient)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let op = defaults_op("get")
+    op.ns = "dev"
+    let _ = api.execute(op, "")?
+}
+
+test "warning callback sees discovery and duplicate values synchronously and restores prior sink after errors" {
+    let discovery = defaults_discovery()
+    discovery.warning_headers = ["299 - \"discovery\""]
+    let two = warning_step("first")
+    two.warning_headers.push("299 - \"first\", 199 proxy \"last\"")
+    let denied = warning_step("denied")
+    denied.status = 403
+    denied.reply = r#"{"kind":"Status","status":"Failure","code":403,"reason":"Forbidden"}"#
+    let script = ApiScript.new([move discovery, move two, warning_step("nested"), move denied, warning_step("after")])?
+    defer ApiScript.close(move script)
+    let outer = ApiWarnings.new(2)?
+    defer ApiWarnings.close(move outer)
+    let calls = std.sync.Mutex.new(Vec.new<ApiWarning>())
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let api = ApiClient.with_warning_sink(script.client(), outer)
+        defer ApiClient.close(move api)
+        let denied_code = api.with_warning_handler<u64>({ move row =>
+            calls.with { mut events => events.push(move row) }
+        }) { mut scoped =>
+            let first: Option<()> = try callback_test_get(mut scoped)
+            if first.is_none() { return 1 }
+            let got = calls.with { mut events => events.clone() }
+            if got.len() != 4 || got[0].text != "discovery" || got[1].text != "first" || got[2].text != "first" { return 2 }
+            if got[3].code != 199 || got[3].agent != "proxy" || got[3].text != "last" { return 3 }
+            let ok = scoped.with_warning_handler<bool>({ move row =>
+                row.text = "inner-${row.text}"
+                calls.with { mut events => events.push(move row) }
+            }) { mut nested => let got: Option<()> = try callback_test_get(mut nested); got.is_some() } ?? false
+            if !ok || !(calls.with { mut events => events.len() == 5 && events[4].text == "inner-nested" }) { return 4 }
+            try { callback_test_get(mut scoped)?; 0u64 } catch {
+                Error { code, .. } => code,
+                std.sys.IoError { .. } | std.json.Bad { .. } => 5u64,
+            }
+        }?
+        assert denied_code == 403
+        assert (calls.with { mut events => events.len() == 6 && events[5].text == "denied" })
+        assert outer.try_recv().is_none()
+        callback_test_get(mut api)?
+        assert outer.try_recv() is .Some(row) && row.text == "after"
+    }
+    assert script.verify()?.len() == 5
+}
+
+test "warning callback cannot escape as a pool and releasing the observer restores pool access" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        let blocked = api.with_warning_handler<bool>({ move _row => () }) { mut scoped =>
+            let pool = try scoped.pool(1)
+            if move pool is .Ok(unexpected) { ApiClientPool.close(move unexpected); return false }
+            true
+        }?
+        assert blocked
+        let pool = api.pool(1)?
+        ApiClientPool.close(move pool)
+    }
+}
+
+test "warning callback still enforces the existing per response count and size caps" {
+    let headers: Vec<str> = [warning_chars(2049)]
+    headers[0] = "299 - \"${headers[0]}\""
+    for i in 0..20 { headers.push("299 - \"entry $i\"") }
+    let many = warning_step("many")
+    many.warning_headers = move headers
+    let script = ApiScript.new([defaults_discovery(), move many])?
+    defer ApiScript.close(move script)
+    let seen = std.sync.Mutex.new(Vec.new<str>())
+    defer { let _ = std.sync.Mutex.into_inner(move seen) }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_warning_handler<bool>({ move row =>
+            seen.with { mut events => events.push(move row.text) }
+        }) { mut scoped => let got: Option<()> = try callback_test_get(mut scoped); got.is_some() }?
+        assert ok
+    }
+    let values = seen.with { mut events => events.clone() }
+    assert values.len() == 16 && values[0] == "entry 0" && values[15] == "entry 15"
+}
+
+test "warning callback example counts 299 notices before get returns" {
+    let script = ApiScript.new([defaults_discovery(), warning_step("deprecated")])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let target = Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+        let count = std.sync.Atomic.new<u64>(0)
+        let found = api.with_warning_handler<bool>({ move warning =>
+            if warning.code == 299 { let _ = count.fetch_add(1, .SeqCst) }
+        }) { mut scoped =>
+            let row: Option<Option<Object>> = try scoped.get_object(target, "x")
+            row is .Some(.Some(_))
+        }?
+        assert count.load(.SeqCst) == 1
+        assert found
+    }
+}
+
+// The client cancels only the child that issued the first GET. Its callback
+// is still blocked in the enclosing task when done.recv() must return.
+test "warning callback cancellation with an unacknowledged batch cannot release the next response" {
+    let script = ApiScript.new([defaults_discovery(), warning_step("blocked"), warning_step("next"), warning_step("outside")])?
+    defer ApiScript.close(move script)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let resume = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move resume)
+    let completed = std.sync.Atomic.new<u64>(0)
+    let inbox = ApiWarnings.new(2)?
+    defer ApiWarnings.close(move inbox)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let api = ApiClient.with_warning_sink(script.client(), inbox)
+        defer ApiClient.close(move api)
+        let success = api.with_warning_handler<bool>({ move warning =>
+            if warning.text == "blocked" {
+                let _ = started.try_send(())
+                if resume.recv_timeout(4_000_000_000).is_ok() { completed.store(1, .SeqCst) }
+            } else if warning.text == "next" && completed.load(.SeqCst) == 1 {
+                completed.store(2, .SeqCst)
+            }
+        }) { mut scoped =>
+            let entered = scope {
+                let token = std.tasks.scope_token()
+                let cancel = fork {
+                    let active = started.recv_timeout(2_000_000_000).is_ok()
+                    token.cancel()
+                    active
+                }
+                let _ignored: Option<()> = try callback_test_get(mut scoped)
+                std.tasks.Task.join_ok(move cancel)
+            }
+            if !entered || completed.load(.SeqCst) != 0 || resume.try_send(()).is_err() { return false }
+            let response: Option<()> = try callback_test_get(mut scoped)
+            response.is_some() && completed.load(.SeqCst) == 2
+        }?
+        assert success
+        callback_test_get(mut api)?
+        assert inbox.try_recv() is .Some(row) && row.text == "outside"
+        assert inbox.try_recv().is_none()
+    }
+    assert script.verify()?.len() == 4
+}

@@ -33,7 +33,9 @@ priv fn mapping_versions(mut api: ApiClient, query: MappingQuery, requested: Vec
 priv fn load_mapping_version(mut api: ApiClient, gv: str, refresh: bool) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
-    if !refresh && api.discovered.get_view(gv) is .Some(snapshot) {
+    let fixed = !api.connection.endpoint.mapper.versions.is_empty()
+    if fixed && !load_static_version(mut api, gv)? { return false }
+    if (fixed || !refresh) && api.discovered.get_view(gv) is .Some(snapshot) {
         if !api.mapper_indexes.contains(gv) {
             let index = index_mapper_version(snapshot, false)?
             api.mapper_indexes.insert(gv.clone(), move index)

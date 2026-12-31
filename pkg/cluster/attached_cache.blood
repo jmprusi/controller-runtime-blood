@@ -27,7 +27,7 @@ priv fn worker_caches<R>(m: Manager<R>, id: u64) -> Option<view Vec<CacheGrant>>
     .None
 }
 
-/// Borrow the registered cache for detached reads only. There is no live
+/// Borrow the registered cache for detached reads and owned projections. There is no live
 /// fallback, access to credentials, dynamic subscription or listener grant.
 pub fn ApiClient.attached_cache(api: ApiClient, alias: str) -> AttachedCache from { api } fails { Error } {
     if api.observer is .Some(owner) && owner.attached_caches is .Some(grants) {
@@ -79,10 +79,17 @@ priv fn scoped_cache_slot(cache: AttachedCache, resource: Resource, ns: str) -> 
 /// Read a detached object by concrete namespace and name.
 pub fn AttachedCache.get(cache: AttachedCache, resource: Resource, name: str) -> Option<Object> from {}
     fails { Error } {
+    cache.project<Object>(resource, name, detached_row)?
+}
+
+/// Project an authorized row into an owned value, or None for a cache miss.
+/// The pure noncapturing extractor borrows the row under its store lock.
+pub fn AttachedCache.project<T: std.Storable>(cache: AttachedCache, resource: Resource, name: str, extract: fn(Object) -> T)
+    -> Option<T> from {} fails { Error } {
     if multi_scope(resource.ns) || !object_name(name) { fail Error.terminal("invalid cache key") }
     let slot = scoped_cache_slot(cache, resource, resource.ns)?
     cache.stores[slot].with { mut store =>
-        store.objects.get_cloned(scope_key(store.resource.ns, resource.ns, name))
+        project_one<T>(store, scope_key(store.resource.ns, resource.ns, name), extract)
     }
 }
 
@@ -90,23 +97,32 @@ pub fn AttachedCache.get(cache: AttachedCache, resource: Resource, name: str) ->
 /// namespaces. Validate every namespace even after reaching the result limit.
 pub fn AttachedCache.list(cache: AttachedCache, resource: Resource, query: CacheQuery) -> Vec<Object> from {}
     fails { Error } {
+    cache.project_list<Object>(resource, query, detached_row)?
+}
+
+/// Project matching rows in namespace/name order. Keep the pure extractor
+/// short. It runs under each feed's lock and receives a borrowed row.
+pub fn AttachedCache.project_list<T: std.Storable>(cache: AttachedCache, resource: Resource, query: CacheQuery, extract: fn(Object) -> T)
+    -> Vec<T> from {} fails { Error } {
     validate_cache_limit(query)?
     if selected_scope(resource.ns) {
         validate_scope(resource)?
         if cache.layout.resource.ns != "*" {
             let names = resource.ns.split("+")
             names.sort_by { a, b => "$a/".cmp("$b/") }
-            let result = Vec.new<Object>()
+            let result = Vec.new<T>()
             for ns in names {
                 let slot = scoped_cache_slot(cache, resource, ns)?
                 let used = result.len()
-                let rows = cache.stores[slot].with { mut store => list_detached_after(store, 0, ns, query, used)? }
-                for obj in move rows { result.push(move obj) }
+                let page = cache.stores[slot].with { mut store => try project_rows_after<T>(store, 0, ns, query, used, extract) }
+                let rows = move page?
+                for value in move rows { result.push(move value) }
             }
             return move result
         }
     }
     let scope = if selected_scope(resource.ns) { "*" } else { resource.ns }
     let slot = scoped_cache_slot(cache, resource, scope)?
-    cache.stores[slot].with { mut store => list_scoped(store, 0, resource.ns, query)? }
+    let page = cache.stores[slot].with { mut store => try project_rows_after<T>(store, 0, resource.ns, query, 0, extract) }
+    move page?
 }

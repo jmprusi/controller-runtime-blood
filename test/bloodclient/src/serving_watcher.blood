@@ -1,0 +1,118 @@
+namespace bloodclient
+
+priv layer WatcherReviews: controller_runtime.Webhooks {
+    fn review(path: str, body: str) -> controller_runtime.WebhookResponse fails { controller_runtime.Error, std.json.Bad } {
+        controller_runtime.WebhookResponse { code: 404, body: "" }
+    }
+}
+
+@derive(std.Json)
+priv struct ServingReport { phase: str, ok: bool, leaf: str, calls: u64, last: str, election: bool }
+
+priv struct ServingChanges { calls: u64 = 0, last: str = "" }
+
+priv fn serving_wait(until: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { controller_runtime.Error } {
+    if std.sys.Clock.now() >= until { fail controller_runtime.Error.terminal("certificate watcher timed out") }
+    std.tasks.sleep(std.time.millis(5)) ?? fail controller_runtime.Error.terminal("certificate watcher cancelled")
+}
+
+priv fn serving_control(dir: str, expected: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { controller_runtime.Error } {
+    let end = std.sys.Clock.now().saturating_add(4_000_000_000)
+    loop {
+        let bytes = std.sys.Fs.read_regular_bounded("$dir/step", 64) ?? std.bytes.Bytes.new()
+        if (std.bytes.Bytes.into_str(move bytes) ?? "") == expected { return }
+        serving_wait(end)?
+    }
+}
+
+priv fn serving_report(watcher: controller_runtime.ServingCertificates, changes: std.sync.Mutex<ServingChanges>, phase: str, ok: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { controller_runtime.Error } {
+    let cert = watcher.current()
+    let end = std.sys.Clock.now().saturating_add(4_000_000_000)
+    loop {
+        let seen = changes.with { mut state => state.clone() }
+        if seen.calls >= cert.revision {
+            let report = ServingReport { phase: phase.clone(), ok, leaf: cert.leaf_sha256.clone(),
+                calls: seen.calls, last: seen.last.clone(), election: watcher.need_leader_election() }
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail controller_runtime.Error.terminal("certificate report failed")
+            return
+        }
+        serving_wait(end)?
+    }
+}
+
+priv fn serving_poll(dir: str, watcher: controller_runtime.ServingCertificates, changes: std.sync.Mutex<ServingChanges>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { controller_runtime.Error } {
+    let (reads, failed) = watcher.read_counts()
+    let revision = watcher.current().revision
+    scope {
+        let task = fork { watcher.start(50) ?? () }
+        defer std.tasks.Task.cancel(move task)
+        for phase in ["start", "poll-failure", "recover"] {
+            serving_control(dir, phase)?
+            let end = std.sys.Clock.now().saturating_add(4_000_000_000)
+            loop {
+                let (now, errors) = watcher.read_counts()
+                if phase == "start" && now > reads { break }
+                if phase == "poll-failure" && errors > failed { break }
+                if phase == "recover" && watcher.current().revision > revision { break }
+                serving_wait(end)?
+            }
+            serving_report(watcher, changes, phase, phase != "poll-failure")?
+        }
+        serving_control(dir, "cancel")?
+    }
+    serving_report(watcher, changes, "cancel", true)?
+    serving_control(dir, "frozen")?
+    std.tasks.sleep(std.time.millis(150)) ?? fail controller_runtime.Error.terminal("polling test cancelled")
+    serving_report(watcher, changes, "frozen", true)?
+    serving_control(dir, "finish")?
+}
+
+priv fn serving_drive(dir: str, address: str, watcher: controller_runtime.ServingCertificates, changes: std.sync.Mutex<ServingChanges>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let started = controller_runtime.WebhookStarted.new()
+    let server = controller_runtime.WebhookServer { address: address.clone(), cert_file: "$dir/server.crt", key_file: "$dir/server.key", started: .Some(started) }
+    scope {
+        let listener = fork {
+            provide { WatcherReviews } { server.run_with_watcher(watcher) ?? () }
+        }
+        defer std.tasks.Task.cancel(move listener)
+        let end = std.sys.Clock.now().saturating_add(4_000_000_000)
+        while !started.is_started() { serving_wait(end)? }
+        serving_control(dir, "register")?
+        serving_report(watcher, changes, "register", true)?
+        for phase in ["unchanged", "chain", "key-pem", "bad-cert", "bad-key", "mismatch", "replace"] {
+            serving_control(dir, phase)?
+            let result = try watcher.refresh()
+            serving_report(watcher, changes, phase, result.is_ok())?
+        }
+        serving_poll(dir, watcher, changes)?
+    }
+}
+
+priv fn check_serving_watcher(address: str, dir: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let invalid = try controller_runtime.CertificateWatcher.new("$dir/server.crt", "$dir/wrong.key")
+    if move invalid is .Ok(unexpected) {
+        controller_runtime.CertificateWatcher.close(move unexpected)
+        fail controller_runtime.Error.terminal("mismatched startup pair accepted")
+    }
+    let owner = controller_runtime.CertificateWatcher.new("$dir/server.crt", "$dir/server.key")?
+    defer controller_runtime.CertificateWatcher.close(move owner)
+    let changes = std.sync.Mutex.new(ServingChanges {})
+    defer { let _ = std.sync.Mutex.into_inner(move changes) }
+    owner.with_callback<()>({ cert =>
+        changes.with { mut state =>
+            state.calls += 1
+            state.last = cert.leaf_sha256.clone()
+        }
+    }) { watcher =>
+        try {
+            serving_drive(dir, address, watcher, changes)?
+            Result.Ok(())
+        } catch { err => Result.Err(move err) }
+    }?
+}

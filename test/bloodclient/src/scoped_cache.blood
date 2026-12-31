@@ -1,5 +1,7 @@
 namespace bloodclient
 
+priv fn scoped_revision(obj: controller_runtime.Object) -> str from {} { obj.metadata.version.clone() }
+
 priv fn scoped_role(obj: controller_runtime.Object) -> str from {} fails { controller_runtime.Error, std.json.Bad } {
     let doc = controller_runtime.Unstructured.new(obj.raw)?
     doc.nested_string(["data", "role"])? ?? fail controller_runtime.Error.terminal("missing role")
@@ -59,6 +61,12 @@ priv fn report_cache(cache: controller_runtime.SyncedCache, target: controller_r
         let count = cache.list(target, controller_runtime.CacheQuery {})?.len()
         let hits = cache.list(target, scoped_query(role, true))?
         let indexed = if hits.len() == 1 { hits[0].metadata.name.clone() } else { "" }
+        let projected = cache.project_list<str>(target, scoped_query(role, true), scoped_revision)?
+        if cache.project<str>(target, stage[0], scoped_revision)? != .Some(row.metadata.version.clone()) ||
+            projected.len() != 1 || projected[0] != row.metadata.version ||
+            cache.project<str>(target, stage[3], scoped_revision)?.is_some() {
+            fail controller_runtime.Error.terminal("incorrect scoped cache projection")
+        }
         let stale = cache.list(target, scoped_query(stage[2], false))?.len()
         let missing = cache.get(target, stage[3])?.is_none()
         let report = ScopedReport { name: row.metadata.name.clone(), uid: row.metadata.uid.clone(),

@@ -83,7 +83,7 @@ impl controller_runtime.Managed for Schedule {
 }
 
 pub fn run(args: Vec<str>, start: u64)
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() >= start + 4 {
         for i in start + 4..args.len() {
@@ -105,7 +105,7 @@ pub fn run(args: Vec<str>, start: u64)
 priv fn run_with_queue(args: Vec<str>, start: u64,
     queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
     priority_queue: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>>)
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 4 || args[start + 3].is_empty() {
         fail controller_runtime.Error { message: "usage: requests ENDPOINT API_VERSION KIND NAMESPACE [--watch] [--selector=LABELS] [--metadata-only]" }
@@ -309,12 +309,21 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
         manager.select_watch("requests", resource.version, resource.kind, controller_runtime.WatchSelectors { field })?
     }
     provide { ReadWithDependency(verify, dependency, until, requeue_priority) } {
-        controller_runtime.Manager.serve_requests(move manager, "0")?
+        if manager.metrics_address == "0" { return controller_runtime.Manager.serve_requests(move manager, "0")? }
+        let collector = controller_runtime.ProcessCPUCollector.new()
+        defer controller_runtime.ProcessCPUCollector.close(move collector)
+        let source = collector.source()
+        manager.process_cpu = .Some(source)
+        scope {
+            let cpu = fork { provide { std.sys.HostTelemetry.Live } { source.serve() } }
+            defer std.tasks.Task.cancel(move cpu)
+            controller_runtime.Manager.serve_requests(move manager, "0")?
+        }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
               std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
               std.sys.SystemProcess, std.sys.Signals.Live } {
         try {

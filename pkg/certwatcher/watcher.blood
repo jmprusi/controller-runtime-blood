@@ -1,0 +1,160 @@
+namespace controller_runtime
+
+/// Detached public leaf. Revisions start at one and increase once per
+/// replacement, including a change to the original key PEM alone.
+pub struct ServingCertificate {
+    pub leaf_der: Vec<u8>,
+    pub leaf_sha256: str,
+    pub revision: u64,
+}
+
+priv linear struct WatchedPair {
+    server: tls.TlsServer,
+    certificate: ServingCertificate,
+    key_digest: [u8; 32],
+}
+
+/// Owns a validated serving identity independently of any listener.
+/// Close after all readers, servers and optional polling tasks have joined.
+pub linear struct CertificateWatcher {
+    priv active: std.sync.Mutex<WatchedPair>,
+    priv control: CertificateControl,
+}
+
+priv struct CertificateControl {
+    cert_file: str,
+    key_file: str,
+    reads: CertificateReads,
+    reading: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    polling: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+}
+
+priv fn begin_certificate_read(control: CertificateControl) -> bool { !control.reading.swap(true, .SeqCst) }
+priv fn end_certificate_read(control: CertificateControl) { control.reading.store(false, .SeqCst) }
+priv fn begin_certificate_poll(control: CertificateControl) -> bool { !control.polling.swap(true, .SeqCst) }
+priv fn end_certificate_poll(control: CertificateControl) { control.polling.store(false, .SeqCst) }
+
+/// A scoped, shareable view for serving, polling and application tasks.
+/// It cannot outlive the owning watcher or a registered callback.
+@derive(Copy)
+pub struct ServingCertificates {
+    priv active: view std.sync.Mutex<WatchedPair>,
+    priv control: view CertificateControl,
+    priv callback: Option<view std.sync.Channel<ServingCertificate>> = .None,
+}
+
+pub fn CertificateWatcher.borrow(watcher: CertificateWatcher) -> ServingCertificates from { watcher } {
+    ServingCertificates { active: watcher.active, control: watcher.control }
+}
+
+priv fn load_watched_pair(cert_file: str, key_file: str, reads: CertificateReads) -> WatchedPair from {}
+    needs { std.sys.Fs } fails { Error } {
+    let _ = reads.attempts.fetch_add(1, .Release)
+    errdefer { let _ = reads.failures.fetch_add(1, .Release) }
+    let cert = std.sys.Fs.read_regular_bounded(cert_file, 4 * 1024 * 1024)
+        ?? fail Error { message: "unable to read serving certificate" }
+    let key = std.sys.Fs.read_regular_bounded(key_file, 4 * 1024 * 1024)
+        ?? fail Error { message: "unable to read serving key" }
+    defer key.zeroize()
+    let identity = tls.ServerIdentity.from_pem(cert, key, [])
+        ?? fail Error { message: "unable to load serving certificate and key" }
+    let leaf = identity.chain[0].clone()
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(leaf.view_of()))
+    // Compare exact PEM bytes, including whitespace, without retaining PEM.
+    let digest = std.crypto.sha256(key)
+    let server = webhook_tls_server(move identity, .Some(0))?
+    WatchedPair { server, key_digest: digest, certificate: ServingCertificate {
+        leaf_der: move leaf, leaf_sha256: move fingerprint, revision: 1,
+    } }
+}
+
+priv fn close_watched_pair(move pair: WatchedPair) {
+    let WatchedPair { server, .. } = move pair
+    tls.TlsServer.close(move server)
+}
+
+pub fn CertificateWatcher.new(cert_file: str, key_file: str) -> CertificateWatcher from {}
+    needs { std.sys.Fs } fails { Error } {
+    let reads = CertificateReads {}
+    let initial = load_watched_pair(cert_file, key_file, reads)?
+    CertificateWatcher { control: CertificateControl { cert_file: cert_file.clone(), key_file: key_file.clone(), reads },
+        active: std.sync.Mutex.new(move initial) }
+}
+
+pub fn CertificateWatcher.close(move watcher: CertificateWatcher) {
+    let CertificateWatcher { active, .. } = move watcher
+    close_watched_pair(std.sync.Mutex.into_inner(move active))
+}
+
+pub fn CertificateWatcher.current(watcher: CertificateWatcher) -> ServingCertificate from {} {
+    watcher.borrow().current()
+}
+
+pub fn CertificateWatcher.refresh(watcher: CertificateWatcher) -> bool needs { std.sys.Fs } fails { Error } {
+    watcher.borrow().refresh()?
+}
+
+pub fn CertificateWatcher.start(watcher: CertificateWatcher, interval_ms: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    watcher.borrow().start(interval_ms)?
+}
+
+pub fn CertificateWatcher.read_counts(watcher: CertificateWatcher) -> (u64, u64) {
+    certificate_counts(watcher.control.reads)
+}
+
+pub fn CertificateWatcher.need_leader_election(_watcher: CertificateWatcher) -> bool { false }
+
+pub fn ServingCertificates.current(watcher: ServingCertificates) -> ServingCertificate from {} {
+    watcher.active.with { mut item => item.certificate.clone() }
+}
+
+/// Counts actual pair reads (including startup) and failures. Busy attempts
+/// read neither file and do not contribute to either count.
+pub fn ServingCertificates.read_counts(watcher: ServingCertificates) -> (u64, u64) {
+    certificate_counts(watcher.control.reads)
+}
+
+pub fn ServingCertificates.need_leader_election(_watcher: ServingCertificates) -> bool { false }
+
+/// Read and validate both paths. A concurrent read fails with CertificateBusy.
+/// Only a changed first DER or key PEM replaces the published pair. Existing
+/// handshakes retain their original identity. If cancellation interrupts
+/// notification after publication, CertificateDelivery reports that boundary.
+pub fn ServingCertificates.refresh(watcher: ServingCertificates) -> bool needs { std.sys.Fs } fails { Error } {
+    if !begin_certificate_read(watcher.control) {
+        fail Error { message: "certificate read in progress", reason: "CertificateBusy" }
+    }
+    defer end_certificate_read(watcher.control)
+    let fresh = load_watched_pair(watcher.control.cert_file, watcher.control.key_file, watcher.control.reads)?
+    defer close_watched_pair(move fresh)
+    let changed = watcher.active.with { mut item =>
+        if item.key_digest == fresh.key_digest && std.bytes.eq(item.certificate.leaf_der.view_of(), fresh.certificate.leaf_der.view_of()) {
+            return false
+        }
+        fresh.certificate.revision = item.certificate.revision.saturating_add(1)
+        std.mem.swap(mut item, mut fresh)
+        true
+    }
+    if changed && watcher.callback is .Some(sink) && sink.send(watcher.current()).is_err() {
+        fail Error { message: "serving certificate published but notification interrupted", reason: "CertificateDelivery" }
+    }
+    changed
+}
+
+/// Poll on the caller's task until cancelled. A single poller is allowed.
+/// Skip busy polls and retain the last good identity on read or parse errors.
+/// Cancellation stops polling without closing the watcher or any listener.
+pub fn ServingCertificates.start(watcher: ServingCertificates, interval_ms: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if interval_ms == 0 || interval_ms > 86_400_000 { fail Error { message: "expected a polling interval from 1 to 86400000 ms" } }
+    if !begin_certificate_poll(watcher.control) { fail Error { message: "certificate polling already active" } }
+    defer end_certificate_poll(watcher.control)
+    loop {
+        std.tasks.sleep(std.time.millis(interval_ms.to_i64())) ?? return
+        try { let _ = watcher.refresh()? } catch {
+            Error { reason: "CertificateDelivery", .. } => fail Error { message: "certificate polling notification interrupted", reason: "CertificateDelivery" },
+            Error { .. } => continue,
+        }
+    }
+}

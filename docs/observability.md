@@ -276,6 +276,10 @@ can borrow their own channel through `manager.watch_errors` to receive
 injects 429, 503 and 410 in sequence, then requires successful reconciliation
 of a newly created resource.
 
+To receive a synchronous callback before retrying an initial LIST or a
+rejected watch, use [informer recovery](cache.md#recover-after-a-list-or-watch-failure).
+Choose one mode per manager.
+
 ## Prometheus metrics and Kubernetes Events
 
 These features are independent and disabled by default. This example
@@ -306,6 +310,49 @@ namespaces, values and error messages never become labels.
 | `mirror_retries_total` | Retries actually scheduled |
 | `mirror_patches_total` | Successful patches and applies, excluding dry runs |
 | `mirror_events_total` | Event outcomes by `result`, either `sent`, `failed` or `dropped` |
+
+### Monitor CPU and memory
+
+With metrics enabled, a manager reports current resident memory on
+supported hosts. CPU accounting is opt-in. The [request controller](../examples/requests/src/main.blood)
+and the [test host’s manager](../cmd/controller-lab/src/main.blood)
+enable both. Each series has one sample without labels, covering every
+controller, client and server task in the process.
+
+| Prometheus series | Interpretation |
+| --- | --- |
+| `process_cpu_seconds_total` | Cumulative user and system CPU seconds. Use `rate(process_cpu_seconds_total[5m])` for the average number of CPU cores consumed. |
+| `process_resident_memory_bytes` | Resident memory at scrape time. Divide by `1024 * 1024` to display MiB. |
+
+To enable CPU collection, run a [ProcessCPUCollector](../pkg/metrics/process_metrics.blood)
+in a task owned by your application. For the live standard library sampler,
+add `ffi: Ffi {}` to the application’s [package manifest](../examples/requests/package.blood)
+and provide `std.os.Libc` alongside the usual services in `main`.
+No custom C symbols or subprocesses are involved. The runtime package
+keeps its existing permissions.
+
+```blood
+let collector = controller_runtime.ProcessCPUCollector.new()
+defer controller_runtime.ProcessCPUCollector.close(move collector)
+let source = collector.source()
+manager.process_cpu = .Some(source)
+scope {
+    let cpu = fork { provide { std.sys.HostTelemetry.Live } { source.serve() } }
+    defer std.tasks.Task.cancel(move cpu)
+    controller_runtime.Manager.serve_requests(move manager, "0")?
+}
+```
+
+Configure `manager.metrics_address` before this block. Only authorized
+metrics scrapes request a sample. A busy or closed channel, or no reply
+within 100 ms, omits the CPU reading for that scrape. Other series
+remain available.
+
+The resident gauge can fall between scrapes and can miss a short spike.
+The [benchmark harness](../BENCHMARKS.md) records peak resident memory
+for a whole run. The [live comparison](../test/integration/envtest_metrics_test.go)
+checks the series against an upstream manager as a controller handles
+creation, requeue and deletion.
 
 ### Export application metrics
 
@@ -411,11 +458,71 @@ counters and leaves the previous certificate in use. With no reload-enabled
 listeners both counters stay at zero. A failed client TLS
 handshake alone is not a serving certificate read error.
 
-The native servers check files on the next handshake after the interval.
-An idle listener may show no new reads until a client connects. Upstream
-can also poll in the background. The [live test](../test/integration/envtest_metrics_tls_test.go)
+The manager checks files on the next handshake after the interval.
+An idle listener may show no new reads until a client connects. For
+background polling, use an [application-owned certificate watcher](webhooks.md#watch-a-serving-certificate).
+Its reads are independent of these manager counters.
+
+The [live test](../test/integration/envtest_metrics_tls_test.go)
 checks that a mismatched key raises both counters and a corrected
 replacement reaches the next authenticated scrape.
+
+### Filter metrics requests
+
+Use `Manager.add_metrics_filter` to apply the same check to `/metrics` and
+every registered diagnostic handler. Configure a dedicated HTTPS metrics
+listener. Each check receives the method, literal path without the query,
+the `verbose` flag and the caller's bearer token. A token is sensitive.
+Keep it out of logs, response bodies and metric labels.
+
+For example, reject requests to one diagnostic endpoint even if the
+scraper has broad RBAC permission.
+
+```blood
+fn restrict_scrapes(request: controller_runtime.MetricsAccess)
+    -> controller_runtime.MetricsDecision {
+    if request.path == "/debug/private" { return .Forbidden }
+    .Proceed
+}
+```
+
+Return `.Some(restrict_scrapes)` from the registered controller's
+`Managed.metrics_filter` resolver for the name `"restricted"`. On a
+manager with controller `"work"`, register the named check as follows.
+
+```blood
+manager.add_metrics_filter("restricted", "work")?
+manager.metrics_auth_filter = true
+```
+
+The controller selects the function. The check applies to all routes on
+the manager’s metrics listener. Register at most 16 checks in execution
+order. Use DNS labels for names and a unique controller and name pair.
+An unknown controller or unresolved check fails registration.
+
+With a filter installed, each request to a protected route needs one
+well-formed Bearer credential even if the listener requires a client
+certificate. Missing, malformed and duplicate credentials get a 401
+before application code runs. The borrowed token can be up to 8,192
+bytes. Keep checks short and use only the request data you need.
+
+The first rejection ends the request. `Unauthorized` returns HTTP 401,
+`Forbidden` returns 403 and `Failure` returns 500. The server never runs
+the protected handler or sends a locally rejected token to Kubernetes.
+
+`Proceed` moves to the next check. With delegated review enabled, a
+request that passes every application check still needs both Kubernetes
+reviews. Without delegation, the application is responsible for
+authentication and authorization. A well-formed token alone does not
+establish an identity.
+
+The [test application](../test/bloodclient/src/metrics_policy.blood)
+shows how to register two filters. Its test tokens only drive the
+fixture. The [local API comparison](../test/integration/envtest_metrics_policy_test.go)
+checks both modes against [Go's metrics server](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/server).
+It verifies that the application can deny a path allowed by RBAC, that
+a denied account cannot get through delegated review and that the
+controller can still read its own ConfigMap.
 
 ### Delegate scrape permissions to Kubernetes
 

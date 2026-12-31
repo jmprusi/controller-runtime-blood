@@ -14,7 +14,7 @@ priv fn webhook_handshake(mut peer: Client, fd: std.os.Fd, server: ServingIdenti
     let seed: [u8; 32] = [0; 32]
     for i in 0..32 { seed[i] = random[i] }
     let tx = std.bytes.Bytes.new()
-    loop (hs: tls.ServerHandshake = start_webhook_handshake(server, seed)) {
+    loop (hs: tls.ServerHandshake = start_webhook_handshake(server, seed)?) {
         let progress = tls.ServerHandshake.step(move hs, mut rx, mut tx)
             ?? fail Error { message: "webhook TLS handshake failed" }
         match move progress {

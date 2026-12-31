@@ -46,8 +46,12 @@ type observedRequests struct {
 }
 
 func (policy observedRequests) runUpstream(ctx context.Context, cfg *rest.Config, ns, address, name string) error {
+	return policy.runWithMetrics(ctx, cfg, ns, name, metrics.Options{BindAddress: address})
+}
+
+func (policy observedRequests) runWithMetrics(ctx context.Context, cfg *rest.Config, ns, name string, opts metrics.Options) error {
 	m, err := manager.New(cfg, manager.Options{
-		HealthProbeBindAddress: "0", Metrics: metrics.Options{BindAddress: address},
+		HealthProbeBindAddress: "0", Metrics: opts,
 		Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}},
 	})
 	if err != nil {
@@ -140,11 +144,39 @@ func histogramBounds(t *testing.T, h *dto.Histogram) []float64 {
 
 func readControllerScrape(t *testing.T, client *http.Client, address, name string) (reconcileScrape, bool) {
 	t.Helper()
-	s := reconcileScrape{Types: map[string]string{}, Values: map[string]float64{}}
 	all, ok := readPrometheus(t, client, address)
 	if !ok {
-		return s, false
+		return reconcileScrape{}, false
 	}
+	return controllerSample(t, all, name), true
+}
+
+// Process values vary across scrapes and runtimes. Verify the units,
+// series types and monotonic counter independently of controller labels.
+func checkProcessScrape(t *testing.T, all map[string]*dto.MetricFamily, previous float64) float64 {
+	t.Helper()
+	sample := func(name string, kind dto.MetricType, help string) *dto.Metric {
+		t.Helper()
+		f := all[name]
+		if f == nil || f.GetType() != kind || f.GetHelp() != help || len(f.GetMetric()) != 1 || len(f.Metric[0].Label) != 0 {
+			t.Fatalf("expected one unlabelled %s sample of type %v with upstream units", name, kind)
+		}
+		return f.Metric[0]
+	}
+	cpu := sample("process_cpu_seconds_total", dto.MetricType_COUNTER, "Total user and system CPU time spent in seconds.").GetCounter().GetValue()
+	rss := sample("process_resident_memory_bytes", dto.MetricType_GAUGE, "Resident memory size in bytes.").GetGauge().GetValue()
+	if math.IsNaN(cpu) || math.IsInf(cpu, 0) || cpu < previous {
+		t.Fatalf("invalid CPU time %g after %g seconds", cpu, previous)
+	}
+	if !(rss > 0) || math.IsInf(rss, 0) || math.Trunc(rss) != rss {
+		t.Fatalf("invalid resident size %g bytes", rss)
+	}
+	return cpu
+}
+
+func controllerSample(t *testing.T, all map[string]*dto.MetricFamily, name string) reconcileScrape {
+	t.Helper()
+	s := reconcileScrape{Types: map[string]string{}, Values: map[string]float64{}}
 	for _, suffix := range []string{"active_workers", "max_concurrent_reconciles", "reconcile_total", "reconcile_errors_total", "reconcile_timeouts_total", "terminal_reconcile_errors_total", "reconcile_time_seconds"} {
 		f := all["controller_runtime_"+suffix]
 		if f == nil {
@@ -187,7 +219,7 @@ func readControllerScrape(t *testing.T, client *http.Client, address, name strin
 			}
 		}
 	}
-	return s, true
+	return s
 }
 
 func metricsListener(t *testing.T) (string, *http.Client) {
@@ -233,6 +265,7 @@ func runControllerMetrics(t *testing.T, cfg *rest.Config, binary string, poll bo
 	}, upstream)
 	defer run.stop(t)
 	var samples []reconcileScrape
+	var cpu float64
 	result := "requeue_after"
 	if poll {
 		result = "requeue"
@@ -241,10 +274,12 @@ func runControllerMetrics(t *testing.T, cfg *rest.Config, binary string, poll bo
 		t.Helper()
 		var snapshot reconcileScrape
 		awaitOperator(t, run, phase, func() (bool, string) {
-			s, ok := readControllerScrape(t, httpClient, address, name)
+			all, ok := readPrometheus(t, httpClient, address)
 			if !ok {
 				return false, "listener not ready"
 			}
+			cpu = checkProcessScrape(t, all, cpu)
+			s := controllerSample(t, all, name)
 			snapshot = s
 			return s.Observations == uint64(len(samples)+1) && s.Values["active_workers"] == 0 &&
 				s.Values["reconcile_total/success"] == float64(len(samples)) && s.Values["reconcile_total/"+result] == 1, fmt.Sprintf("scrape %+v", s)

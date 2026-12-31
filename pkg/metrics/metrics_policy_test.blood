@@ -1,0 +1,110 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv struct FilterPolicy {}
+impl Reconciler for FilterPolicy {}
+impl Managed for FilterPolicy {
+    fn predicate(r: FilterPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn metrics_filter(r: FilterPolicy, name: str) -> Option<fn(MetricsAccess) -> MetricsDecision> {
+        if name == "token" { return .Some(filter_test_token) }
+        if name == "path" { return .Some(filter_test_path) }
+        if name.starts_with("test-") { return .Some(filter_test_deny) }
+        .None
+    }
+}
+
+priv fn filter_test_token(request: MetricsAccess) -> MetricsDecision {
+    if request.method != "GET" || request.bearer == "failure" { return .Failure }
+    if request.bearer == "expired" { return .Unauthorized }
+    .Proceed
+}
+
+priv fn filter_test_path(request: MetricsAccess) -> MetricsDecision {
+    if request.path != "/metrics" || request.verbose { return .Forbidden }
+    .Proceed
+}
+
+priv fn filter_test_deny(request: MetricsAccess) -> MetricsDecision { .Forbidden }
+
+priv fn filter_manager() -> Manager<FilterPolicy> from {} fails { Error } {
+    let m = Manager.new<FilterPolicy>()
+    m.register("reader", Registration.requests("8001", Resource { version: "v1", kind: "Pod", ns: "dev" }, ""), FilterPolicy {})?
+    move m
+}
+
+test "metrics policy requires dedicated TLS and bounded ordered registration" {
+    let m = filter_manager()?
+    assert metrics_security(m, 0, 0)?.is_none()
+    assert (try m.add_metrics_filter("token", "missing")).is_err()
+    assert (try m.add_metrics_filter("missing", "reader")).is_err()
+    assert (try m.add_metrics_filter("test-Invalid", "reader")).is_err()
+    m.add_metrics_filter("token", "reader")?
+    assert (try m.add_metrics_filter("token", "reader")).is_err()
+    for i in 1..16 { m.add_metrics_filter("test-$i", "reader")? }
+    assert (try m.add_metrics_filter("path", "reader")).is_err()
+    assert metrics_filters(m)?.len() == 16
+    assert (try metrics_security(m, 8080, 0)).is_err()
+    assert (try metrics_security(m, 8080, 8001)).is_err()
+    m.metrics_tls = MetricsTLS { cert_file: "test-cert", key_file: "test-key" }
+    assert (try metrics_security(m, 8001, 8001)).is_err()
+    assert (try metrics_security(m, 0, 0)).is_err()
+    assert metrics_security(m, 8080, 8001)?.is_some()
+    m.metrics_auth_filter = true
+    assert metrics_security(m, 8080, 8001)?.is_some()
+}
+
+test "metrics policy rejects bad credentials first and supplies only parsed context to ordered checks" {
+    let m = filter_manager()?
+    m.add_metrics_filter("token", "reader")?
+    m.add_metrics_filter("path", "reader")?
+    let filters = metrics_filters(m)?
+    let path = "/debug/private"
+    let headers = ScrapeHeaders {}
+    assert filter_scrape(filters, headers, path, path) is .Unauthorized
+    for invalid in ["Basic xyz", "Bearer a b", "Bearer a,b", "Bearer ==", "Bearer"] {
+        let bad = ScrapeHeaders {}
+        scrape_header(mut bad, "Authorization: $invalid")
+        assert filter_scrape(filters, bad, path, path) is .Unauthorized
+    }
+    scrape_header(mut headers, "Authorization: Bearer failure")
+    assert filter_scrape(filters, headers, path, path) is .Failure
+    scrape_header(mut headers, "AUTHORIZATION: Bearer hidden")
+    assert filter_scrape(filters, headers, path, path) is .Unauthorized
+    let valid = ScrapeHeaders { seen: true, token: "reader" }
+    assert filter_scrape(filters, valid, path, path) is .Forbidden
+    assert filter_scrape(filters, valid, "/metrics", "/metrics?verbose=secret") is .Forbidden
+    assert filter_scrape(filters, valid, "/metrics", "/metrics?name=verbose") is .Proceed
+    let expired = ScrapeHeaders { seen: true, token: "expired" }
+    assert filter_scrape(filters, expired, path, path) is .Unauthorized
+    let reversed = filter_manager()?
+    reversed.add_metrics_filter("path", "reader")?
+    reversed.add_metrics_filter("token", "reader")?
+    assert filter_scrape(metrics_filters(reversed)?, expired, path, path) is .Forbidden
+}
+
+test "metrics policy covers only registered GET routes with no credential or query reflection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed,
+              std.tasks.PoolTasks, BuiltinChecks } {
+        let m = filter_manager()?
+        m.add_metrics_filter("token", "reader")?
+        m.add_metrics_filter("path", "reader")?
+        add_metrics_target(mut m, "/debug/info", .None)?
+        let filters = metrics_filters(m)?
+        let handlers = metrics_handlers(m)?
+        let lifecycle = managed_lifecycle(m)
+        let routes = Routes { probes: false, metrics: true }
+        let headers = ScrapeHeaders { seen: true, token: "secret" }
+        let reply = protected_probe_reply("GET /debug/info?verbose=private HTTP/1.1", lifecycle, routes,
+            0, handlers, filters, headers, .None)
+        assert reply.starts_with("HTTP/1.1 403 ") && reply.ends_with("Content-Length: 0\r\n\r\n")
+        assert !reply.contains("secret") && !reply.contains("private") && !reply.contains("controller")
+        assert protected_probe_reply("GET /debug/other HTTP/1.1", lifecycle, routes,
+            0, handlers, filters, headers, .None).starts_with("HTTP/1.1 404 ")
+        assert protected_probe_reply("POST /metrics HTTP/1.1", lifecycle, routes,
+            0, handlers, filters, headers, .None).starts_with("HTTP/1.1 405 ")
+        assert protected_probe_reply("GET /metrics HTTP/1.1", lifecycle, routes,
+            0, handlers, filters, ScrapeHeaders {}, .None).starts_with("HTTP/1.1 401 ")
+        assert protected_probe_reply("GET /metrics HTTP/1.1", lifecycle, routes,
+            0, handlers, filters, headers, .None).starts_with("HTTP/1.1 200 ")
+    }
+}

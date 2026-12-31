@@ -91,6 +91,37 @@ func (c *testCluster) scraper(t *testing.T, name string) *rest.Config {
 	return &rest.Config{Host: c.cfg.Host, TLSClientConfig: rest.TLSClientConfig{CAData: c.cfg.CAData}, BearerToken: token.Status.Token}
 }
 
+func allowMetricsReviews(t *testing.T, c *testCluster) {
+	t.Helper()
+	rules := []rbac.PolicyRule{
+		{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"}, Verbs: []string{"create"}},
+		{APIGroups: []string{"authorization.k8s.io"}, Resources: []string{"subjectaccessreviews"}, Verbs: []string{"create"}},
+	}
+	c.bindMetricsRole(t, "greeting-worker", rules...)
+	for _, r := range rules {
+		awaitMetricsPermission(t, c.cfg, &access.ResourceAttributes{Verb: "create", Group: r.APIGroups[0], Resource: r.Resources[0]}, true)
+	}
+}
+
+func secureMetricsListener(t *testing.T) (string, string, *http.Client) {
+	t.Helper()
+	address, unused := metricsListener(t)
+	unused.CloseIdleConnections()
+	ca, issue := rotationIssuer(t)
+	leaf := issue(t)
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	checkAPI(t, os.WriteFile(cert, leaf.cert, 0600))
+	checkAPI(t, os.WriteFile(key, leaf.key, 0600))
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("invalid fixture CA")
+	}
+	cli := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}, Timeout: 4 * time.Second}
+	t.Cleanup(cli.CloseIdleConnections)
+	return address, dir, cli
+}
+
 func TestKubernetesMetricsAuthorization(t *testing.T) {
 	cfg, _ := startControlPlane(t)
 	const (
@@ -105,14 +136,7 @@ func TestKubernetesMetricsAuthorization(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			c := provisionOperator(t, cfg, "delegated-"+binary)
-			rules := []rbac.PolicyRule{
-				{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"}, Verbs: []string{"create"}},
-				{APIGroups: []string{"authorization.k8s.io"}, Resources: []string{"subjectaccessreviews"}, Verbs: []string{"create"}},
-			}
-			c.bindMetricsRole(t, "greeting-worker", rules...)
-			for _, r := range rules {
-				awaitMetricsPermission(t, c.cfg, &access.ResourceAttributes{Verb: "create", Group: r.APIGroups[0], Resource: r.Resources[0]}, true)
-			}
+			allowMetricsReviews(t, c)
 			ok, denied := c.scraper(t, "prometheus"), c.scraper(t, "unprivileged")
 			binding := c.bindMetricsRole(t, "prometheus", rbac.PolicyRule{NonResourceURLs: []string{"/metrics"}, Verbs: []string{"get"}})
 			awaitMetricsPermission(t, ok, nil, true)
@@ -127,20 +151,8 @@ func TestKubernetesMetricsAuthorization(t *testing.T) {
 			// The gateway rejects requests authenticated as anyone other
 			// than the operator and records only paths and HTTP methods.
 			trace, front := proxyKubeconfigProtocol(t, c, true)
-			address, unused := metricsListener(t)
-			unused.CloseIdleConnections()
-			ca, issue := rotationIssuer(t)
-			leaf := issue(t)
-			dir := t.TempDir()
+			address, dir, cli := secureMetricsListener(t)
 			cert, key := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
-			checkAPI(t, os.WriteFile(cert, leaf.cert, 0600))
-			checkAPI(t, os.WriteFile(key, leaf.key, 0600))
-			roots := x509.NewCertPool()
-			if !roots.AppendCertsFromPEM(ca) {
-				t.Fatal("invalid fixture CA")
-			}
-			cli := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}, Timeout: 4 * time.Second}
-			defer cli.CloseIdleConnections()
 			args := []string{"kubeconfig", c.ns, "--kubeconfig-server-options", "--http2", "--watch", "--conditions", "--workers=4",
 				"--metrics-bind-address=" + address, "--metrics-tls-cert-file=" + cert, "--metrics-tls-key-file=" + key, "--metrics-auth-filter",
 				"--metrics-info-path=" + infoPath, "--metrics-info-path=" + privatePath}

@@ -1,0 +1,128 @@
+namespace controller_runtime
+
+test "static mapper survives invalidation and expiry without discovering missing groups or aliases" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let mapper = mapper_fixture()?
+        api.use_mapper(mapper)?
+        api.set_refresh_on_miss(true)
+        api.set_discovery_ttl(1)
+        assert api.resolve_kind(MAPPER_GROUP, "Member", "")?.version == "v1"
+        assert api.resource_for(RESTResource { group: MAPPER_GROUP, resource: "person" })?.version == "v1"
+        assert api.rest_mapping(MAPPER_GROUP, "Policy", [])?.version == "v1beta1"
+        api.invalidate_group(MAPPER_GROUP)
+        assert api.rest_mapping(MAPPER_GROUP, "Member", ["missing", "v1beta1"])?.version == "v1beta1"
+        api.invalidate_discovery("v1")
+        assert api.kind_for(RESTResource { resource: "endpoints" })?.kind == "Endpoints"
+        expire_discovery_at(mut api, 2000000)
+        assert api.resource_singularizer(live_query("people"))? == "person"
+        let unknown: Option<RESTMapping> = try api.kind_for(live_query("unknown"))
+        assert unknown.is_none()
+        let refresh: Option<DiscoveryRefresh> = try api.refresh_aggregated_discovery()
+        assert refresh.is_none()
+        let no_group: Option<RESTMapping> = try api.resolve_kind("other.example", "Member", "")
+        assert no_group.is_none()
+        let no_version: Option<RESTMapping> = try api.rest_mapping("other.example", "Member", ["v1"])
+        assert no_version.is_none()
+        for resource in [Resource { version: "v1", kind: "Secret" },
+            Resource { version: "unregistered/v1", kind: "Member" },
+            Resource { version: "$MAPPER_GROUP/v2", kind: "Member" }] {
+            let miss: Option<Option<Object>> = try api.get_object(resource, "alice")
+            assert miss.is_none()
+        }
+        let cached = RESTMapper.new()
+        cached.add_cached(api, "$MAPPER_GROUP/v1", true)?
+        api.use_mapper(cached)?
+        let old_policy: Option<RESTMapping> = try api.resolve_kind(MAPPER_GROUP, "Policy", "")
+        assert old_policy.is_none()
+        assert (try api.use_mapper(RESTMapper.new())).is_err()
+        assert api.resolve_kind(MAPPER_GROUP, "Member", "")?.resource == "people"
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "static mapper retains subresource GVK scope and verb checks including a bound namespace" {
+    let raw = MAPPER_STABLE.replace(r#""kind":"Scale""#, r#""kind":"Scale","verbs":["get"]"#)
+    let mapper = RESTMapper.new()
+    mapper.add_discovery(raw, true)?
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.use_mapper(mapper)?
+        api.defaults.ns = "dev"
+        let op = Operation { version: "$MAPPER_GROUP/v1", kind: "Member", name: "alice", verb: "get", subresource: "scale" }
+        let (bound, target) = resolve_bound(mut api, op)?
+        assert bound.ns == "dev" && target.path == "/apis/$MAPPER_GROUP/v1/namespaces/dev/people/alice/scale"
+        assert target.kind == "Scale" && target.version == "autoscaling/v1"
+        op.verb = "patch"
+        let patch: Option<(Operation, ResourceTarget)> = try resolve_bound(mut api, op)
+        assert patch.is_none()
+        op.subresource = "missing"
+        api.set_refresh_on_miss(true)
+        let missing: Option<(Operation, ResourceTarget)> = try resolve_bound(mut api, op)
+        assert missing.is_none()
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "static mapper validates subresource routes and rejects unsafe or inconsistent snapshots atomically" {
+    let target = Resource { version: "$MAPPER_GROUP/v1", kind: "Member", ns: "dev" }
+    let reg = Registration.requests("8001", target, "")
+    reg.use_mapper(mapper_fixture()?)?
+    let fingerprint = reg.mapper.fingerprint.clone()
+    assert !fingerprint.is_empty()
+    for path in ["people/../secrets", "people/%2f", "people/", "people/scale", "people/status?watch", "unknown/status"] {
+        let mapper = RESTMapper.new()
+        mapper.add_discovery(MAPPER_STABLE.replace("people/status", path), true)?
+        assert (try reg.use_mapper(mapper)).is_err()
+        assert reg.mapper.fingerprint == fingerprint
+    }
+    let many = RESTMapper.new()
+    for n in 0..65 {
+        many.add_discovery(MAPPER_BETA.replace("v1beta1", "v$n"), false)?
+    }
+    assert (try reg.use_mapper(many)).is_err()
+    assert reg.mapper.fingerprint == fingerprint
+}
+
+test "static mapper stays local to the pool template and isolates dynamic and shared feeds" {
+    let target = Resource { version: "$MAPPER_GROUP/v1", kind: "Member", ns: "dev" }
+    let config = Registration.requests("8001", target, "")
+    let mapper = mapper_fixture()?
+    config.use_mapper(mapper)?
+    let base = Endpoint { authority: "fixture", addresses: [], token: "", config: .None, mapper: config.mapper.clone(), mapper_locked: true }
+    let source = Binding { resource: target, collection: "/apis/$MAPPER_GROUP/v1/namespaces/dev/people", legacy: false, endpoint: base }
+    let first = physical_feed_key(source, 0, "dev", "", WatchSelectors {}, CacheProjection {}, true)?
+    let changed = RESTMapper.new()
+    changed.add_discovery(MAPPER_STABLE, true)?
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let child = dynamic_binding(source, Resource { version: "v1", kind: "Human" })?
+        assert child.collection == "/api/v1/people"
+        let session = worker_client([source.clone()])
+        defer ApiClient.close(move session)
+        assert (try session.use_mapper(changed)).is_err()
+        assert session.resolve_kind(MAPPER_GROUP, "Policy", "")?.resource == "policies"
+        let template = pool_template()
+        defer ApiClient.close(move template)
+        template.use_mapper(mapper)?
+        let pool = template.pool(2)?
+        defer ApiClientPool.close(move pool)
+        template.use_mapper(changed)?
+        for n in 0..2 {
+            assert pool.with_client<bool> { mut member =>
+                let value: Option<RESTMapping> = try member.resolve_kind(MAPPER_GROUP, "Policy", "")
+                (try member.use_mapper(changed)).is_err() && value is .Some(found) && found.version == "v1beta1"
+            }?
+        }
+        let absent: Option<RESTMapping> = try template.resolve_kind(MAPPER_GROUP, "Policy", "")
+        assert absent.is_none()
+    }
+    source.endpoint.mapper = fixed_mapper(changed)?
+    let second = physical_feed_key(source, 0, "dev", "", WatchSelectors {}, CacheProjection {}, true)?
+    assert !same_credentials(first, second) && first != second
+}

@@ -1,0 +1,66 @@
+namespace controller_runtime
+
+priv fn process_fixture(cpu_ns: Option<u64>, rss: Option<u64>) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    process_metrics(mut out, cpu_ns, rss)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "process metrics expose unlabelled integer bytes and exact fractional CPU seconds" {
+    let expected = "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.\n# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 12.0034\n# HELP process_resident_memory_bytes Resident memory size in bytes.\n# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 32165498\n"
+    assert process_fixture(.Some(12_003_400_000), .Some(32_165_498)) == expected
+    assert process_fixture(.Some(1), .None).ends_with("process_cpu_seconds_total 0.000000001\n")
+    assert process_fixture(.Some(1_000_000_000), .None).ends_with("process_cpu_seconds_total 1\n")
+    let largest = process_fixture(.Some(std.u64.MAX), .Some(std.u64.MAX))
+    assert largest.contains("\nprocess_cpu_seconds_total 18446744073.709551615\n")
+    assert largest.ends_with("process_resident_memory_bytes 18446744073709551615\n")
+}
+
+test "process metrics omit unavailable families independently and preserve existing samples" {
+    assert process_fixture(.None, .None).is_empty()
+    assert process_fixture(.None, .Some(0)).is_empty()
+    let memory = process_fixture(.None, .Some(1))
+    assert !memory.contains("process_cpu") && memory.ends_with("process_resident_memory_bytes 1\n")
+    let cpu = process_fixture(.Some(1), .None)
+    assert !cpu.contains("process_resident") && cpu.contains("process_cpu_seconds_total")
+    let out = std.bytes.Bytes.new()
+    out.push_str("mirror_manager_leader 1\n")
+    process_metrics(mut out, .None, .None)
+    assert std.bytes.Bytes.into_str(move out)? == "mirror_manager_leader 1\n"
+}
+
+priv layer ProcessTestHost: std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot { std.sys.TelemetrySnapshot { proc_cpu_ns: 0 } }
+}
+
+test "process metrics borrowed CPU source reports initial zero then omits on shutdown" {
+    let collector = ProcessCPUCollector.new()
+    defer ProcessCPUCollector.close(move collector)
+    let source = collector.source()
+    let manager = Manager.operators()
+    manager.process_cpu = .Some(source)
+    let state = managed_lifecycle(manager)
+    state.process_cpu = manager.process_cpu
+    provide { std.tasks.PoolTasks, BuiltinChecks } {
+        scope {
+            let worker = fork { provide { ProcessTestHost } { source.serve() } }
+            defer std.tasks.Task.cancel(move worker)
+            let request = "GET /metrics HTTP/1.1"
+            let routes = Routes { probes: true, metrics: true }
+            assert !checked_probe_reply(request, state, routes, .Some(403), 0, []).contains("process_")
+            assert !probe_reply("GET /healthz HTTP/1.1", state, routes).contains("process_")
+            let text = checked_probe_reply(request, state, routes, .Some(200), 0, [])
+            assert text.contains("\nprocess_cpu_seconds_total 0\n")
+            assert text.contains("mirror_manager_leader 1\n")
+        }
+        assert !metrics_text(state).contains("process_cpu_seconds_total")
+    }
+}
+
+test "process metrics inactive sampler times out then skips its full queue" {
+    let collector = ProcessCPUCollector.new()
+    defer ProcessCPUCollector.close(move collector)
+    let source = collector.source()
+    assert read_process_cpu(.Some(source)).is_none()
+    assert read_process_cpu(.Some(source)).is_none()
+}

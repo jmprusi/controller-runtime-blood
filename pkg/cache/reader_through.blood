@@ -111,6 +111,7 @@ priv fn bound_api(reader: CacheReader, worker: Option<ReadWorker>) -> bool {
     if identity.id != reader.id { return false }
     let auth = reader.feeds.dynamic.keys[reader.id]
     let endpoint = identity.endpoint
+    endpoint.mapper.fingerprint == auth.mapper_identity &&
     endpoint.subject.fingerprint == auth.subject_identity &&
     endpoint.client_files == auth.client_files && endpoint.client_identity == auth.client_identity && endpoint.http2 == auth.http2 && endpoint.authority == auth.endpoint && endpoint.proxy == auth.proxy &&
         endpoint.proxy_identity == auth.proxy_identity && endpoint.base_path == auth.base_path && endpoint.server_name == auth.server_name &&

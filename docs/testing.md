@@ -10,15 +10,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,882 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 1,102 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,884 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 1,132 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 71 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 258 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
-| [Go reference](../test/reference/) | 823 | Reference behavior and SDK comparisons for typed operations, caches, queues, admission, validation, warnings, client pools and protobuf bindings |
+| [Extracted SDK](../scripts/test-package.sh) | 288 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
+| [Go reference](../test/reference/) | 839 | Reference behavior and SDK comparisons for typed operations, caches, queues, admission, validation, warnings, client pools and protobuf bindings |
 | [Standalone queues](../scripts/test-contract.py) | 304 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 378 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Full local API server run | 602 | 597 Kubernetes cases including 50 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
+| Full local API server run | 613 | 608 Kubernetes cases including 50 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 648 in each direction | Encode and decode empty and populated examples of each of 324 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -99,6 +99,9 @@ standalone example, documentation and packages without Go. Use `make test-live-b
 disposable API server. The [comparison harness](../test/) is separate.
 
 Run `make test` with Go 1.26 or newer, Python 3.9 or newer, Make and a native linker.
+On macOS keep cgo enabled for the Go reference and upstream tests. The
+Prometheus client uses it to read resident memory. Blood reads CPU and
+memory through its own standard library.
 The first build uses curl, tar, patch and a SHA-256 utility to install the pinned
 [Blood 0.0.25 compiler](../scripts/setup-blood.sh) and the matching
 [native TLS, HTTP, YAML and protobuf sources](../scripts/setup-packages.sh) under `.tools/`. Both archives
@@ -116,6 +119,7 @@ nor client needs curl at runtime.
 | `make test-live-blood` | Start Kubernetes with the native launcher and verify the resulting writes |
 | `make lint` | Check the Blood workspace for warnings |
 | `make test-package` | Compare archive checksums across builds and compile the extracted SDK offline |
+| `make check-release` | Recheck both archives and compare the source archive with the staged Git tree, including file modes |
 | `make test-sdk-contract` | Compile the reference and all SDK adapters together, check Go included every contract file, then reject skips or duplicate test names |
 | `make test-go` | Build and test the Go reference |
 | `make test-race` | Check Go and the shared suite for races, including subprocesses expected to fail |
@@ -170,7 +174,7 @@ nor client needs curl at runtime.
 | `make test-assignments` | Check shared-cache projection, typed priority ordering, worker conflicts and shutdown |
 | `make test-leader-metrics` | Check the leader gauge in standby and after acquisition |
 | `make test-snapshot` | Check duplicate revisions, paging and expiry in one-shot cached runs |
-| `make test-metrics` | Compare REST calls, controller results, queue metrics and webhook telemetry on both hosts |
+| `make test-metrics` | Compare process CPU and resident memory, REST calls, controller results, queue metrics and webhook telemetry on both hosts |
 | `make test-webhook-metrics` | Check registered routes, HTTP codes, in-flight requests and serving certificate reads |
 | `make test-workqueue-metrics` | Check priority and aggregate depth, concurrent FIFO and priority drivers, worker timing and retries |
 | `make test-logs` | Check Pod logs, follow streams, per-key and per-controller logging plans and watch recovery records |
@@ -178,11 +182,14 @@ nor client needs curl at runtime.
 | `make test-client-cert` | Verify TLS client authentication, key and certificate errors, renewal and identity selection |
 | `make test-webhook-client-auth` | Require client certificates on standalone and cohosted webhooks |
 | `make test-admission-target` | Compare strict admission routing on Deployment scale updates with the upstream webhook |
+| `make test-warning-callback` | Compare synchronous delivery of API warnings and nested handler scopes with client-go |
 | `make test-api-warnings` | Check manager subscriptions and compare plain and RFC 2047 response warnings over HTTP/1.1 and HTTP/2 |
 | `make test-field-validation` | Compare field-validation query parameters on live loopback HTTP requests with the upstream client |
 | `make test-token-review` | Exercise the TokenReview handler with synthetic credentials and compare the responses to upstream |
 | `make test-webhook-tools` | Check HTTP context, routing, custom replies, started checks, warnings and audit annotations |
 | `make test-metrics-tls` | Check HTTPS metrics, client certificates, reload counters, failed rotations and delegated scrape permissions |
+| `make test-certwatcher` | Compare callback delivery, failed replacements and cancellation with the Go watcher. Verify the served leaf over TLS on loopback. |
+| `make test-metrics-policy` | Compare application filters on metrics and diagnostic routes with a Go metrics server |
 | `make test-webhook` | Test admission, conversion, Service identity, Secret rotation, standby and shutdown over native TLS |
 | `make test-webhookcert` | Verify offline certificate issuance, permissions, expiry and Service DNS names |
 | `make test-selectors` | Check manager, kind and namespace defaults, server filters, per-controller notifications and local cache selectors |
@@ -194,6 +201,8 @@ nor client needs curl at runtime.
 | `make test-client` | Run the discovery, resource, watch and TLS cases on both binaries |
 | `make test-manager` | Check controller isolation, discovery, owner routing, probes, shutdown, election, metrics and Events on both binaries |
 | `make test-dynamic` | Check on-demand discovery, combined name and field subscriptions, index updates, readiness and eviction |
+| `make test-reflector-recovery` | Compare error callbacks, list retries and watch recovery against the upstream informer |
+| `make test-static-mapper` | Use a fixed set of resource mappings with discovery blocked. Exercise an irregular plural, cluster-scoped reads and a status conflict. |
 | `make test-scoped-cache` | Check standalone cache startup, indexing, recovery after an expired watch and shutdown without a controller |
 | `make test-cache-projection` | Compare read-only projections with upstream cached Get and List across two namespaces, including indexed queries and limits |
 | `make test-reader` | Check cached lookups, computed indexes, on-demand reads and explicit live bypass |
@@ -201,6 +210,7 @@ nor client needs curl at runtime.
 | `make test-informers` | Test shared sources, independent queues, indexed event mapping and watch recovery |
 | `make test-results` | Check scheduled verification, backoff, terminal errors and shutdown with pending timers |
 | `make test-warmup` | Check standby source sync, changes before takeover, election gates and cleanup |
+| `make test-fake-election` | Compare a controllable in-memory election lock with the upstream fake and check blocked acquisition and renewal |
 | `make test-election` | Check Lease acquisition, renewal, loss, release after a shutdown timeout and handoff between replicas |
 | `make test-observability` | Check manager warning codes, Prometheus metrics, Event contents and slow or unavailable Event receivers |
 | `make test-reconcile` | Check the discovered controller path in both languages and run the Blood unit tests |

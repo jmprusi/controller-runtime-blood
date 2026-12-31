@@ -231,12 +231,12 @@ priv fn list_reader(store: ReaderStore, query: CacheQuery) -> Vec<Object> from {
 }
 
 priv fn list_scoped(store: ReaderStore, id: u64, ns: str, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
-    list_detached_after(store, id, ns, query, 0)?
+    project_rows_after<Object>(store, id, ns, query, 0, detached_row)?
 }
 
-priv fn list_detached_after(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64)
-    -> Vec<Object> from {} fails { Error } {
-    let ProjectedPage { rows, .. } = move list_scoped_after<Object>(store, id, ns, query, used, detached_row, false)?
+priv fn project_rows_after<T: std.Storable>(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64,
+    extract: fn(Object) -> T) -> Vec<T> from {} fails { Error } {
+    let ProjectedPage { rows, .. } = move list_scoped_after<T>(store, id, ns, query, used, extract, false)?
     rows
 }
 

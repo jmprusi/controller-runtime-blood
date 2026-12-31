@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := build
 # Compile the complete SDK contract together. A single tag set keeps ordinary
 # tests, race tests and vet in sync while avoiding a build per adapter.
-SDK_TEST_TAGS := admissiontarget,apiwarnings,attachedclient,cacheprojection,fieldvalidation,protobufbinding,scopedcache,typedcreate,typedmerge,typedqueue
+SDK_TEST_TAGS := admissiontarget,apiwarnings,attachedclient,cacheprojection,certwatch,fakeelection,fieldvalidation,metricspolicy,protobufbinding,reflectorrecovery,scopedcache,staticmapper,typedcreate,typedmerge,typedqueue,warningcallback
 
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
@@ -51,6 +51,13 @@ package: setup-blood
 test-package: package
 	./scripts/test-package.sh
 
+# This optional release check needs a reviewed Git index. Normal source
+# and SDK builds also work in exported directories with no Git metadata.
+.PHONY: check-release
+check-release:
+	python3 scripts/release.py --check
+	python3 scripts/check-release.py
+
 # Everything needed by a Blood operator author, including a standalone
 # consumer and a reproducible SDK. No Go command or live cluster is needed.
 verify-blood: build lint test-unit test-minimal standalone test-crdgen test-package
@@ -66,6 +73,7 @@ check-upstream-packages:
 
 verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
+	python3 scripts/test-release.py
 	go -C test mod tidy -diff
 	go -C test mod verify
 	go vet -C test -tags=$(SDK_TEST_TAGS),stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
@@ -115,13 +123,39 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^Test(CertWatcherMetrics|Metrics(TLS|AuthFilter|ExtraHandlers))$$'
 test-metrics-tls: test-go test-unit test-blood
+
+.PHONY: test-certwatcher
+test-certwatcher: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "certwatcher"
+	go test -C test -tags=certwatch -count=1 -v -run '^TestServingWatcher' ./reference
+
+.PHONY: test-metrics-policy
+test-metrics-policy: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "metrics policy"
+	go test -C test -tags=metricspolicy -count=1 -v -run '^TestMetricsPolicy' ./reference
+
 .PHONY: test-admission-target test-field-validation test-api-warnings test-attached-client test-cache-projection test-scoped-cache
+
+.PHONY: test-reflector-recovery
+test-reflector-recovery: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "reflector recovery"
+	go test -C test -tags=reflectorrecovery -count=1 -v -run '^TestReflectorRecovery' ./reference
+
+.PHONY: test-static-mapper
+test-static-mapper: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "static mapper"
+	go test -C test -tags=staticmapper -count=1 -v -run '^TestStaticMapper' ./reference
 
 test-scoped-cache: bloodclient
 	go test -C test -tags=scopedcache -count=1 -v -run '^TestScopedCache' ./reference
 
 test-cache-projection: bloodclient
 	go test -C test -tags=cacheprojection -count=1 -v -run '^TestCacheProjection' ./reference
+
+.PHONY: test-warning-callback
+test-warning-callback: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "warning callback"
+	go test -C test -tags=warningcallback -count=1 -v -run '^TestWarningCallback' ./reference
 
 test-api-warnings: bloodclient
 	go test -C test -tags=apiwarnings -count=1 -v -run '^Test(Manager)?APIWarnings' ./reference
@@ -272,9 +306,14 @@ test-owns: TEST_FLAGS := -run '^Test(ManagerOwns|ManagerMatchEveryOwner|OwnerVer
 test-manager: TEST_FLAGS := -run '^TestManager'
 test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)'
 test-warmup: test-go test-unit test-blood
+.PHONY: test-fake-election
+test-fake-election: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "fake election"
+	go test -C test -tags=fakeelection -count=1 -v -run '^TestFakeElection' ./reference
+
 test-election: TEST_FLAGS := -run '^Test(ManagerElection|LeaderElection|ControllerElection)'
 test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch|APIWarnings)|ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
-test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-metrics: TEST_FLAGS := -run '^Test(ProcessMetrics|ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
 test-workqueue-metrics: TEST_FLAGS := -run '^Test(WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics)'
 test-metrics test-workqueue-metrics test-webhook-metrics test-leader-metrics: test-go test-unit test-blood
 test-manager test-election test-observability test-owns test-results test-informers test-reader test-dynamic: test-go test-unit test-blood

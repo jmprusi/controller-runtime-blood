@@ -1,6 +1,7 @@
 Package {
     name: "controllerlab",
     entry: "controllerlab.main",
+    ffi: Ffi {},
     caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process],
     deps: [
         Dep { name: "controller_runtime.workqueue", caps: [] },
@@ -8,6 +9,6 @@ Package {
         Dep { name: "greeting", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
         Dep { name: "rollout", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
         Dep { name: "stream", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
-        Dep { name: "requests", caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
+        Dep { name: "requests", allow_ffi: true, caps: [.Env, .Stdio, .Net, .Clock, .Random, .Fs, .Scheduler, .Process] },
     ],
 }

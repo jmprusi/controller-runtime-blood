@@ -151,11 +151,11 @@ priv fn join_handoff(plan: FeedHandoffs, slot: u64) -> Snapshot from {} fails { 
     }
 }
 
-priv fn start_snapshot(plan: Option<view FeedHandoffs>, source: Feed, binding: Binding, transform: LocalTransform)
+priv fn start_snapshot(plan: Option<view FeedHandoffs>, source: Feed, binding: Binding, transform: LocalTransform, mut backoff: ReflectorBackoff)
     -> Snapshot from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Error } {
     if source.follow && source.handoff is .Some(slot) && plan is .Some(h) { return join_handoff(h, slot)? }
-    let result = informer_list(binding, source.selector, transform)?
+    let result = reflector_snapshot(binding, source.selector, transform, "0", mut backoff)?
     seed_handoff(plan, source, result.items, result.version)?
     move result
 }

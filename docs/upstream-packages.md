@@ -34,11 +34,11 @@ for individual features and tests.
 | --- | --- | --- |
 | `client/config` | [`ctrl.Config`](../pkg/ctrl/config.blood) | Select the kubeconfig, in-cluster identity or endpoint explicitly. [Impersonation](client.md#use-a-restricted-identity-from-kubeconfig) is opt-in. Exec plugins are unsupported. |
 | `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes and [receive warnings](client.md#read-kubernetes-api-warnings) on one client or the [whole manager](client.md#receive-manager-warnings). |
-| `client/apiutil` | [Discovery and REST mapping](../pkg/client/apiutil/) | Resolve the group, version, resource and scope before selecting endpoints. |
+| `client/apiutil` | [Discovery and REST mapping](../pkg/client/apiutil/) | Resolve the group, version, resource and scope through discovery or [supply a fixed map](client.md#run-without-discovery). |
 | `client/interceptor` | [Operation interceptors](../pkg/client/interceptor/) | Scope an interceptor to a callback or configure it when the manager makes each worker client. |
 | `scheme` | [`Scheme`](../pkg/client/apiutil/scheme.blood) | Register the versions, defaults and codecs the application needs. |
 | `conversion` | [`Scheme.convert`](../pkg/client/apiutil/scheme.blood) | Supply conversions between versions. For the HTTP review endpoint see `webhook/conversion` below. |
-| `cache` | [`CacheReader`](cache.md) | Configure selectors, indexes and [resync periods by kind and namespace](cache.md#set-cache-resync-periods). Wait for sync and [read selected values](cache.md#read-selected-values-without-copying-the-object) without copying the full object. |
+| `cache` | [`CacheReader`](cache.md) | Configure selectors, indexes and [resync periods by kind and namespace](cache.md#set-cache-resync-periods). Wait for sync and [read selected values](cache.md#read-selected-values-without-copying-the-object) without copying the full object. [Handle list and watch failures](cache.md#recover-after-a-list-or-watch-failure) during recovery. |
 | `cache/cacheapi` | [`CacheInformer`](../pkg/cache/cache_informer.blood), [`CacheListener`](../pkg/cache/cache_listener.blood) | Hold a resource handle while reading it. Stop listeners and release the handle when done. |
 | `event` | [`ObjectEvent`](../pkg/predicate/event_predicates.blood), [`InformerEvent<T>`](../pkg/source/informer_source.blood) | Distinguish initial delivery, ordinary changes and lost objects. For Kubernetes Event writes use `recorder`. |
 | `source` | [Typed sources and informer providers](../pkg/source/) | Attach a producer, a channel or an informer and provide the startup and stop behavior. |
@@ -55,8 +55,8 @@ for individual features and tests.
 | `log/zap` | [Application log consumer](../pkg/log/) | Supply the encoding and destination in the application. Blood has no Zap backend or Zap flag parser. |
 | `metrics` | [Application metrics](observability.md#export-application-metrics) | Define bounded counters, gauges and histograms alongside runtime metrics. |
 | `metrics/server` | [Metrics listener and handlers](../pkg/metrics/metrics_handlers.blood) | Use the manager listener, including optional TLS, and register literal paths. |
-| `metrics/filters` | [Kubernetes authentication and authorization](../pkg/metrics/metrics_auth.blood) | Enable TokenReview and SubjectAccessReview for scrapes. Arbitrary filter chains are unsupported. |
-| `certwatcher` | [Serving identity reload](../pkg/webhook/webhook_reload.blood) | Webhook and metrics servers check for rotation at handshake time. There is no independent file watcher with arbitrary change callbacks. |
+| `metrics/filters` | [Kubernetes authentication and authorization](../pkg/metrics/metrics_auth.blood) | Use TokenReview and SubjectAccessReview for scrapes. [Application filters](observability.md#filter-metrics-requests) can reject a request before either review. |
+| `certwatcher` | [`CertificateWatcher`](webhooks.md#watch-a-serving-certificate) | Register a callback and refresh on demand or poll the pair. Manager listeners check files at handshake time. |
 | `certwatcher/metrics` | [Certificate read counters](observability.md#watch-serving-certificate-reloads) | Monitor reads and failed refreshes across the manager’s reload-enabled webhook and metrics listeners. |
 | `webhook` | [`WebhookServer` and `WebhookMux`](webhooks.md) | Choose the routes and supply the review handler. Check the HTTP and TLS limits. |
 | `webhook/admission` | [`AdmissionTarget.decode`](webhooks.md#match-an-admission-subresource) | Match the submitted kind and REST target separately. Use `admission_request` for simpler same-version policies. |
@@ -72,7 +72,7 @@ for individual features and tests.
 | `client/fake` | [`ApiFake` and `ApiScript`](fake.md) | Use a stateful fake for object changes or an ordered script to verify requests. |
 | `cache/informertest` | [`InformerChannel<T>`](../pkg/source/informer_source.blood) | Feed typed events for routing tests. Use a disposable API for real shared cache behavior. |
 | `controller/controllertest` | [Queue implementations](../pkg/workqueue/) and [informer tests](../pkg/source/informer_source_test.blood) | Exercise the components directly. There is no combined fake controller and informer package. |
-| `leaderelection/fake` | [`ElectionLocks`](../pkg/leaderelection/election_lock.blood) | Supply a test lock to control leadership. The SDK has no ready-made block and unblock fixture. |
+| `leaderelection/fake` | [`FakeElectionLock`](lifecycle.md#test-a-blocked-election) | Block writes to delay startup or cause leadership loss. Keep the fixture alive until the manager stops. |
 | `envtest` | [`controller_runtime.envtest`](envtest.md) | Start a disposable control plane or attach to a dedicated test endpoint. There are no built-in workload controllers. |
 | `envtest/komega` | [Native test example](envtest.md#use-the-test-package) | Assert the results of client calls with Blood tests. The SDK has no Gomega matcher layer. |
 

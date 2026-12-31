@@ -19,6 +19,9 @@ pub trait Managed {
     /// request or object attempt. Workers may call this concurrently.
     /// Keep it fast. A registered static plan overrides this policy.
     fn log_constructor(r: Self, req: LogRequest) -> ReconcileLogPlan from {} { ReconcileLogPlan {} }
+    /// Resolve a named pure authorization check for the manager's metrics
+    /// listener. The resolver is called at registration and per serving task.
+    fn metrics_filter(r: Self, name: str) -> Option<fn(MetricsAccess) -> MetricsDecision> { .None }
     /// Resolve a pure application diagnostic handler for an explicitly registered GET path.
     fn metrics_handler(r: Self, path: str) -> Option<fn(MetricsRequest) -> MetricsResponse> { .None }
     /// Optional pure predicate per static secondary. Called after built-in
@@ -54,6 +57,8 @@ pub struct Manager<R> {
     /// A shared shutdown deadline for watched work and admitted HTTPS requests. Zero disables it.
     pub graceful_shutdown_timeout_ms: u64 = 0,
     pub metrics_address: str = "0",
+    /// Borrow an application-owned sampler for authorized metrics scrapes.
+    pub process_cpu: Option<ProcessCPUSource> = .None,
     /// Publish aggregate workqueue metrics for built-in concurrent queues
     /// on this manager's metrics listener. Custom drivers must opt in.
     pub concurrent_queue_metrics: bool = false,
@@ -63,6 +68,7 @@ pub struct Manager<R> {
     pub concurrent_priority_metrics: bool = false,
     priv application_metrics: Vec<RegisteredMetric> = [],
     priv metrics_targets: Vec<MetricsTarget> = [],
+    priv metrics_filters: Vec<MetricsFilterTarget> = [],
     /// One shared token bucket for ordinary API traffic, including discovery.
     /// Zero QPS disables it. Burst 0 selects 1. Watches and election are exempt.
     pub api_qps: u64 = 0,
@@ -93,6 +99,10 @@ pub struct Manager<R> {
     /// One best-effort report per failed physical watch attempt. Keep the
     /// channel alive through the manager run. Full or closed sinks drop records.
     pub watch_errors: Option<view std.sync.Channel<WatchError>> = .None,
+    /// Opt in to retrying failed LISTs and relisting after a rejected
+    /// WATCH handshake. Static shared list-first informers only. Dynamic
+    /// feeds retain their original bounded retry policy.
+    pub reflector_recovery: Option<ReflectorRecovery> = .None,
     /// Optional per-manager inbox for final Kubernetes response warnings,
     /// including discovery, watches and built-in Lease clients. Keep the
     /// ApiWarnings owner alive through manager shutdown. The agent and
@@ -329,6 +339,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         }
     }
     validate_cache_sync(m)?
+    validate_reflector_recovery(m)?
     validate_sync_policy(m)?
     validate_api_rate(m.api_qps, m.api_burst)?
     if m.api_max_retries > MAX_API_READ_RETRIES || m.api_watch_retries > MAX_API_READ_RETRIES {
@@ -445,6 +456,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
             }
             binding.watch_retries = m.api_watch_retries
             binding.watch_errors = watch_sink(m)
+            binding.reflector = m.reflector_recovery
         }
         bindings.push(move chain)
     }

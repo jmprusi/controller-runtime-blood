@@ -1,0 +1,125 @@
+namespace controller_runtime
+
+priv fn fake_election_config() -> LeaderElection {
+    LeaderElection { ns: "dev", id: "example", identity: "worker", lock: .Custom, duration: 4, deadline: 2, retry: 1 }
+}
+
+priv fn open_fake_election(e: LeaderElection) needs { std.sys.Clock } fails { Error } {
+    let owner = FakeElectionLock.new(e)?
+    FakeElectionLock.close(move owner)
+}
+
+test "fake election requires a valid custom configuration" {
+    provide { std.sys.Clock.Live } {
+        let e = fake_election_config()
+        e.lock = .Lease
+        assert (try open_fake_election(e)).is_err()
+        e.lock = .Custom
+        e.config = .Some(ElectionClientConfig { endpoint: "kubeconfig" })
+        assert (try open_fake_election(e)).is_err()
+        e.config = .None
+        e.retry = e.deadline
+        assert (try open_fake_election(e)).is_err()
+    }
+}
+
+test "fake election blocks writes but retains reads and resumes through voluntary release" {
+    provide { std.sys.Clock.Live } {
+        let e = fake_election_config()
+        let owner = FakeElectionLock.new(e)?
+        defer FakeElectionLock.close(move owner)
+        let control = owner.control()
+        exercise_fake_lock(e, control)?
+    }
+}
+
+test "fake election isolates scopes and rejects malformed records without changing ownership" {
+    provide { std.sys.Clock.Live } {
+        let e = fake_election_config()
+        let owner = FakeElectionLock.new(e)?
+        defer FakeElectionLock.close(move owner)
+        let other = FakeElectionLock.new(e)?
+        defer FakeElectionLock.close(move other)
+        let control = owner.control()
+        other.control().block()
+        exercise_other_lock(e, control, other.control())?
+    }
+}
+
+priv fn exercise_fake_lock(e: LeaderElection, control: FakeElectionControl) needs { std.sys.Clock } fails { Error } {
+    provide { FakeElectionProvider(control.state) } {
+        let seed = control.current()
+        assert seed.holder == e.identity && seed.duration == 1 && seed.transitions == 1
+        assert seed.acquired != seed.renewed
+        assert control.blocked_writes() == 0
+        let write = lease_body(e, .Some(seed.clone()), false, "2026-03-01T10:00:00Z")?
+        let create = lease_body(e, .None, false, "2026-03-01T10:00:00Z")?
+        control.block()
+        control.block()
+        assert (try custom_lock_write(e, create)) is .Err(a) && a.code == 503
+        assert (try custom_lock_write(e, write)) is .Err(b) && b.code == 503
+        let .Some(same) = custom_lock_read(e)? else { assert false; return }
+        assert same.version == seed.version && same.renewed == seed.renewed && control.blocked_writes() == 2
+        control.unblock()
+        assert (try custom_lock_write(e, create)) is .Err(c) && c.code == 409
+        custom_lock_write(e, write)?
+        assert (try custom_lock_write(e, write)) is .Err(d) && d.code == 409
+        let held = control.current()
+        assert held.version != seed.version && held.duration == 4 && held.transitions == 2
+        let renew = lease_body(e, .Some(held.clone()), true, "2026-03-01T10:00:01Z")?
+        control.block()
+        assert (try custom_lock_write(e, renew)) is .Err(err) && err.code == 503
+        assert control.current().version == held.version && control.blocked_writes() == 3
+        control.unblock()
+        custom_lock_write(e, renew)?
+        assert control.current().renewed == "2026-03-01T10:00:01Z"
+        release_custom_lock(e, std.u64.MAX)?
+        let released = control.current()
+        assert released.holder.is_empty() && released.duration == 1 && released.transitions == 2
+        assert control.blocked_writes() == 3 && held.holder == "worker"
+    }
+}
+
+priv fn exercise_other_lock(e: LeaderElection, control: FakeElectionControl, other: FakeElectionControl) fails { Error } {
+    provide { FakeElectionProvider(control.state) } {
+        let invalid = control.current()
+        invalid.duration = 0
+        assert (try ElectionLocks.write(e.ns, e.id, invalid, e.labels)).is_err()
+        assert (try ElectionLocks.read("prod", e.id)).is_err()
+        assert (try ElectionLocks.write(e.ns, "other", control.current(), e.labels)).is_err()
+        assert control.current().version == invalid.version && control.current().duration == 1
+        let updated = ElectionLocks.write(e.ns, e.id, control.current(), e.labels)?
+        assert updated.version != invalid.version && other.current().version == invalid.version
+    }
+}
+
+test "fake election allows only one writer at a shared revision" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let e = fake_election_config()
+        let owner = FakeElectionLock.new(e)?
+        defer FakeElectionLock.close(move owner)
+        contest_fake_revision(e, owner.control())
+    }
+}
+
+priv fn contest_fake_revision(e: LeaderElection, control: FakeElectionControl) needs { std.tasks.Tasks } {
+    let seed = control.current()
+    scope {
+        let competing = fork { fake_writer(e, control, seed, "a") }
+        let second = fake_writer(e, control, seed, "b")
+        let first = std.tasks.Task.join_ok(move competing)
+        assert first != second
+        assert control.current().holder == (if first { "a" } else { "b" })
+    }
+    assert seed.holder == e.identity && seed.version != control.current().version
+}
+
+priv fn fake_writer(e: LeaderElection, control: FakeElectionControl, seed: ElectionRecord, holder: str) -> bool {
+    let next = seed.clone()
+    next.holder = holder.clone()
+    provide { FakeElectionProvider(control.state) } {
+        let result = try ElectionLocks.write(e.ns, e.id, next, e.labels)
+        if result is .Err(err) { assert err.code == 409 }
+        result.is_ok()
+    }
+}

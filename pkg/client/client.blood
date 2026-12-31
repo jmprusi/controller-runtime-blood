@@ -381,6 +381,7 @@ priv fn resolve_target(mut api: ApiClient, op: Operation) -> ResourceTarget from
     fails { Error, std.sys.IoError, std.json.Bad } {
     let prefix = if op.version == "v1" { "/api/v1" } else { "/apis/${op.version}" }
     begin_discovery(mut api)
+    if !api.connection.endpoint.mapper.versions.is_empty() { return fixed_target(mut api, prefix, op)? }
     if cached_resource(api.discovered, prefix, op, api.refresh_on_miss)? is .Some(target) { return move target }
     fetch_resources(mut api, prefix, op.version, op.metadata_only)?
     let .Some(fresh) = api.discovered.get_view(op.version) else { fail Error { message: "missing discovery entry" } }
@@ -390,6 +391,10 @@ priv fn resolve_target(mut api: ApiClient, op: Operation) -> ResourceTarget from
 priv fn fetch_resources(mut api: ApiClient, prefix: str, version: str, metadata_only: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
+    if !api.connection.endpoint.mapper.versions.is_empty() {
+        if !load_static_version(mut api, version)? { fail fixed_miss() }
+        return
+    }
     let reply = api_request(mut api, WireRequest { method: "GET", path: prefix })?
     let data = if metadata_only { checked_metadata_body(move reply)? } else { checked_body(move reply)? }
     let list = decode_discovery(data, version)?

@@ -2,6 +2,7 @@
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
+- [Watch a serving certificate](#watch-a-serving-certificate)
 - [Read admission context and customize the HTTP server](#read-admission-context-and-customize-the-http-server)
 - [Review bearer tokens](#review-bearer-tokens)
 - [Return a custom HTTP response](#return-a-custom-http-response)
@@ -66,6 +67,65 @@ The [API-server test](../test/integration/envtest_webhook_test.go) installs the
 three CRD versions and both admission configurations on an isolated
 control plane. It checks dry-run defaulting, validation, persistence and
 a beta LIST after a write through alpha.
+
+## Watch a serving certificate
+
+Use an application-owned [`CertificateWatcher`](../pkg/certwatcher/watcher.blood)
+to observe renewals while the listener is idle. Construction loads
+and validates the first pair. Read a detached public certificate before
+and after a manual refresh.
+
+```blood
+let owner = controller_runtime.CertificateWatcher.new("tls.crt", "tls.key")?
+defer controller_runtime.CertificateWatcher.close(move owner)
+let initial = owner.current()
+let changed = owner.refresh()?
+let active = owner.current()
+let (reads, failures) = owner.read_counts()
+```
+
+`ServingCertificate` contains the leaf DER, its SHA-256 fingerprint
+and a revision starting at one. A refresh compares the first
+certificate's DER bytes and a digest of the key file's exact PEM bytes.
+It returns `true` when it publishes a replacement. Rewrapping
+the certificate or changing only the rest of the chain leaves the
+current identity in place. Changing the key file's whitespace counts
+as a change if the resulting pair still parses.
+
+If the Secret changes one file at a time, a mismatched pair fails the
+refresh. Existing and new handshakes can still use the last valid
+identity. A later successful refresh makes the replacement available to
+new handshakes. Stopping the poller leaves the current pair available.
+
+Call `owner.start(10000)?` in a cancellable task to poll every ten
+seconds. Set the interval to 1–86,400,000 milliseconds. This checks both
+paths each interval, including after an atomic rename. There is one
+poller per owner. A manual refresh during an active read returns
+`CertificateBusy`. Capture the owner's `read_counts()` separately from
+the manager's [listener counters](observability.md#watch-serving-certificate-reloads).
+
+For notifications, [`with_callback`](../pkg/certwatcher/watcher_callback.blood)
+delivers the current public identity before starting the application
+callback. It lends the application a `ServingCertificates` handle.
+Use this handle for reads, refreshes and polling inside the callback.
+Notifications run in order, outside the identity lock. Use a concurrent
+task scheduler. An inline-only scheduler cannot start the callback
+receiver and registration fails. One additional change can queue while
+the observer runs. A further refresh waits for room. Keep the observer
+short and avoid waiting for a future change in the callback.
+
+To use the cached identity with a [standalone webhook](../pkg/certwatcher/watcher_webhook.blood),
+pass the handle to `server.run_with_watcher(handle)?`. For manual
+refresh without callbacks use `owner.borrow()`. Choose a loopback address,
+matching certificate and key paths and no independent reload interval,
+drain deadline or Service identity. An optional client CA stays pinned.
+Join all users before closing the owner.
+
+Run `make test-certwatcher` to compare the
+[upstream watcher](../test/reference/serving_watcher_test.go) and
+[Blood adapter](../test/bloodclient/src/serving_watcher.blood).
+Each step checks the active leaf on a new loopback TLS connection.
+The manager's `reload_ms` setting still uses demand-driven refresh.
 
 ## Read admission context and customize the HTTP server
 

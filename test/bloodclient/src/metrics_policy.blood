@@ -1,0 +1,66 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct MetricsPolicyInput {
+    @std.Json(rename: "namespace") ns: str,
+    address: str,
+    directory: str,
+    delegate: bool,
+}
+
+// Synthetic policy of the paired HTTPS test. Real applications must verify
+// the presented credential or delegate authentication to Kubernetes.
+priv fn policy_credentials(request: controller_runtime.MetricsAccess) -> controller_runtime.MetricsDecision {
+    if request.bearer == "policy-deny" { return .Forbidden }
+    if request.bearer == "policy-error" { return .Failure }
+    .Proceed
+}
+
+priv fn policy_paths(request: controller_runtime.MetricsAccess) -> controller_runtime.MetricsDecision {
+    if request.path == "/debug/private" { return .Forbidden }
+    .Proceed
+}
+
+priv fn policy_info(request: controller_runtime.MetricsRequest) -> controller_runtime.MetricsResponse {
+    controller_runtime.MetricsResponse { json: true, body: r#"{"runtime":"controller","status":"ok"}"# }
+}
+
+@derive(Copy)
+priv struct MetricsPolicy {}
+impl controller_runtime.Reconciler for MetricsPolicy {}
+impl controller_runtime.Managed for MetricsPolicy {
+    fn predicate(r: MetricsPolicy) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
+
+    fn metrics_filter(r: MetricsPolicy, name: str) -> Option<fn(controller_runtime.MetricsAccess) -> controller_runtime.MetricsDecision> {
+        if name == "credentials" { return .Some(policy_credentials) }
+        if name == "paths" { return .Some(policy_paths) }
+        .None
+    }
+
+    fn metrics_handler(r: MetricsPolicy, path: str) -> Option<fn(controller_runtime.MetricsRequest) -> controller_runtime.MetricsResponse> {
+        if path == "/debug/info" || path == "/debug/private" { return .Some(policy_info) }
+        .None
+    }
+}
+
+priv fn run_metrics_policy(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let opts = std.json.decode<MetricsPolicyInput>(body)?
+    let m = controller_runtime.Manager.new<MetricsPolicy>()
+    m.share_informers = true
+    m.metrics_address = opts.address.clone()
+    m.metrics_tls = controller_runtime.MetricsTLS {
+        cert_file: "${opts.directory}/tls.crt", key_file: "${opts.directory}/tls.key",
+    }
+    m.metrics_auth_filter = opts.delegate
+    let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: opts.ns.clone() }
+    let reg = controller_runtime.Registration.requests("kubeconfig", resource, "")
+    reg.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    m.register("worker", move reg, MetricsPolicy {})?
+    m.add_metrics_handler("/debug/info", "worker")?
+    m.add_metrics_handler("/debug/private", "worker")?
+    m.add_metrics_filter("credentials", "worker")?
+    m.add_metrics_filter("paths", "worker")?
+    provide { ObserveKey } { controller_runtime.Manager.serve_requests(move m, "0")? }
+}

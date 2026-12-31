@@ -12,7 +12,7 @@ priv struct FeedGate {
 // LIST switches the producer to ordinary LIST+WATCH recovery.
 @derive(Copy)
 priv enum FeedPhase { Startup, Replacing, Streaming, Ordinary }
-priv struct FeedCursor { phase: FeedPhase, version: str }
+priv struct FeedCursor { phase: FeedPhase, version: str, opened: bool = false }
 
 priv fn snapshot_pending(cursor: FeedCursor) -> bool {
     cursor.phase is .Startup || cursor.phase is .Replacing

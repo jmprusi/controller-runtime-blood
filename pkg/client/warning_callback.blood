@@ -1,0 +1,92 @@
+namespace controller_runtime
+
+// Each accepted response owns its acknowledgement. Cancelling one caller
+// can never leave a stale permit that lets a later operation run ahead.
+priv linear struct WarningDelivery {
+    entries: Vec<ApiWarning>,
+    finished: std.sync.Sink<()>,
+}
+
+priv fn discard_warning_delivery(move call: WarningDelivery) {
+    let WarningDelivery { finished, .. } = move call
+    std.sync.Sink.release(move finished)
+}
+
+priv fn close_warning_calls(move calls: std.sync.Channel<WarningDelivery>) {
+    std.sync.Channel.close_drain(move calls) { move call => discard_warning_delivery(move call) }
+}
+
+priv fn deliver_api_warnings(target: std.sync.Sink<WarningDelivery>, move entries: Vec<ApiWarning>) -> bool {
+    let startup = entries.is_empty()
+    let done = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move done)
+    let request = WarningDelivery { entries, finished: done.sink() }
+    if move target.send(move request) is .Err(err) {
+        match move err {
+            .Closed { item } => discard_warning_delivery(move item),
+            .Full { item } => discard_warning_delivery(move item),
+        }
+        return false
+    }
+    if startup { return done.recv_timeout(2_000_000_000).is_ok() }
+    done.recv() ?? return false
+    true
+}
+
+priv fn dispatch_warning_callback(calls: std.sync.Channel<WarningDelivery>, token: std.tasks.CancelToken,
+    observe: |move ApiWarning| -> () from {}) needs { std.tasks.Tasks } {
+    defer std.sync.Channel.close(calls)
+    // An inline-only scheduler runs this fork before its caller can send.
+    // Bound the initial exchange. No ordinary delivery uses a timer.
+    let .Ok(start) = move calls.recv_timeout(1_000_000_000) else { return }
+    let _ = start.finished.try_send(())
+    discard_warning_delivery(move start)
+    loop {
+        let row = calls.recv() ?? break
+        let WarningDelivery { entries, finished } = move row
+        defer std.sync.Sink.release(move finished)
+        for notice in move entries {
+            if token.is_cancelled() { return }
+            observe(move notice)
+        }
+        let _ = finished.try_send(())
+    }
+}
+
+/// Observe each accepted Warning value synchronously before continuing a
+/// direct API request, including discovery, individual pages and HTTP errors.
+/// Receives an owned value in wire order. The server controls agent and text,
+/// which may be sensitive. The observer cannot reject a response.
+///
+/// Requires a concurrent scheduler (PoolTasks). Callbacks run in one scoped
+/// task and must cooperate with cancellation. Do not wait on the calling
+/// client. Cancellation can interrupt delivery. Nested scopes replace the
+/// enclosing handler or inbox and restore it even when work fails. A scoped
+/// handler cannot be exported to a pool or a consuming watch. As for
+/// with_interceptor, handle errors in work or return a Result.
+pub fn ApiClient.with_warning_handler<T>(mut api: ApiClient,
+    observe: |move ApiWarning| -> () from {}, work: (mut ApiClient) -> T from {}) -> T from {}
+    needs { std.tasks.Tasks } fails { Error } {
+    let calls = std.sync.Channel.new<WarningDelivery>(1)
+    defer close_warning_calls(move calls)
+    let sink = calls.sink()
+    defer std.sync.Sink.release(move sink)
+    scope {
+        let token = std.tasks.scope_token()
+        let worker = fork { dispatch_warning_callback(calls, token, observe) }
+        defer {
+            std.sync.Channel.close(calls)
+            token.cancel()
+            std.tasks.Task.join_ok(move worker)
+        }
+        if !deliver_api_warnings(sink, []) {
+            fail Error { message: "expected a concurrent task scheduler for API warnings" }
+        }
+        let old = std.mem.replace(mut api.connection.warning_sink, .Some(.Callback { sink: sink.share() }))
+        defer {
+            let scoped = std.mem.replace(mut api.connection.warning_sink, move old)
+            drop_warning_sink(move scoped)
+        }
+        work(mut api)
+    }
+}

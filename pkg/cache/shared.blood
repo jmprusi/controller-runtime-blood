@@ -9,6 +9,7 @@ priv struct FeedKey {
     protobuf: bool = false,
     client_identity: str = "",
     subject_identity: str = "",
+    mapper_identity: str = "",
     client_files: ClientFiles = ClientFiles {},
     transform: u64 = 0,
     metadata_only: bool = false,
@@ -25,6 +26,7 @@ priv struct FeedKey {
 priv struct Subscription { id: u64, level: u64 }
 
 priv struct Feed {
+    backoff: ReflectorBackoff = ReflectorBackoff {},
     handoff: Option<u64> = .None,
     follow: bool = false,
     // Selected namespaces and partitioned wildcards override the logical
@@ -88,7 +90,7 @@ priv fn physical_collection(b: Binding, ns: str) -> str from {} fails { Error } 
 priv fn physical_binding(b: Binding, resource: Resource, path: str, move filters: WatchSelectors) -> Binding from { b } {
     Binding {
         resource: resource.clone(), collection: path.clone(), legacy: false, endpoint: b.endpoint.clone(), identity: b.identity,
-        selectors: filters, metadata_only: b.metadata_only, watch_errors: b.watch_errors, api_warnings: b.api_warnings,
+        selectors: filters, metadata_only: b.metadata_only, watch_errors: b.watch_errors, reflector: b.reflector, api_warnings: b.api_warnings,
         rest: b.rest, rate: b.rate, max_retries: b.max_retries, watch_retries: b.watch_retries,
         transform: b.transform,
         strip_managed_fields: b.strip_managed_fields, list_page_size: b.list_page_size,
@@ -103,6 +105,7 @@ priv fn physical_feed_key(b: Binding, id: u64, ns: str, selector: str, filters: 
         metadata_only: b.metadata_only, field_selector: filters.field.clone(),
         list_page_size: b.list_page_size,
         endpoint: b.endpoint.authority.clone(), ca_file: b.endpoint.ca_file.clone(), token_file: b.endpoint.token_file.clone(),
+        mapper_identity: b.endpoint.mapper.fingerprint.clone(),
         client_files: b.endpoint.client_files.clone(), subject_identity: b.endpoint.subject.fingerprint.clone(),
         protobuf: b.endpoint.protobuf, http2: b.endpoint.http2, client_identity: b.endpoint.client_identity.clone(), base_path: b.endpoint.base_path.clone(), server_name: b.endpoint.server_name.clone(),
         proxy: b.endpoint.proxy.clone(), proxy_identity: b.endpoint.proxy_identity.clone(),
@@ -210,12 +213,14 @@ priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bin
         }
         let binding = feed_binding(source, bindings)
         let transform = cache_transform(m.entries[source.subscribers[0].id].reconciler, binding)?
-        let Snapshot { version, items } = try { start_snapshot(handoffs, source, binding, transform)? } catch {
+        let backoff = ReflectorBackoff {}
+        let Snapshot { version, items } = try { start_snapshot(handoffs, source, binding, transform, mut backoff)? } catch {
             Error { message, code, reason, .. } => fail Error {
                 message: "controller ${source.controller}: ${source.resource.kind} list: $message", code, reason,
             },
         }
         source.version = move version
+        source.backoff = backoff
         snapshot_synced(mut remaining, source, lifecycle)
         initial.push(Initial { remaining: source.subscribers.len(), items })
     }

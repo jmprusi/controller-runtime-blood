@@ -1,0 +1,100 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct RecoveredRow { name: str, uid: str, rv: str, message: str }
+
+priv layer RecoveredReader(completed: std.sync.Channel<()>, result: std.sync.Channel<str>): controller_runtime.Requests {
+    fn reconcile(req: controller_runtime.Request, mut _api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.json.Bad } {
+        let cache = reader ?? fail controller_runtime.Error.terminal("missing informer")
+        let .Some(row) = cache.get(req.resource, req.name)? else { return controller_runtime.ReconcileResult {} }
+        let message = std.json.Cursor.new(row.raw).field("data")?.field("message")?.as_str()?
+        let value = RecoveredRow { name: row.metadata.name.clone(), uid: row.metadata.uid.clone(), rv: row.metadata.version.clone(), message }
+        let _ = result.try_send(std.json.encode(value))
+        let _ = completed.try_send(())
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv layer RecoveredWriter: controller_runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let done = controller_runtime.ReconcileResult {}
+        if req.name != "observed" { return done }
+        let cache = reader ?? fail controller_runtime.Error.terminal("missing informer")
+        let .Some(row) = cache.get(req.resource, req.name)? else { return done }
+        if row.metadata.annotations is .Some(tags) && tags.lookup("lab.example/seen") == .Some(row.metadata.uid.clone()) { return done }
+        let rv = std.json.encode(row.metadata.version)
+        let uid = std.json.encode(row.metadata.uid)
+        let patch = "{\"metadata\":{\"resourceVersion\":$rv,\"annotations\":{\"lab.example/seen\":$uid}}}"
+        let _ = api.execute(row.operation("patch"), patch)?
+        done
+    }
+}
+
+priv fn report_failure(event: controller_runtime.ReflectorError) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out("${std.json.encode(event)}\n")).is_ok()
+}
+
+priv fn run_reader(move manager: controller_runtime.Manager<controller_runtime.RequestController>,
+    handle: controller_runtime.ManagerHandle, completed: std.sync.Channel<()>, result: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    scope {
+        let waiter = fork { if (try completed.recv()).is_ok() { let _ = handle.stop() } }
+        defer std.tasks.Task.cancel(move waiter)
+        provide { RecoveredReader(completed, result) } { controller_runtime.Manager.run_requests(move manager)? }
+    }
+}
+
+priv fn run_recovering_manager(endpoint: str, ns: str, recovery: controller_runtime.ReflectorRecovery)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let manager = controller_runtime.Manager.requests()
+    manager.share_informers = true
+    manager.reflector_recovery = .Some(recovery)
+    manager.cache_sync_timeout_ms = 12000
+    let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    if endpoint.starts_with("--kubeconfig=") {
+        let config = controller_runtime.Registration.requests("kubeconfig", resource, "")
+        config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+        manager.register_request("recovery", move config)?
+        provide { RecoveredWriter } { controller_runtime.Manager.serve_requests(move manager, "0")? }
+        return
+    }
+    let control = controller_runtime.ManagerControl.new(0)?
+    defer controller_runtime.ManagerControl.close(move control)
+    let result = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move result)
+    let mapper = controller_runtime.RESTMapper.new()
+    mapper.add_discovery(r#"{"groupVersion":"v1","resources":[{"name":"configmaps","kind":"ConfigMap","namespaced":true,"verbs":["list","watch"]}]}"#, true)?
+    let config = controller_runtime.Registration.requests(endpoint, resource, "")
+    config.options(["--watch"])?
+    config.use_mapper(mapper)?
+    manager.handle = .Some(control.handle())
+    manager.register_request("recovery", move config)?
+    let completed = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move completed)
+    run_reader(move manager, control.handle(), completed, result)?
+    let .Ok(row) = result.try_recv() else { fail controller_runtime.Error { message: "no recovered row" } }
+    std.sys.Stdio.write_out("$row\n")?
+}
+
+priv fn reflector_recovery(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let observer = controller_runtime.ReflectorObserver.new()
+    defer controller_runtime.ReflectorObserver.close(move observer)
+    let failed = std.sync.Atomic.new(false)
+    scope {
+        let sink = fork {
+            observer.serve { event =>
+                if !report_failure(event) { failed.store(true, .SeqCst) }
+            }
+        }
+        defer std.tasks.Task.cancel(move sink)
+        run_recovering_manager(endpoint, ns, observer.policy())?
+    }
+    if failed.load(.SeqCst) { fail controller_runtime.Error { message: "unable to write reflector event" } }
+}

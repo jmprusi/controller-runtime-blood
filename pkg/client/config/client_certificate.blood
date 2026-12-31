@@ -96,6 +96,8 @@ priv fn manager_endpoint(config: Registration, rest: Option<view std.sync.Mutex<
         settings.key_file = config.client_key_file.clone()
     }
     let prepared = prepare_endpoint(move settings, rest)?
+    prepared.endpoint.mapper = config.mapper.clone()
+    prepared.endpoint.mapper_locked = true
     prepared.endpoint.protobuf = config.protobuf
     prepared.endpoint.protobuf_writes = config.protobuf_writes
     move prepared

@@ -1,0 +1,172 @@
+namespace bloodclient
+
+priv fn fixture_election(ns: str) -> controller_runtime.LeaderElection from {} {
+    controller_runtime.LeaderElection {
+        ns: ns.clone(), id: "election", identity: "worker", duration: 4, deadline: 2, retry: 1,
+        release_on_cancel: true, lock: .Custom,
+    }
+}
+
+@derive(std.Json)
+priv struct FakeElectionStep {
+    outcome: str, holder: str, duration: u64, transitions: u64, acquired: str, renewed: str,
+}
+
+priv fn check_fake_election() needs { std.sys.Clock, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let e = fixture_election("dev")
+    let owner = controller_runtime.FakeElectionLock.new(e)?
+    defer controller_runtime.FakeElectionLock.close(move owner)
+    let steps = simulate_lock(e, owner.control())?
+    std.sys.Stdio.write_out(std.json.encode(steps))?
+}
+
+priv fn observe_election(e: controller_runtime.LeaderElection, seed: controller_runtime.ElectionRecord, outcome: str)
+    -> FakeElectionStep from {} needs { controller_runtime.ElectionLocks } fails { controller_runtime.Error } {
+    let .Some(row) = controller_runtime.ElectionLocks.read(e.ns, e.id)?
+        else { fail controller_runtime.Error.terminal("expected a stored election record") }
+    FakeElectionStep {
+        outcome: outcome.clone(), holder: if row.holder == e.identity { "self" } else { row.holder.clone() },
+        duration: row.duration, transitions: row.transitions,
+        acquired: if row.acquired == seed.acquired { "seed" } else { row.acquired.clone() },
+        renewed: if row.renewed == seed.renewed { "seed" } else { row.renewed.clone() },
+    }
+}
+
+priv fn expect_denied_lock(e: controller_runtime.LeaderElection, next: controller_runtime.ElectionRecord)
+    needs { controller_runtime.ElectionLocks } fails { controller_runtime.Error } {
+    let attempted = try controller_runtime.ElectionLocks.write(e.ns, e.id, next, e.labels)
+    if attempted is .Err(err) && err.code == 503 { return }
+    fail controller_runtime.Error.terminal("expected blocked election write")
+}
+
+priv fn simulate_lock(e: controller_runtime.LeaderElection, control: controller_runtime.FakeElectionControl)
+    -> Vec<FakeElectionStep> from {} fails { controller_runtime.Error } {
+    let steps = Vec.new<FakeElectionStep>()
+    provide { controller_runtime.FakeElectionProvider(control.state) } {
+        let seed = control.current()
+        steps.push(observe_election(e, seed, "read")?)
+        let next = controller_runtime.ElectionRecord {
+            version: "", holder: e.identity.clone(), duration: 4, transitions: 1,
+            acquired: "2026-03-01T10:00:00Z", renewed: "2026-03-01T10:00:00Z",
+        }
+        control.block()
+        expect_denied_lock(e, next)?
+        steps.push(observe_election(e, seed, "blocked-create")?)
+        next.version = seed.version.clone()
+        expect_denied_lock(e, next)?
+        steps.push(observe_election(e, seed, "blocked-update")?)
+        control.unblock()
+        let current = controller_runtime.ElectionLocks.write(e.ns, e.id, next, e.labels)?
+        steps.push(observe_election(e, seed, "acquired")?)
+        current.renewed = "2026-03-01T10:00:01Z"
+        let active = controller_runtime.ElectionLocks.write(e.ns, e.id, current, e.labels)?
+        steps.push(observe_election(e, seed, "renewed")?)
+        control.block()
+        active.renewed = "2026-03-01T10:00:02Z"
+        expect_denied_lock(e, active)?
+        steps.push(observe_election(e, seed, "blocked-renewal")?)
+        control.unblock()
+        active.renewed = "2026-03-01T10:00:03Z"
+        let final = controller_runtime.ElectionLocks.write(e.ns, e.id, active, e.labels)?
+        steps.push(observe_election(e, seed, "resumed")?)
+        final.holder = ""
+        final.duration = 1
+        final.acquired = "2026-03-01T10:00:04Z"
+        final.renewed = final.acquired.clone()
+        let _ = controller_runtime.ElectionLocks.write(e.ns, e.id, final, e.labels)?
+        steps.push(observe_election(e, seed, "released")?)
+        if control.blocked_writes() != 3 { fail controller_runtime.Error.terminal("wrong election write count") }
+    }
+    move steps
+}
+
+@derive(Copy, std.Json)
+priv struct FakeElectionReport {
+    blocked: bool, worked: bool, lost: bool, retained: bool,
+}
+
+priv struct WitnessState { calls: u64 = 0, version: str = "", denied: u64 = 0 }
+
+priv layer ElectionWitness(state: std.sync.Mutex<controller_runtime.FakeElectionState>, work: std.sync.Mutex<WitnessState>)
+    : controller_runtime.Requests needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let first = work.with { mut seen =>
+            seen.calls += 1
+            seen.calls == 1
+        }
+        if !first || req.name != "witness" || api.get_object(req.resource, req.name)?.is_none() {
+            fail controller_runtime.Error.terminal("expected one live witness")
+        }
+        let control = controller_runtime.FakeElectionControl { state }
+        let denied = control.blocked_writes()
+        control.block()
+        let version = control.current().version
+        work.with { mut seen =>
+            seen.version = version.clone()
+            seen.denied = denied
+        }
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn wait_blocked_election(control: controller_runtime.FakeElectionControl, handle: controller_runtime.ManagerHandle,
+    work: std.sync.Mutex<WitnessState>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..1000 {
+        if control.blocked_writes() > 0 {
+            let before = !handle.is_elected() && work.with { mut seen => seen.calls == 0 }
+            control.unblock()
+            return before
+        }
+        if handle.is_stopping() || (try std.tasks.sleep(std.time.millis(10))).is_err() { return false }
+    }
+    let _ = handle.stop()
+    false
+}
+
+priv fn witness_election(endpoint: str, e: controller_runtime.LeaderElection, control: controller_runtime.FakeElectionControl,
+    handle: controller_runtime.ManagerHandle, work: std.sync.Mutex<WitnessState>) -> FakeElectionReport from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let manager = controller_runtime.Manager.requests()
+    manager.handle = .Some(handle)
+    manager.share_informers = true
+    let resource = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: e.ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", resource, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    manager.register_request("witness", move config)?
+    manager.elect(e.clone())?
+    control.block()
+    let (blocked, outcome) = scope {
+        let waiter = fork { wait_blocked_election(control, handle, work) }
+        let result = provide { ElectionWitness(control.state, work), controller_runtime.FakeElectionProvider(control.state) } {
+            try controller_runtime.Manager.run_requests_with_lock(move manager)
+        }
+        (std.tasks.Task.join_ok(move waiter), move result)
+    }
+    let record = control.current()
+    let denied = control.blocked_writes()
+    let deadline = outcome is .Err(err) && err.message.contains("leadership lost")
+    work.with { mut seen =>
+        FakeElectionReport {
+            blocked, worked: handle.is_elected() && seen.calls == 1 && !seen.version.is_empty(),
+            lost: deadline && denied > seen.denied,
+            retained: record.holder == e.identity && record.duration == e.duration && record.version == seen.version,
+        }
+    }
+}
+
+priv fn run_fake_election(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let e = fixture_election(ns)
+    let owner = controller_runtime.FakeElectionLock.new(e)?
+    defer controller_runtime.FakeElectionLock.close(move owner)
+    let manager = controller_runtime.ManagerControl.new(0)?
+    defer controller_runtime.ManagerControl.close(move manager)
+    let work = std.sync.Mutex.new(WitnessState {})
+    defer { let _ = std.sync.Mutex.into_inner(move work) }
+    let report = witness_election(endpoint, e, owner.control(), manager.handle(), work)?
+    std.sys.Stdio.write_out(std.json.encode(report))?
+}

@@ -1,0 +1,43 @@
+namespace controller_runtime
+
+/// Call observe with the current public certificate before run begins.
+/// Changes are delivered in order by one scoped task outside the identity
+/// mutex. At most one change may queue behind a running callback. Additional
+/// refreshes wait for space, never drop or coalesce certificates. Callbacks
+/// must return promptly and must not wait on a subsequent refresh.
+/// Normal scope exit drains and joins. Cancellation may interrupt delivery.
+pub fn CertificateWatcher.with_callback<T: std.Storable>(mut watcher: CertificateWatcher,
+    observe: ServingCertificate -> () from {}, run: ServingCertificates -> Result<T, Error> from {}) -> T from {}
+    needs { std.tasks.Tasks } fails { Error } {
+    let events = std.sync.Channel.new<ServingCertificate>(1)
+    defer std.sync.Channel.release(move events)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let handle = watcher.borrow()
+    handle.callback = .Some(events)
+    let initial = watcher.current()
+    let outcome = scope {
+        // Native deterministic schedulers run fork inline. A bounded first
+        // receive lets those schedulers fail closed instead of blocking the caller.
+        let task = fork {
+            defer std.sync.Channel.close(ready)
+            if events.recv_timeout(1_000_000_000) is .Ok(first) {
+                observe(first)
+                let _ = ready.try_send(())
+                loop {
+                    let row = events.recv() ?? break
+                    observe(row)
+                }
+            }
+        }
+        defer {
+            std.sync.Channel.close(events)
+            std.tasks.Task.join_ok(move task)
+        }
+        if events.try_send(move initial).is_err() || ready.recv_timeout(2_000_000_000).is_err() {
+            fail Error { message: "expected a concurrent task scheduler for certificate callbacks" }
+        }
+        run(handle)
+    }
+    move outcome?
+}

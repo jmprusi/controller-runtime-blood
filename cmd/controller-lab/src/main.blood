@@ -194,7 +194,7 @@ priv fn configure_watch(mut manager: controller_runtime.Manager<Mirror>, watches
 }
 
 priv fn manage(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>)
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     let name = ""
     let ranked = false
@@ -220,7 +220,7 @@ priv fn manage(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>
 priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>, concurrent: str,
     queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
     ranked: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>>)
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     let usage = "usage: controller-lab manager ENDPOINT --controller=NAME,API_VERSION,KIND,NAMESPACE,POLICY ..."
     if args.len() < 3 { fail controller_runtime.Error { message: usage } }
@@ -524,6 +524,26 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
 
 priv fn serve_manager(move manager: controller_runtime.Manager<Mirror>, address: str,
     move webhook: Option<controller_runtime.WebhookServer>, logs: Option<view controller_runtime.ManagerLogs>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals,
+            controller_runtime.Operator, controller_runtime.Requests, controller_runtime.Runnables }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    if address == "0" && manager.metrics_address == "0" {
+        return serve_configured(move manager, address, move webhook, logs)?
+    }
+    let collector = controller_runtime.ProcessCPUCollector.new()
+    defer controller_runtime.ProcessCPUCollector.close(move collector)
+    let source = collector.source()
+    let monitored = move manager
+    monitored.process_cpu = .Some(source)
+    scope {
+        let cpu = fork { provide { std.sys.HostTelemetry.Live } { source.serve() } }
+        defer std.tasks.Task.cancel(move cpu)
+        serve_configured(move monitored, address, move webhook, logs)?
+    }
+}
+
+priv fn serve_configured(move manager: controller_runtime.Manager<Mirror>, address: str,
+    move webhook: Option<controller_runtime.WebhookServer>, logs: Option<view controller_runtime.ManagerLogs>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals,
             controller_runtime.Operator, controller_runtime.Requests, controller_runtime.Runnables }
     fails { controller_runtime.Error, std.sys.IoError } {
@@ -538,7 +558,7 @@ priv fn serve_manager(move manager: controller_runtime.Manager<Mirror>, address:
 }
 
 priv fn logged_manager(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals, std.sys.Stdio }
     fails { controller_runtime.Error, std.sys.IoError } {
     let remaining = Vec.new<str>()
     let logs = std.sync.Channel.new<controller_runtime.ManagerLog>(256)
@@ -552,7 +572,7 @@ priv fn logged_manager(args: Vec<str>)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
               std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.tasks.PoolTasks,
               std.sys.SystemProcess, std.sys.Signals.Live } {
         let status_json = false

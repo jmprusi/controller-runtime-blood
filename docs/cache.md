@@ -81,6 +81,69 @@ checks pagination, 150 updates, index replacement and closing a pending
 watch. To let a controller use this cache for part of its lifetime,
 [grant it read access](manager.md#attach-an-application-owned-cache).
 
+## Recover after a list or watch failure
+
+When an operator starts before its role binding takes effect, a list
+may return HTTP 403. With the [default retry policy](controllers.md#list-paging-and-recovery),
+that denial stops the controller. An application can opt into a recovery
+loop so the same process can synchronize once permissions are available.
+
+Create a [ReflectorObserver](../pkg/cache/reflector_recovery.blood) and
+run it in a separate task. Keep the manager on the task that owns the
+shutdown signals. This example uses the functions in the
+[working adapter](../test/bloodclient/src/reflector_recovery.blood).
+
+```blood
+let observer = controller_runtime.ReflectorObserver.new()
+defer controller_runtime.ReflectorObserver.close(move observer)
+let failed = std.sync.Atomic.new(false)
+scope {
+    let sink = fork {
+        observer.serve { event =>
+            if !report_failure(event) { failed.store(true, .SeqCst) }
+        }
+    }
+    defer std.tasks.Task.cancel(move sink)
+    run_recovering_manager(endpoint, ns, observer.policy())?
+}
+```
+
+Inside `run_recovering_manager`, set `manager.share_informers = true`,
+assign `manager.reflector_recovery = .Some(recovery)` and set an explicit
+positive `manager.cache_sync_timeout_ms`. Check `failed.load(.SeqCst)`
+after the scope joins if reporting failures matter to the application.
+
+Use watched, cached registrations with ordinary list-first startup.
+Streaming initialization, legacy registrations and the separate
+[watch error sink](observability.md#watch-recovery-logs) cannot be
+combined with this mode. Dynamic feeds and errors within an established
+watch keep their existing retry policy. A 429 while opening a watch
+backs off and retries the same cursor without invoking the observer.
+
+The observer receives a `ReflectorError` with `operation` (`list` or
+`watch`), `version`, `kind`, `ns` and `code`. Server messages, credentials,
+object content and cursors stay out of the callback. One task runs the
+callbacks in sequence. Use `std.tasks.PoolTasks` and keep the observer
+short. Waiting for the manager to make progress inside the observer
+blocks recovery. Each observer accepts one serving task and queues up
+to 128 requests. A full or closed queue fails the feed. A feed waits up
+to five seconds for the observer to accept the report and another five
+seconds for the callback to return.
+
+Retries start with an 800 ms delay that doubles up to 30 seconds. The
+runtime adds random jitter up to the current delay and respects a longer
+server retry hint. Two minutes without a retry resets the delay. The
+[cache sync deadline](controllers.md#set-a-cache-startup-deadline)
+still bounds startup. Cancellation interrupts the wait.
+
+The [paired test](../test/reference/reflector_recovery_test.go) checks the
+order of callbacks and requests. The [live test](../test/integration/envtest_reflector_recovery_test.go)
+runs a manager behind a local gateway that refuses the first list with
+HTTP 403 and the first watch with HTTP 503. Each manager replaces the
+snapshot, opens a new watch and patches a ConfigMap created afterwards.
+The service account can list and watch the collection and patch one
+named object. It cannot fetch that object directly.
+
 ## Set cache resync periods
 
 A quiet watch may still need periodic reconciliation. A cache resync
@@ -615,6 +678,12 @@ without copying its siblings, start with `std.json.Cursor.new(obj.raw)`.
 The [projection example](../test/bloodclient/src/cache_projection.blood)
 extracts `data.message` this way. A metadata-only watch cannot supply
 fields it never received.
+
+The same methods work with the `SyncedCache` received by a
+[standalone cache callback](#run-a-cache-without-a-controller) and with
+an [`AttachedCache` borrowed by a worker](manager.md#attach-an-application-owned-cache).
+They preserve the owner's namespace and index restrictions. A projection
+does not start a new watch or request access to a live client.
 
 The first call returns `.None` on a miss. The second uses the same
 field indexes, label selectors, namespace rules and result limit as

@@ -144,3 +144,63 @@ test "scoped cache public callback never starts on invalid setup" {
         assert rows.is_none() && !started.load(.Acquire)
     }
 }
+
+test "scoped cache projection selects split namespaces and validates all sources after the limit" {
+    let dev = reader_item("same", "1", r#""red""#)
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "prod-id"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let slots = scoped_slots(reader)
+    let data = scoped_data(reader, slots)
+    let cache = SyncedCache { reader, data }
+    assert cache.project<str>(listener_pods("dev"), "same", projection_uid)? == .Some("same-1")
+    assert data.project<str>(listener_pods("prod"), "same", projection_uid)? == .Some("prod-id")
+    assert data.project<str>(listener_pods("prod"), "absent", projection_uid)?.is_none()
+    assert cache.project<str>(listener_pods("dev"), "absent", projection_uid)?.is_none()
+    assert (try cache.project<str>(listener_pods("dev+prod"), "same", projection_uid)).is_err()
+    assert (try data.project<str>(listener_pods("dev"), "a/b", projection_uid)).is_err()
+    let query = CacheQuery { limit: 1, selector: .Some(LabelSelector.parse("empty")?) }
+    query.fields.insert("spec.groups", "red")
+    query.labels.insert("app", "worker")
+    let scope = listener_pods("prod+dev+dev-preview")
+    let one = cache.project_list<str>(scope, query, projection_uid)?
+    assert one.len() == 1 && one[0] == "preview"
+    let sub = data.project_list<str>(listener_pods("prod+dev"), query, projection_uid)?
+    assert sub.len() == 1 && sub[0] == "same-1"
+    assert (try cache.project_list<str>(listener_pods("dev+zz"), query, projection_uid)).is_err()
+    assert (try data.project_list<str>(listener_pods("*"), query, projection_uid)).is_err()
+    assert (try cache.project_list<str>(scope, CacheQuery { limit: 9223372036854775808u64 }, projection_uid)).is_err()
+    feeds.stores[0].with { mut store => store.indexes.clear() }
+    assert (try cache.project_list<str>(scope, query, projection_uid)).is_err()
+    assert (try data.list(scope, query)).is_err()
+    feeds.stores[2].with { mut store => replace_reader(mut store, [])? }
+    assert cache.project<str>(listener_pods("dev-preview"), "same", projection_uid)?.is_none()
+    assert one[0] == "preview"
+}
+
+test "scoped cache projection of wildcard resources uses concrete keys and filters before the limit" {
+    let dev = reader_item("a", "1", "null")
+    let qa = reader_item("a", "2", "null")
+    qa.metadata.ns = "qa"
+    let lifecycle = new_lifecycle(0)
+    let feeds = scoped_dynamic_fixture(lifecycle, dev, "*")?
+    defer close_feeds(move feeds)
+    feeds.stores[0].with { mut store => change_reader(mut store, qa, false)? }
+    let reader = CacheReader { feeds, id: 0 }
+    let slots = scoped_slots(reader)
+    let data = scoped_data(reader, slots)
+    let cache = SyncedCache { reader, data }
+    assert data.project<str>(listener_pods("qa"), "a", projection_uid)? == .Some("a-2")
+    assert cache.project<str>(listener_pods("dev"), "a", projection_uid)? == .Some("a-1")
+    assert (try cache.project<str>(listener_pods("*"), "a", projection_uid)).is_err()
+    let query = CacheQuery { limit: 1 }
+    let rows = cache.project_list<str>(listener_pods("qa+prod"), query, projection_uid)?
+    assert rows.len() == 1 && rows[0] == "a-2"
+    assert data.project_list<u64>(listener_pods("*"), CacheQuery {}, projection_size)?.len() == 2
+    query.labels.insert("app", "other")
+    assert cache.project_list<str>(listener_pods("*"), query, projection_key)?.is_empty()
+}

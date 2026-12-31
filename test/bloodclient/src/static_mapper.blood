@@ -1,0 +1,100 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct MappedResult {
+    listed: str, conflict: bool, revision: str, state: str, node: str,
+    @std.Json(rename: "unknownKind") unknown_kind: bool,
+    @std.Json(rename: "unknownVersion") unknown_version: bool,
+    @std.Json(rename: "unknownGroup") unknown_group: bool,
+}
+
+priv fn mapped_miss(mut api: controller_runtime.ApiClient, target: controller_runtime.Resource, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad } {
+    try {
+        let _ = api.get_object(target, name)?
+        false
+    } catch {
+        controller_runtime.Error { code, reason, .. } => code == 0 && reason == "NoKindMatch",
+        err => fail err,
+    }
+}
+
+priv fn check_static_mapper(port: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let bad = controller_runtime.Error { message: "unexpected static mapping fixture" }
+    let mapper = controller_runtime.RESTMapper.new()
+    let rows = std.json.Cursor.new(body)
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        let raw = std.bytes.to_str(row.raw()?) ?? fail bad
+        mapper.add_discovery(raw, true)?
+    }
+    let api = controller_runtime.ApiClient.open(port, "", "")?
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_mapper(mapper)?
+    let person = controller_runtime.Resource { version: "lab.example/v1", kind: "Person", ns: "dev" }
+    let first = api.get_object(person, "alice")? ?? fail bad
+    let list = api.list_objects(person, controller_runtime.ListOptions {})?
+    if list.items.len() != 1 { fail bad }
+    let status = r#"{"state":"ready"}"#
+    let conflict = try {
+        api.patch_status(first, status)?
+        false
+    } catch {
+        controller_runtime.Error { code, reason, .. } => code == 409 && reason == "Conflict",
+        err => fail err,
+    }
+    let fresh = api.get_object(person, "alice")? ?? fail bad
+    api.patch_status(fresh, status)?
+    let current = api.get_object(person, "alice")? ?? fail bad
+    let state = std.json.Cursor.new(current.raw).field("status")?.field("state")?.as_str()?
+    let unknown_kind = mapped_miss(mut api,
+        controller_runtime.Resource { version: person.version.clone(), kind: "PersonAlias", ns: "dev" }, "alice")?
+    let unknown_version = mapped_miss(mut api,
+        controller_runtime.Resource { version: "lab.example/v2", kind: "Person", ns: "dev" }, "alice")?
+    let unknown_group = mapped_miss(mut api,
+        controller_runtime.Resource { version: "other.example/v1", kind: "Person", ns: "dev" }, "alice")?
+    let node = api.get_object(controller_runtime.Resource { version: "v1", kind: "Node" }, "worker")? ?? fail bad
+    std.sys.Stdio.write_out(std.json.encode(MappedResult {
+        listed: list.items[0].metadata.name.clone(), conflict, revision: current.metadata.version.clone(), state,
+        node: node.metadata.uid.clone(), unknown_kind, unknown_version, unknown_group,
+    }))?
+}
+
+priv layer StaticMapperWorker: controller_runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let cache = reader ?? fail controller_runtime.Error.terminal("missing mapped cache")
+        let .Some(row) = cache.get(req.resource, req.name)? else { return controller_runtime.ReconcileResult {} }
+        let secret = controller_runtime.Resource { version: "v1", kind: "Secret", ns: req.resource.ns.clone() }
+        if !mapped_miss(mut api, secret, req.name)? {
+            fail controller_runtime.Error.terminal("expected unmapped Secret")
+        }
+        let target = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: req.resource.ns.clone() }
+        let dst = api.get_object(target, req.name)? ?? fail controller_runtime.Error.terminal("missing mapped target")
+        let revision = std.json.encode(dst.metadata.version)
+        let uid = std.json.encode(row.metadata.uid)
+        let patch = "{\"metadata\":{\"resourceVersion\":$revision,\"annotations\":{\"lab.example/source-uid\":$uid}}}"
+        let _ = api.execute(dst.operation("patch"), patch)?
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn run_static_mapper(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let mapper = controller_runtime.RESTMapper.new()
+    mapper.add_discovery(r#"{"groupVersion":"v1","resources":[{"name":"configmaps","kind":"ConfigMap","namespaced":true,"verbs":["list","watch"]}]}"#, true)?
+    mapper.add_discovery(r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true,"verbs":["get","patch"]}]}"#, true)?
+    let manager = controller_runtime.Manager.requests()
+    manager.share_informers = true
+    let source = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", source, "")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    config.use_mapper(mapper)?
+    manager.register_request("static-mapping", move config)?
+    provide { StaticMapperWorker } { controller_runtime.Manager.serve_requests(move manager, "0")? }
+}

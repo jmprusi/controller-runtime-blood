@@ -1,0 +1,103 @@
+namespace controller_runtime
+
+// Keep compact documents on the endpoint so new connections, pooled workers
+// and late informer bindings all start with the same closed set of versions.
+// Decode only the versions a session uses. No borrowed mapper survives setup.
+priv struct StaticVersion { group: str, version: str, document: str }
+priv struct StaticMapper {
+    versions: Vec<StaticVersion> = [],
+    fingerprint: str = "",
+}
+
+priv fn check_static_subresources(list: Discovery) fails { Error } {
+    let roots = Map.new<str, bool>()
+    for entry in list.resources {
+        if !entry.name.contains("/") { roots.insert(entry.name.clone(), entry.namespaced) }
+    }
+    let seen = Map.new<str, bool>()
+    for entry in list.resources {
+        if !entry.name.contains("/") { continue }
+        let pair = std.text.split_once(entry.name, "/") ?? fail Error { message: "invalid subresource" }
+        if !resource_name(pair.after) || roots.get_cloned(pair.before) != .Some(entry.namespaced) || seen.contains(entry.name) {
+            fail Error { message: "invalid, unmatched or ambiguous subresource" }
+        }
+        let _ = subresource_version(list.version, entry)?
+        seen.insert(entry.name.clone(), true)
+    }
+}
+
+priv fn fixed_mapper(mapper: RESTMapper) -> StaticMapper from {} fails { Error } {
+    if mapper.versions.is_empty() || mapper.versions.len() > 64 {
+        fail Error { message: "expected 1 to 64 fixed discovery versions" }
+    }
+    let result = StaticMapper {}
+    let hashes = Vec.new<str>()
+    let size = 0u64
+    let entries = 0u64
+    // Preferred versions precede the rest for unqualified API lookups.
+    // Within each class retain the detached mapper's registration order.
+    for preferred in [true, false] {
+        hashes.push(if preferred { "preferred" } else { "fallback" })
+        for index in mapper.versions {
+            if index.preferred != preferred { continue }
+            let gv = if index.group.is_empty() { index.version.clone() } else { "${index.group}/${index.version}" }
+            let .Some(list) = mapper.documents.get_view(gv) else { fail Error { message: "missing mapper document" } }
+            entries += list.resources.len()
+            if entries > 4096 { fail Error { message: "too many fixed discovery resources" } }
+            check_static_subresources(list)?
+            let document = std.json.encode(list)
+            size += document.len()
+            if size > 1048576 { fail Error { message: "fixed discovery data exceeds 1 MiB" } }
+            hashes.push(std.enc.hex_32(std.crypto.sha256(document)))
+            result.versions.push(StaticVersion { group: index.group.clone(), version: gv, document })
+        }
+    }
+    result.fingerprint = std.enc.hex_32(std.crypto.sha256(std.text.join(hashes, "")))
+    move result
+}
+
+/// Install a detached snapshot instead of live REST discovery. Missing kinds,
+/// groups and versions fail locally. Invalidation only discards decoded indexes.
+/// Configure before creating a pool. Sessions owned by managers and pools
+/// inherit their template and cannot change its discovery policy.
+pub fn ApiClient.use_mapper(mut api: ApiClient, mapper: RESTMapper) fails { Error } {
+    if api.connection.endpoint.mapper_locked {
+        fail Error { message: "configure the mapper on the registration or pool template" }
+    }
+    let snapshot = fixed_mapper(mapper)?
+    clear_discovery(mut api)
+    api.connection.endpoint.mapper = move snapshot
+}
+
+/// Use these APIResourceLists for this registration, including watched
+/// dependencies, dynamic informers and worker requests. At most 64 versions,
+/// 4096 entries including subresources and 1 MiB of normalized discovery JSON.
+pub fn Registration.use_mapper(mut config: Registration, mapper: RESTMapper) fails { Error } {
+    if config.legacy { fail Error { message: "legacy registrations already have a fixed route" } }
+    config.mapper = fixed_mapper(mapper)?
+}
+
+priv fn load_static_version(mut api: ApiClient, gv: str) -> bool fails { std.json.Bad } {
+    if api.discovered.contains(gv) { return true }
+    for entry in api.connection.endpoint.mapper.versions {
+        if entry.version == gv {
+            api.discovered.insert(gv.clone(), std.json.decode<Discovery>(entry.document)?)
+            return true
+        }
+    }
+    false
+}
+
+priv fn fixed_miss() -> Error from {} {
+    Error { reason: "NoKindMatch", message: "no matching kind in the fixed REST mapper" }
+}
+
+priv fn fixed_target(mut api: ApiClient, prefix: str, op: Operation) -> ResourceTarget from {}
+    fails { Error, std.json.Bad } {
+    if !load_static_version(mut api, op.version)? { fail fixed_miss() }
+    let .Some(list) = api.discovered.get_view(op.version) else { fail fixed_miss() }
+    try { lookup_resource(list, prefix, op)? } catch {
+        DiscoveryMiss { message } => fail Error { reason: "NoKindMatch", message },
+        err => fail err,
+    }
+}

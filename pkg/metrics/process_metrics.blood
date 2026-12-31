@@ -1,0 +1,68 @@
+namespace controller_runtime
+
+// Both readings describe the entire process, regardless of controller count.
+// Preserve zero CPU time as an initial reading. RSS is already in bytes.
+priv fn process_metrics(mut out: std.bytes.Bytes, cpu_ns: Option<u64>, rss: Option<u64>) {
+    if cpu_ns is .Some(nanos) {
+        let seconds = seconds_text(nanos / 1_000_000_000, nanos % 1_000_000_000)
+        out.push_str("# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.\n")
+        out.push_str("# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total $seconds\n")
+    }
+    if rss is .Some(bytes) && bytes > 0 {
+        out.push_str("# HELP process_resident_memory_bytes Resident memory size in bytes.\n")
+        out.push_str("# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes $bytes\n")
+    }
+}
+
+/// Owns the request channel for one optional CPU sampler. Close it after
+/// the server and every borrowing manager have joined.
+pub linear struct ProcessCPUCollector {
+    priv requests: std.sync.Channel<std.sync.Sink<u64>>,
+}
+
+@derive(Copy)
+pub struct ProcessCPUSource {
+    priv requests: view std.sync.Channel<std.sync.Sink<u64>>,
+}
+
+pub fn ProcessCPUCollector.new() -> ProcessCPUCollector from {} {
+    ProcessCPUCollector { requests: std.sync.Channel.new<std.sync.Sink<u64>>(1) }
+}
+
+pub fn ProcessCPUCollector.source(owner: ProcessCPUCollector) -> ProcessCPUSource from { owner } {
+    ProcessCPUSource { requests: owner.requests }
+}
+
+pub fn ProcessCPUCollector.close(move owner: ProcessCPUCollector) {
+    let ProcessCPUCollector { requests } = move owner
+    std.sync.Channel.close_drain(move requests) { move sink => std.sync.Sink.release(move sink) }
+}
+
+/// Run once in an application-owned task. Provide the application's
+/// HostTelemetry layer inside the task. Sampling stops on cancellation.
+pub fn ProcessCPUSource.serve(source: ProcessCPUSource) needs { std.sys.HostTelemetry } {
+    defer std.sync.Channel.close(source.requests)
+    loop {
+        let reply = source.requests.recv() ?? break
+        defer std.sync.Sink.release(move reply)
+        let sample = std.sys.HostTelemetry.sample()
+        let _ = reply.try_send(sample.proc_cpu_ns)
+    }
+}
+
+// One private response channel per scrape. An abandoned or expired
+// request can never hand its result to a subsequent scrape.
+priv fn read_process_cpu(source: Option<ProcessCPUSource>) -> Option<u64> {
+    let .Some(sampler) = source else { return .None }
+    let reply = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move reply)
+    if move sampler.requests.try_send(reply.sink()) is .Err(err) {
+        match move err {
+            .Closed { item } => std.sync.Sink.release(move item),
+            .Full { item } => std.sync.Sink.release(move item),
+        }
+        return .None
+    }
+    if reply.recv_timeout(100_000_000) is .Ok(nanos) { return .Some(nanos) }
+    .None
+}

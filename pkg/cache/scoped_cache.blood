@@ -16,13 +16,27 @@ pub struct SyncedCache { priv reader: view CacheReader, priv data: AttachedCache
 /// Return a detached object or None for a cache miss in the selected scope.
 pub fn SyncedCache.get(cache: SyncedCache, resource: Resource, name: str) -> Option<Object> from {}
     fails { Error } {
-    cache.data.get(resource, name)?
+    cache.project<Object>(resource, name, detached_row)?
+}
+
+/// Extract an owned value under the store lock without first cloning the row.
+/// Keep the pure noncapturing extractor short. A missing key returns None.
+pub fn SyncedCache.project<T: std.Storable>(cache: SyncedCache, resource: Resource, name: str, extract: fn(Object) -> T)
+    -> Option<T> from {} fails { Error } {
+    cache.data.project<T>(resource, name, extract)?
 }
 
 /// Query the registered kind, namespaces and field indexes in memory.
 pub fn SyncedCache.list(cache: SyncedCache, resource: Resource, query: CacheQuery) -> Vec<Object> from {}
     fails { Error } {
-    cache.data.list(resource, query)?
+    cache.project_list<Object>(resource, query, detached_row)?
+}
+
+/// Apply list's filters, ordering and limit. Each feed has its own snapshot.
+/// As with project, the pure extractor borrows its row under the store lock.
+pub fn SyncedCache.project_list<T: std.Storable>(cache: SyncedCache, resource: Resource, query: CacheQuery, extract: fn(Object) -> T)
+    -> Vec<T> from {} fails { Error } {
+    cache.data.project_list<T>(resource, query, extract)?
 }
 
 /// Subscribe to one physical feed, including its initial snapshot. Close

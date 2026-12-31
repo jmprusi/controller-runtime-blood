@@ -23,6 +23,11 @@ priv layer CacheWorker(name: str, completed: std.sync.Channel<()>, denied: std.s
         }
         attached_hit(cache.list(req.resource, scoped_query("worker", true))?, row, true)?
         attached_hit(cache.list(req.resource, scoped_query("leader", true))?, row, false)?
+        let versions = cache.project_list<str>(req.resource, scoped_query("worker", true), scoped_revision)?
+        if cache.project<str>(req.resource, name, scoped_revision)? != .Some(row.metadata.version.clone()) ||
+            versions.len() != 1 || versions[0] != row.metadata.version {
+            fail controller_runtime.Error.terminal("incorrect attached cache projection")
+        }
         let _ = completed.try_send(())
         controller_runtime.ReconcileResult {}
     }

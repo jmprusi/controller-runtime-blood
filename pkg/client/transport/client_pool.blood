@@ -58,6 +58,7 @@ pub fn ApiClient.pool(api: ApiClient, capacity: u64) -> ApiClientPool from {} fa
 priv fn new_client_pool(api: ApiClient, capacity: u64, typed: bool) -> ApiClientPool from {} fails { Error } {
     if api.observer.is_some() || api.script.is_some() ||
         api.connection.warning_sink is .Some(.Direct { inherited: false, .. }) ||
+        api.connection.warning_sink is .Some(.Callback { .. }) ||
         scoped_defaults(api.defaults) || !api.interceptors.is_empty() {
         fail Error { message: "expected a standalone live client" }
     }
@@ -66,6 +67,7 @@ priv fn new_client_pool(api: ApiClient, capacity: u64, typed: bool) -> ApiClient
     let available = std.sync.Channel.new<u64>(capacity)
     for index in 0..capacity {
         let connection = fresh_connection(api.connection)
+        connection.endpoint.mapper_locked = true
         if !typed || api.runnable_context.is_none() {
             drop_warning_sink(move connection.warning_sink.take())
         }

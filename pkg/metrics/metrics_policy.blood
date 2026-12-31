@@ -1,0 +1,90 @@
+namespace controller_runtime
+
+/// Only a recognized metrics GET reaches a policy. The bearer has passed
+/// syntax checks only. Authenticate it before trusting any request. Never
+/// retain or log this credential.
+/// No raw query, other request headers or worker credentials are supplied.
+pub struct MetricsAccess {
+    pub method: str,
+    pub path: str,
+    pub bearer: view str,
+    pub verbose: bool,
+}
+
+/// Proceed runs the next filter, followed by any configured Kubernetes
+/// reviews. All other decisions stop processing with an empty error reply.
+@derive(Copy)
+pub enum MetricsDecision { Proceed, Unauthorized, Forbidden, Failure }
+
+priv struct MetricsFilterTarget { name: str, entry: u64 }
+priv struct MetricsFilter { check: fn(MetricsAccess) -> MetricsDecision }
+
+/// Register a Managed.metrics_filter check from an existing controller.
+/// Names are DNS labels, unique per controller. Up to 16 checks run in
+/// registration order on every metrics handler, before Kubernetes reviews.
+/// A dedicated TLS listener and one valid bearer field are required.
+/// The first rejection wins. A check must be pure and noncapturing.
+pub fn Manager.add_metrics_filter<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str, controller: str)
+    fails { Error } {
+    if !valid_dns_label(name) { fail Error { message: "invalid metrics filter name" } }
+    if m.metrics_filters.len() >= 16 { fail Error { message: "at most 16 metrics filters" } }
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != controller { continue }
+        for item in m.metrics_filters {
+            if item.entry == i && item.name == name { fail Error { message: "duplicate metrics filter" } }
+        }
+        if m.entries[i].reconciler.metrics_filter(name).is_none() {
+            fail Error { message: "unknown metrics filter" }
+        }
+        m.metrics_filters.push(MetricsFilterTarget { name: name.clone(), entry: i })
+        return
+    }
+    fail Error { message: "unknown metrics filter controller" }
+}
+
+// A manager is shared between workers. Resolve the noncapturing functions
+// within each metrics serving task, just like diagnostic handlers.
+priv fn metrics_filters<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) -> Vec<MetricsFilter> from {} fails { Error } {
+    let filters = Vec.new<MetricsFilter>()
+    for target in m.metrics_filters {
+        let .Some(check) = m.entries[target.entry].reconciler.metrics_filter(target.name)
+            else { fail Error { message: "missing registered metrics filter" } }
+        filters.push(MetricsFilter { check })
+    }
+    move filters
+}
+
+priv fn metrics_security<R>(m: Manager<R>, probes: u16, metrics: u16) -> Option<WebhookServer> from {} fails { Error } {
+    let config = metrics_tls_config(m.metrics_tls, probes, metrics)?
+    if !m.metrics_filters.is_empty() && config.is_none() {
+        fail Error { message: "metrics filters require a dedicated TLS metrics listener" }
+    }
+    if m.metrics_auth_filter && (config.is_none() || m.entries.is_empty()) {
+        fail Error { message: "metrics authorization requires TLS metrics and a controller" }
+    }
+    move config
+}
+
+priv fn filter_scrape(filters: Vec<MetricsFilter>, headers: ScrapeHeaders, path: str, target: str) -> MetricsDecision {
+    if headers.invalid || !headers.seen || headers.token.is_empty() { return .Unauthorized }
+    let request = MetricsAccess { method: "GET", path: path.clone(), bearer: headers.token, verbose: verbose_query(target) }
+    for filter in filters {
+        let check = filter.check
+        let decision = check(request)
+        if !(decision is .Proceed) { return decision }
+    }
+    .Proceed
+}
+
+priv fn metrics_rejection(result: MetricsDecision) -> str from {} {
+    let extra = "Cache-Control: no-store\r\n"
+    let status = match result {
+        .Unauthorized => {
+            extra.push("WWW-Authenticate: Bearer\r\n")
+            "401 Unauthorized"
+        },
+        .Forbidden => "403 Forbidden",
+        _ => "500 Internal Server Error",
+    }
+    probe_response(status, "text/plain; charset=utf-8", extra, "", false)
+}

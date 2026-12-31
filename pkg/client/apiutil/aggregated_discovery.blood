@@ -143,6 +143,9 @@ priv fn aggregate_list(mut batch: DiscoveryBatch, data: str, core: bool) fails {
 pub fn ApiClient.refresh_aggregated_discovery(mut api: ApiClient) -> DiscoveryRefresh from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
+    if !api.connection.endpoint.mapper.versions.is_empty() {
+        fail Error { message: "aggregated discovery is disabled with a fixed REST mapper" }
+    }
     let batch = DiscoveryBatch {}
     for path in ["/api", "/apis"] {
         let reply = api_request(mut api, WireRequest { method: "GET", path, accept: AGGREGATED_ACCEPT })?
