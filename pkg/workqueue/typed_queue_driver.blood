@@ -29,6 +29,9 @@ pub enum QueueDecision { Done, Retried, Exhausted, Reject }
 /// policy and server floor in complete. Retry and Poll must wait at least
 /// 1 ms. Only a fresh notification can preempt an After delay. A failed
 /// attempt and a poll still wait through the limiter when already dirty.
+/// On a generated requeue, complete receives the explicit rank, if any,
+/// in item.requeue_priority. TypedQueue.complete honors it automatically.
+/// Drivers without priority support may ignore it.
 /// Return None from take only when no key can run. Pending, non-running
 /// keys then require a future deadline. Expirations must make progress.
 /// Shutdown runs once after workers join, including on failure or cancellation.
@@ -74,5 +77,5 @@ pub fn TypedQueue.complete<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedIt
 /// the channel. The worker never borrows storage from the driver.
 pub fn TypedItem.with_key<K: Eq>(item: TypedItem<K>, move key: K) -> Option<TypedItem<K>> from { key } {
     if item.key != key { return .None }
-    .Some(TypedItem { key, receipt: item.receipt })
+    .Some(TypedItem { key, receipt: item.receipt, requeue_priority: item.requeue_priority })
 }

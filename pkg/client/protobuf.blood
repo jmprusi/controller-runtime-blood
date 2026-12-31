@@ -3,7 +3,8 @@ namespace controller_runtime
 /// Prefer Kubernetes Protobuf for supported GET, LIST and WATCH requests.
 /// Also negotiate PATCH and server-side apply replies for registered
 /// parents, plus GET and PATCH replies for discovered status and
-/// autoscaling/v1 Scale subresources. Metadata projections work
+/// autoscaling/v1 Scale, Pod resize and ephemeralcontainers, and CSR
+/// approval subresources. Metadata projections work
 /// for custom resources. JSON remains available to the server. This setting
 /// never changes request bodies. Pools inherit this preference.
 pub fn ApiClient.use_protobuf(mut api: ApiClient, enabled: bool) {

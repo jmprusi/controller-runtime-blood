@@ -1,0 +1,142 @@
+namespace controller_runtime
+
+test "protobuf exact parent endpoints honor discovery, verb and independent read/write preferences" {
+    for sub in ["finalize", "approval", "ephemeralcontainers", "resize"] {
+        let version = if sub == "approval" { "certificates.k8s.io/v1" } else { "v1" }
+        let kind = if sub == "finalize" { "Namespace" } else if sub == "approval" { "CertificateSigningRequest" } else { "Pod" }
+        let plural = if sub == "finalize" { "namespaces" } else if sub == "approval" { "certificatesigningrequests" } else { "pods" }
+        let scoped = kind == "Pod"
+        let group = if sub == "approval" { "certificates.k8s.io" } else { "" }
+        let prefix = if sub == "approval" { "/apis/certificates.k8s.io/v1" } else { "/api/v1" }
+        let endpoint = "$plural/$sub"
+        let list = Discovery { version: version.clone(), resources: [
+            APIResource { name: plural.clone(), namespaced: scoped, kind: kind.clone() },
+            APIResource { name: endpoint.clone(), namespaced: scoped, kind: kind.clone(), verbs: .Some(["update"]) },
+        ] }
+        let op = Operation { version: version.clone(), kind: kind.clone(), name: "demo", ns: if scoped { "dev" } else { "" },
+            subresource: sub.clone(), verb: "update", dry_run: true }
+        let put = resolve_resource(list, prefix, op)?
+        assert !protobuf_writable(op)
+        assert !protobuf_subresource(op, put, false, false) && !protobuf_subresource(op, put, true, false)
+        assert protobuf_subresource(op, put, false, true) && protobuf_subresource(op, put, true, true)
+        assert put.path == (if scoped { "$prefix/namespaces/dev/$plural/demo/$sub?dryRun=All" }
+            else { "$prefix/$plural/demo/$sub?dryRun=All" })
+        op.dry_run = false
+        op.verb = "get"
+        assert (try resolve_resource(list, prefix, op)).is_err()
+        // Even a misleading additional verb on Finalize must stay JSON.
+        list.resources[1].verbs = .Some(["get", "update", "patch", "create"])
+        list.resources[1].group = group.clone()
+        list.resources[1].version = "v1"
+        list.resources[0].group = group.clone()
+        list.resources[0].version = "v1"
+        let get = resolve_resource(list, prefix, op)?
+        assert protobuf_subresource(op, get, true, false) == (sub != "finalize")
+        assert !protobuf_subresource(op, get, false, true)
+        op.verb = "create"
+        assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+        for format in ["merge", "strategic", "json", "apply"] {
+            op.verb = if format == "apply" { "apply" } else { "patch" }
+            op.patch_type = if format == "apply" { "" } else { format.clone() }
+            let target = resolve_resource(list, prefix, op)?
+            assert protobuf_subresource(op, target, true, true) == (sub != "finalize")
+            assert !protobuf_subresource(op, target, false, true)
+            assert !protobuf_parent_patch(op) && !protobuf_writable(op)
+            assert patch_media(op)? == (match format {
+                "merge" => "application/merge-patch+json",
+                "strategic" => "application/strategic-merge-patch+json",
+                "json" => "application/json-patch+json",
+                _ => "application/apply-patch+yaml",
+            })
+        }
+    }
+}
+
+test "protobuf parent endpoints exclude wrong scopes, parent collections, GVK and lookalike extensions" {
+    let list = Discovery { version: "v1", resources: [
+        APIResource { name: "pods", namespaced: true, kind: "Pod" },
+        APIResource { name: "pods/resize", namespaced: true, kind: "Pod", verbs: .Some(["update"]) },
+    ] }
+    let op = Operation { verb: "update", version: "v1", kind: "Pod", name: "one", ns: "dev", subresource: "resize" }
+    let prefix = "/api/v1"
+    for i in 0..2 {
+        list.resources[i].group = "custom.example"
+        assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+        list.resources[i].group = ""
+        list.resources[i].version = "v2"
+        if i == 0 { assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true) }
+        else { assert (try resolve_resource(list, prefix, op)).is_err() }
+        list.resources[i].version = ""
+    }
+    list.resources[1].kind = "Service"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    op.subresource_contract = .Some(SubresourceContract { version: "v1", kind: "Pod", collection: "pods" })
+    assert (try resolve_resource(list, prefix, op)).is_err()
+    op.subresource_contract = .None
+    list.resources[1].kind = "Pod"
+    list.resources[1].namespaced = false
+    assert (try resolve_resource(list, prefix, op)).is_err()
+    list.resources[0].namespaced = false
+    op.ns = ""
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[0].namespaced = true
+    list.resources[1].namespaced = true
+    op.ns = "dev"
+    list.resources[0].name = "others"
+    list.resources[1].name = "others/resize"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[0].name = "pods"
+    for wrong in ["approval", "finalize", "other"] {
+        list.resources[1].name = "pods/$wrong"
+        op.subresource = wrong.clone()
+        assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    }
+    op.subresource = "resize"
+    list.resources[1].name = "pods/resize"
+    list.resources[0].kind = "Service"
+    list.resources[1].kind = "Service"
+    op.kind = "Service"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    op.kind = "Pod"
+    list.resources[0].kind = "Pod"
+    list.resources[1].kind = "Pod"
+    op.version = "test.example/v1"
+    list.version = op.version.clone()
+    assert !protobuf_subresource(op, resolve_resource(list, "/apis/test.example/v1", op)?, true, true)
+}
+
+test "protobuf parent endpoints keep JSON scripts, validate update identity and do not replay errors" {
+    let discovery = r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true},{"name":"pods/resize","kind":"Pod","namespaced":true,"verbs":["update"]}]}"#
+    let path = "/api/v1/namespaces/dev/pods/demo/resize"
+    let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","uid":"uid-1","resourceVersion":"42"}}"#
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/api/v1", reply: discovery },
+        ApiStep { method: "PUT", path: path, status: 415, reply: r#"{"kind":"Status","apiVersion":"v1","reason":"UnsupportedMediaType","code":415}"# },
+    ])?
+    defer ApiScript.close(move script)
+    let op = Operation { version: "v1", kind: "Pod", ns: "dev", name: "demo", verb: "update", subresource: "resize" }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.use_protobuf(true)
+        api.use_protobuf_writes(true)
+        for bad in [raw.replace("dev", "qa"), raw.replace("demo", "other"), raw.replace("Pod", "Service")] {
+            let accepted: Option<str> = try api.execute(op, bad)
+            assert accepted.is_none()
+        }
+        let rejected = try { let _ = api.execute(op, raw)?; false } catch {
+            Error { http_code, .. } => http_code == 415,
+            err => fail err,
+        }
+        assert rejected
+    }
+    let calls = script.verify()?
+    assert calls.len() == 2 && calls[1].body == raw && calls[1].media == "application/json"
+    let read = protobuf_write_target(op, raw)?
+    for reply in [raw.clone(), raw.replace("uid-1", "uid-2")] {
+        let wire = controller_runtime.protobuf.encode(reply, "v1", "Pod", 4096)?
+        let binary = try negotiated_payload(move wire, read, true, 200, 4096)
+        let json = try negotiated_payload(negotiated_test_bytes(reply), read, false, 200, 4096)
+        assert binary.is_ok() == (reply == raw) && json.is_ok() == binary.is_ok()
+    }
+}

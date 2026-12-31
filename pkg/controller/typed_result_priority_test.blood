@@ -1,0 +1,72 @@
+namespace controller_runtime
+
+// Use the same callback outcomes against the direct dispatcher and a
+// QueueDriver that delegates storage, deadlines and ranks to TypedQueue.
+test "typed result priority reaches both dispatchers including zero and dirty ranks" {
+    let expected = [-7i32, 0, 19, 11, 0, 0, 7, 9, 14, 7, 7, 7, 7]
+    for i in 0..expected.len() {
+        let result: Result<ReconcileResult, Error> = match i {
+            0 => .Err(Error { message: "retry", retry_after_ms: 500, retry_priority: .Some(-7) }),
+            1 => .Ok(ReconcileResult { requeue: true, priority: .Some(0) }),
+            2 => .Ok(ReconcileResult { requeue: true, requeue_after_ms: 5, priority: .Some(19) }),
+            3 => .Ok(ReconcileResult { requeue: true }),
+            4 => .Err(Error { message: "retry", retry_priority: .Some(0) }),
+            5 => .Ok(ReconcileResult { requeue_after_ms: 5, priority: .Some(0) }),
+            6 => .Ok(ReconcileResult { requeue: true, priority: .Some(-4) }),
+            7 => .Err(Error { message: "retry", retry_priority: .Some(9) }),
+            8 => .Ok(ReconcileResult { requeue_after_ms: 5, priority: .Some(14) }),
+            9 => .Ok(ReconcileResult { requeue_after_ms: 5, priority: .Some(-5) }),
+            10 => .Ok(ReconcileResult { priority: .Some(19) }),
+            11 => .Err(Error { message: "stop", is_terminal: true, retry_priority: .Some(19) }),
+            _ => .Err(Error { message: "exhausted", retry_priority: .Some(19) }),
+        }
+        let outcome = typed_outcome(result)
+        let policy = controller_runtime.workqueue.RetryPolicy { attempts: if i == 12 { 1 } else { 3 } }
+        let q = controller_runtime.workqueue.TypedQueue.with_policy<u64>(policy)
+        let stopped = std.sync.Atomic.new<u64>(0)
+        let driver = recent_jobs(policy, stopped)
+        driver.offer = { mut state, move key, rank => state.queue.add_priority(key, rank) }
+        driver.complete = { mut state, move item, now, move disposition =>
+            if (disposition is .Success || disposition is .Terminal) && item.requeue_priority.is_some() {
+                .Reject
+            } else { state.queue.complete(item, now, disposition) }
+        }
+        let custom = CheckedDriver { driver, keys: Map.new<u64, DriverKey>(), attempts: policy.attempts }
+        q.add_priority(1, 11)
+        offer_driver(mut custom, TypedRequest { key: 1u64, priority: 11 }, 0)?
+        let .Some(a) = q.take(0) else { assert false; return }
+        let .Some(b) = take_driver(mut custom, 0)? else { assert false; return }
+        // A peer at the expected rank wins the tie. A lower peer must
+        // follow the generated attempt. Together they pin the exact rank.
+        for key in [2u64, 3, 1] {
+            if key == 1 && i < 6 { continue }
+            let rank = if key == 1 { 7 } else if key == 2 { expected[i] } else { expected[i] - 1 }
+            q.add_priority(key, rank)
+            offer_driver(mut custom, TypedRequest { key, priority: rank }, 0)?
+        }
+        let left = TypedReport {}
+        let right = TypedReport {}
+        complete_typed(mut q, mut left, TypedCompletion { item: a, outcome }, 0)?
+        complete_driver(mut custom, mut right, TypedCompletion { item: b, outcome }, 0)?
+        assert left == right
+        let at = match i {
+            0 => 500_000_000u64,
+            2 | 5 => 5_000_000,
+            1 | 3 | 4 | 6 | 7 => 100_000_000,
+            _ => 0,
+        }
+        assert q.next_deadline() == custom.deadline
+        if at == 0 { assert custom.deadline.is_none() }
+        else { assert custom.deadline == .Some(at) }
+        for key in [2u64, 1, 3] {
+            let .Some(x) = q.take(at) else { assert false; return }
+            let .Some(y) = take_driver(mut custom, at)? else { assert false; return }
+            assert x.key == key && y.key == key
+            assert x.requeue_priority.is_none() && y.requeue_priority.is_none()
+            let ok = typed_outcome(.Ok(ReconcileResult {}))
+            complete_typed(mut q, mut left, TypedCompletion { item: x, outcome: ok }, at)?
+            complete_driver(mut custom, mut right, TypedCompletion { item: y, outcome: ok }, at)?
+        }
+        assert q.pending() == 0 && custom.keys.is_empty() && left == right
+    }
+}

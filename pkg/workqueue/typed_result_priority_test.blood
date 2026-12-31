@@ -1,0 +1,54 @@
+namespace controller_runtime.workqueue
+
+test "typed result priority respects receipts and preserves limiter history" {
+    let q = TypedQueue.new<str>()
+    q.add_priority("key", 11)
+    let .Some(id) = q.ids.lookup("key") else { assert false; return }
+    let .Some(first) = q.take(0) else { assert false; return }
+    first.requeue_priority = .Some(-7)
+    let .Some(copy) = first.with_key("key") else { assert false; return }
+    assert copy.requeue_priority == .Some(-7) && copy.receipt_id() == first.receipt_id()
+    assert q.complete(copy, 0, .Retry { floor_ms: 500 }) == .Retried
+    assert q.queue.priority(id) == .Some(-7) && q.next_deadline() == .Some(500_000_000)
+    assert q.num_requeues("key") == 1
+    let .Some(second) = q.take(500_000_000) else { assert false; return }
+    first.requeue_priority = .Some(99)
+    let forged = second.clone()
+    forged.key = "other"
+    forged.requeue_priority = .Some(101)
+    assert !q.retry(first, 0, 0) && !q.poll(first, 0) && !q.finish_after(first, 0, 10)
+    assert !q.poll(forged, 0) && q.running() == 1 && q.queue.priority(id) == .Some(-7)
+    assert second.requeue_priority.is_none()
+    second.requeue_priority = .Some(0)
+    assert q.complete(second, 500_000_000, .Poll) == .Done
+    assert q.queue.priority(id) == .Some(0) && q.num_requeues("key") == 2
+    assert q.next_deadline() == .Some(700_000_000)
+    let .Some(third) = q.take(700_000_000) else { assert false; return }
+    third.requeue_priority = .Some(19)
+    assert q.complete(third, 700_000_000, .After { delay_ms: 20 }) == .Done
+    assert q.num_requeues("key") == 0 && q.queue.priority(id) == .Some(19)
+    let .Some(last) = q.take(720_000_000) else { assert false; return }
+    assert q.poll(last, 720_000_000) && q.queue.priority(id) == .Some(19)
+    assert q.num_requeues("key") == 1 && q.next_deadline() == .Some(820_000_000)
+    let .Some(again) = q.take(820_000_000) else { assert false; return }
+    assert q.finish(again)
+    typed_empty(q)
+}
+
+test "typed result priority ignores exhausted retries and terminal receipts with dirty work" {
+    let q = TypedQueue.with_policy<u64>(RetryPolicy { attempts: 1 })
+    for i in 0..3 {
+        q.add_priority(1, 21)
+        let .Some(id) = q.ids.lookup(1) else { assert false; return }
+        let .Some(item) = q.take(0) else { assert false; return }
+        q.add_priority(1, -3)
+        item.requeue_priority = .Some(82)
+        if i == 0 { assert q.complete(item, 0, .Retry { floor_ms: 10 }) == .Exhausted }
+        else if i == 1 { assert q.complete(item, 0, .Terminal) == .Done }
+        else { assert q.complete(item, 0, .Success) == .Done }
+        assert q.queue.priority(id) == .Some(-3) && q.num_requeues(1) == 0
+        let .Some(next) = q.take(0) else { assert false; return }
+        assert q.finish(next)
+        typed_empty(q)
+    }
+}

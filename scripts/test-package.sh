@@ -58,12 +58,12 @@ cd "$sdk/app"
 "$compiler" check --db "$work/isolated.db"
 "$compiler" test --db "$work/isolated.db" \
     -k "minimal controller" -k "ctrl " -k "native fixture" \
-    -k "protobuf" -k "concurrent typed workers" -k "concurrent typed priority" -k "manager context" \
+    -k "protobuf" -k "concurrent typed workers" -k "concurrent typed priority" -k "typed result priority" -k "manager context" \
     -k "scheme" -k "managed client" -k "fake strategic map delete" \
     -k "fake generated" -k "application metrics" -k "provided watch" \
     -k "provided logs" -k "snapshot queue" -k "cache defaults" \
     -k "concurrent priority" -k "requeue priority" -k "request queue registration" -k "controller builder queue rollback" \
-    -k "admission constructor" -k "admission logs"
+    -k "admission constructor" -k "admission logs" -k "token review"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"
 code=0
 "$work/minimal" 2>"$work/usage" || code=$?

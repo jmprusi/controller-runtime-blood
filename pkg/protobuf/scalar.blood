@@ -101,12 +101,16 @@ priv fn value(mut budget: Budget, data: [u8], r: proto.Reader, f: proto.Field,
         "b" => if (r.bool(data, f) ?? fail Invalid {}) { "true" } else { "false" },
         "i" => std.json.encode(r.int32(data, f) ?? fail Invalid {}),
         "j" => std.json.encode(r.int64(data, f) ?? fail Invalid {}),
+        "h" => number_json(r.double(data, f) ?? fail Invalid {})?,
+        "y" => schema_json(mut budget, bytes_of(data, f)?, limit, depth + 1)?,
         "d" => binary(bytes_of(data, f)?, limit)?,
         "u" | "t" => iso_time(mut budget, bytes_of(data, f)?, code == "u")?,
         "x" => int_or_string(mut budget, bytes_of(data, f)?, limit)?,
         "q" | "f" | "r" => embedded(mut budget, bytes_of(data, f)?, code, limit)?,
         "a" => string_values(mut budget, bytes_of(data, f)?, limit)?,
-        _ => {
+        _ => if schema_wrapper(code) {
+            schema_union(mut budget, bytes_of(data, f)?, code, limit, depth + 1)?
+        } else {
             let id = std.num.parse_u64(code) ?? fail Invalid {}
             message(mut budget, bytes_of(data, f)?, id, limit, depth + 1, "")?
         },

@@ -603,6 +603,20 @@ priv fn root_id(version: str, kind: str) -> u64 {
             _ => 0,
         }
     }
+    if version == "apiregistration.k8s.io/v1" {
+        return match kind {
+            "APIService" => 1175,
+            "APIServiceList" => 1180,
+            _ => 0,
+        }
+    }
+    if version == "apiextensions.k8s.io/v1" {
+        return match kind {
+            "CustomResourceDefinition" => 1181,
+            "CustomResourceDefinitionList" => 1200,
+            _ => 0,
+        }
+    }
     0
 }
 
@@ -1782,6 +1796,32 @@ priv fn descriptor(id: u64) -> str from {} {
         1172 => "1:resource:1168", // v1beta1.StorageVersionMigrationSpec
         1173 => "1:conditions:*238? 2:resourceVersion:s?", // v1beta1.StorageVersionMigrationStatus
         1174 => "1:metadata:9 2:items:*1171!", // v1beta1.StorageVersionMigrationList
+        1175 => "1:metadata:2 2:spec:1176 3:status:1178", // v1.APIService
+        1176 => "1:service:1177 2:group:s? 3:version:s? 4:insecureSkipTLSVerify:b? 5:caBundle:d? 7:groupPriorityMinimum:i 8:versionPriority:i", // v1.APIServiceSpec
+        1177 => "1:namespace:s? 2:name:s? 3:port:i", // v1.ServiceReference
+        1178 => "1:conditions:*1179?", // v1.APIServiceStatus
+        1179 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s?", // v1.APIServiceCondition
+        1180 => "1:metadata:9 2:items:*1175!", // v1.APIServiceList
+        1181 => "1:metadata:2 2:spec:1182 3:status:1198", // v1.CustomResourceDefinition
+        1182 => "1:group:s 3:names:1183 4:scope:s 7:versions:*1184! 9:conversion:1194 10:preserveUnknownFields:b?", // v1.CustomResourceDefinitionSpec
+        1183 => "1:plural:s 2:singular:s? 3:shortNames:*s? 4:kind:s 5:listKind:s? 6:categories:*s?", // v1.CustomResourceDefinitionNames
+        1184 => "1:name:s 2:served:b 3:storage:b 7:deprecated:b? 8:deprecationWarning:s 4:schema:1185 5:subresources:1189 6:additionalPrinterColumns:*1192? 9:selectableFields:*1193?", // v1.CustomResourceDefinitionVersion
+        1185 => "1:openAPIV3Schema:1186", // v1.CustomResourceValidation
+        1186 => r#"1:id:s? 2:$schema:s? 3:$ref:s 4:description:s? 5:type:s? 6:format:s? 7:title:s? 8:default:y 9:maximum:h 10:exclusiveMaximum:b? 11:minimum:h 12:exclusiveMinimum:b? 13:maxLength:j 14:minLength:j 15:pattern:s? 16:maxItems:j 17:minItems:j 18:uniqueItems:b? 19:multipleOf:h 20:enum:*y? 21:maxProperties:j 22:minProperties:j 23:required:*s? 24:items:A1186 25:allOf:*1186? 26:oneOf:*1186? 27:anyOf:*1186? 28:not:1186 29:properties:+1186? 30:additionalProperties:B1186 31:patternProperties:+1186? 32:dependencies:+S1186? 33:additionalItems:B1186 34:definitions:+1186? 35:externalDocs:1187 36:example:y 37:nullable:b? 38:x-kubernetes-preserve-unknown-fields:b 39:x-kubernetes-embedded-resource:b? 40:x-kubernetes-int-or-string:b? 41:x-kubernetes-list-map-keys:*s? 42:x-kubernetes-list-type:s 43:x-kubernetes-map-type:s 44:x-kubernetes-validations:*1188?"#, // v1.JSONSchemaProps
+        1187 => "1:description:s? 2:url:s?", // v1.ExternalDocumentation
+        1188 => "1:rule:s 2:message:s? 3:messageExpression:s? 4:reason:s 5:fieldPath:s? 6:optionalOldSelf:b", // v1.ValidationRule
+        1189 => "1:status:1190 2:scale:1191", // v1.CustomResourceSubresources
+        1190 => "", // v1.CustomResourceSubresourceStatus
+        1191 => "1:specReplicasPath:s 2:statusReplicasPath:s 3:labelSelectorPath:s", // v1.CustomResourceSubresourceScale
+        1192 => "1:name:s 2:type:s 3:format:s? 4:description:s? 5:priority:i? 6:jsonPath:s", // v1.CustomResourceColumnDefinition
+        1193 => "1:jsonPath:s", // v1.SelectableField
+        1194 => "1:strategy:s 2:webhook:1195", // v1.CustomResourceConversion
+        1195 => "2:clientConfig:1196 3:conversionReviewVersions:*s!", // v1.WebhookConversion
+        1196 => "3:url:s 1:service:1197 2:caBundle:d?", // v1.WebhookClientConfig
+        1197 => "1:namespace:s 2:name:s 3:path:s 4:port:i", // v1.ServiceReference
+        1198 => "1:conditions:*1199! 2:acceptedNames:1183 3:storedVersions:*s! 4:observedGeneration:j?", // v1.CustomResourceDefinitionStatus
+        1199 => "1:type:s 2:status:s 3:lastTransitionTime:t 4:reason:s? 5:message:s? 6:observedGeneration:j?", // v1.CustomResourceDefinitionCondition
+        1200 => "1:metadata:9 2:items:*1181!", // v1.CustomResourceDefinitionList
         _ => "",
     }
 }

@@ -1,7 +1,8 @@
 namespace controller_runtime
 
 /// Send supported parent CREATE and UPDATE objects and discovered status
-/// and autoscaling/v1 Scale updates in Kubernetes Protobuf, along with
+/// and autoscaling/v1 Scale updates in Kubernetes Protobuf. Also cover
+/// Namespace finalize, CSR approval, Pod resize and ephemeralcontainers, and
 /// registered create-only reviews, bindings, evictions and token requests.
 /// This is separate from the read preference. Patch documents, deletes
 /// and unknown kinds retain their formats. No failed write is replayed.

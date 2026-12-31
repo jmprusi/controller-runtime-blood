@@ -11,14 +11,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 | Check | Result | What the check covers |
 | --- | ---: | --- |
 | [Shared contract](../test/conformance/) | 4,601 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 1,015 | Native tests with the verdict cache disabled |
-| [Isolated queue package](../pkg/workqueue/) | 58 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 171 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 657 | Reference behavior and typed create, merge, controller and queue contracts |
+| Blood workspace | 1,032 | Native tests with the verdict cache disabled |
+| [Isolated queue package](../pkg/workqueue/) | 60 | Queue tests rerun with no client or transport packages present |
+| [Extracted SDK](../scripts/test-package.sh) | 188 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 667 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Standalone queues](../scripts/test-contract.py) | 203 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 328 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Last full local API server run | 550 | 545 Kubernetes cases including 40 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
-| [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
+| Examples and offline integration | 378 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Last full local API server run | 558 | 553 Kubernetes cases including 48 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
+| [Protobuf wire comparisons](../test/wirecontract/) | 648 in each direction | Encode and decode empty and populated examples of each of 324 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
 | [Linux image checks](../scripts/build-operator-image.sh) | 2 | Static amd64 and arm64 binaries and image archive structure |
@@ -58,6 +59,8 @@ exercise [cross-version owners](../test/integration/envtest_owner_versions_test.
 [manager-owned typed routes](../test/integration/envtest_managed_typed_test.go),
 [shared request queues](../test/integration/envtest_request_map_test.go),
 [protobuf on status and scale](../test/integration/envtest_protobuf_subresource_test.go),
+[finalization, approval and Pod subresources](../test/integration/envtest_protobuf_parent_test.go),
+[CRD and APIService discovery and reads](../test/integration/envtest_protobuf_registration_test.go),
 [PATCH and apply responses](../test/integration/envtest_protobuf_patch_test.go),
 [per-attempt deadlines](../test/integration/envtest_timeout_test.go),
 [warm standby takeover](../test/integration/envtest_warmup_test.go),
@@ -122,6 +125,7 @@ nor client needs curl at runtime.
 | `make test-scope` | Check selected namespaces, all-namespace roots and explicit cross-scope event mapping |
 | `make test-runnables` | Check background tasks, standby behavior, failure and cancellation |
 | `make test-timeout` | Interrupt stalled reconciles and verify other keys, watches, retries and metrics |
+| `make test-controller-defaults` | Check controller, kind and manager worker counts and per-attempt timeout inheritance |
 | `make test-queue` | Compare manager queue behavior, including concurrent request and snapshot workers, coalescing and UID checks |
 | `make test-typed-queue` | Compare object queues, typed factories, concurrent priority, worker shutdown, retries and source backpressure |
 | `make test-provided-watch` | Supply typed and direct watch events over a channel and check cancellation and terminal errors |
@@ -155,6 +159,7 @@ nor client needs curl at runtime.
 | `make test-managed-client` | Compare worker defaults, dry-run patches and operation hooks with an upstream manager and a disposable API server |
 | `make test-cluster-links` | Run the linked cache and client tests plus the two-cluster replication comparison |
 | `make test-http2` | Require negotiated HTTP/2 for discovery, bounded transfers, watch streams, Pod logs and manager operations |
+| `make test-example-queues` | Compare standalone `requests` and `stream assignments` with the Go reference. Manager-only cases still run through `controller-lab`. |
 | `make test-assignments` | Check shared-cache projection, typed priority ordering, worker conflicts and shutdown |
 | `make test-leader-metrics` | Check the leader gauge in standby and after acquisition |
 | `make test-snapshot` | Check duplicate revisions, paging and expiry in one-shot cached runs |
@@ -165,6 +170,7 @@ nor client needs curl at runtime.
 | `make test-auth` | Exercise explicit kubeconfig selection, certificates, in-cluster credentials and projected token rotation |
 | `make test-client-cert` | Verify TLS client authentication, key and certificate errors, renewal and identity selection |
 | `make test-webhook-client-auth` | Require client certificates on standalone and cohosted webhooks |
+| `make test-token-review` | Exercise the TokenReview handler with synthetic credentials and compare the responses to upstream |
 | `make test-webhook-tools` | Check HTTP context, routing, custom replies, started checks, warnings and audit annotations |
 | `make test-metrics-tls` | Check dedicated HTTPS metrics, client certificates, rotation and delegated scrape permissions |
 | `make test-webhook` | Test admission, conversion, Service identity, Secret rotation, standby and shutdown over native TLS |

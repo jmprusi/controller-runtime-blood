@@ -28,7 +28,9 @@ priv fn encode_special(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.j
                       code: str, depth: u64) fails { Invalid, std.json.Bad } {
     match code {
         "a" => encode_column(mut w, mut budget, doc, 1, "*s", depth + 1)?,
-        "r" | "f" => {
+        "r" | "f" | "y" => {
+            // A null CRD enum member is a present JSON message with nil Raw.
+            if code == "y" && doc.kind()? is .Null { return }
             if code == "f" && !(doc.kind()? is .Object) { fail Invalid {} }
             check_embedded(mut budget, doc, depth + 1)?
             reserve_fields(mut budget, 1)?

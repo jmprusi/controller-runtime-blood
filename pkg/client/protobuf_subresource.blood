@@ -1,5 +1,24 @@
 namespace controller_runtime
 
+// These built-ins use their stored representation for specific, named
+// subresources. Require the exact parent collection, scope and GVK as
+// well as the independently discovered endpoint type and advertised verb.
+priv fn protobuf_parent_endpoint(op: Operation, parent: APIResource) -> bool {
+    let namespaced = !op.ns.is_empty()
+    if parent.kind != op.kind || parent.namespaced != namespaced ||
+       (!parent.version.is_empty() && parent.version != "v1") { return false }
+    match op.subresource {
+        "finalize" => op.version == "v1" && parent.group.is_empty() && !parent.namespaced &&
+            op.kind == "Namespace" && parent.name == "namespaces",
+        "approval" => op.version == "certificates.k8s.io/v1" &&
+            (parent.group.is_empty() || parent.group == "certificates.k8s.io") && !parent.namespaced &&
+            op.kind == "CertificateSigningRequest" && parent.name == "certificatesigningrequests",
+        "ephemeralcontainers" | "resize" => op.version == "v1" && parent.group.is_empty() &&
+            parent.namespaced && op.kind == "Pod" && parent.name == "pods",
+        _ => false,
+    }
+}
+
 // Discovery must agree with the wire type. Do not infer the payload GVK
 // from a URL suffix or extend parent write eligibility to arbitrary actions.
 priv fn protobuf_subresource(op: Operation, target: ResourceTarget, reads: bool, writes: bool) -> bool {
@@ -10,8 +29,12 @@ priv fn protobuf_subresource(op: Operation, target: ResourceTarget, reads: bool,
     if op.name.is_empty() || !op.create_only_collection.is_empty() || op.metadata_only { return false }
     if op.status || op.subresource == "status" {
         if !target.parent_status { return false }
-    } else if op.subresource != "scale" || target.kind != "Scale" || target.version != "autoscaling/v1" {
-        return false
+    } else if op.subresource == "scale" {
+        if target.kind != "Scale" || target.version != "autoscaling/v1" { return false }
+    } else {
+        if target.parent_endpoint != op.subresource || target.kind != op.kind || target.version != op.version { return false }
+        // Namespace Finalize is PUT-only, even if a server advertises more.
+        if op.subresource == "finalize" && op.verb != "update" { return false }
     }
     registered_storage_type(op)
 }

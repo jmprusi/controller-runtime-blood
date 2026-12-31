@@ -635,6 +635,14 @@ optional Lease release. Projection preserves the source's dispatch
 priority, including −100 for initial events. A nonzero `TypedRequest.priority`
 overrides it. Set `override_priority: true` to specify zero explicitly.
 
+A typed callback can also change the next attempt's priority. In the
+default typed queue, set `ReconcileResult.priority` for a delayed check
+or a rate-limited poll. For a retryable failure, set `Error.retry_priority`.
+The value `.Some(0)` explicitly resets priority. Without an override, the
+dispatcher keeps the current priority. An intervening event can raise
+the pending priority. Changing priority preserves the retry count and
+the minimum delay for a server-directed retry.
+
 Set `TypedController.reconcile_timeout_ms` for a separate, cooperative
 deadline on each typed attempt. The assignments example applies
 `--reconcile-timeout-ms` independently to projection and target processing.
@@ -663,6 +671,10 @@ For [independent storage](../pkg/controller/typed_queue_driver_test.blood), issu
 `TypedItem` per dispatch and track its receipt through completion. Account
 for running and delayed keys when reporting capacity. Honor the retry budget
 and any server delay, and reject outcomes the driver cannot schedule.
+On completion, `TypedItem.requeue_priority` carries the optional priority
+for the next offer. The built-in queue applies it only after validating
+the key and receipt. A custom driver can forward the item to `TypedQueue`
+or choose how to order the work.
 Shutdown runs after workers join, including cancellation and driver errors.
 
 The [live test](../test/integration/envtest_queue_driver_test.go) holds one worker,

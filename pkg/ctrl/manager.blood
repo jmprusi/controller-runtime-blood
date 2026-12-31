@@ -7,6 +7,12 @@ pub enum Mode { Watch, Once }
 
 pub struct Options {
     pub mode: Mode = .Watch,
+    /// Worker fallback for Config.controller. Zero uses one worker.
+    pub workers: u64 = 0,
+    /// Per-kind worker overrides, keyed by ConfigMap or ReplicaSet.apps.
+    pub group_kind_concurrency: Map<str, u64> = Map.new<str, u64>(),
+    /// A zero timeout leaves attempts unbounded unless the controller sets one.
+    pub reconcile_timeout_ms: u64 = 0,
     pub watch_list: bool = false,
     pub default_selectors: controller_runtime.WatchSelectors = controller_runtime.WatchSelectors {},
     pub strip_managed_fields: bool = false,
@@ -29,6 +35,11 @@ pub fn new_manager(move options: Options) -> controller_runtime.Manager<controll
        options.graceful_shutdown_timeout_ms != 0 || options.leader_election.is_some()) {
         fail controller_runtime.Error { message: "one-shot manager cannot use watch or election options" }
     }
+    manager.controller_defaults = controller_runtime.ControllerDefaults {
+        workers: options.workers, group_kind_concurrency: move options.group_kind_concurrency,
+        reconcile_timeout_ms: options.reconcile_timeout_ms,
+    }
+    manager.controller_defaults.validate()?
     manager.watch_list = options.watch_list
     manager.default_selectors = move options.default_selectors
     manager.default_strip_managed_fields = options.strip_managed_fields
@@ -44,7 +55,9 @@ pub struct ControllerOptions {
     /// An empty name defaults to the lower-case primary kind.
     pub name: str = "",
     pub labels: str = "",
-    pub workers: u64 = 1,
+    /// Zero inherits the per-kind or manager worker limit. One explicitly selects one worker.
+    pub workers: u64 = 0,
+    /// Zero inherits the manager reconciliation timeout.
     pub reconcile_timeout_ms: u64 = 0,
     pub list_page_size: u64 = 0,
 }
@@ -59,6 +72,7 @@ pub fn Config.controller(config: Config, manager: controller_runtime.Manager<con
     registration.workers = options.workers
     registration.reconcile_timeout_ms = options.reconcile_timeout_ms
     registration.list_page_size = options.list_page_size
+    manager.controller_defaults.apply(mut registration)
     let builder = controller_runtime.ControllerBuilder.new(move registration)
     builder.name = options.name.clone()
     move builder

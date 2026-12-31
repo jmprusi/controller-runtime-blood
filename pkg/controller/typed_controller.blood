@@ -55,9 +55,18 @@ priv fn typed_outcome(result: Result<ReconcileResult, Error>) -> TypedOutcome {
     }
 }
 
+priv fn typed_requeue_priority(outcome: TypedOutcome) -> Option<i32> {
+    match outcome {
+        .Success { delay_ms, poll, priority } => if delay_ms > 0 || poll { priority } else { .None },
+        .Failure { terminal, priority, .. } => if terminal { .None } else { priority },
+        .Invalid => .None,
+    }
+}
+
 priv fn complete_typed<K: Eq + std.Hash>(mut q: controller_runtime.workqueue.TypedQueue<K>, mut report: TypedReport,
-    done: TypedCompletion<K>, now: u64) fails { Error } {
+    move done: TypedCompletion<K>, now: u64) fails { Error } {
     report.attempts += 1
+    done.item.requeue_priority = typed_requeue_priority(done.outcome)
     match done.outcome {
         .Invalid => fail Error.terminal("typed callbacks cannot return annotation changes"),
         .Success { delay_ms, poll, .. } => {
@@ -154,7 +163,7 @@ priv fn dispatch_typed<K: Eq + std.Hash + std.Clone + std.Portable>(config: Type
             if slot.chan_recv(results) is .Ok(done) {
                 let at = std.sys.Clock.now()
                 q.promote(at)
-                complete_typed(mut q, mut report, done, at)?
+                complete_typed(mut q, mut report, move done, at)?
             }
         } else if ready == .Some(1) {
             let .Ok(request) = slot.chan_recv(source) else { continue }

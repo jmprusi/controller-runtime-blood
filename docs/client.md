@@ -124,6 +124,27 @@ Errors preserve the API status. A direct caller owns reconnection.
 use the same decoder for ordinary watches and streaming initialization.
 The [codec guide](../pkg/protobuf/) covers schema versions and size limits.
 
+### Read API registrations
+
+The client can negotiate protobuf for a v1 `CustomResourceDefinition` or
+`APIService`, including paginated lists. For example, with `protobuf`
+enabled, the two full-object reads below use different representations.
+
+| API version | Kind | Object | Preferred representation |
+| --- | --- | --- | --- |
+| `apiextensions.k8s.io/v1` | `CustomResourceDefinition` | `greetings.lab.example` | Protobuf |
+| `lab.example/v1` | `Greeting` | `dev/welcome` | JSON |
+
+A definition describes the schema. Each instance has its own fields.
+The codec uses the Kubernetes schema for the definition, including raw
+JSON defaults, schema alternatives and numeric validation bounds.
+To fetch only an instance's metadata, use a metadata projection.
+
+The [local API test](../test/integration/envtest_protobuf_registration_test.go)
+checks content negotiation, continuation tokens and the decoded results
+against JSON reads at the same revision. The [wire tests](../test/wirecontract/extensions_test.go)
+cover additional schema shapes independently of admission.
+
 ## Decode a detached Kubernetes document
 
 For a single object read from a file, queue or other source, pass its
@@ -273,6 +294,40 @@ URL. A full custom resource stays on JSON even if its scale kind is known.
 The [live Deployment comparison](../test/integration/envtest_protobuf_subresource_test.go)
 checks both subresources, including dry runs, successful writes and a stale
 revision that returns HTTP 409 without a second attempt.
+
+### Use the parent type on a named subresource
+
+Some endpoints use the same object type as their parent. With the
+[protobuf options](#send-protobuf-creates-and-updates) enabled the client
+can also negotiate these operations.
+
+| Parent | Subresource | `protobuf` for GET and PATCH replies | `protobuf_writes` for PUT |
+| --- | --- | --- | --- |
+| `v1` Namespace | `finalize` | No | Yes |
+| `certificates.k8s.io/v1` CertificateSigningRequest | `approval` | Yes | Yes |
+| `v1` Pod | `ephemeralcontainers` | Yes | Yes |
+| `v1` Pod | `resize` | Yes | Yes |
+
+Use the parent's version, kind, namespace and name in the operation.
+For example, to read the current Pod through its resize endpoint, use
+
+```blood
+api.use_protobuf(true)
+let pod = api.execute(controller_runtime.Operation {
+    verb: "get", version: "v1", kind: "Pod", ns: "dev",
+    name: "worker", subresource: "resize",
+}, "")?
+```
+
+Discovery must confirm the collection, scope, endpoint type and verb.
+A similarly named custom endpoint does not inherit these settings.
+A PUT sends the full parent in its Kubernetes wire format. A PATCH
+keeps its own request media type. Neither operation retries the write
+in a different format. The [local API comparison](../test/integration/envtest_protobuf_parent_test.go)
+checks ten requests using scoped permissions. The three GETs and three
+dry-run merge patches leave the stored revisions unchanged. The four PUTs
+update exactly the intended objects. The [native tests](../pkg/client/protobuf_parent_test.blood)
+exercise mismatched discovery and independent read and write settings.
 
 ## Scale a workload without writing its parent
 

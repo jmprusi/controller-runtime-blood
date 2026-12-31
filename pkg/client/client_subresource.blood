@@ -9,6 +9,8 @@ priv struct ResourceTarget {
     // A status URL alone cannot establish that the registered parent
     // schema is also the schema of the discovered representation.
     parent_status: bool = false,
+    // Recognized parent route from discovery, never inferred from the URL.
+    parent_endpoint: str = "",
 }
 
 priv fn validate_subresource(op: Operation) fails { Error } {
@@ -49,6 +51,9 @@ priv fn subresource_target(discovery: Discovery, plural: str, scoped: bool, path
     let target = ResourceTarget { path: "$path/$sub${query_for(op)}" }
     let verb = if op.verb == "apply" { "patch" } else { op.verb.clone() }
     for entry in discovery.resources {
+        if entry.name == plural && discovery.version == op.version && protobuf_parent_endpoint(op, entry) {
+            target.parent_endpoint = sub.clone()
+        }
         if entry.name != full { continue }
         if found || entry.namespaced != scoped { fail Error { message: "invalid or ambiguous subresource $full" } }
         found = true

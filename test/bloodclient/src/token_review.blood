@@ -1,0 +1,25 @@
+namespace bloodclient
+
+// Offline comparison only. The synthetic review arrives on stdin and
+// never reaches a listening server, a cluster, argv or diagnostic output.
+@derive(std.Json)
+priv struct ReviewFixture { media: str, body: str }
+
+priv fn check_token_review(raw: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<ReviewFixture>(raw)?
+    let answer = controller_runtime.token_review(input.media, input.body) { request =>
+        if request.token == "fixture-private-deny" { .Unauthenticated }
+        else if request.token == "fixture-private-error" { .Errored }
+        else if request.token != "fixture-private-accept" ||
+            (!request.audiences.is_empty() && !request.audiences.contains("api")) { .Unrecognized }
+        else {
+            let user = controller_runtime.AuthenticationUserInfo {
+                username: "fixture-user", uid: "user-42", groups: ["team-blue", "readers"],
+            }
+            user.extra.insert("scopes.test", ["read", "list"])
+            let audiences: Vec<str> = if request.audiences.is_empty() { [] } else { ["api"] }
+            .Authenticated { user, audiences }
+        }
+    }
+    std.sys.Stdio.write_out("{\"code\":${answer.code},\"body\":${answer.body}}")?
+}

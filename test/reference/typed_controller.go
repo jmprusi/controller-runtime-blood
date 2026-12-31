@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -67,14 +68,29 @@ type typedCompletion[K comparable] struct {
 	err    error
 }
 
-func (done typedCompletion[K]) apply(q *TypedQueue[K], report *TypedReport, now time.Time) {
+func (done typedCompletion[K]) apply(q *TypedQueue[K], report *TypedReport, now time.Time) error {
 	report.Attempts++
+	terminal := errors.Is(done.err, reconcile.TerminalError(nil))
+	if p := done.result.Priority; p != nil && !terminal && (done.err != nil || done.result.Requeue || done.result.RequeueAfter > 0) {
+		if *p >= math.MinInt32 && *p <= math.MaxInt32 {
+			done.item.RequeuePriority = new(int32(*p))
+		} else {
+			// Exhaustion retires this attempt and admits only independent
+			// dirty work. Ignore even an out-of-range rank in that case.
+			s := q.queue.keys[q.ids[done.item.Key]]
+			maxAttempts := q.queue.options.MaxAttempts
+			if done.err == nil || maxAttempts == 0 || (s != nil && s.failures < maxAttempts-1) {
+				q.Finish(done.item)
+				return errors.New("typed requeue priority out of range")
+			}
+		}
+	}
 	if done.err != nil {
 		report.Errors++
-		if errors.Is(done.err, reconcile.TerminalError(nil)) {
+		if terminal {
 			q.Finish(done.item)
 			report.Terminal++
-			return
+			return nil
 		}
 		var floor time.Duration
 		var api *APIError
@@ -89,7 +105,7 @@ func (done typedCompletion[K]) apply(q *TypedQueue[K], report *TypedReport, now 
 		} else {
 			report.Exhausted++
 		}
-		return
+		return nil
 	}
 	report.Successes++
 	switch {
@@ -100,6 +116,7 @@ func (done typedCompletion[K]) apply(q *TypedQueue[K], report *TypedReport, now 
 	default:
 		q.Finish(done.item)
 	}
+	return nil
 }
 
 // RunTyped borrows input. The caller owns its producers and closes it to
@@ -122,6 +139,8 @@ func runTyped[K comparable](ctx context.Context, cfg TypedController, input <-ch
 	}
 	q := NewTypedQueueWithPolicy[K](policy)
 	q.queue.metrics = metrics
+	// A rejected completion must also release peers waiting for cancellation.
+	ctx, cancel := context.WithCancel(ctx)
 	// At most workers items are outstanding, including buffered jobs and
 	// results. Workers can therefore report completion even as we shut down.
 	jobs := make(chan TypedItem[K], workers)
@@ -138,7 +157,7 @@ func runTyped[K comparable](ctx context.Context, cfg TypedController, input <-ch
 			}
 		})
 	}
-	defer func() { close(jobs); wg.Wait() }()
+	defer func() { cancel(); close(jobs); wg.Wait() }()
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
@@ -173,7 +192,9 @@ func runTyped[K comparable](ctx context.Context, cfg TypedController, input <-ch
 		case done := <-results:
 			at := time.Now()
 			q.Promote(at)
-			done.apply(q, &report, at)
+			if err := done.apply(q, &report, at); err != nil {
+				return report, err
+			}
 		case event, ok := <-source:
 			if ok {
 				q.Promote(time.Now())

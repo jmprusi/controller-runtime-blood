@@ -1,0 +1,44 @@
+namespace controller_runtime
+
+/// Defaults for applications building registrations. Raw registrations
+/// and ControllerBuilder.new continue to use their literal options.
+pub struct ControllerDefaults {
+    pub workers: u64 = 0,
+    /// Exact, case-sensitive GroupKind.String() keys, e.g. ConfigMap or
+    /// ReplicaSet.apps. A zero value falls through to workers.
+    pub group_kind_concurrency: Map<str, u64> = Map.new<str, u64>(),
+    pub reconcile_timeout_ms: u64 = 0,
+}
+
+/// Check the entire policy, including entries for controllers not yet built.
+pub fn ControllerDefaults.validate(policy: ControllerDefaults) fails { Error } {
+    if policy.workers > 32 { fail Error { message: "expected at most 32 default workers" } }
+    if policy.reconcile_timeout_ms > 3600000 { fail Error { message: "invalid default reconciliation timeout" } }
+    for key in policy.group_kind_concurrency.keys() {
+        let kind = key.clone()
+        if (try std.text.split_once(key, ".")) is .Ok(pair) {
+            if !valid_name(pair.after, true) { fail Error { message: "invalid concurrency API group" } }
+            kind = pair.before
+        }
+        if !resource_name(std.text.lower(kind)) { fail Error { message: "invalid concurrency kind" } }
+        if (policy.group_kind_concurrency.lookup(key) ?? 0) > 32 {
+            fail Error { message: "expected at most 32 workers per group and kind" }
+        }
+    }
+}
+
+/// Resolve only zero-valued options before constructing a ControllerBuilder.
+/// Set Registration.workers to 0 to inherit. An explicit 1 is preserved.
+/// The resulting registration is still checked by Manager.register.
+pub fn ControllerDefaults.apply(policy: ControllerDefaults, mut config: Registration) {
+    if config.workers == 0 {
+        config.workers = if policy.workers > 0 { policy.workers } else { 1u64 }
+        if !policy.group_kind_concurrency.is_empty() {
+            let group = scheme_group(config.resource.version)
+            let key = if group.is_empty() { config.resource.kind.clone() } else { "${config.resource.kind}.$group" }
+            let count = policy.group_kind_concurrency.lookup(key) ?? 0
+            if count > 0 { config.workers = count }
+        }
+    }
+    if config.reconcile_timeout_ms == 0 { config.reconcile_timeout_ms = policy.reconcile_timeout_ms }
+}

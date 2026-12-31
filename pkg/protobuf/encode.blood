@@ -108,7 +108,7 @@ priv fn encode_column(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.js
             // Kubernetes omits entry field 2 for a nil byte slice, while
             // zero Time and nil ExtraValue use an empty submessage.
             if field.value.kind()? is .Null {
-                if code == "+t" || code == "+a" {
+                if code == "+t" || code == "+a" || code.starts_with("+S") {
                     reserve_fields(mut budget, 1)?
                     w.present_bytes(2, [])
                 } else if code != "+d" { fail Invalid {} }
@@ -132,6 +132,7 @@ priv fn encode_value(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.jso
         "b" => w.present_bool(field, doc.as_bool()?),
         "i" => w.present_int32(field, std.json.decode_bytes<i32>(doc.raw()?)?),
         "j" => w.present_int64(field, std.json.decode_bytes<i64>(doc.raw()?)?),
+        "h" => w.present_double(field, schema_number(doc)?),
         "d" => {
             let text = doc.as_str()?
             let bytes = std.enc.base64_decode_vec(text, .Standard) ?? fail Invalid {}
@@ -140,8 +141,10 @@ priv fn encode_value(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.jso
         _ => {
             let mark = w.begin_message(field)
             match code {
-                "u" | "t" | "x" | "q" | "r" | "f" | "a" => encode_special(mut w, mut budget, doc, code, depth)?,
-                _ => {
+                "u" | "t" | "x" | "q" | "r" | "f" | "a" | "y" => encode_special(mut w, mut budget, doc, code, depth)?,
+                _ => if schema_wrapper(code) {
+                    encode_schema_union(mut w, mut budget, doc, code, depth + 1)?
+                } else {
                     let nested = std.num.parse_u64(code) ?? fail Invalid {}
                     encode_message(mut w, mut budget, doc, nested, depth + 1, "", "")?
                 },

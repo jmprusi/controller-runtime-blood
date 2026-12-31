@@ -113,7 +113,45 @@ def live(race):
     print(f"Live contract passed. {len(tests)} top-level tests, {leaf_count(passed):,} cases, no skips.")
 
 
+def example_queues():
+    """Run the same cases against the distributed example entry points."""
+    selected = ["TestAssignments", "TestAssignmentsMetrics", "TestTypedConcurrentPriority",
+                "TestRequests", "TestRequeueUntilLabel", "TestRequeuePriority",
+                "TestConcurrentQueue", "TestConcurrentPriorityQueue"]
+    flags = ["-run", "^(" + "|".join(selected) + ")$"]
+    reference = run("reference", flags)
+    check_batch(selected, reference)
+    with TemporaryDirectory(prefix="queue-examples.", dir=".build") as directory:
+        # Keep argv and signals intact. The standalone requests program
+        # consumes the command's arguments directly. The stream example
+        # and manager host keep the leading verb.
+        runner = Path(directory, "examples").resolve()
+        runner.write_text("""#!/bin/sh
+set -eu
+here=${0%/*}
+case "${1-}" in
+    requests) shift; exec "$here/../requests" "$@" ;;
+    assignments) exec "$here/../stream" "$@" ;;
+    manager) exec "$here/../controller-lab" "$@" ;;
+    *) : >"$here/unexpected"; exit 64 ;;
+esac
+""")
+        runner.chmod(0o700)
+        for program in ("requests", "stream", "controller-lab"):
+            binary = Path(".build", program)
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                raise ValueError(f"missing executable {binary}")
+        checked = run(runner, flags)
+        if runner.with_name("unexpected").exists():
+            raise ValueError("unexpected command in example queue contract")
+        count = compare(reference, checked)
+    print(f"Queue examples passed. {count:,} identical named cases, no skips.")
+
+
 def main(args):
+    if args == ["--examples"]:
+        example_queues()
+        return
     if args in (["--envtest"], ["--envtest", "-race"]):
         live("-race" in args)
         return

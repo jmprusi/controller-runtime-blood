@@ -5,6 +5,10 @@ namespace controller_runtime.workqueue
 /// K is Portable, and never holds a reference to the scheduler.
 pub struct TypedItem<K> {
     pub key: K,
+    /// Optional rank for a generated retry, poll or positive delay. None
+    /// inherits the running rank. Dirty work keeps the higher priority.
+    /// This field is ignored on success without a delay and on exhaustion.
+    pub requeue_priority: Option<i32> = .None,
     priv receipt: u64,
 }
 
@@ -107,6 +111,11 @@ pub fn TypedQueue.finish<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem
 pub fn TypedQueue.finish_after<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64,
     delay_ms: u64) -> bool {
     let .Some(id) = typed_receipt(mut q, item) else { return false }
+    if delay_ms != 0 && item.requeue_priority is .Some(rank) {
+        q.queue.set_running_priority(id, rank)
+        // A dirty event preempts the delay, but retains the higher rank.
+        q.queue.raise_priority(id, rank)
+    }
     let accepted = q.queue.finish_after(id, now, delay_ms)
     retire_typed(mut q, id)
     accepted
@@ -115,6 +124,7 @@ pub fn TypedQueue.finish_after<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: Typ
 /// Apply the limiter without consuming a failed attempt.
 pub fn TypedQueue.poll<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64) -> bool {
     let .Some(id) = typed_receipt(mut q, item) else { return false }
+    if item.requeue_priority is .Some(rank) { q.queue.set_running_priority(id, rank) }
     q.queue.poll_with(id, now, .None)
 }
 
@@ -123,6 +133,7 @@ pub fn TypedQueue.poll<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K
 pub fn TypedQueue.retry<K: Eq + std.Hash>(mut q: TypedQueue<K>, item: TypedItem<K>, now: u64,
     floor_ms: u64) -> bool {
     let .Some(id) = typed_receipt(mut q, item) else { return false }
+    if item.requeue_priority is .Some(rank) { q.queue.set_running_priority(id, rank) }
     let scheduled = q.queue.retry(id, now, floor_ms)
     retire_typed(mut q, id)
     scheduled

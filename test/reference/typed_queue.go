@@ -30,8 +30,11 @@ type TypedQueue[K comparable] struct {
 // TypedItem authorizes exactly one completion on its originating queue.
 // Passing a copy is fine. An old receipt or a changed key is rejected.
 type TypedItem[K comparable] struct {
-	Key     K
-	receipt *typedReceipt
+	Key K
+	// RequeuePriority applies only to a scheduled retry, poll or positive
+	// delay. Nil inherits the running rank. Dirty work keeps the higher rank.
+	RequeuePriority *int32
+	receipt         *typedReceipt
 }
 
 // Each dispatch allocates a fresh identity, independent of the lifetime
@@ -149,6 +152,9 @@ func (q *TypedQueue[K]) complete(item TypedItem[K], now time.Time, done completi
 	}
 	delete(q.running, receipt.id)
 	done.key = receipt.id
+	if p := item.RequeuePriority; p != nil {
+		done.result.Priority = new(int(*p))
+	}
 	if q.queue.metrics != nil && now.IsZero() {
 		// Finish has no deadline argument, but work duration needs a timestamp.
 		now = time.Now()

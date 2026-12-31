@@ -1,0 +1,94 @@
+namespace controller_runtime
+
+/// Passed by reference only for the duration of the authentication callback.
+/// The token is an untrusted credential. Never log it or copy it to a user.
+/// No identity, status or other metadata supplied by the caller is trusted.
+pub struct TokenReviewRequest {
+    pub version: str,
+    pub uid: str,
+    pub token: str,
+    pub audiences: Vec<str>,
+}
+
+/// Supply a nonempty username. Each identity field and audience is limited
+/// to 2048 bytes. Up to 256 groups, 64 extra keys, 64 values per key and
+/// 64 audiences are accepted, with 64 KiB of identity and audience data.
+@derive(std.Json)
+pub struct AuthenticationUserInfo {
+    @std.Json(omit_empty) pub username: str = "",
+    @std.Json(omit_empty) pub uid: str = "",
+    @std.Json(omit_empty) pub groups: Vec<str> = [],
+    @std.Json(omit_empty) pub extra: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+/// Unauthenticated is an ordinary denial without status.error. Unrecognized
+/// and Errored set a fixed diagnostic, which the API server can treat as an
+/// authenticator error. Neither exposes backend details.
+pub enum TokenReviewDecision {
+    Authenticated { user: AuthenticationUserInfo, audiences: Vec<str> },
+    Unauthenticated,
+    Unrecognized,
+    Errored,
+}
+
+@derive(std.Json)
+priv struct ReviewIdentity {
+    @std.Json(omit_empty) uid: str = "",
+}
+
+@derive(std.Json)
+priv struct AuthenticationStatus {
+    @std.Json(omit_empty) authenticated: Option<bool> = .None,
+    user: AuthenticationUserInfo = AuthenticationUserInfo {},
+    @std.Json(omit_empty) audiences: Vec<str> = [],
+    @std.Json(omit_empty) error: str = "",
+}
+
+// Separate wire type: the request spec, submitted status and arbitrary
+// metadata cannot be serialized, even on a failed decision.
+@derive(std.Json)
+priv struct TokenReviewReply {
+    @std.Json(omit_empty) kind: str = "",
+    @std.Json(rename: "apiVersion", omit_empty) version: str = "",
+    metadata: ReviewIdentity = ReviewIdentity {},
+    spec: Map<str, str> = Map.new<str, str>(),
+    status: AuthenticationStatus,
+}
+
+priv fn token_review_error(message: str) -> WebhookResponse from {} {
+    let reply = TokenReviewReply { status: AuthenticationStatus { error: message.clone() } }
+    WebhookResponse { code: 200, body: std.json.encode(reply) }
+}
+
+/// Serve a POST from WebhookHTTP with request.header("Content-Type") and
+/// the received body. The caller chooses the route and authenticates the
+/// webhook connection. No route, token verifier or logging is installed.
+///
+/// Accepts authentication.k8s.io/v1 and v1beta1 TokenReview below 1 MiB.
+/// Omitted type metadata defaults to v1. The callback must verify the
+/// credential and its intended audiences. When audiences are requested,
+/// return a nonempty subset of those actually verified. Otherwise return
+/// an empty list. A mismatched or invalid identity fails closed.
+pub fn token_review(content_type: str, body: str, authenticate: TokenReviewRequest -> TokenReviewDecision from {})
+    -> WebhookResponse from {} {
+    if body.is_empty() { return token_review_error("request body is empty") }
+    if body.len() >= 1048576 { return token_review_error("request entity is too large; limit is 1048576 bytes") }
+    if content_type != "application/json" { return token_review_error("expected application/json") }
+    let parsed: Option<TokenReviewRequest> = try read_token_review(body)
+    let .Some(request) = parsed else { return token_review_error("invalid token review") }
+    if request.token.is_empty() { return token_review_error("token is empty") }
+    let decision = authenticate(request)
+    let status = match move decision {
+        .Authenticated { user, audiences } => {
+            if valid_review_identity(request, user, audiences) {
+                AuthenticationStatus { authenticated: .Some(true), user, audiences }
+            } else { AuthenticationStatus { error: "invalid authentication response" } }
+        },
+        .Unauthenticated => AuthenticationStatus {},
+        .Unrecognized => AuthenticationStatus { error: "not recognized" },
+        .Errored => AuthenticationStatus { error: "backend unavailable" },
+    }
+    let reply = TokenReviewReply { kind: "TokenReview", version: request.version,
+        metadata: ReviewIdentity { uid: request.uid }, status }
+    WebhookResponse { code: 200, body: std.json.encode(reply) }
+}

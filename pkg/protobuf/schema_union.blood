@@ -1,0 +1,80 @@
+namespace controller_runtime.protobuf
+
+// The three wrappers use distinct wire layouts for a JSON schema or an
+// alternative. The suffix is the generated ID of JSONSchemaProps itself.
+priv fn schema_wrapper(code: str) -> bool {
+    code.starts_with("A") || code.starts_with("B") || code.starts_with("S")
+}
+
+priv fn encode_schema_union(mut w: proto.Writer, mut budget: EncodeBudget, doc: std.json.Cursor,
+                            code: str, depth: u64) fails { Invalid, std.json.Bad } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    let schema = code[1..]
+    if code.starts_with("B") {
+        // JSONSchemaPropsOrBool sets Allows even when Schema is present.
+        reserve_fields(mut budget, 1)?
+        if doc.kind()? is .Object {
+            w.present_bool(1, true)
+            encode_value(mut w, mut budget, doc, 2, schema, depth)?
+        } else { w.present_bool(1, doc.as_bool()?) }
+    } else if doc.kind()? is .Object {
+        encode_value(mut w, mut budget, doc, 1, schema, depth)?
+    } else {
+        let repeated = if code.starts_with("A") { "*$schema" } else { "*s" }
+        encode_column(mut w, mut budget, doc, 2, repeated, depth)?
+    }
+}
+
+priv fn schema_union(mut budget: Budget, data: [u8], code: str, limit: u64, depth: u64)
+    -> str from {} fails { Invalid } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    let r = reader(data)?
+    let boolean = code.starts_with("B")
+    let first = Option.None<proto.Field>
+    let rest = Vec.new<proto.Field>()
+    while step(mut budget, mut r, data)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if first.is_some() { fail Invalid {} }
+                first = .Some(field)
+            },
+            2 => rest.push(field),
+            _ => fail Invalid {},
+        }
+    }
+    let schema = code[1..]
+    if boolean {
+        let allows = if first is .Some(field) { r.bool(data, field) ?? fail Invalid {} } else { false }
+        if rest.is_empty() { return if allows { "true" } else { "false" } }
+        if rest.len() != 1 { fail Invalid {} }
+        return value(mut budget, data, r, rest[0], schema, limit, depth)?
+    }
+    if first is .Some(field) {
+        if !rest.is_empty() { fail Invalid {} }
+        return value(mut budget, data, r, field, schema, limit, depth)?
+    }
+    // Like the Go JSON marshaler, empty alternatives with no schema are null.
+    if rest.is_empty() { return "null" }
+    let element = if code.starts_with("A") { schema.clone() } else { "s" }
+    repeated(mut budget, data, r, rest, element, limit, depth)?
+}
+
+// A CRD JSON message has an opaque JSON value in field 1. Check structure
+// and duplicates before splicing its text, without interpreting numbers.
+priv fn schema_json(mut budget: Budget, data: [u8], limit: u64, depth: u64)
+    -> str from {} fails { Invalid } {
+    if depth >= MAX_DEPTH { fail Invalid {} }
+    let r = reader(data)?
+    let .Some(field) = step(mut budget, mut r, data)? else { return "null" }
+    if field.number() != 1 || step(mut budget, mut r, data)?.is_some() { fail Invalid {} }
+    let raw = string_of(data, field, limit)?
+    if raw.is_empty() { return "null" }
+    let cursor = std.json.Cursor.new(raw)
+    let doc = cursor.next_doc() ?? fail Invalid {}
+    let .Some(item) = doc else { fail Invalid {} }
+    if !cursor.at_end() { fail Invalid {} }
+    let checks = EncodeBudget { fields: budget.fields, limit }
+    check_embedded(mut checks, item, depth) ?? fail Invalid {}
+    budget.fields = checks.fields
+    move raw
+}

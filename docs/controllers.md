@@ -635,7 +635,9 @@ implement `Eq`, `std.Hash` and `std.Clone`. Keep equality and hashing
 stable while a key is pending. Call `add_priority(key, priority)` to
 choose a priority. `take(now)` returns an optional `TypedItem<K>`.
 Return that item to `finish`, `finish_after`, `poll` or `retry` on the same
-queue. An earlier dispatch or a modified key cannot complete a later
+queue. Set `item.requeue_priority` to `.Some(value)` before scheduling
+a follow-up to replace the current priority. A plain `finish` ignores
+the field. An earlier dispatch or a modified key cannot complete a later
 attempt. A false result indicates a stale item or, for `retry`, an
 exhausted budget. `promote(now)` makes due timers ready ahead of fresh
 arrivals when all workers are busy. The [queue contract](../test/reference/typed_contract_queue_test.go)

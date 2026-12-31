@@ -1,0 +1,58 @@
+namespace bloodclient
+
+// Exercise the real JSON merge-patch media type. Keep a revision guard
+// and copy only the fields changed by the fixture, preserving raw numbers.
+priv fn parent_patch(row: std.json.Cursor, sub: str) -> str from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let rv = std.json.encode(row.field("metadata")?.field("resourceVersion")?.as_str()?)
+    let key = if sub == "ephemeralcontainers" { "ephemeralContainers" } else { "containers" }
+    let field = if sub == "approval" { row.field("status")? } else { row.field("spec")?.field(key)? }
+    let value = std.bytes.to_str(field.raw()?) ?? fail controller_runtime.Error { message: "invalid patch fixture" }
+    let change = if sub == "approval" { "\"status\":$value" } else { "\"spec\":{\"$key\":$value}" }
+    "{\"metadata\":{\"resourceVersion\":$rv},$change}"
+}
+
+// Fixture order is fixed. Preserve the caller's full JSON representation,
+// including its UID and resourceVersion, for the negotiated PUT.
+priv fn protobuf_parent(flag: str, raw: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let kube = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(kube)?
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf(true)
+    api.use_protobuf_writes(true)
+    let input = std.json.Cursor.new(raw)
+    let replies = Vec.new<str>()
+    for sub in ["finalize", "approval", "ephemeralcontainers", "resize"] {
+        let .Some(row) = input.next_elem()? else { fail controller_runtime.Error { message: "missing parent fixture" } }
+        let meta = row.field("metadata")?
+        let kind = if sub == "finalize" { "Namespace" } else if sub == "approval" { "CertificateSigningRequest" } else { "Pod" }
+        let version = if sub == "approval" { "certificates.k8s.io/v1" } else { "v1" }
+        let collection = if sub == "finalize" { "namespaces" } else if sub == "approval" { "certificatesigningrequests" } else { "pods" }
+        let op = controller_runtime.Operation {
+            verb: "update", version: version.clone(), kind: kind.clone(), subresource: sub.clone(),
+            ns: meta.str_or("namespace", "")?, name: meta.field("name")?.as_str()?,
+            subresource_contract: .Some(controller_runtime.SubresourceContract { collection, version, kind }),
+        }
+        let body = std.bytes.to_str(row.raw()?) ?? fail controller_runtime.Error { message: "invalid parent fixture" }
+        // Finalize is PUT-only. The other endpoints must return the
+        // complete parent for a read and dry-run preview before that PUT.
+        if sub != "finalize" {
+            let probe = op.clone()
+            probe.verb = "get"
+            let current = api.execute(probe, "")?
+            replies.push("{\"code\":200,\"body\":$current}")
+            probe.verb = "patch"
+            probe.dry_run = true
+            probe.patch_type = "merge"
+            let preview = api.execute(probe, parent_patch(row, sub)?)?
+            replies.push("{\"code\":200,\"body\":$preview}")
+        }
+        let reply = api.execute(op, body)?
+        replies.push("{\"code\":200,\"body\":$reply}")
+    }
+    if input.next_elem()?.is_some() { fail controller_runtime.Error { message: "unexpected parent fixture" } }
+    let rows = std.text.join(replies, ",")
+    std.sys.Stdio.write_out("[$rows]")?
+}

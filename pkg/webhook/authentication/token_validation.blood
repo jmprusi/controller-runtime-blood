@@ -1,0 +1,109 @@
+namespace controller_runtime
+
+priv fn bad_token_review() -> Error { Error { message: "invalid token review" } }
+
+// A short opaque token may easily coincide with part of an ordinary name.
+// Always prevent exact reflection. Also guard longer tokens inside values.
+priv fn review_value(value: str, token: str) -> bool {
+    if value.is_empty() || value.len() > 2048 || value.trim().is_empty() ||
+        value == token || (token.len() >= 12 && value.contains(token)) { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_review_audiences(values: Vec<str>, token: str) -> bool {
+    if values.len() > 64 { return false }
+    let seen = Map.new<str, bool>()
+    for value in values {
+        if !review_value(value, token) || seen.contains(value) { return false }
+        seen.insert(value.clone(), true)
+    }
+    true
+}
+
+priv fn read_token_review(body: str) -> TokenReviewRequest from {} fails { Error, std.json.Bad } {
+    let doc = document(body)?
+    unique_patch_keys(doc)?
+    let root = doc
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        match field.key_str()? {
+            "apiVersion" | "kind" | "metadata" | "spec" => {},
+            // Go clients may include an empty status. Never pass any
+            // submitted identity to the verifier, even when well formed.
+            "status" => { if !(field.value.kind()? is .Object) { fail bad_token_review() } },
+            _ => fail bad_token_review(),
+        }
+    }
+    let version = "authentication.k8s.io/v1"
+    if doc.get_field("apiVersion")? is .Some(api) {
+        version = api.as_str()?
+        if (version != "authentication.k8s.io/v1" && version != "authentication.k8s.io/v1beta1") ||
+            doc.field("kind")?.as_str()? != "TokenReview" { fail bad_token_review() }
+    } else if doc.get_field("kind")?.is_some() { fail bad_token_review() }
+    let spec = doc.field("spec")?
+    let fields = spec
+    let token = ""
+    let audiences = Vec.new<str>()
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        match field.key_str()? {
+            "token" => token = field.value.as_str()?,
+            "audiences" => {
+                let items = field.value
+                loop {
+                    let .Some(item) = items.next_elem()? else { break }
+                    if audiences.len() >= 64 { fail bad_token_review() }
+                    audiences.push(item.as_str()?)
+                }
+            },
+            _ => fail bad_token_review(),
+        }
+    }
+    for i in 0..token.len() {
+        if token.byte(i) <= 32 || token.byte(i) == 127 { fail bad_token_review() }
+    }
+    if !valid_review_audiences(audiences, token) { fail bad_token_review() }
+    let uid = ""
+    if doc.get_field("metadata")? is .Some(meta) {
+        let fields = meta
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let key = field.key_str()?
+            if key == "uid" { uid = field.value.as_str()? }
+            else if std.text.lower(key) == "uid" { fail bad_token_review() }
+        }
+        if !uid.is_empty() && !review_value(uid, token) { fail bad_token_review() }
+    }
+    TokenReviewRequest { version, uid, token, audiences }
+}
+
+// Keep the total identity size bounded before encoding, including every
+// group, extra key and value. Never reflect a submitted audience blindly.
+priv fn valid_review_identity(req: TokenReviewRequest, user: AuthenticationUserInfo, audiences: Vec<str>) -> bool {
+    if !review_value(user.username, req.token) || (!user.uid.is_empty() && !review_value(user.uid, req.token)) ||
+        user.groups.len() > 256 || user.extra.len() > 64 ||
+        req.audiences.is_empty() != audiences.is_empty() || !valid_review_audiences(audiences, req.token) { return false }
+    let size = user.username.len() + user.uid.len()
+    for value in audiences {
+        if !req.audiences.contains(value) { return false }
+        size += value.len()
+    }
+    for group in user.groups {
+        if !review_value(group, req.token) { return false }
+        size += group.len()
+    }
+    for key in user.extra.keys_view() {
+        if !review_value(key, req.token) { return false }
+        size += key.len()
+        let .Some(values) = user.extra.get_view(key) else { return false }
+        if values.len() > 64 { return false }
+        for value in values {
+            if !review_value(value, req.token) { return false }
+            size += value.len()
+        }
+    }
+    size <= 65536
+}

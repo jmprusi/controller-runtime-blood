@@ -13,10 +13,14 @@ import (
 	"strings"
 	"testing"
 
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
+	registration "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 )
+
+const wireKinds = 320 + 2 + 2 // client-go + APIService + CustomResourceDefinition
 
 type registry struct {
 	t     *testing.T
@@ -28,6 +32,19 @@ type registry struct {
 func (r *registry) field(t reflect.Type) string {
 	if t.Kind() == reflect.Pointer {
 		return r.field(t.Elem())
+	}
+	// These extension types marshal as unions instead of JSON objects
+	// with the names of their wire fields. Carry the recursively registered
+	// schema ID in the descriptor, independent of numbering elsewhere.
+	switch t {
+	case reflect.TypeFor[ext.JSON]():
+		return "y"
+	case reflect.TypeFor[ext.JSONSchemaPropsOrArray]():
+		return "A" + r.field(reflect.TypeFor[ext.JSONSchemaProps]())
+	case reflect.TypeFor[ext.JSONSchemaPropsOrBool]():
+		return "B" + r.field(reflect.TypeFor[ext.JSONSchemaProps]())
+	case reflect.TypeFor[ext.JSONSchemaPropsOrStringArray]():
+		return "S" + r.field(reflect.TypeFor[ext.JSONSchemaProps]())
 	}
 	switch t.PkgPath() + "." + t.Name() {
 	case "k8s.io/apimachinery/pkg/apis/meta/v1.Time":
@@ -48,6 +65,10 @@ func (r *registry) field(t reflect.Type) string {
 		return "s"
 	case reflect.Bool:
 		return "b"
+	case reflect.Float64:
+		// CRD numeric constraints use fixed64 in generated.pb.go, even though
+		// their Go struct tags say bytes.
+		return "h"
 	case reflect.Int32:
 		return "i"
 	case reflect.Int64:
@@ -61,7 +82,7 @@ func (r *registry) field(t reflect.Type) string {
 		if t.Elem().Kind() == reflect.Uint8 {
 			return "d"
 		}
-		if t.Name() != "" {
+		if t.Name() != "" && t != reflect.TypeFor[ext.ValidationRules]() {
 			if t.Elem().Kind() != reflect.String {
 				r.t.Fatal("slice", t)
 			}
@@ -147,7 +168,25 @@ func rootTypes() map[schema.GroupVersionKind]reflect.Type {
 			out[gvk] = typ
 		}
 	}
+	// These built-ins use their own generated schemes. Do not register
+	// any custom instances described by a CRD.
+	out[registration.SchemeGroupVersion.WithKind("APIService")] = reflect.TypeFor[registration.APIService]()
+	out[registration.SchemeGroupVersion.WithKind("APIServiceList")] = reflect.TypeFor[registration.APIServiceList]()
+	out[ext.SchemeGroupVersion.WithKind("CustomResourceDefinition")] = reflect.TypeFor[ext.CustomResourceDefinition]()
+	out[ext.SchemeGroupVersion.WithKind("CustomResourceDefinitionList")] = reflect.TypeFor[ext.CustomResourceDefinitionList]()
 	return out
+}
+
+func schemaOrder(gvk schema.GroupVersionKind) int {
+	// Keep the original client's message IDs stable.
+	switch gvk.GroupVersion() {
+	case registration.SchemeGroupVersion:
+		return 1
+	case ext.SchemeGroupVersion:
+		return 2
+	default:
+		return 0
+	}
 }
 
 func TestSchema(t *testing.T) {
@@ -156,7 +195,12 @@ func TestSchema(t *testing.T) {
 	for gvk := range types {
 		keys = append(keys, gvk)
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+	sort.Slice(keys, func(i, j int) bool {
+		if a, b := schemaOrder(keys[i]), schemaOrder(keys[j]); a != b {
+			return a < b
+		}
+		return keys[i].String() < keys[j].String()
+	})
 	var b bytes.Buffer
 	fmt.Fprintln(&b, "// Generated from the external Kubernetes types pinned in test/go.mod.")
 	fmt.Fprintln(&b, "// See test/wirecontract/schema_test.go. Do not edit by hand.")
@@ -178,7 +222,11 @@ func TestSchema(t *testing.T) {
 	fmt.Fprintln(&b, "            _ => 0,\n        }\n    }\n    0\n}")
 	fmt.Fprintln(&b, "\npriv fn descriptor(id: u64) -> str from {} {\n    match id {")
 	for i, row := range r.rows {
-		fmt.Fprintf(&b, "        %d => %q, // %s\n", i+1, row, r.types[i])
+		if strings.Contains(row, "$") {
+			fmt.Fprintf(&b, "        %d => r#\"%s\"#, // %s\n", i+1, row, r.types[i])
+		} else {
+			fmt.Fprintf(&b, "        %d => %q, // %s\n", i+1, row, r.types[i])
+		}
 	}
 	fmt.Fprintln(&b, "        _ => \"\",\n    }\n}")
 	t.Logf("%d kinds, %d distinct messages, %d bytes", len(keys), len(r.rows), b.Len())

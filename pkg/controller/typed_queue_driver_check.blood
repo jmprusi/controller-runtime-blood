@@ -108,6 +108,8 @@ priv fn complete_driver<K: Eq + std.Hash + std.Clone, Q>(mut q: CheckedDriver<K,
     let disposition = driver_disposition(mut report, done.outcome)?
     let complete = q.driver.complete
     let item = done.item.clone()
+    let exhausted = disposition is .Retry { .. } && q.attempts != 0 && entry.failures.saturating_add(1) >= q.attempts
+    item.requeue_priority = if exhausted { .None } else { typed_requeue_priority(done.outcome) }
     let decision = complete(mut q.driver.state, move item, now, disposition)
     let failures = 0u64
     let floor = if disposition is .Poll { now.saturating_add(1_000_000) } else { 0u64 }
@@ -119,7 +121,7 @@ priv fn complete_driver<K: Eq + std.Hash + std.Clone, Q>(mut q: CheckedDriver<K,
     let retain = entry.dirty || disposition is .Poll || disposition is .After { .. }
     if disposition is .Retry { floor_ms } {
         let count = entry.failures.saturating_add(1)
-        if q.attempts != 0 && count >= q.attempts {
+        if exhausted {
             if decision != .Exhausted { fail Error.terminal("typed queue ignored retry budget") }
             report.exhausted += 1
         } else {

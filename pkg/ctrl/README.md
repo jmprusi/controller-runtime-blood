@@ -36,6 +36,11 @@ provide { Notes } { controller_runtime.Manager.serve_operators(move manager, "0"
 ```
 
 [Manager options](manager.blood) default to `.Watch` with shared informers.
+Set `workers` and `reconcile_timeout_ms` to share defaults. For a specific
+resource, set `group_kind_concurrency` using `ConfigMap` for a core kind
+or `ReplicaSet.apps` for a grouped kind. In `ControllerOptions` a positive
+value overrides the default. Zero inherits it. See [the precedence table](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/manager.md#set-worker-and-timeout-defaults).
+
 Set `default_selectors` to a `controller_runtime.WatchSelectors` value
 to filter shared cache traffic by label or field. Read about
 [selector precedence](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/cache.md#set-manager-wide-cache-selectors)

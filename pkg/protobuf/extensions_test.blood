@@ -1,0 +1,89 @@
+namespace controller_runtime.protobuf
+
+priv const CRD_VERSION: str = "apiextensions.k8s.io/v1"
+priv const CRD_KIND: str = "CustomResourceDefinition"
+
+priv fn schema_document(schema: str) -> str from {} {
+    "{\"spec\":{\"versions\":[{\"schema\":{\"openAPIV3Schema\":$schema}}]}}"
+}
+
+priv fn decode_schema(schema: [u8]) -> str from {} fails { Invalid } {
+    let w = proto.Writer.new()
+    let spec = w.begin_message(2)
+    let version = w.begin_message(7)
+    let validation = w.begin_message(4)
+    w.present_bytes(1, schema)
+    w.end_message(4, validation)
+    w.end_message(7, version)
+    w.end_message(2, spec)
+    let bytes = envelope(CRD_VERSION, CRD_KIND, w.view_of())
+    decode_any(bytes.view_of(), 8192)?
+}
+
+test "protobuf API registration and CRD definitions do not register arbitrary custom resources" {
+    let version = "apiregistration.k8s.io/v1"
+    assert supports(version, "APIService") && supports(version, "APIServiceList")
+    assert supports(CRD_VERSION, CRD_KIND) && supports(CRD_VERSION, "CustomResourceDefinitionList")
+    assert !supports("example.org/v1", CRD_KIND) && !supports("example.org/v1", "Widget")
+    assert !supports("apiextensions.k8s.io/v1beta1", CRD_KIND)
+    let raw = r#"{"metadata":{"name":"v1.demo.example"},"spec":{"service":{"name":"metrics","namespace":"default","port":443},"group":"demo.example","version":"v1","caBundle":"AP8=","groupPriorityMinimum":12,"versionPriority":1}}"#
+    let wire = encode(raw, version, "APIService", 4096)?
+    let result = decode_any(wire.view_of(), 4096)?
+    assert result.contains(r#""port":443"#) && result.contains(r#""caBundle":"AP8=""#)
+    assert (try decode(wire.view_of(), CRD_VERSION, CRD_KIND, 4096)).is_err()
+    assert (try encode("{}", "demo.example/v1", "Widget", 4096)).is_err()
+}
+
+test "protobuf CRD unions keep embedded values, explicit false, schema maps and tuples" {
+    let raw = schema_document(r#"{"default":{"value":[9007199254740993,1.2300,{}]},"enum":[null,false,"x"],"items":[{"type":"string"},{"type":"integer"}],"additionalProperties":false,"additionalItems":{"type":"number"},"dependencies":{"a":["one","two"],"b":{"type":"object"},"empty":null}}"#)
+    let wire = encode(raw, CRD_VERSION, CRD_KIND, 8192)?
+    let text = decode_any(wire.view_of(), 8192)?
+    for part in [r#""value":[9007199254740993,1.2300,{}]"#, r#""enum":[null,false,"x"]"#,
+        r#""additionalProperties":false"#, r#""additionalItems":{"type":"number"}"#,
+        r#""a":["one","two"]"#, r#""b":{"type":"object"}"#, r#""empty":null"#,
+        r#""items":[{"type":"string"},{"type":"integer"}]"#] {
+        assert text.contains(part)
+    }
+    assert (try decode_any(wire.view_of(), text.len() - 1)).is_err()
+    assert (try encode(raw, CRD_VERSION, CRD_KIND, raw.len() - 1)).is_err()
+}
+
+test "protobuf CRD fixed64 preserves shortest JSON precision, breakpoints and negative zero" {
+    for number in ["0", "-0", "0.1", "0.000001", "-1e-7", "100000000000000000000", "1e+21",
+            "-123.456", "0.0000012345678901234567", "5e-324", "1.7976931348623157e+308"] {
+        let doc = schema_document("{\"maximum\":$number}")
+        let wire = encode(doc, CRD_VERSION, CRD_KIND, 8192)?
+        let decoded = decode_any(wire.view_of(), 8192)?
+        assert decoded.contains("\"maximum\":$number}")
+    }
+    for bad in ["1e309", "-1e-325", "9007199254740993", "0.10000000000000001", "\"1.5\"", "true", "[]"] {
+        let doc = schema_document("{\"minimum\":$bad}")
+        assert (try encode(doc, CRD_VERSION, CRD_KIND, 8192)).is_err()
+    }
+    for bits in [0x7ff0000000000000u64, 0xfff0000000000000, 0x7ff8000000000001] {
+        let schema = proto.Writer.new()
+        schema.present_fixed64(19, bits)
+        assert (try decode_schema(schema.view_of())).is_err()
+    }
+}
+
+test "protobuf CRD rejects malformed raw documents, ambiguous unions and excessive nesting" {
+    for bad in [r#"{"items":42}"#, r#"{"items":[true]}"#, r#"{"additionalProperties":"false"}"#,
+            r#"{"dependencies":{"a":[{}]}}"#, r#"{"default":{"a":1,"\u0061":2}}"#,
+            r#"{"oneOf":[{"unknownField":true}]}"#] {
+        assert (try encode(schema_document(bad), CRD_VERSION, CRD_KIND, 8192)).is_err()
+    }
+    let nested = "{}"
+    for _ in 0..MAX_DEPTH { nested = "{\"items\":$nested}" }
+    assert (try encode(schema_document(nested), CRD_VERSION, CRD_KIND, 8192)).is_err()
+    for raw in ["{}{}", r#"{"a":1,"\u0061":2}"#, nested.clone()] {
+        let field = proto.Writer.new()
+        field.present_string(1, raw)
+        let schema = proto.Writer.new()
+        schema.present_bytes(8, field.view_of())
+        assert (try decode_schema(schema.view_of())).is_err()
+    }
+    let schema = proto.Writer.new()
+    schema.present_bytes(24, [10, 0, 18, 0])
+    assert (try decode_schema(schema.view_of())).is_err()
+}

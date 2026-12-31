@@ -1,0 +1,78 @@
+namespace ctrl
+
+priv fn check_controller_defaults(move defaults: Options, primary: controller_runtime.Resource,
+    options: ControllerOptions, workers: u64, timeout: u64) fails { controller_runtime.Error } {
+    let manager = new_manager(move defaults)?
+    let config = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
+    let plan = config.controller(manager, primary, options)
+    assert plan.config.workers == workers && plan.config.reconcile_timeout_ms == timeout
+    plan.complete(mut manager, controller_runtime.OperatorController {})?
+}
+
+test "ctrl controller defaults match manager and explicit precedence for core and grouped kinds" {
+    let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let rs = controller_runtime.Resource { version: "apps/v1", kind: "ReplicaSet", ns: "dev" }
+    let inherit = ControllerOptions {}
+    check_controller_defaults(Options {}, cm, inherit, 1, 0)?
+    check_controller_defaults(Options { workers: 3, reconcile_timeout_ms: 60000 }, cm, inherit, 3, 60000)?
+
+    let core = Options { workers: 3, reconcile_timeout_ms: 60000 }
+    core.group_kind_concurrency.insert("ConfigMap", 2)
+    check_controller_defaults(move core, cm, ControllerOptions { reconcile_timeout_ms: 10000 }, 2, 10000)?
+    let group = Options { workers: 3 }
+    group.group_kind_concurrency.insert("ReplicaSet.apps", 4)
+    check_controller_defaults(move group, rs, ControllerOptions { reconcile_timeout_ms: 30000 }, 4, 30000)?
+    let other = Options { workers: 3 }
+    other.group_kind_concurrency.insert("ReplicaSet", 4)
+    other.group_kind_concurrency.insert("ReplicaSet.sample.dev", 5)
+    check_controller_defaults(move other, rs, inherit, 3, 0)?
+    let zero = Options { workers: 2 }
+    zero.group_kind_concurrency.insert("ReplicaSet.apps", 0)
+    check_controller_defaults(move zero, rs, inherit, 2, 0)?
+
+    let one = Options { workers: 2, reconcile_timeout_ms: 60000 }
+    one.group_kind_concurrency.insert("ReplicaSet.apps", 4)
+    check_controller_defaults(move one, rs, ControllerOptions { workers: 1 }, 1, 60000)?
+    let many = Options { workers: 2 }
+    many.group_kind_concurrency.insert("ConfigMap", 3)
+    check_controller_defaults(move many, cm, ControllerOptions { workers: 4 }, 4, 0)?
+}
+
+test "ctrl controller defaults use version independent exact groups and preserve direct registration defaults" {
+    let resource = controller_runtime.Resource { version: "sample.dev/v2", kind: "Item", ns: "dev" }
+    let opts = Options { mode: .Once, workers: 3, reconcile_timeout_ms: 600 }
+    opts.group_kind_concurrency.insert("Item.sample.dev", 5)
+    let manager = new_manager(move opts)?
+    let config = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
+    let plan = config.controller(manager, resource, ControllerOptions {})
+    assert !plan.config.watching && plan.config.workers == 5 && plan.config.reconcile_timeout_ms == 600
+    let direct = controller_runtime.ControllerBuilder.new(config.registration(resource, ""))
+    assert direct.config.workers == 1 && direct.config.reconcile_timeout_ms == 0
+    direct.config.workers = 0
+    assert (try direct.complete(mut manager, controller_runtime.OperatorController {})).is_err()
+    manager.controller_defaults.apply(mut direct.config)
+    assert direct.config.workers == 5 && direct.config.reconcile_timeout_ms == 600
+    direct.complete(mut manager, controller_runtime.OperatorController {})?
+}
+
+test "ctrl controller defaults reject malformed policies and invalid explicit values without reserving the name" {
+    assert (try new_manager(Options { workers: 33 })).is_err()
+    assert (try new_manager(Options { reconcile_timeout_ms: 3600001 })).is_err()
+    let huge = Options {}
+    huge.group_kind_concurrency.insert("Pod", 33)
+    assert (try new_manager(move huge)).is_err()
+    for key in ["", "apps/v1", "ReplicaSet.", ".apps", "Pod.bad..group", "ReplicaSet.apps/v1"] {
+        let options = Options {}
+        options.group_kind_concurrency.insert(key.clone(), 1)
+        assert (try new_manager(move options)).is_err()
+    }
+    let manager = new_manager(Options { workers: 32, reconcile_timeout_ms: 3600000 })?
+    let config = Config.bearer("https://127.0.0.1:1234", "/ca", "/token")?
+    let cm = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let workers = config.controller(manager, cm, ControllerOptions { workers: 33 })
+    assert (try workers.complete(mut manager, controller_runtime.OperatorController {})).is_err()
+    let timeout = config.controller(manager, cm, ControllerOptions { reconcile_timeout_ms: 3600001 })
+    assert (try timeout.complete(mut manager, controller_runtime.OperatorController {})).is_err()
+    let valid = config.controller(manager, cm, ControllerOptions {})
+    valid.complete(mut manager, controller_runtime.OperatorController {})?
+}

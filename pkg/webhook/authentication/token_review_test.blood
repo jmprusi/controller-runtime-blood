@@ -1,0 +1,121 @@
+namespace controller_runtime
+
+test "token review HTTP scope supports captures, v1beta1, and a verified audience subset" {
+    let request = WebhookRequest {
+        method: "POST", path: "/authenticate", host: "localhost",
+        headers: [WebhookField { key: "content-type", value: "application/json" }],
+    }
+    let body = r#"{"apiVersion":"authentication.k8s.io/v1beta1","kind":"TokenReview","metadata":{"uid":"review-uid","name":"ignore-me"},"spec":{"token":"a","audiences":["first","api"]},"status":{"authenticated":true,"user":{"username":"ignore-me"}}}"#
+    let answer = token_review(request.header("content-type"), body) { req =>
+        if request.path == "/authenticate" && req.version == "authentication.k8s.io/v1beta1" &&
+            req.uid == "review-uid" && req.token == "a" && req.audiences.contains("api") {
+            // Short credentials that coincide with part of a name are fine.
+            let user = AuthenticationUserInfo { username: "alice", uid: "user-7", groups: ["team-a"] }
+            user.extra.insert("tenant", ["alpha", "beta"])
+            .Authenticated { user, audiences: ["api"] }
+        } else { .Unauthenticated }
+    }
+    let doc = document(answer.body)?
+    assert answer.code == 200 && !answer.body.contains("ignore-me")
+    assert doc.field("apiVersion")?.as_str()? == "authentication.k8s.io/v1beta1"
+    assert doc.field("metadata")?.field("uid")?.as_str()? == "review-uid"
+    assert review_raw(doc.field("spec")?)? == "{}"
+    let status = doc.field("status")?
+    assert status.field("authenticated")?.as_bool()?
+    assert review_raw(status.field("audiences")?)? == r#"["api"]"#
+    assert review_raw(status.field("user")?.field("extra")?.field("tenant")?)? == r#"["alpha","beta"]"#
+}
+
+test "token review malformed or ambiguous inputs never reach policy or reflect request data" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let base = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","metadata":{"uid":"opaque"},"spec":{"token":"private-value","audiences":["api"]}}"#
+    for raw in [
+        base.replace("v1", "v2"),
+        base.replace("TokenReview", "Other"),
+        base.replace(r#""spec":"#, r#""Spec":{},"spec":"#),
+        base.replace(r#""spec":"#, r#""status":false,"spec":"#),
+        base.replace(r#""token":"#, r#""\u0074oken":"other","token":"#),
+        base.replace(r#""token":"#, r#""Token":"other","token":"#),
+        base.replace("opaque", "private-value"),
+        base.replace("opaque", "prefix-private-value"),
+        base.replace(r#""opaque""#, "false"),
+        base.replace("private-value", "  "),
+        base.replace("private-value", r#"private-value\n"#),
+        base.replace(r#"["api"]"#, "null"),
+        base.replace(r#"["api"]"#, r#"[""]"#),
+        base.replace(r#"["api"]"#, r#"["api","api"]"#),
+        base.replace(r#"["api"]"#, r#"["private-value"]"#),
+        base.replace(r#"["api"]"#, r#"["api",2]"#),
+        "$base{}",
+        r#"{"spec":{"token":""}}"#,
+        r#"{"spec":{"token":"private-value"}"#,
+        std.text.repeat("x", 1048576),
+    ] {
+        let answer = token_review("application/json", raw) { _req =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            .Errored
+        }
+        let doc = document(answer.body)?
+        assert answer.code == 200 && !answer.body.contains("private-value")
+        assert doc.get_field("kind")?.is_none() && doc.get_field("apiVersion")?.is_none()
+        assert review_raw(doc.field("metadata")?)? == "{}"
+        assert !doc.field("status")?.field("error")?.as_str()?.is_empty()
+    }
+    let media = token_review("private-value", base) { _req =>
+        let _ = calls.fetch_add(1, .SeqCst)
+        .Errored
+    }
+    assert !media.body.contains("private-value") && calls.load(.Acquire) == 0
+}
+
+test "token review guards authenticated callbacks against missing, extra and duplicate audiences" {
+    let raw = r#"{"metadata":{"uid":"review"},"spec":{"token":"private-value","audiences":["api","web"]}}"#
+    let empty = raw.replace(r#"["api","web"]"#, "[]")
+    for i in 0..5 {
+        let body = if i == 4 { empty } else { raw }
+        let answer = token_review("application/json", body) { _req =>
+            let audiences: Vec<str> = match i {
+                0 => [],
+                1 => ["other"],
+                2 => ["api", "other"],
+                3 => ["api", "api"],
+                _ => ["api"],
+            }
+            .Authenticated { user: AuthenticationUserInfo { username: "unused" }, audiences }
+        }
+        let doc = document(answer.body)?
+        assert doc.field("metadata")?.field("uid")?.as_str()? == "review"
+        assert !answer.body.contains("private-value") && !answer.body.contains("unused")
+        let status = doc.field("status")?
+        assert status.get_field("authenticated")?.is_none() && status.get_field("audiences")?.is_none()
+        assert !status.field("error")?.as_str()?.is_empty()
+    }
+}
+
+test "token review rejects reflected credentials and unbounded identity fields" {
+    let raw = r#"{"spec":{"token":"private-value"}}"#
+    for i in 0..12 {
+        let answer = token_review("application/json", raw) { req =>
+            let user = AuthenticationUserInfo { username: "unused" }
+            match i {
+                0 => user.username = req.token.clone(),
+                1 => user.uid = req.token.clone(),
+                2 => user.groups.push(req.token.clone()),
+                3 => user.extra.insert(req.token.clone(), ["scope"]),
+                4 => user.extra.insert("scope", [req.token.clone()]),
+                5 => user.extra.insert("scope", ["prefix-${req.token}"]),
+                6 => user.username = "",
+                7 => user.uid = "uid\nsuffix",
+                8 => user.username = std.text.repeat("x", 2049),
+                9 => { for _j in 0..257 { user.groups.push("group") } },
+                10 => { for j in 0..65 { user.extra.insert("scope-$j", ["value"]) } },
+                _ => { for _j in 0..64 { user.groups.push(std.text.repeat("x", 1024)) } },
+            }
+            .Authenticated { user, audiences: [] }
+        }
+        let status = document(answer.body)?.field("status")?
+        assert !answer.body.contains("private-value") && !answer.body.contains("unused")
+        assert status.get_field("authenticated")?.is_none() && review_raw(status.field("user")?)? == "{}"
+        assert !status.field("error")?.as_str()?.is_empty()
+    }
+}

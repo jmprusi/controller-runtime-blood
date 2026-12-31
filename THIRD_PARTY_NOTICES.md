@@ -34,7 +34,8 @@ SOFTWARE.
 ## Kubernetes API schema
 
 [The decoder table](pkg/protobuf/schema.blood) is generated from external
-type and field declarations in Kubernetes API, apimachinery and client-go
+type and field declarations in the Kubernetes `api`, `apimachinery`,
+`client-go`, `apiextensions-apiserver` and `kube-aggregator` modules at
 v0.37.4. Copyright The Kubernetes Authors. The upstream projects are
 distributed under the [Apache License 2.0](LICENSE). The table records the
 field numbers, JSON names, type references and omission rules used for the

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,6 +36,14 @@ func (s *wireSeed) fill(v reflect.Value, depth int) {
 	}
 	s.serial++
 	switch p := v.Addr().Interface().(type) {
+	case *ext.JSON:
+		p.Raw = []byte(`{"opaque":[9007199254740993,null,1.025]}`)
+	case *ext.JSONSchemaPropsOrBool:
+		p.Allows = true
+	case *ext.JSONSchemaPropsOrArray:
+		p.Schema = &ext.JSONSchemaProps{Type: "string"}
+	case *ext.JSONSchemaPropsOrStringArray:
+		p.Property = []string{"a", "b"}
 	case *meta.Time:
 		*p = meta.NewTime(time.Unix(1700000000, 0).UTC())
 	case *meta.MicroTime:
@@ -66,6 +75,8 @@ func (s *wireSeed) fill(v reflect.Value, depth int) {
 			v.SetBool(true)
 		case reflect.String:
 			v.SetString(fmt.Sprintf("test-%d-π", s.serial))
+		case reflect.Float64:
+			v.SetFloat(-0.125)
 		case reflect.Int32:
 			v.SetInt(-int64(s.serial))
 		case reflect.Int64:
@@ -140,8 +151,8 @@ func (c wireCase) check(t *testing.T, got json.RawMessage) {
 
 func TestWireRoundTrip(t *testing.T) {
 	types := rootTypes()
-	if len(types) != 320 {
-		t.Fatalf("pinned Kubernetes wire registry has %d kinds, want 320", len(types))
+	if len(types) != wireKinds {
+		t.Fatalf("pinned Kubernetes wire registry has %d kinds, want %d", len(types), wireKinds)
 	}
 	scheme := runtime.NewScheme()
 	var keys []schema.GroupVersionKind
@@ -187,46 +198,51 @@ func TestWireRoundTrip(t *testing.T) {
 		}
 	})
 	t.Run("bloodclient", func(t *testing.T) {
-		const maxBatch = 4 << 20
-		for len(cases) != 0 {
-			input := []byte{'['}
-			n := 0
-			for _, c := range cases {
-				row, err := json.Marshal(c.input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(input)+len(row)+2 > maxBatch {
-					break
-				}
-				if n > 0 {
-					input = append(input, ',')
-				}
-				input = append(input, row...)
-				n++
-			}
-			if n == 0 {
-				t.Fatalf("%s exceeds %d byte batch size", cases[0].gvk, maxBatch)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-			cmd := exec.CommandContext(ctx, "../../.build/bloodclient", "--decode-protobuf")
-			cmd.Stdin = bytes.NewReader(append(input, ']'))
-			out, err := cmd.Output()
-			cancel()
+		checkNativeDecoding(t, cases)
+	})
+}
+
+func checkNativeDecoding(t *testing.T, cases []wireCase) {
+	t.Helper()
+	const maxBatch = 4 << 20
+	for len(cases) != 0 {
+		input := []byte{'['}
+		n := 0
+		for _, c := range cases {
+			row, err := json.Marshal(c.input)
 			if err != nil {
-				if failure, ok := err.(*exec.ExitError); ok {
-					t.Logf("stderr: %.500s", failure.Stderr)
-				}
 				t.Fatal(err)
 			}
-			var rows []json.RawMessage
-			if err := json.Unmarshal(out, &rows); err != nil || len(rows) != n {
-				t.Fatalf("got %d of %d decoded objects: %v", len(rows), n, err)
+			if len(input)+len(row)+2 > maxBatch {
+				break
 			}
-			for i, raw := range rows {
-				cases[i].check(t, raw)
+			if n > 0 {
+				input = append(input, ',')
 			}
-			cases = cases[n:]
+			input = append(input, row...)
+			n++
 		}
-	})
+		if n == 0 {
+			t.Fatalf("%s exceeds %d byte batch size", cases[0].gvk, maxBatch)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		cmd := exec.CommandContext(ctx, "../../.build/bloodclient", "--decode-protobuf")
+		cmd.Stdin = bytes.NewReader(append(input, ']'))
+		out, err := cmd.Output()
+		cancel()
+		if err != nil {
+			if failure, ok := err.(*exec.ExitError); ok {
+				t.Logf("stderr: %.500s", failure.Stderr)
+			}
+			t.Fatal(err)
+		}
+		var rows []json.RawMessage
+		if err := json.Unmarshal(out, &rows); err != nil || len(rows) != n {
+			t.Fatalf("got %d of %d decoded objects: %v", len(rows), n, err)
+		}
+		for i, raw := range rows {
+			cases[i].check(t, raw)
+		}
+		cases = cases[n:]
+	}
 }

@@ -1,8 +1,9 @@
-# Admission and conversion webhooks
+# Admission, authentication and conversion webhooks
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
 - [Read admission context and customize the HTTP server](#read-admission-context-and-customize-the-http-server)
+- [Review bearer tokens](#review-bearer-tokens)
 - [Return a custom HTTP response](#return-a-custom-http-response)
 - [Set a manager shutdown deadline](#set-a-manager-shutdown-deadline)
 - [Run a shutdown hook](#run-a-shutdown-hook)
@@ -146,6 +147,63 @@ local executables.
 The independent [`--webhook-files` example](../test/conformance/webhook_files_test.go)
 shows a method fallback, explicit OPTIONS and PROPFIND routes, and a
 single-segment HEAD override. It echoes routing data and never opens a file.
+
+## Review bearer tokens
+
+Use [`token_review`](../pkg/webhook/authentication/token_review.blood) to
+answer a [Kubernetes authentication webhook](https://kubernetes.io/docs/reference/access-authn-authz/authentication/#webhook-token-authentication).
+The API server sends a TokenReview to a route you choose. This direction
+is separate from a metrics listener that asks Kubernetes to authorize a
+scrape. The helper supplies the wire protocol. **Your application must
+verify credentials and the audience they were issued for.**
+
+Register an explicit POST route before starting the listener.
+
+```blood
+cfg.mux.register("POST", "/authenticate", "authenticate")?
+```
+
+Inside the matching `WebhookHTTP.review` branch, pass the content type
+and body to the helper. This example denies every request. It exercises
+the response path without installing a test identity.
+
+```blood
+return controller_runtime.token_review(request.header("Content-Type"), body) { req =>
+    controller_runtime.TokenReviewDecision.Unauthenticated
+}
+```
+
+The callback receives `TokenReviewRequest` with the version, UID, token
+and requested audiences. It can use captured state to decide locally.
+Never log the body or token. Use [client certificate authentication](#authenticate-webhook-callers)
+to restrict who can submit reviews.
+
+| Decision | Response |
+| --- | --- |
+| `.Authenticated { user, audiences }` | A verified `AuthenticationUserInfo` with a username, optional UID, groups and extra values |
+| `.Unauthenticated` | Deny without an authenticator error |
+| `.Unrecognized` | Deny with the fixed error `not recognized` |
+| `.Errored` | Report `backend unavailable` without backend details |
+
+If the request includes audiences, return the intersection with the
+credential's verified audiences. Deny when the intersection is empty.
+If the request has no audiences, verify the token for the Kubernetes API
+server and return an empty list. Blood rejects mismatched audiences and
+an invalid identity.
+
+Blood limits the combined identity and audience values to 64 KiB and
+individual fields to 2,048 bytes. Use at most 256 groups, 64 audiences,
+64 extra keys and 64 values per extra key. A malformed request gets a
+generic error without the submitted token. The [native tests](../pkg/webhook/authentication/token_review_test.blood)
+check these limits, invalid audience selections and reflected credentials.
+
+Use `application/json` and a body smaller than 1 MiB. A valid review
+returns its UID and the same `authentication.k8s.io/v1` or `v1beta1`
+version. HTTP 200 carries the decision, including errors. Read
+`status.authenticated` to determine success. The [offline comparison](../test/integration/authentication_token_review_test.go)
+uses the [upstream handler](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/webhook/authentication)
+with synthetic requests. It covers the review exchange independently of
+the HTTPS listener.
 
 ## Return a custom HTTP response
 

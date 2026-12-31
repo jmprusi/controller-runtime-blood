@@ -41,6 +41,7 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Replace the delay scheduler independently of ready storage. Apply custom deadlines to fixed requeues and retries, choose tie order and cancel waits on new events. [Upstream](test/integration/object_delays_test.go) · [Live](test/integration/envtest_object_delays_test.go) · [Native](pkg/workqueue/queue_delays_test.blood)
 - [x] Replace a watched primary object queue, including deduplication, delayed and in-flight keys, and shutdown. A custom queue uses non-priority scheduling. [Upstream](test/integration/primary_queue_driver_test.go) · [Shared](test/conformance/manager_queue_driver_test.go) · [Native](pkg/workqueue/queue_driver_test.blood)
 - [x] Share a typed workqueue across tasks with blocking Get, Done, delayed offers, explicit Forget, per-key rate history, and interruptible shutdown with drain. [Upstream](test/integration/concurrent_workqueue_test.go) · [Native](pkg/workqueue/concurrent_queue_test.blood)
+- [x] Override the priority of a typed requeue in the default dispatcher. Carry the requested priority to custom queue drivers without changing their callback signature. [Guide](docs/operators.md#replace-a-typed-controllers-queue) · [Reference](test/reference/typed_result_priority_test.go) · [Upstream](test/integration/typed_concurrent_priority_test.go) · [Native](pkg/controller/typed_result_priority_test.blood)
 - [x] Run a concurrent queue supplied by the application with standalone or managed typed workers. Cancel active HTTP reads, release every borrowed key and wake blocked workers on shutdown. [Blood](pkg/controller/typed_concurrent_queue.blood) · [Upstream](test/integration/concurrent_driver_test.go) · [Live](test/integration/envtest_concurrent_driver_test.go)
 - [x] Share a concurrent queue directly between sources and workers for watched, cached request controllers. Dispatch starts after sync and leader activation. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/concurrent_queue_test.go) · [Live](test/integration/envtest_request_map_test.go)
 - [x] Reconcile snapshots on a concurrent request queue. Read the latest eligible image, guard delayed work by UID and coalesce edits during a write. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/snapshot_queue_test.go) · [Live](test/integration/envtest_snapshot_queue_test.go)
@@ -174,6 +175,7 @@ Compare [controllerutil](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 
 Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/manager) and [cluster](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cluster) APIs.
 
+- [x] Choose worker counts by controller, group and kind or manager. Inherit or override the manager's per-attempt timeout. [Guide](docs/manager.md#set-worker-and-timeout-defaults) · [Blood](pkg/manager/controller_defaults.blood) · [Upstream](test/integration/controller_defaults_test.go)
 - [x] Run multiple controllers, independent queues and different callback types in one manager. [Live](test/integration/envtest_mixed_test.go)
 - [x] Run background tasks on every replica or only on the leader, propagate failure and join on shutdown. [Shared](test/conformance/manager_runnables_test.go)
 - [x] Elect a leader with a Lease, renew it, wait on standby and handle takeover. [Live](test/integration/envtest_election_test.go)
@@ -198,10 +200,11 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [x] Configure worker clients per registration. Supply namespace, field owner, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
 - [ ] Supply arbitrary cache or client implementations and attach externally managed clusters. A worker factory configures native clients.
 
-## Admission and conversion webhooks
+## Admission, authentication and conversion webhooks
 
 Compare [webhook servers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/webhook), [admission](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/webhook/admission), [conversion](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/webhook/conversion) and [certificate watching](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/certwatcher).
 
+- [x] Answer v1 and v1beta1 TokenReview requests with application-supplied decisions, verified audiences and user fields. The application supplies the credential verifier. [Guide](docs/webhooks.md#review-bearer-tokens) · [Upstream](test/integration/authentication_token_review_test.go) · [Blood](pkg/webhook/authentication/token_review.blood)
 - [x] Serve validating and mutating AdmissionReviews with decisions, JSON patches and warnings. [Live](test/integration/envtest_webhook_test.go)
 - [x] Convert batched CRD objects through a hub while preserving their identities. [Live](test/integration/envtest_service_test.go) · [Shared](test/conformance/webhook_scheme_test.go)
 - [x] Run the HTTPS server alone or alongside controllers and expose a Kubernetes Service. [Live](test/integration/envtest_service_test.go)
@@ -297,14 +300,16 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Tunnel verified API TLS through anonymous or authenticated SOCKS5 with proxy DNS and watch recovery. [Shared](test/conformance/kubeconfig_socks_test.go) · [Live](test/integration/envtest_kubeconfig_socks_test.go)
 - [x] Tunnel API TLS through an HTTPS CONNECT proxy with independent proxy roots and DNS or IP identity. Keep API client certificates inside the tunnel. [Shared](test/conformance/kubeconfig_https_proxy_test.go) · [Live](test/integration/envtest_kubeconfig_https_proxy_test.go)
 - [ ] Support credential plugins and the remaining kubeconfig transport surface. Runtime subprocesses are intentionally excluded from Blood.
-- [x] Opt into native protobuf for full GET and paginated LIST of registered types, with JSON fallback and Kubernetes Status decoding. Compare 640 encodings across 320 registered versions and kinds. [Decoder](pkg/protobuf/) · [Wire cases](test/wirecontract/roundtrip_test.go) · [Live](test/integration/envtest_protobuf_test.go)
+- [x] Opt into native protobuf for full GET and paginated LIST of registered types, with JSON fallback and Kubernetes Status decoding. Compare 648 encodings across 324 registered versions and kinds. [Decoder](pkg/protobuf/) · [Wire cases](test/wirecontract/roundtrip_test.go) · [Live](test/integration/envtest_protobuf_test.go)
+- [x] Read v1 CustomResourceDefinition and APIService resources and their lists with protobuf, including CRD schema defaults and alternatives. Full custom instances use JSON. [Guide](docs/client.md#read-api-registrations) · [Wire cases](test/wirecontract/extensions_test.go) · [Live](test/integration/envtest_protobuf_registration_test.go)
 - [x] Negotiate protobuf metadata GET and LIST for built-ins and custom resources. Validate the projected type and support JSON fallback. [Live](test/integration/envtest_protobuf_metadata_test.go)
 - [x] Stream framed protobuf watch events, including metadata, bookmarks and Status errors. Validate split frames and handle expired revisions in managed informers. [Wire](test/wirecontract/watch_test.go) · [Direct](test/integration/envtest_protobuf_watch_test.go) · [Managed](test/integration/envtest_protobuf_informer_test.go)
 - [x] Opt into protobuf CREATE and UPDATE for registered parent resources. Validate the returned identity, preserve dry-run semantics and return conflicts without replay. [Encoder](pkg/protobuf/encode.blood) · [Wire](test/wirecontract/encode_test.go) · [Live](test/integration/envtest_protobuf_write_test.go)
 - [x] Negotiate protobuf for GET, PUT and PATCH responses on discovered same-kind status and `autoscaling/v1` scale for registered parents. [Client guide](docs/client.md#choose-the-format-for-status-and-scale) · [Live](test/integration/envtest_protobuf_subresource_test.go) · [Native](pkg/client/protobuf_subresource_test.blood)
 - [x] Request protobuf replies to JSON Patch, merge patch, strategic merge patch and server-side apply. Preserve the request format and dry-run options. [Live](test/integration/envtest_protobuf_patch_test.go) · [Native](pkg/client/protobuf_patch_test.blood)
 - [x] Send protobuf for all seven tested create-only collections, Pod binding and eviction and ServiceAccount token requests. Check response types and accept transient results. [Guide](docs/client.md#send-create-only-requests) · [Live](test/integration/envtest_protobuf_action_test.go) · [Native](pkg/client/protobuf_action_test.blood)
-- [ ] Load custom binary schemas and negotiate protobuf for additional subresources.
+- [x] Send protobuf updates for Namespace finalization, CSR approval, Pod resize and Pod ephemeral containers. Negotiate GET and PATCH replies on the latter three. [Guide](docs/client.md#use-the-parent-type-on-a-named-subresource) · [Native](pkg/client/protobuf_parent_test.blood) · [Live](test/integration/envtest_protobuf_parent_test.go)
+- [ ] Load custom binary schemas or select new protobuf subresource mappings at runtime.
 - [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 

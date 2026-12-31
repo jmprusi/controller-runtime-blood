@@ -34,7 +34,7 @@ lists the source changes required for older applications.
 | Objects, discovery, configuration and transport | [runtime](runtime/) · [client](client/) · [apiutil](client/apiutil/) · [config](client/config/) · [transport](client/transport/) |
 | Typed operations, interceptors and test doubles | [typed](client/typed/) · [interceptor](client/interceptor/) · [fake](client/fake/) |
 | Informers, watches and event routing | [cache](cache/) · [source](source/) · [handler](handler/) · [predicate](predicate/) |
-| Webhook serving, admission and conversion | [webhook](webhook/) · [admission](webhook/admission/) |
+| Webhook serving, admission, authentication and conversion | [webhook](webhook/) · [admission](webhook/admission/) · [authentication](webhook/authentication/) |
 | Diagnostics and Kubernetes Events | [healthz](healthz/) · [metrics](metrics/) · [log](log/) · [event](event/) |
 
 For an offline application, use the development checkout's `make package`

@@ -24,6 +24,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 2 && args[0] == "--scheme-list-default" { return scheme_versioned(bytes.view_of(), args[1])? }
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
     if args.len() == 1 && args[0] == "--provided-logs" { return provided_logs()? }
+    if args.len() == 1 && args[0] == "--token-review" { return check_token_review(body)? }
     if args.len() == 1 && args[0] == "--provided-watch" { return provided_watch()? }
     if args.len() == 1 && args[0] == "--operation-actions" { return operation_actions()? }
     if args.len() == 1 && args[0] == "--operation-interceptor" { return operation_interceptor()? }
@@ -47,6 +48,7 @@ priv fn run(args: Vec<str>)
             }
             if args[0] == "--cache-limit" { return cache_limit(args[1], body)? }
             if args[0] == "--protobuf-patches" { return protobuf_patches(args[1], body)? }
+            if args[0] == "--protobuf-parent" { return protobuf_parent(args[1], body)? }
             if args[0] == "--protobuf-subresources" { return protobuf_subresources(args[1], body)? }
             if args[0] == "--protobuf" || args[0] == "--protobuf-metadata" {
                 return read_protobuf(args[1], body, args[0] == "--protobuf-metadata")?

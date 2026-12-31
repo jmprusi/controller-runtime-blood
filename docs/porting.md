@@ -32,6 +32,7 @@ another package is shown. `ctrl` handles setup. Import
 | `manager.New` and `mgr.Start` | `ctrl.new_manager` and `Manager.serve_operators` | Select a [cluster and mode](../pkg/ctrl/README.md) explicitly. Use `.Watch` for continuous reconciliation. |
 | `builder.ControllerManagedBy(mgr).For(obj)` | `cluster.controller(manager, resource, options)` | Set a version, kind and namespace. [Complete the builder](builder.md) after configuring watches. |
 | `Owns` or `Watches` | `builder.owns(child)` or `builder.watches(child, mapping)` | Choose ownership or a [field mapping](cache.md#map-changes-by-field-value) according to which events should wake the root. |
+| `config.Controller.GroupKindConcurrency` | `ctrl.Options.group_kind_concurrency` | Set [worker and timeout defaults](manager.md#set-worker-and-timeout-defaults) before building the controllers. |
 | `MaxConcurrentReconciles` | `Registration.workers` | Distinct keys can run concurrently. A busy key coalesces repeat offers. [Queue behavior](controllers.md#concurrent-request-queues) |
 | `DefaultLabelSelector` and `DefaultFieldSelector` | `ctrl.Options.default_selectors` | [Kind and namespace overrides](cache.md#set-manager-wide-cache-selectors) inherit each dimension independently. |
 | `mgr.GetClient()` and `mgr.GetAPIReader()` | `CacheReader` and `ApiClient` | Choose each read explicitly. A [cache lookup](cache.md#read-the-shared-cache-from-a-reconciler) reflects the watched projection. `api.get_object` issues a live read and returns `.None` on an object miss. |
@@ -41,6 +42,7 @@ another package is shown. `ctrl` handles setup. Import
 | `Status().Patch` or status apply | `api.patch_status` or `api.apply_status` | Check `api.require_status(root)` when the controller depends on the status subresource. |
 | `reconcile.Result{RequeueAfter: delay}` | `ReconcileResult { requeue_after_ms: 500 }` for half a second | Return an error for a failed attempt. Use `Error.terminal` to retire the attempt until another event. [Scheduling](controllers.md#workers-and-retries) |
 | `reconcile.Result{Priority: new(10), Requeue: true}` | `ReconcileResult { priority: .Some(10), requeue: true }` | On error use `Error.retry_priority`. Omit the override to inherit the current priority. [Scheduling](controllers.md#change-priority-on-requeue) |
+| `authentication.Webhook` | `token_review` inside `WebhookHTTP.review` | [Register a POST handler](webhooks.md#review-bearer-tokens) and supply your credential verifier. |
 | `fake.NewClientBuilder` and `envtest.Environment` | `ApiFake` and `controller_runtime.envtest` | Use the [fake](fake.md) for offline state transitions and a [disposable API server](envtest.md) for admission, RBAC and server behavior. |
 
 ## Check one full lifecycle

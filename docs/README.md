@@ -9,7 +9,7 @@ For a first controller, start with the [minimal example](../examples/minimal/) o
 - [Reuse the operator API](operators.md)
 - [Read typed fields and retain the original object](typed-client.md)
 - [Test a reconciler offline](fake.md)
-- [Admission and conversion webhooks](webhooks.md)
+- [Admission, authentication and conversion webhooks](webhooks.md)
 - [Native test launcher](envtest.md)
 - [Testing and compatibility](testing.md)
 - [Generic Kubernetes client](client.md)

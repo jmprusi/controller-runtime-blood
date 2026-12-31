@@ -2,7 +2,7 @@
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
-.PHONY: test-application-metrics test-provided-watch test-provided-logs test-contract test-integration-race test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: test-controller-defaults test-example-queues test-application-metrics test-provided-watch test-provided-logs test-contract test-integration-race test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
 .PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
@@ -60,13 +60,13 @@ verify: verify-blood test
 
 verify-live: test-envtest test-native-envtest
 
-test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-protobuf
+test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
 	@awk '/^## / { section = $$0 } /^- \[ \] / { if (section) print "\n" section "\n"; section = ""; print }' COMPATIBILITY.md
 
-.PHONY: test-builtins test-typed-update test-consistency test-finalizers test-webhook-tools test-metrics-tls test-sources
+.PHONY: test-token-review test-builtins test-typed-update test-consistency test-finalizers test-webhook-tools test-metrics-tls test-sources
 .PHONY: test-shutdown test-sources-live test-proxy-live
 test-shutdown: setup-envtest reference controller-lab greeting
 	go test -C test -tags=envtest -count=1 -run '^TestKubernetes(ShutdownOrder|GracefulShutdown|GracefulTimeout|WebhookDrain)$$' -v ./integration
@@ -98,6 +98,10 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
 test-metrics-tls: test-go test-unit test-blood
+test-token-review: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "token review"
+	go test -C test -tags=offline -count=1 -v -run '^TestAuthenticationTokenReview$$' ./integration
+
 test-webhook-tools: TEST_FLAGS := -run '^TestWebhook(AdmissionContext|Tools|Routes|Responses)$$'
 test-webhook-tools: test-go test-unit test-blood
 test-consistency: TEST_FLAGS := -run '^Test(ReadYourWrites|ConsistencyMetrics)'
@@ -213,6 +217,10 @@ bench-transform: reference controller-lab
 bench-scale: reference controller-lab
 	go test -C test -tags=resources -run '^TestManagerFanoutScale$$' -count=1 -v ./integration
 
+test-controller-defaults: setup-blood
+	cd pkg/ctrl && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "ctrl "
+	go test -C test -tags=offline -count=1 -v -run '^TestControllerDefaults$$' ./integration
+
 test-controllers: TEST_FLAGS := -run TestMirror/controllers
 test-controllers: test-go test-unit test-blood
 
@@ -265,9 +273,12 @@ test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
 	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue" -k "concurrent priority" -k "concurrent registration"
 	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver|ConcurrentPriorityOracle|TypedConcurrentPriorityOracle|RequeuePriorityOracle)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "concurrent typed priority" -k "requeue priority" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority" -k "request queue registration" -k "controller builder queue rollback"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "concurrent typed priority" -k "typed result priority" -k "requeue priority" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority" -k "request queue registration" -k "controller builder queue rollback"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^Test(DefaultRequeuePriority|RequeuePriorityScope|Typed((Controller|Queue)Library|ConcurrentQueue.*|ConcurrentPriority.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^Test(DefaultRequeuePriority|RequeuePriorityScope|Typed((Controller|Queue)Library|ConcurrentQueue.*|ConcurrentPriority.*|ResultPriority.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
+
+test-example-queues: reference controller-lab requests stream
+	python3 scripts/test-contract.py --examples
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration

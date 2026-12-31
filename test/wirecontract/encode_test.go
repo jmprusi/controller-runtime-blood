@@ -62,8 +62,8 @@ func (c encodeCase) check(t *testing.T, decoder runtime.Decoder, data []byte) {
 
 func TestWireEncode(t *testing.T) {
 	types := rootTypes()
-	if len(types) != 320 {
-		t.Fatalf("pinned Kubernetes wire registry has %d kinds, want 320", len(types))
+	if len(types) != wireKinds {
+		t.Fatalf("pinned Kubernetes wire registry has %d kinds, want %d", len(types), wireKinds)
 	}
 	scheme := runtime.NewScheme()
 	var keys []schema.GroupVersionKind

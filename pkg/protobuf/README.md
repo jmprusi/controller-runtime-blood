@@ -11,6 +11,11 @@ formats. The scale payload
 uses `autoscaling/v1` `Scale`. JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
 shows both options. The SDK needs no Go or schema compiler.
 
+Registered subresources that accept the parent type also support binary PUT
+for Namespace finalization, CertificateSigningRequest approval, Pod resize and
+Pod ephemeral containers. The latter three accept protobuf GET and PATCH
+replies. See the [subresource matrix](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#use-the-parent-type-on-a-named-subresource).
+
 Binary POST also supports the seven registered create-only collections
 and Pod binding, Pod eviction and ServiceAccount token subresources.
 The [action guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-create-only-requests)
@@ -81,8 +86,8 @@ handshake as an ordinary API response, without watch framing.
 
 ## Scope and limits
 
-- The [schema](schema.blood) contains 320 external version and kind pairs
-  and 1,174 distinct messages from the pinned Kubernetes v0.37.4 modules.
+- The [schema](schema.blood) contains 324 external version and kind pairs
+  and 1,200 distinct messages from the pinned Kubernetes v0.37.4 modules.
   The set includes list kinds and historical versions. A particular API
   server will serve only a subset.
 - The supplied byte limit applies separately to the uncompressed wire
@@ -94,6 +99,11 @@ handshake as an ordinary API response, without watch framing.
   decoding. Use JSON for newer schemas if the server adds fields outside
   the pinned table. A malformed binary response never triggers a silent
   second request.
+- The v1 definitions of `CustomResourceDefinition` and `APIService` and
+  their list types have registered schemas. A CRD's defaults, enum values
+  and examples carry embedded JSON. The encoder checks that schema bounds
+  and `multipleOf` round-trip through the wire's 64-bit floating-point format.
+  Use JSON for a decimal the encoder rejects. [Schema cases](extensions_test.blood)
 - A metadata-only read or watch uses the built-in metadata schema even
   when the target is a custom resource. Full custom schemas are outside
   the registered type table.

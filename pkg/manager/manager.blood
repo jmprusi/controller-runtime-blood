@@ -45,6 +45,8 @@ pub trait Managed {
 /// Each named registration gets its own discovery binding, object store,
 /// queue and workers. Matching lists and watches can be shared explicitly.
 pub struct Manager<R> {
+    /// Builder defaults. Advanced users can opt in with controller_defaults.apply(mut registration).
+    pub controller_defaults: ControllerDefaults = ControllerDefaults {},
     priv checks: ProbeChecks = ProbeChecks {},
     priv runnables: Vec<Runnable> = Vec.new<Runnable>(),
     /// A borrowed, single-use endpoint for runtime task registration and election notifications.

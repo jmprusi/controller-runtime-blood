@@ -44,6 +44,54 @@ lists open until all controllers have started. They reconcile the same
 32 object names in every namespace. The fixture checks the exact policy,
 key and resourceVersion of each of the 256 patches.
 
+## Set worker and timeout defaults
+
+Give related controllers the same worker limit with `ctrl.Options`.
+Use `Kind` for a core resource and `Kind.group` for other resources.
+The match is case-sensitive and ignores the API version.
+
+```blood
+let limits = Map.new<str, u64>()
+limits.insert("ConfigMap", 2)
+limits.insert("ReplicaSet.apps", 4)
+let manager = ctrl.new_manager(ctrl.Options {
+    workers: 3,
+    group_kind_concurrency: move limits,
+    reconcile_timeout_ms: 15000,
+})?
+```
+
+When you call `cluster.controller(manager, resource, options)`, the first
+positive worker setting wins. The controller's own setting comes first,
+then the kind, then the manager. If all three are zero the controller
+uses one worker.
+
+| Primary resource | `ctrl.ControllerOptions.workers` | Workers with the settings above |
+| --- | ---: | ---: |
+| `v1` ConfigMap | 0 | 2 |
+| `apps/v1` ReplicaSet | 0 | 4 |
+| `apps/v1` ReplicaSet | 1 | 1 |
+| `apps/v1` Deployment | 0 | 3 |
+
+The example gives every attempt 15 seconds. A positive
+`ctrl.ControllerOptions.reconcile_timeout_ms` replaces this timeout.
+Zero inherits the manager setting. With both unset there is no attempt
+deadline. The [startup deadline](controllers.md#set-a-cache-startup-deadline)
+applies separately.
+
+A configured limit may be at most 32 workers and an attempt timeout
+at most 3,600,000 ms. `ctrl.new_manager` validates the defaults, including
+entries for kinds the application has yet to register.
+
+If you construct a `Registration` directly, its worker count is already
+one. To inherit the manager policy set `config.workers = 0` and call
+`manager.controller_defaults.apply(mut config)` before building a
+controller. Raw registrations still require a positive count at registration.
+See [ControllerDefaults](../pkg/manager/controller_defaults.blood),
+the [Blood tests](../pkg/ctrl/controller_defaults_test.blood) and the
+[upstream comparison](../test/integration/controller_defaults_test.go),
+which observes the worker gauge and the callback's deadline.
+
 ## Filter root notifications independently
 
 With `--watch --cache` add `--event-filter=CONTROLLER,FILTER` for a
