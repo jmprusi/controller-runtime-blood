@@ -7,6 +7,7 @@ pub struct ApplyOptions {
     pub field_manager: str = "",
     pub force: bool = false,
     pub dry_run: bool = false,
+    /// Explicit only. Dedicated apply methods ignore ClientDefaults.field_validation.
     pub field_validation: str = "",
 }
 
@@ -16,6 +17,7 @@ priv fn configure_apply(mut op: Operation, options: ApplyOptions) fails { Error 
     op.manager = manager.clone()
     op.force = options.force
     op.dry_run = options.dry_run
+    op.inherit_field_validation = false
     op.field_validation = options.field_validation.clone()
     validate_op(op)?
 }

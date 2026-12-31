@@ -9,6 +9,7 @@ The latest local comparison passed **4,601 identical named cases on each host** 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
 Run `make gaps` to print only the unchecked items, grouped by area.
+For a Go import path, use the [upstream package guide](docs/upstream-packages.md).
 
 A typical controller that watches a CRD, maintains owned resources and reports status can use Blood today. The [Greeting operator](examples/greeting/README.md) exercises that lifecycle. **Use disposable credentials and clusters.** The current [Blood TLS implementation](scripts/blood-tls-client/README.md) is pre-alpha and unaudited.
 
@@ -102,7 +103,7 @@ Go exposes [cache options and informer handles](https://pkg.go.dev/sigs.k8s.io/c
 - [x] Resync one listener with a scoped timer without relisting objects or waking other listeners. [Upstream](test/integration/cache_listener_test.go) · [Native](pkg/cache/cache_listener_resync_test.blood)
 - [x] Start, synchronize, index, share and release an informer without a primary object. Stop the watch on final release and reacquire a fresh snapshot. [Upstream](test/integration/envtest_lazy_informer_test.go) · [Native](pkg/cache/cache_informer_test.blood)
 - [ ] Supply arbitrary informer constructors or replace existing static feeds at runtime. Explicit handles use the manager's dynamic feed configuration.
-- [x] Observe watch errors and retry, relist or stop decisions once per failed physical attempt. [Live](test/integration/envtest_watch_errors_test.go) · [Shared](test/conformance/watch_errors_test.go)
+- [x] Log retry, relist or stop once per failure that reaches the shared watch loop. Internal HTTP retries appear in [REST metrics](test/conformance/api_watch_retries_test.go). [Live](test/integration/envtest_watch_errors_test.go) · [Shared](test/conformance/watch_errors_test.go)
 - [ ] Configure the full set of default and per-object cache flags, including unsafe no-deep-copy reads and raw reflector callbacks.
 
 ## Kubernetes client and types
@@ -132,6 +133,7 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [x] Generate and apply primitive list patches for unique integers and booleans, including OpenAPI v3 lookup and fake writes. [Upstream](test/integration/strategic_primitive_test.go) · [Native](pkg/client/patch/strategic_primitive_test.blood)
 - [x] Generate and apply strategic patches to homogeneous number lists, including decimal and exponent aliases that round-trip without loss. [Upstream](test/integration/strategic_numbers_test.go) · [Native](pkg/client/patch/strategic_numbers_test.blood)
 - [ ] Match every strategic directive and ordering edge case. Mixed numeric classes and values that would silently lose precision are rejected.
+- [x] Default field validation on creates, updates and patches. Preserve per-call overrides and the separate Apply behavior. [Guide](docs/client.md#scope-client-defaults) · [Upstream](test/reference/client_field_validation_test.go) · [Paired](test/reference/client_field_validation_contract_test.go)
 - [x] Scope a client to a namespace, field owner and dry-run policy. [Upstream](test/integration/client_defaults_test.go) · [Native](pkg/client/client_defaults_test.blood)
 - [x] Apply nested client preflight checks to validated object operations, subresources and paginated reads. [Upstream](test/integration/client_interceptor_test.go) · [Native](pkg/client/interceptor/client_interceptor_test.blood)
 - [x] Inspect or reject object responses and transform a successful full-object GET without changing identity, metadata or status. [Upstream](test/integration/client_response_interceptor_test.go) · [Native](pkg/client/interceptor/client_interceptor_reply_test.blood)
@@ -193,11 +195,12 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [x] Inject a lock provider with application-owned persistence, conflict retries and release after worker shutdown. [Upstream](test/integration/envtest_lock_provider_test.go) · [Blood](test/bloodclient/src/lock_provider.blood) · [Native](pkg/leaderelection/election_lock_test.blood)
 - [x] Run a ConfigMap election on a separate API server and hand off to another implementation while preserving external fields. [Upstream](test/integration/envtest_release_test.go) · [Shared](test/conformance/election_lock_test.go)
 - [x] Drain admitted webhook requests during a clean manager stop while keeping diagnostics and active leader election running until completion or timeout. [Upstream](test/integration/envtest_webhook_drain_test.go) · [Shared](test/conformance/webhook_drain_test.go)
-- [x] Set a shared manager shutdown deadline, keep the Lease renewed while work drains, and report a timeout without releasing leadership early. [Upstream](test/integration/envtest_webhook_drain_test.go) · [Shared](test/conformance/graceful_shutdown_timeout_test.go) · [Blood](pkg/manager/manager_shutdown.blood)
+- [x] Set a shared manager shutdown deadline, keep the Lease renewed while work drains, and report a timeout. [Upstream](test/integration/envtest_webhook_drain_test.go) · [Shared](test/conformance/graceful_shutdown_timeout_test.go) · [Blood](pkg/manager/manager_shutdown.blood)
+- [ ] Release a held Lease on a forced shutdown timeout when release-on-cancel is enabled. Upstream attempts a release. Both project hosts leave the Lease to expire after a timeout. [Live comparison](test/integration/envtest_webhook_drain_test.go) · [Guide](docs/webhooks.md#set-a-manager-shutdown-deadline)
 - [x] Opt into ordered shutdown with a shared deadline. Join all-replica tasks before leader tasks, then stop shared caches, drain admitted webhooks and finish diagnostics before releasing a held Lease. [Shared](test/conformance/manager_shutdown_order_test.go) · [Live](test/integration/envtest_shutdown_order_test.go) · [Blood](pkg/manager/manager_shutdown_order.blood)
 - [ ] Match upstream warmup, independently managed cache and server lifetimes for every group. A controller's private cache still stops with the controller.
 - [x] Link controllers across independently authenticated clusters with per-cluster cached reads and live writes under one manager and election. [Upstream](test/integration/envtest_cluster_link_test.go) · [Blood](test/bloodclient/src/cluster_link.blood) · [Native](pkg/cluster/cluster_link_test.blood)
-- [x] Configure worker clients per registration. Supply namespace, field owner, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
+- [x] Configure worker clients per registration. Supply namespace, field owner, field validation, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
 - [ ] Supply arbitrary cache or client implementations and attach externally managed clusters. A worker factory configures native clients.
 
 ## Admission, authentication and conversion webhooks
@@ -211,6 +214,7 @@ Compare [webhook servers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Require client certificates from a dedicated CA for admission, including on cohosted servers. [Upstream](test/integration/envtest_webhook_mtls_test.go)
 - [x] Reload serving credentials from files and retain the last valid pair after a failed rotation. [Live](test/integration/envtest_rotation_test.go)
 - [x] Route literal GET and JSON POST endpoints through composable HTTP handlers and check TLS listener startup. [Upstream](test/integration/envtest_webhook_tools_test.go) · [Shared](test/conformance/webhook_tools_test.go) · [Native](pkg/webhook/webhook_mux_test.blood)
+- [x] Match the admission kind, parent resource and subresource independently, including autoscaling/v1 Scale on apps/v1 deployments/scale. [Guide](docs/webhooks.md#match-an-admission-subresource) · [Upstream](test/reference/admission_target_test.go) · [Paired](test/reference/admission_target_contract_test.go) · [Live](test/integration/envtest_admission_target_test.go)
 - [x] Access admission identity, original and converted types, options, old object, dry-run presence and selected HTTP headers. Return audit annotations and warnings. [Live](test/integration/envtest_admission_context_test.go) · [Shared](test/conformance/webhook_admission_context_test.go)
 - [x] Route GET, HEAD, DELETE and JSON POST, PUT and PATCH by literal or parameterized path. Preserve literal precedence and bounded metrics. [Shared](test/conformance/webhook_routes_test.go) · [Upstream](test/integration/envtest_webhook_tools_test.go)
 - [x] Route terminal `{path...}` captures, method fallbacks and explicit HEAD overrides. Support bounded extension methods such as PROPFIND. [Shared](test/conformance/webhook_files_test.go) · [Go mux comparison](test/reference/webhook_mux_test.go) · [Native](pkg/webhook/webhook_mux_test.blood)
@@ -227,7 +231,7 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 
 - [x] Expose named health and readiness probes, including cache sync and leadership checks. [Shared](test/conformance/manager_checks_test.go)
 - [x] Scrape reconcile results, errors, timeouts, worker gauges and classic duration histograms. [Upstream](test/integration/envtest_metrics_test.go)
-- [x] Scrape workqueue depth by priority, adds, retries, running time and queue and work durations. [Upstream](test/integration/envtest_queue_metrics_test.go)
+- [x] Scrape depth by priority, adds, retries, running time and queue and work durations on the default dispatcher. [Upstream](test/integration/envtest_queue_metrics_test.go)
 - [x] Scrape `leader_election_master_status` by Lease ID on standby and after takeover. [Upstream](test/integration/envtest_warmup_test.go)
 - [x] Scrape cohosted webhook HTTP outcomes, active requests and latency by registered path. [Upstream](test/integration/envtest_webhook_metrics_test.go) · [Shared](test/conformance/webhook_metrics_test.go)
 - [x] Record Kubernetes Events, aggregate repeated events and batch series updates. [Live](test/integration/envtest_event_series_test.go)
@@ -240,6 +244,7 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 - [x] Retry ordinary reads and unopened watch handshakes separately on bounded server backpressure. Record each retry response and keep a single duration per logical read. [Upstream](test/integration/envtest_rest_retry_test.go) · [Reads](test/conformance/api_request_retries_test.go) · [Watches](test/conformance/api_watch_retries_test.go)
 - [x] Observe actual local DNS lookups, including failures, with the upstream REST duration histogram and host label. IP literals produce no DNS samples. [Shared](test/conformance/rest_dns_test.go) · [Native](pkg/client/transport/endpoint_dns_test.blood)
 - [x] Register application counters, gauges and classic histograms with bounded labels on the manager’s metrics endpoint. [Guide](docs/observability.md#export-application-metrics) · [Upstream](test/integration/application_metrics_test.go) · [Native](pkg/metrics/application_metrics_test.blood)
+- [ ] Export the same built-in `workqueue_*` samples from concurrent drivers. These expose controller metrics and own their queue instrumentation. [Shared](test/conformance/concurrent_priority_test.go)
 - [ ] Add panic, process and runtime instrumentation with upstream registration options.
 - [x] Serve HTTPS metrics on a dedicated loopback listener with optional client certificates and serving certificate rotation. [Upstream](test/integration/envtest_metrics_tls_test.go) · [Shared](test/conformance/metrics_tls_test.go)
 - [x] Authorize each metrics scrape through Kubernetes TokenReview and SubjectAccessReview. The native hosts do not cache decisions. [Upstream](test/integration/envtest_metrics_filter_test.go) · [Shared](test/conformance/metrics_auth_test.go)

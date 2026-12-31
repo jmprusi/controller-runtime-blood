@@ -11,14 +11,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 | Check | Result | What the check covers |
 | --- | ---: | --- |
 | [Shared contract](../test/conformance/) | 4,601 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 1,032 | Native tests with the verdict cache disabled |
+| Blood workspace | 1,039 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 60 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 188 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 667 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 195 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
+| [Go reference](../test/reference/) | 707 | Reference behavior, typed operations and queues, admission targets and scoped field validation |
 | [Standalone queues](../scripts/test-contract.py) | 203 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 378 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
 | Last full local API server run | 558 | 553 Kubernetes cases including 48 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
+| [Cross-group admission](../test/integration/envtest_admission_target_test.go) | 1 | Additional local API case for Deployment scale admission, repeated three times |
 | [Protobuf wire comparisons](../test/wirecontract/) | 648 in each direction | Encode and decode empty and populated examples of each of 324 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -60,6 +61,7 @@ exercise [cross-version owners](../test/integration/envtest_owner_versions_test.
 [shared request queues](../test/integration/envtest_request_map_test.go),
 [protobuf on status and scale](../test/integration/envtest_protobuf_subresource_test.go),
 [finalization, approval and Pod subresources](../test/integration/envtest_protobuf_parent_test.go),
+[admission of Scale changes on Deployments](../test/integration/envtest_admission_target_test.go),
 [CRD and APIService discovery and reads](../test/integration/envtest_protobuf_registration_test.go),
 [PATCH and apply responses](../test/integration/envtest_protobuf_patch_test.go),
 [per-attempt deadlines](../test/integration/envtest_timeout_test.go),
@@ -170,6 +172,8 @@ nor client needs curl at runtime.
 | `make test-auth` | Exercise explicit kubeconfig selection, certificates, in-cluster credentials and projected token rotation |
 | `make test-client-cert` | Verify TLS client authentication, key and certificate errors, renewal and identity selection |
 | `make test-webhook-client-auth` | Require client certificates on standalone and cohosted webhooks |
+| `make test-admission-target` | Compare strict admission routing on Deployment scale updates with the upstream webhook |
+| `make test-field-validation` | Compare field-validation query parameters on live loopback HTTP requests with the upstream client |
 | `make test-token-review` | Exercise the TokenReview handler with synthetic credentials and compare the responses to upstream |
 | `make test-webhook-tools` | Check HTTP context, routing, custom replies, started checks, warnings and audit annotations |
 | `make test-metrics-tls` | Check dedicated HTTPS metrics, client certificates, rotation and delegated scrape permissions |

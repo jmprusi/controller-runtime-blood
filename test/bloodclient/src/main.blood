@@ -15,15 +15,30 @@ priv struct Intent {
     force: bool,
 }
 
+priv layer ScaleAdmission: controller_runtime.WebhookHTTP {
+    fn review(request: controller_runtime.WebhookRequest, body: str) -> controller_runtime.WebhookResponse
+        fails { controller_runtime.Error, std.json.Bad } {
+        if request.path != "/validate-scale" { return controller_runtime.WebhookResponse { code: 404, body: "" } }
+        scale_response(body)?
+    }
+}
+
 priv fn run(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    if args.len() == 4 && args[0] == "webhook" {
+        provide { ScaleAdmission } {
+            controller_runtime.serve_webhook_requests([args[1].clone(), args[2].clone(), args[3].clone()])?
+        }
+        return
+    }
     if args.len() < 1 || args.len() > 2 { fail controller_runtime.Error { message: "expected a test mode and optional endpoint" } }
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
     if args.len() == 1 && args[0] == "--scheme-versioned" { return scheme_versioned(bytes.view_of(), "")? }
     if args.len() == 2 && args[0] == "--scheme-list-default" { return scheme_versioned(bytes.view_of(), args[1])? }
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
     if args.len() == 1 && args[0] == "--provided-logs" { return provided_logs()? }
+    if args.len() == 1 && args[0] == "--admission-target" { return check_admission_target(body)? }
     if args.len() == 1 && args[0] == "--token-review" { return check_token_review(body)? }
     if args.len() == 1 && args[0] == "--provided-watch" { return provided_watch()? }
     if args.len() == 1 && args[0] == "--operation-actions" { return operation_actions()? }
@@ -35,6 +50,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body, false)? }
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
     if args.len() == 2 {
+        if args[0] == "--field-validation" { return check_field_validation(args[1])? }
         if args[0] == "--managed-client" { return check_managed_client(args[1], body)? }
         if args[0] == "--fake-strategic-directives" {
             return std.sys.Stdio.write_out(replacement_trace(body, args[1] == "absent", args[1] == "preview")?)?

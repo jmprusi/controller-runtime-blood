@@ -415,7 +415,7 @@ headers, token and certificate changes, cancellation and request identity.
 Use a [manager client factory](manager.md#configure-a-controllers-worker-clients)
 to apply these defaults to every worker of a named controller.
 
-Use `with_defaults` to set a namespace, field owner or dry-run policy for
+Use `with_defaults` to set a namespace, field owner, field validation or dry-run policy for
 a block of calls. This example asks the API server to evaluate an apply
 in `dev`. It returns the response without persisting the change.
 
@@ -433,6 +433,19 @@ use their cluster URL. Nested scopes inherit settings. An explicit
 per-request field manager wins and an enclosing dry run stays active,
 including on DELETE and subresources. The previous settings return when
 the block exits, including on error.
+
+Set `ClientDefaults.field_validation` to `"Strict"`, `"Warn"` or `"Ignore"`
+for creates, updates and patches, including status and other subresources.
+An empty value inherits the surrounding scope. An explicit operation value
+takes precedence. An invalid default fails before any request.
+For one call with `execute`, set `Operation.inherit_field_validation` to
+`false` and leave the mode empty to use the server's own default.
+
+A raw apply patch uses the patch default. The dedicated `apply_object`,
+`apply_status` and `apply_scale` helpers follow upstream Apply semantics and
+leave it unset. Pass `ApplyOptions.field_validation` explicitly for those
+calls. Reads and deletes omit the option. The [wire comparison](../test/reference/client_field_validation_test.go)
+checks the query received by a loopback server.
 
 Blood rejects conflicting nested namespaces at entry. The upstream
 wrappers handle this case differently for named and collection requests.

@@ -5,6 +5,7 @@ For a first controller, start with the [minimal example](../examples/minimal/) o
 
 - [Start a Blood operator](getting-started.md)
 - [Port a Go operator to Blood](porting.md)
+- [Find an upstream package](upstream-packages.md)
 - [Generate a binding from a CRD](generation.md)
 - [Reuse the operator API](operators.md)
 - [Read typed fields and retain the original object](typed-client.md)

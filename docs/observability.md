@@ -238,8 +238,11 @@ covers actual admission decisions.
 
 Use `--log-watch-errors` with `--watch` on `manager`, `operator` or
 `assignments` to report watch failures on stderr. This option works
-alone or alongside `--log-reconciles`. A shared physical watch emits
-one record per failed attempt regardless of subscriber count.
+alone or alongside `--log-reconciles`. A shared watch emits one
+record each time its watch loop handles a failure, regardless of subscriber
+count. The transport can retry an HTTP handshake before the loop sees
+the result. Those [intermediate attempts](../test/conformance/api_watch_retries_test.go)
+contribute to REST retry metrics without separate watch log records.
 
 ```json
 {"event":"watch-error","apiVersion":"lab.example/v1","kind":"Greeting","namespace":"dev","code":410,"action":"relist"}
@@ -252,8 +255,7 @@ and discovery errors do not produce watch records. The record omits the
 URL, selector, resource version, object and raw server diagnostics. The
 CLI shares a bounded channel across both logging modes. Applications
 can borrow their own channel through `manager.watch_errors` to receive
-[WatchError](../pkg/cache/watch_errors.blood) directly. These reports cover
-handled retries too. The [live test](../test/integration/envtest_watch_errors_test.go)
+[WatchError](../pkg/cache/watch_errors.blood) directly. The [live test](../test/integration/envtest_watch_errors_test.go)
 injects 429, 503 and 410 in sequence, then requires successful reconciliation
 of a newly created resource.
 
@@ -502,6 +504,11 @@ for each controller over a five-minute window.
 histogram_quantile(0.95,
   sum by (controller, le) (rate(controller_runtime_reconcile_time_seconds_bucket[5m])))
 ```
+
+The default dispatcher exports the queue series below. The concurrent
+FIFO and priority drivers keep [controller metrics](../test/conformance/concurrent_priority_test.go)
+and own their queue instrumentation. They do not publish `workqueue_*`
+series through the default dispatcher.
 
 The [workqueue metrics](../pkg/metrics/metrics_queue.blood) use both
 `controller` and `name` for the registration. `workqueue_depth` also has a

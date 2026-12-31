@@ -23,6 +23,8 @@ state retained from the previous object.
 
 ## Find the corresponding API
 
+For an import-by-import guide, see [Find an upstream package](upstream-packages.md).
+
 The names in the middle column belong to `controller_runtime` unless
 another package is shown. `ctrl` handles setup. Import
 `controller_runtime.workqueue` separately for queue implementations.
@@ -36,12 +38,13 @@ another package is shown. `ctrl` handles setup. Import
 | `MaxConcurrentReconciles` | `Registration.workers` | Distinct keys can run concurrently. A busy key coalesces repeat offers. [Queue behavior](controllers.md#concurrent-request-queues) |
 | `DefaultLabelSelector` and `DefaultFieldSelector` | `ctrl.Options.default_selectors` | [Kind and namespace overrides](cache.md#set-manager-wide-cache-selectors) inherit each dimension independently. |
 | `mgr.GetClient()` and `mgr.GetAPIReader()` | `CacheReader` and `ApiClient` | Choose each read explicitly. A [cache lookup](cache.md#read-the-shared-cache-from-a-reconciler) reflects the watched projection. `api.get_object` issues a live read and returns `.None` on an object miss. |
-| `client.WithFieldOwner`, `client.NewDryRunClient` and interceptor functions | `manager.configure_client` | Apply [worker defaults](manager.md#configure-a-controllers-worker-clients) to one registration. These leave watch and election credentials alone. |
+| `client.WithFieldOwner`, `client.WithFieldValidation`, `client.NewDryRunClient` and interceptor functions | `manager.configure_client` | Apply [worker defaults](manager.md#configure-a-controllers-worker-clients) to one registration. These leave watch and election credentials alone. |
 | Typed object or `unstructured.Unstructured` | `TypedResource<T>` or `Unstructured` | Keep the [original observation](typed-client.md) for conditional writes. Avoid replacing a document with only the fields you decoded. |
 | Finalizer changes and deletion preconditions | `api.set_finalizer` and `api.delete_observed` | After a write, use a fresh revision before issuing another guarded write. [Finalizers](operators.md#coordinate-several-finalizers) |
 | `Status().Patch` or status apply | `api.patch_status` or `api.apply_status` | Check `api.require_status(root)` when the controller depends on the status subresource. |
 | `reconcile.Result{RequeueAfter: delay}` | `ReconcileResult { requeue_after_ms: 500 }` for half a second | Return an error for a failed attempt. Use `Error.terminal` to retire the attempt until another event. [Scheduling](controllers.md#workers-and-retries) |
 | `reconcile.Result{Priority: new(10), Requeue: true}` | `ReconcileResult { priority: .Some(10), requeue: true }` | On error use `Error.retry_priority`. Omit the override to inherit the current priority. [Scheduling](controllers.md#change-priority-on-requeue) |
+| `admission.Webhook` and its decoder | `AdmissionTarget.decode` | Match the submitted [kind, resource and subresource](webhooks.md#match-an-admission-subresource) before applying policy. |
 | `authentication.Webhook` | `token_review` inside `WebhookHTTP.review` | [Register a POST handler](webhooks.md#review-bearer-tokens) and supply your credential verifier. |
 | `fake.NewClientBuilder` and `envtest.Environment` | `ApiFake` and `controller_runtime.envtest` | Use the [fake](fake.md) for offline state transitions and a [disposable API server](envtest.md) for admission, RBAC and server behavior. |
 

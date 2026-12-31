@@ -1,0 +1,59 @@
+namespace bloodclient
+
+// Application policy for the offline admission comparison. This code uses
+// the submitted GVK and REST resource; original request fields are advisory.
+@derive(std.Json)
+priv struct ReplicaCount { replicas: i32 = 0 }
+@derive(std.Json)
+priv struct ScaleInput { spec: ReplicaCount }
+
+priv fn review_scale(body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let target = controller_runtime.AdmissionTarget {
+        kind: controller_runtime.AdmissionKind { group: "autoscaling", version: "v1", kind: "Scale" },
+        resource: controller_runtime.AdmissionResource { group: "apps", version: "v1", resource: "deployments" },
+        sub_resource: "scale",
+    }
+    let req = target.decode(body)?
+    let invalid = controller_runtime.AdmissionDecision.errored(400, "invalid scale request")
+    if req.operation != "UPDATE" { return req.respond(invalid)? }
+    let .Some(before) = req.old_object else { return req.respond(invalid)? }
+    let .Some(after) = req.object else { return req.respond(invalid)? }
+    let previous = std.json.decode<ScaleInput>(before)?
+    let current = std.json.decode<ScaleInput>(after)?
+    let old = previous.spec.replicas
+    let next = current.spec.replicas
+    if old < 0 || next < 0 { return req.respond(invalid)? }
+    if next > 5 { return req.respond(controller_runtime.AdmissionDecision.deny("replicas above limit"))? }
+    req.respond(controller_runtime.AdmissionDecision.allow("scale $old -> $next"))?
+}
+
+// For a rejected target reflect only a verified review's UID. Never include
+// parser diagnostics, user information or object data in a rejection.
+priv fn invalid_scale_response(body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    let envelope = controller_runtime.Unstructured.new(body)?
+    let bad = controller_runtime.Error { message: "invalid admission envelope" }
+    if envelope.nested_string(["apiVersion"])? != .Some("admission.k8s.io/v1") ||
+       envelope.nested_string(["kind"])? != .Some("AdmissionReview") ||
+       envelope.nested_json(["response"])?.is_some() { fail bad }
+    let uid = envelope.nested_string(["request", "uid"])? ?? fail bad
+    if uid.is_empty() { fail bad }
+    let req = controller_runtime.AdmissionRequest {
+        uid, operation: "", dry_run: false, raw: "", object: .None, old_object: .None,
+    }
+    req.respond(controller_runtime.AdmissionDecision.errored(400, "invalid scale request"))?
+}
+
+priv fn scale_response(body: str) -> controller_runtime.WebhookResponse from {}
+    fails { controller_runtime.Error, std.json.Bad } {
+    try { review_scale(body)? } catch {
+        controller_runtime.Error { .. } | std.json.Bad { .. } => invalid_scale_response(body)?,
+    }
+}
+
+priv fn check_admission_target(body: str) needs { std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let reply = scale_response(body)?
+    std.sys.Stdio.write_out(reply.body)?
+}

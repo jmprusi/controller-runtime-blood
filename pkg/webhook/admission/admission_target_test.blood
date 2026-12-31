@@ -1,0 +1,68 @@
+namespace controller_runtime
+
+priv fn deployment_scale_target() -> AdmissionTarget from {} {
+    AdmissionTarget {
+        kind: AdmissionKind { group: "autoscaling", version: "v1", kind: "Scale" },
+        resource: AdmissionResource { group: "apps", version: "v1", resource: "deployments" },
+        sub_resource: "scale",
+    }
+}
+
+priv fn scale_review_fixture() -> str from {} {
+    r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"opaque/1","operation":"UPDATE","kind":{"group":"autoscaling","version":"v1","kind":"Scale"},"resource":{"group":"apps","version":"v1","resource":"deployments"},"subResource":"scale","requestKind":{"group":"extensions","version":"v1beta1","kind":"Scale"},"requestResource":{"group":"extensions","version":"v1beta1","resource":"deployments"},"requestSubResource":"scale","dryRun":true,"object":{"apiVersion":"autoscaling/v1","kind":"Scale","spec":{"replicas":4}},"oldObject":{"apiVersion":"autoscaling/v1","kind":"Scale","spec":{"replicas":2}}}}"#
+}
+
+test "admission target accepts a Scale on deployments and keeps the original request distinct" {
+    let target = deployment_scale_target()
+    let body = scale_review_fixture()
+    let req = target.decode(body)?
+    assert req.kind == target.kind && req.resource == target.resource && req.sub_resource == "scale"
+    assert req.request_kind is .Some(k) && k.group == "extensions" && k.version == "v1beta1"
+    assert req.request_resource is .Some(r) && r.group == "extensions" && r.resource == "deployments"
+    assert req.dry_run_set && req.dry_run && req.request_sub_resource == "scale"
+    assert req.object is .Some(raw) && raw.contains(r#""replicas":4"#)
+    assert req.old_object is .Some(old) && old.contains(r#""replicas":2"#)
+    let reply = req.respond(AdmissionDecision.allow(""))?
+    assert document(reply.body)?.field("response")?.field("uid")?.as_str()? == "opaque/1"
+    let legacy: Option<AdmissionRequest> = try admission_request(body, "autoscaling/v1", "Scale", "deployments")
+    assert legacy.is_none()
+}
+
+test "admission target rejects mismatched parents, embedded GVK and spoofed equivalent metadata" {
+    let target = deployment_scale_target()
+    let body = scale_review_fixture()
+    for bad in [
+        body.replace(r#""group":"apps""#, r#""group":"autoscaling""#),
+        body.replace(r#""group":"autoscaling""#, r#""group":"apps""#),
+        body.replace(r#""resource":"deployments""#, r#""resource":"replicasets""#),
+        body.replace(r#""subResource":"scale""#, r#""subResource":"status""#),
+        body.replace(r#""subResource":"scale","#, ""),
+        body.replace(r#""subResource":"scale""#, r#""subResource":"scale","subResource":"scale""#),
+        body.replace(r#""object":{"apiVersion":"autoscaling/v1""#, r#""object":{"apiVersion":"apps/v1""#),
+        body.replace(r#""oldObject":{"apiVersion":"autoscaling/v1""#, r#""oldObject":{"apiVersion":"apps/v1""#),
+    ] {
+        let rejected: Option<AdmissionRequest> = try target.decode(bad)
+        assert rejected.is_none()
+    }
+    target.resource.resource = "deployments/scale"
+    let invalid: Option<AdmissionRequest> = try target.decode(body)
+    assert invalid.is_none()
+}
+
+test "admission target pins the main resource while the legacy helper accepts an omitted resource and any subresource" {
+    let target = AdmissionTarget {
+        kind: AdmissionKind { version: "v1", kind: "Pod" },
+        resource: AdmissionResource { version: "v1", resource: "pods" },
+    }
+    let body = r#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"uid","operation":"CREATE","kind":{"version":"v1","kind":"Pod"},"resource":{"version":"v1","resource":"pods"},"object":{"apiVersion":"v1","kind":"Pod"}}}"#
+    let req = target.decode(body)?
+    assert req.sub_resource.is_empty()
+    for other in [
+        body.replace(r#""resource":{"version":"v1","resource":"pods"},"#, ""),
+        body.replace(r#""object":"#, r#""subResource":"status","object":"#),
+    ] {
+        let rejected: Option<AdmissionRequest> = try target.decode(other)
+        assert rejected.is_none()
+        let _ = admission_request(other, "v1", "Pod", "pods")?
+    }
+}

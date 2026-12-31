@@ -96,6 +96,44 @@ pub fn admission_request(body: str, version: str, kind: str, plural: str) -> Adm
         (resource.group != parts.before || resource.version != parts.after || resource.resource != plural) {
         fail Error { message: "unexpected admission resource" }
     }
+    decoded_admission(req, move gvk, move resource, version, kind)?
+}
+
+/// Match the submitted object and its REST endpoint independently. A Scale
+/// can for example be submitted to apps/v1 deployments/scale. An empty
+/// sub_resource selects the main resource only.
+pub struct AdmissionTarget {
+    pub kind: AdmissionKind,
+    pub resource: AdmissionResource,
+    pub sub_resource: str = "",
+}
+
+/// Require an admission.k8s.io/v1 review with an explicit matching resource.
+/// Original requestKind/requestResource fields are retained for policy use
+/// after equivalent conversion. They never substitute for the actual target.
+pub fn AdmissionTarget.decode(target: AdmissionTarget, body: str) -> AdmissionRequest from {}
+    fails { Error, std.json.Bad } {
+    let k = target.kind
+    let r = target.resource
+    if (!k.group.is_empty() && !valid_name(k.group, true)) || !valid_name(k.version, false) ||
+       !resource_name(std.text.lower(k.kind)) || (!r.group.is_empty() && !valid_name(r.group, true)) ||
+       !valid_name(r.version, false) || !resource_name(r.resource) ||
+       (!target.sub_resource.is_empty() && !resource_name(target.sub_resource)) {
+        fail Error { message: "invalid admission target" }
+    }
+    let req = review_request(body, "admission.k8s.io/v1", "AdmissionReview")?
+    let gvk = admission_kind(req.field("kind")?)?
+    let resource = admission_resource(req.field("resource")?)?
+    let sub = if req.get_field("subResource")? is .Some(field) { field.as_str()? } else { "" }
+    if gvk != k || resource != r || sub != target.sub_resource {
+        fail Error { message: "unexpected admission target" }
+    }
+    let version = if k.group.is_empty() { k.version.clone() } else { "${k.group}/${k.version}" }
+    decoded_admission(req, move gvk, move resource, version, k.kind)?
+}
+
+priv fn decoded_admission(req: std.json.Cursor, move gvk: AdmissionKind, move resource: AdmissionResource,
+    version: str, kind: str) -> AdmissionRequest from {} fails { Error, std.json.Bad } {
     let operation = req.field("operation")?.as_str()?
     let object = admission_object(req, "object", version, kind)?
     let old_object = admission_object(req, "oldObject", version, kind)?

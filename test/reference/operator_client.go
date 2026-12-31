@@ -46,11 +46,27 @@ func (c *discoveryCache) put(list *metav1.APIResourceList) {
 }
 
 type OperatorClient struct {
-	writes        *CacheReader
-	ownerVersions ownerVersions
-	api           *apiClient
-	metrics       *controllerMetrics
-	recorder      *eventRecorder
+	fieldValidation string
+	writes          *CacheReader
+	ownerVersions   ownerVersions
+	api             *apiClient
+	metrics         *controllerMetrics
+	recorder        *eventRecorder
+}
+
+// WithFieldValidation returns an independent view over the same connection
+// and discovery cache. Empty inherits the outer default. Explicit per-call
+// settings win. This covers create, update and patch (including apply patches)
+// and their subresources, but leaves dedicated Apply methods unchanged.
+func (c *OperatorClient) WithFieldValidation(mode string) (*OperatorClient, error) {
+	view := *c
+	if mode != "" {
+		if err := (operation{verb: "patch", fieldValidation: mode}).validateWriteOptions(); err != nil {
+			return nil, err
+		}
+		view.fieldValidation = mode
+	}
+	return &view, nil
 }
 
 // RecordEvent is best effort. Use short descriptive messages without
@@ -98,6 +114,13 @@ func operationFor(obj *Object, verb string) operation {
 // Execute uses the same discovery, wire format and API errors as the generic
 // client. A watch belongs to an informer, never a worker's bounded attempt.
 func (c *OperatorClient) Execute(ctx context.Context, op operation, body any) ([]byte, error) {
+	if op.hasBody() && op.fieldValidation == "" {
+		op.fieldValidation = c.fieldValidation
+	}
+	return c.execute(ctx, op, body)
+}
+
+func (c *OperatorClient) execute(ctx context.Context, op operation, body any) ([]byte, error) {
 	if err := (Resource{op.version, op.kind, op.namespace}).validate(); err != nil {
 		return nil, err
 	}

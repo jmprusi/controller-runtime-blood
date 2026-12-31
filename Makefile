@@ -52,15 +52,19 @@ test-package: package
 verify-blood: build lint test-unit test-minimal standalone test-crdgen test-package
 	python3 scripts/check-docs.py
 
-verify: verify-blood test
+.PHONY: check-upstream-packages
+check-upstream-packages:
+	python3 scripts/check-upstream-packages.py
+
+verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
-test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf
+test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
@@ -98,6 +102,14 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
 test-metrics-tls: test-go test-unit test-blood
+.PHONY: test-admission-target test-field-validation
+
+test-admission-target: bloodclient
+	go test -C test -tags=admissiontarget -count=1 -v -run '^TestAdmissionTarget' ./reference
+
+test-field-validation: bloodclient
+	go test -C test -tags=fieldvalidation -count=1 -v -run '^TestScopedFieldValidation' ./reference
+
 test-token-review: bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "token review"
 	go test -C test -tags=offline -count=1 -v -run '^TestAuthenticationTokenReview$$' ./integration
@@ -305,7 +317,7 @@ test-race:
 # Refresh every host exercised by the combined integration tags. Running
 # go test alone can otherwise pick up binaries from an earlier checkout.
 test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
-	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue ./reference
+	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation ./reference
 	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference

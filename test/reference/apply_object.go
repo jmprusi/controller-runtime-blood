@@ -11,9 +11,10 @@ import (
 // ApplyOptions identifies the field owner. Force explicitly takes ownership
 // of conflicting fields. DryRun asks the server to preview the operation.
 type ApplyOptions struct {
-	FieldManager    string
-	Force           bool
-	DryRun          bool
+	FieldManager string
+	Force        bool
+	DryRun       bool
+	// Explicit only. Dedicated apply ignores the client's field validation default.
 	FieldValidation string // "", "Ignore", "Warn", or "Strict"
 }
 
@@ -63,7 +64,7 @@ func (c *OperatorClient) apply(ctx context.Context, op operation, observed *Obje
 		return nil, err
 	}
 	values["apiVersion"], values["kind"], values["metadata"] = op.version, op.kind, meta
-	reply, err := c.Execute(ctx, op, values)
+	reply, err := c.execute(ctx, op, values)
 	if err != nil {
 		return nil, err
 	}

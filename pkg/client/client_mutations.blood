@@ -6,6 +6,10 @@ priv fn has_delete_options(op: Operation) -> bool {
         !op.propagation_policy.is_empty() || op.grace_period_seconds.is_some()
 }
 
+priv fn valid_field_validation(mode: str) -> bool {
+    mode == "Ignore" || mode == "Warn" || mode == "Strict"
+}
+
 priv fn validate_mutation_options(op: Operation) fails { Error } {
     if !op.patch_type.is_empty() && (op.verb != "patch" ||
         (op.patch_type != "json" && op.patch_type != "merge" && op.patch_type != "strategic")) {
@@ -14,7 +18,7 @@ priv fn validate_mutation_options(op: Operation) fails { Error } {
     let deleting = op.verb == "delete" || op.verb == "delete-collection"
     if op.dry_run && !deleting && !has_body(op) { fail Error { message: "dry-run requires a write" } }
     let mode = op.field_validation
-    if !mode.is_empty() && (!has_body(op) || (mode != "Ignore" && mode != "Warn" && mode != "Strict")) {
+    if !mode.is_empty() && (!has_body(op) || !valid_field_validation(mode)) {
         fail Error { message: "invalid field validation option" }
     }
     if !has_delete_options(op) { return }

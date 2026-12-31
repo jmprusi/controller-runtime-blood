@@ -148,6 +148,39 @@ The independent [`--webhook-files` example](../test/conformance/webhook_files_te
 shows a method fallback, explicit OPTIONS and PROPFIND routes, and a
 single-segment HEAD override. It echoes routing data and never opens a file.
 
+## Match an admission subresource
+
+An update to `apps/v1 deployments/scale` carries `autoscaling/v1 Scale`
+objects. Check the decoded kind, the parent resource and the subresource
+separately before dispatching to an admission policy.
+
+```blood
+let target = controller_runtime.AdmissionTarget {
+    kind: controller_runtime.AdmissionKind {
+        group: "autoscaling", version: "v1", kind: "Scale",
+    },
+    resource: controller_runtime.AdmissionResource {
+        group: "apps", version: "v1", resource: "deployments",
+    },
+    sub_resource: "scale",
+}
+let review = target.decode(body)?
+```
+
+An empty `sub_resource` matches the parent endpoint only. Use `review.operation`
+to restrict the operation and check which object images are present. The
+[example verifier](../test/bloodclient/src/admission_target.blood) requires
+an UPDATE and examines both the old and new replica counts. Original request
+types are available for converted requests. They do not override the target.
+
+The [local API test](../test/integration/envtest_admission_target_test.go) sends
+real Scale updates to the Blood webhook. It checks a dry run, an allowed
+write and a rejected write against the parent Deployment.
+
+The simpler `admission_request` helper takes one group and version for both
+types, accepts a missing resource and leaves subresource filtering to your
+policy. Use `AdmissionTarget` when routing depends on the exact endpoint.
+
 ## Review bearer tokens
 
 Use [`token_review`](../pkg/webhook/authentication/token_review.blood) to
@@ -266,6 +299,14 @@ discovery, lost leadership and competing deadlines. The
 [live comparison](../test/integration/envtest_webhook_drain_test.go) checks the
 normal and expired paths with two simultaneous mTLS admissions and a
 real Kubernetes Lease.
+
+**Allow for a takeover delay after a timeout.** In this test, upstream
+controller-runtime with `LeaderElectionReleaseOnCancel` clears the holder
+and shortens the Lease to one second even after the deadline expires.
+The Blood manager and Go reference retain the holder and the existing
+30-second duration. The next replica may have to wait out the remaining
+duration since the last renewal. On clean shutdown, all three release
+the lock when configured.
 
 ## Run a shutdown hook
 

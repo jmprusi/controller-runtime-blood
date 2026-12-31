@@ -224,12 +224,23 @@ func compareKubernetesShutdown(t *testing.T, option string, grace time.Duration,
 				if run.err == nil || elapsed < grace*8/10 {
 					t.Fatalf("expected a grace timeout after %s, got %v after %s", grace, run.err, elapsed)
 				}
+				// Pin the distinct cancellation policies. The project keeps the
+				// original lease on timeout. Upstream cancels its elector and
+				// ReleaseOnCancel also applies to this forced stop.
+				wantHolder, wantDuration := *holder, int32(30)
 				if binary == "upstream" {
+					wantHolder, wantDuration = "", 1
 					if !strings.Contains(run.err.Error(), "within grace period") {
 						t.Fatalf("unexpected upstream shutdown: %v", run.err)
 					}
 				} else if !strings.Contains(run.out.String(), "graceful shutdown timeout") {
 					t.Fatalf("missing shutdown timeout: %v %s", run.err, run.out.String())
+				}
+				after, err := leases.Get(ctx, lock, metav1.GetOptions{})
+				checkAPI(t, err)
+				if after.UID != before.UID || after.Spec.HolderIdentity == nil || *after.Spec.HolderIdentity != wantHolder ||
+					after.Spec.LeaseDurationSeconds == nil || *after.Spec.LeaseDurationSeconds != wantDuration {
+					t.Fatalf("unexpected Lease after forced shutdown: %+v", after.Spec)
 				}
 				return
 			}

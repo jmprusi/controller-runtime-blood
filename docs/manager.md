@@ -146,13 +146,16 @@ manager.configure_client("messages") { info =>
     controller_runtime.ManagedClientOptions {
         defaults: controller_runtime.ClientDefaults {
             ns: "dev", field_owner: info.controller.clone(), dry_run: true,
+            field_validation: "Strict",
         },
         refresh_on_miss: true,
     }
 }?
 ```
 
-An explicit field owner overrides the default. Dry run remains enabled in
+An explicit field owner or validation mode overrides its default. See
+[client defaults](client.md#scope-client-defaults) for the distinction
+between a patch and a dedicated Apply call. Dry run remains enabled in
 nested scopes. Named requests outside the selected namespace fail before
 the object request. See [client defaults](client.md#scope-client-defaults)
 for LIST, delete and cluster-scoped behavior. Use `discovery_ttl_ms` to

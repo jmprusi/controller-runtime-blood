@@ -1,0 +1,56 @@
+namespace bloodclient
+
+// Matched against the method, path, query and patch media observed from
+// controller-runtime's real client on the same loopback fixture.
+priv fn validation_request(mut api: controller_runtime.ApiClient, verb: str, sub: str, mode: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let op = controller_runtime.Operation {
+        version: "lab.example/v1", kind: "Greeting", ns: "dev", verb: verb.clone(),
+        name: if verb == "create" && sub.is_empty() { "" } else { "x" },
+        status: sub == "status", subresource: if sub == "status" { "" } else { sub.clone() },
+        field_validation: mode.clone(), manager: if verb == "apply" { "demo" } else { "" },
+    }
+    let data = match verb {
+        "get" | "delete" => "",
+        "patch" => "{}",
+        _ => r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"x","namespace":"dev"}}"#,
+    }
+    let _ = api.execute(op, data)?
+}
+
+priv fn check_field_validation(endpoint: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let api = controller_runtime.ApiClient.open(endpoint, "", "")?
+    defer controller_runtime.ApiClient.close(move api)
+    let strict = controller_runtime.ClientDefaults { field_validation: "Strict" }
+    api.with_defaults<()>(strict) { mut scoped =>
+        let target = controller_runtime.Resource { version: "lab.example/v1", kind: "Greeting", ns: "dev" }
+        let .Some(obj) = scoped.get_object(target, "x")? else { fail controller_runtime.Error { message: "missing validation target" } }
+        validation_request(mut scoped, "create", "", "")?
+        validation_request(mut scoped, "update", "", "")?
+        validation_request(mut scoped, "patch", "", "")?
+        validation_request(mut scoped, "patch", "", "Warn")?
+        validation_request(mut scoped, "apply", "", "")?
+        let opts = controller_runtime.ApplyOptions { field_manager: "demo" }
+        let _ = scoped.apply_object(target, "x", "{}", opts)?
+        validation_request(mut scoped, "update", "status", "")?
+        validation_request(mut scoped, "patch", "status", "")?
+        validation_request(mut scoped, "patch", "status", "Warn")?
+        validation_request(mut scoped, "apply", "status", "")?
+        let _ = scoped.apply_status(obj, "{}", opts)?
+        validation_request(mut scoped, "get", "approval", "")?
+        validation_request(mut scoped, "create", "approval", "")?
+        validation_request(mut scoped, "update", "approval", "Ignore")?
+        validation_request(mut scoped, "patch", "approval", "")?
+        scoped.with_defaults<()>(controller_runtime.ClientDefaults { field_validation: "Ignore" }) { mut nested =>
+            validation_request(mut nested, "patch", "", "")?
+            validation_request(mut nested, "patch", "", "Warn")?
+        }?
+        validation_request(mut scoped, "patch", "", "")?
+        validation_request(mut scoped, "delete", "", "")?
+    }?
+    validation_request(mut api, "patch", "", "")?
+    std.sys.Stdio.write_out("ok")?
+}

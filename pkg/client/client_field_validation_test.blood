@@ -1,0 +1,94 @@
+namespace controller_runtime
+
+priv fn validation_patch() -> Operation {
+    Operation { version: "lab.example/v1", kind: "Greeting", ns: "dev", name: "x", verb: "patch" }
+}
+
+test "client field validation defaults apply to raw patches but skip dedicated apply" {
+    let path = "$DEFAULTS_PATH/x"
+    let script = ApiScript.new([
+        defaults_discovery(),
+        ApiStep { method: "PATCH", path: "$path?fieldValidation=Strict", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$path?fieldValidation=Ignore", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$path?fieldValidation=Warn", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$path?fieldManager=demo&fieldValidation=Strict", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$path?fieldManager=demo", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path: "$path/status?fieldManager=demo&fieldValidation=Warn", reply: DEFAULTS_SUBJECT },
+        ApiStep { method: "PATCH", path, reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { field_validation: "Strict" }) { mut scoped =>
+            let _ = scoped.execute(validation_patch(), DEFAULTS_PATCH)?
+            scoped.with_defaults<()>(ClientDefaults { field_validation: "Ignore" }) { mut inner =>
+                let _ = inner.execute(validation_patch(), DEFAULTS_PATCH)?
+                let explicit = validation_patch()
+                explicit.field_validation = "Warn"
+                let _ = inner.execute(explicit, DEFAULTS_PATCH)?
+            }?
+            scoped.with_defaults<()>(ClientDefaults { field_owner: "demo" }) { mut managed =>
+                let target = Resource { ns: "dev", version: "lab.example/v1", kind: "Greeting" }
+                let raw = validation_patch()
+                raw.verb = "apply"
+                let _ = managed.execute(raw, DEFAULTS_SUBJECT)?
+                let applied = managed.apply_object(target, "x", "{}", ApplyOptions {})?
+                let _ = managed.apply_status(applied, "{}", ApplyOptions { field_validation: "Warn" })?
+            }?
+        }?
+        let _ = api.execute(validation_patch(), DEFAULTS_PATCH)?
+    }
+    let calls = script.verify()?
+    assert calls[4].media == "application/apply-patch+yaml" && calls[5].media == calls[4].media
+}
+
+test "client field validation can defer to the server for one operation" {
+    let policy = ClientDefaults { field_validation: "Strict", field_owner: "operator", dry_run: true }
+    let op = validation_patch()
+    op.inherit_field_validation = false
+    default_write_options(policy, mut op)
+    assert op.field_validation.is_empty() && op.manager == "operator" && op.dry_run
+    op.field_validation = "Warn"
+    default_write_options(policy, mut op)
+    assert op.field_validation == "Warn"
+}
+
+test "client field validation rejects invalid nested defaults before invoking work" {
+    let script = ApiScript.new(Vec.new<ApiStep>())?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { field_validation: "Warn" }) { mut scoped =>
+            for mode in ["strict", " Strict", "Warn\n", "Ignore,Warn"] {
+                let bad = ClientDefaults { field_validation: mode.clone() }
+                let rejected = try scoped.with_defaults<()>(bad) { mut _client => assert false }
+                assert rejected.is_err()
+            }
+            assert scoped.defaults.field_validation == "Warn"
+        }?
+        assert !scoped_defaults(api.defaults)
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "client field validation in a managed worker survives a timed handoff" {
+    let options = ManagedClientOptions { defaults: ClientDefaults { field_validation: "Strict" } }
+    let binding = Binding {
+        resource: Resource { ns: "dev", version: "v1", kind: "Pod" },
+        collection: "/api/v1/namespaces/dev/pods", legacy: false, worker_options: .Some(options),
+        endpoint: Endpoint { authority: "local", addresses: [], token: "", config: .None },
+    }
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = worker_client([binding])
+        let resumed = unpark_client(park_client(move api))
+        defer ApiClient.close(move resumed)
+        assert resumed.defaults.field_validation == "Strict"
+        for verb in ["get", "list", "watch", "delete", "delete-collection"] {
+            let op = Operation { verb: verb.clone(), version: "v1", kind: "Pod" }
+            default_write_options(resumed.defaults, mut op)
+            assert op.field_validation.is_empty()
+        }
+    }
+}

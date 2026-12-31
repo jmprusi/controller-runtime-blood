@@ -37,7 +37,12 @@ pub struct Operation {
     pub dry_run: bool = false,
     /// Exclude this mutation from the manager's read-your-writes barrier.
     pub disable_read_your_writes: bool = false,
+    /// An explicit Ignore, Warn or Strict overrides the scoped default.
+    /// execute treats verb "apply" as a raw apply patch.
     pub field_validation: str = "",
+    /// Set false to send only an explicitly supplied field validation mode.
+    /// Dedicated Apply helpers use this even when a client default exists.
+    pub inherit_field_validation: bool = true,
     /// An empty patch type selects the default JSON merge patch.
     pub patch_type: str = "",
     /// On tracked named deletes, an omitted UID is taken from the cache
