@@ -105,11 +105,11 @@ is stripped. CPU and memory exclude the control plane.
 <!-- live-benchmark:start -->
 | Measurement | Upstream Go | Blood | Go ÷ Blood |
 | --- | ---: | ---: | ---: |
-| Startup to Ready (ms) | 372.92 | 161.81 | **2.30×** |
-| 100 updates to Ready (ms) | 116.51 | 118.72 | **0.98×** |
-| Process CPU time (ms) | 376.88 | 144.91 | **2.60×** |
-| Peak memory (MiB) | 36.94 | 10.58 | **3.49×** |
-| Executable size (MiB) | 29.39 | 5.00 | **5.88×** |
+| Startup to Ready (ms) | 341.31 | 150.33 | **2.27×** |
+| 100 updates to Ready (ms) | 81.18 | 75.45 | **1.08×** |
+| Process CPU time (ms) | 280.62 | 79.17 | **3.54×** |
+| Peak memory (MiB) | 36.88 | 10.61 | **3.48×** |
+| Executable size (MiB) | 29.39 | 5.02 | **5.86×** |
 
 The middle 80% of update times overlap. Treat the update ratio as an estimate for this run.
 <!-- live-benchmark:end -->

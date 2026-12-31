@@ -1,10 +1,10 @@
 # Go and Blood controller benchmarks
 
-Blood provisioned **100 Greetings in 19.87 ms**. Go took **37.61 ms** for the
-same 300 writes. The Go to Blood ratios were **1.89× for elapsed time**,
-**3.07× for CPU time** and **4.17× for peak memory**.
-At 10,000 cached ConfigMaps, Blood peaked at **9.78 MiB** and Go at
-**46.02 MiB**, a ratio of **4.70×**.
+Blood provisioned **100 Greetings in 11.97 ms**. Go took **23.32 ms** for the
+same 300 writes. The Go to Blood ratios were **1.95× for elapsed time**,
+**3.28× for CPU time** and **4.14× for peak memory**.
+At 10,000 cached ConfigMaps, Blood peaked at **9.80 MiB** and Go at
+**46.33 MiB**, a ratio of **4.73×**.
 
 Each multiplier divides Go’s unrounded median by Blood’s. Binary size ratios
 use exact byte counts. These results were measured on December 31, 2026.
@@ -31,9 +31,9 @@ They include the API server, TLS, discovery, RBAC and persistent storage.
 
 | Build | Bytes | MiB |
 | --- | ---: | ---: |
-| Go reference | 44,112,370 | 42.07 |
-| Go reference with `-ldflags="-s -w"` | 30,000,898 | 28.61 |
-| Blood `controller-lab` | 7,164,955 | 6.83 |
+| Go reference | 44,215,874 | 42.17 |
+| Go reference with `-ldflags="-s -w"` | 30,100,274 | 28.71 |
+| Blood `controller-lab` | 7,247,947 | 6.91 |
 
 The default Makefile builds were timed. The stripped Go build is a separate
 size comparison. Sizes exclude installed tools and shared system libraries.
@@ -50,12 +50,12 @@ does not apply to a watch or shared cache.
 
 | Objects and mode | Repairs | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Empty LIST | 0 | 7.78 | 2.70 | 7.62 | 1.86 | 23.02 | 4.75 |
-| 100 live | 10 | 12.45 | 5.18 | 19.63 | 5.01 | 26.66 | 5.45 |
-| 100 cached | 10 | 9.46 | 3.43 | 11.39 | 2.66 | 25.42 | 5.52 |
-| 100 cached | 100 | 13.35 | 5.54 | 21.64 | 5.39 | 27.44 | 5.91 |
-| 1,000 live | 100 | 62.29 | 34.35 | 169.04 | 54.60 | 30.55 | 5.80 |
-| 10,000 cached | 0 | 48.77 | 34.76 | 59.57 | 33.24 | 46.02 | 9.78 |
+| Empty LIST | 0 | 7.74 | 2.63 | 7.58 | 1.83 | 23.05 | 4.78 |
+| 100 live | 10 | 12.57 | 5.53 | 18.99 | 5.18 | 26.59 | 5.53 |
+| 100 cached | 10 | 9.25 | 3.50 | 11.03 | 2.71 | 25.62 | 5.59 |
+| 100 cached | 100 | 12.73 | 5.45 | 20.45 | 5.15 | 27.75 | 5.98 |
+| 1,000 live | 100 | 42.21 | 22.55 | 113.75 | 34.25 | 30.59 | 5.91 |
+| 10,000 cached | 0 | 36.85 | 26.40 | 44.93 | 24.18 | 46.33 | 9.80 |
 
 ## Open watch
 
@@ -69,8 +69,8 @@ reconnect.
 
 | Events | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 8.62 | 4.07 | 56.94 | 15.91 | 28.38 | 6.12 |
-| 1,000 | 38.25 | 23.91 | 145.96 | 44.53 | 32.89 | 8.12 |
+| 100 | 8.50 | 4.09 | 57.57 | 16.79 | 28.33 | 6.17 |
+| 1,000 | 41.56 | 24.68 | 162.88 | 49.74 | 33.11 | 8.16 |
 
 ## Manager subscriptions
 
@@ -84,7 +84,7 @@ per-object ConfigMap GETs.
 
 | Roots | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 30.82 | 19.48 | 128.31 | 43.58 | 40.08 | 17.06 |
+| 1,000 | 31.30 | 19.47 | 131.58 | 43.18 | 40.33 | 17.22 |
 
 Burst time ends when the final PATCH is validated. CPU and peak RSS include
 startup, discovery, index construction, the seed repair and shutdown.
@@ -99,11 +99,11 @@ connections to 32. The CPU and peak RSS columns cover both phases.
 
 | Roots | Go burst ms | Blood burst ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 55.53 | 32.65 | 305.20 | 100.74 | 43.20 | 17.95 |
-| 10,000 | 840.54 | 533.13 | 4554.04 | 1684.35 | 156.12 | 101.59 |
+| 1,000 | 45.86 | 30.10 | 269.98 | 90.79 | 43.56 | 18.11 |
+| 10,000 | 472.88 | 310.23 | 2592.93 | 908.66 | 156.30 | 101.62 |
 
-At 10,000 roots, the Go to Blood ratios were **1.58×** for the burst,
-**2.70×** for CPU and **1.54×** for peak memory. For a quick, single-run
+At 10,000 roots, the Go to Blood ratios were **1.52×** for the burst,
+**2.85×** for CPU and **1.54×** for peak memory. For a quick, single-run
 10,000-root stress check, run `make bench-scale`.
 
 ## Variation at 10,000 objects
@@ -118,12 +118,12 @@ entire process in both cases. Burst latency covers the triggered work.
 <!-- 10k:start -->
 | Workload | Measurement | Go median [p10–p90] | Blood median [p10–p90] | Go ÷ Blood |
 | --- | --- | ---: | ---: | ---: |
-| Cached objects | Wall ms | 48.77 [43.08–59.91] | 34.76 [31.59–42.60] | 1.40× |
-| Cached objects | CPU ms | 59.57 [51.91–71.45] | 33.24 [29.21–40.79] | 1.79× |
-| Cached objects | Peak MiB | 46.02 [45.73–47.91] | 9.78 [9.69–11.55] | 4.70× |
-| Dependent roots | Burst ms | 840.54 [832.91–922.23] | 533.13 [507.19–604.87] | 1.58× |
-| Dependent roots | CPU ms | 4554.04 [4433.32–4855.46] | 1684.35 [1516.39–1845.63] | 2.70× |
-| Dependent roots | Peak MiB | 156.12 [154.92–156.80] | 101.59 [100.31–103.78] | 1.54× |
+| Cached objects | Wall ms | 36.85 [36.33–37.74] | 26.40 [25.77–26.82] | 1.40× |
+| Cached objects | CPU ms | 44.93 [44.53–45.92] | 24.18 [24.06–24.70] | 1.86× |
+| Cached objects | Peak MiB | 46.33 [45.84–48.28] | 9.80 [9.72–9.80] | 4.73× |
+| Dependent roots | Burst ms | 472.88 [465.03–483.13] | 310.23 [305.74–315.00] | 1.52× |
+| Dependent roots | CPU ms | 2592.93 [2542.88–2651.02] | 908.66 [887.58–921.34] | 2.85× |
+| Dependent roots | Peak MiB | 156.30 [155.56–157.45] | 101.62 [98.88–102.55] | 1.54× |
 <!-- 10k:end -->
 
 Ranges show the second smallest and second largest results from 11
@@ -141,7 +141,7 @@ status fields with optional conditions and Event recording disabled.
 
 | Roots | Writes | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 300 | 37.61 | 19.87 | 73.24 | 23.84 | 28.95 | 6.94 |
+| 100 | 300 | 23.32 | 11.97 | 44.07 | 13.44 | 28.66 | 6.92 |
 
 ## Cache field ownership
 
@@ -160,13 +160,13 @@ startup, discovery, loading the cache, the live update and shutdown.
 
 | Cache mode | Writes | Go wall ms | Blood wall ms | Go CPU ms | Blood CPU ms | Go peak MiB | Blood peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Paged, keep | 1 | 202.11 | 163.20 | 237.45 | 156.28 | 115.22 | 81.31 |
-| Paged, strip | 1 | 219.63 | 160.99 | 249.88 | 154.14 | 60.28 | 42.12 |
-| Stream, keep | 1 | 214.89 | 109.12 | 248.02 | 107.11 | 110.70 | 80.78 |
-| Stream, strip | 1 | 233.68 | 98.41 | 267.59 | 96.64 | 60.44 | 41.58 |
+| Paged, keep | 1 | 176.36 | 142.79 | 205.28 | 135.64 | 115.92 | 81.55 |
+| Paged, strip | 1 | 192.74 | 140.75 | 220.16 | 134.08 | 60.72 | 42.50 |
+| Stream, keep | 1 | 186.98 | 95.97 | 218.85 | 93.91 | 120.67 | 80.95 |
+| Stream, strip | 1 | 203.35 | 86.45 | 237.41 | 84.63 | 60.66 | 41.75 |
 
 Stripping field ownership reduced peak RSS by **48% in Blood** and **48% in Go**
-with paged lists. With streaming lists the reductions were **49%** and **45%**, respectively. Only enable it for reconcilers that can do without ownership
+with paged lists. With streaming lists the reductions were **48%** and **50%**, respectively. Only enable it for reconcilers that can do without ownership
 history in the cache. A direct GET still returns the full object.
 
 ## Reproduce
@@ -193,7 +193,7 @@ go test -C test -tags=resources -run '^(TestResources|TestTransformResources)$' 
 ```
 
 Measured on macOS 27.4 arm64 with Go 1.27.5, controller-runtime v0.25.3
-and Blood 0.0.25. The host reported Apple M5, 10 logical CPUs, 16.0 GiB RAM. Operator sources matched Git revision `199277e0f249`. The [harness](test/integration/resources_test.go) uses four
+and Blood 0.0.25. The host reported Apple M5, 10 logical CPUs, 16.0 GiB RAM. Operator sources matched Git revision `acdb563ee531`. The [harness](test/integration/resources_test.go) uses four
 workers for the first twelve workloads, an empty PATH and no injected
 network delay. It checks read counts, object identity, desired values
 and resource versions.

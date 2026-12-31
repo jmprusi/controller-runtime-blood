@@ -19,57 +19,57 @@
 <text x="38" y="220" text-anchor="start" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38">Startup to Ready</text>
 <text x="38" y="243" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">ms</text>
 <rect x="296.00" y="203" width="415.00" height="17" rx="3" fill="#126890"/>
-<text x="819" y="218" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">372.92</text>
-<text x="1003" y="217" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">339.81 – 401.75</text>
-<rect x="296.00" y="231" width="180.07" height="17" rx="3" fill="#c4442e"/>
-<text x="819" y="246" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">161.81</text>
-<text x="1003" y="245" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">149.22 – 240.22</text>
+<text x="819" y="218" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">341.31</text>
+<text x="1003" y="217" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">338.32 – 343.29</text>
+<rect x="296.00" y="231" width="182.79" height="17" rx="3" fill="#c4442e"/>
+<text x="819" y="246" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">150.33</text>
+<text x="1003" y="245" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">144.63 – 153.81</text>
 <rect x="1032.00" y="207" width="107.00" height="39" rx="7" fill="#e1f3eb"/>
-<text x="1086" y="233" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">2.30×</text>
+<text x="1086" y="233" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">2.27×</text>
 <rect x="30.00" y="272" width="1120.00" height="1" rx="0" fill="#d9e3e7"/>
 <text x="38" y="312" text-anchor="start" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38">100 updates to Ready</text>
 <text x="38" y="335" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">ms</text>
-<rect x="296.00" y="295" width="407.28" height="17" rx="3" fill="#126890"/>
-<text x="819" y="310" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">116.51</text>
-<text x="1003" y="309" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">76.62 – 146.50</text>
-<rect x="296.00" y="323" width="415.00" height="17" rx="3" fill="#c4442e"/>
-<text x="819" y="338" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">118.72</text>
-<text x="1003" y="337" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">78.20 – 162.55</text>
-<rect x="1032.00" y="299" width="107.00" height="39" rx="7" fill="#e2eef6"/>
-<text x="1086" y="325" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#126890">0.98×</text>
+<rect x="296.00" y="295" width="415.00" height="17" rx="3" fill="#126890"/>
+<text x="819" y="310" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">81.18</text>
+<text x="1003" y="309" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">74.73 – 84.86</text>
+<rect x="296.00" y="323" width="385.73" height="17" rx="3" fill="#c4442e"/>
+<text x="819" y="338" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">75.45</text>
+<text x="1003" y="337" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">69.65 – 82.79</text>
+<rect x="1032.00" y="299" width="107.00" height="39" rx="7" fill="#e1f3eb"/>
+<text x="1086" y="325" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">1.08×</text>
 <rect x="30.00" y="364" width="1120.00" height="1" rx="0" fill="#d9e3e7"/>
 <text x="38" y="404" text-anchor="start" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38">Process CPU time</text>
 <text x="38" y="427" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">ms</text>
 <rect x="296.00" y="387" width="415.00" height="17" rx="3" fill="#126890"/>
-<text x="819" y="402" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">376.88</text>
-<text x="1003" y="401" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">280.08 – 444.18</text>
-<rect x="296.00" y="415" width="159.57" height="17" rx="3" fill="#c4442e"/>
-<text x="819" y="430" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">144.91</text>
-<text x="1003" y="429" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">82.61 – 229.82</text>
+<text x="819" y="402" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">280.62</text>
+<text x="1003" y="401" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">276.09 – 287.60</text>
+<rect x="296.00" y="415" width="117.09" height="17" rx="3" fill="#c4442e"/>
+<text x="819" y="430" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">79.17</text>
+<text x="1003" y="429" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">77.86 – 80.19</text>
 <rect x="1032.00" y="391" width="107.00" height="39" rx="7" fill="#e1f3eb"/>
-<text x="1086" y="417" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">2.60×</text>
+<text x="1086" y="417" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">3.54×</text>
 <rect x="30.00" y="456" width="1120.00" height="1" rx="0" fill="#d9e3e7"/>
 <text x="38" y="496" text-anchor="start" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38">Peak memory</text>
 <text x="38" y="519" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">MiB</text>
 <rect x="296.00" y="479" width="415.00" height="17" rx="3" fill="#126890"/>
-<text x="819" y="494" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">36.94</text>
-<text x="1003" y="493" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">36.64 – 37.17</text>
-<rect x="296.00" y="507" width="118.84" height="17" rx="3" fill="#c4442e"/>
-<text x="819" y="522" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">10.58</text>
-<text x="1003" y="521" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">10.52 – 10.67</text>
+<text x="819" y="494" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">36.88</text>
+<text x="1003" y="493" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">36.53 – 37.08</text>
+<rect x="296.00" y="507" width="119.40" height="17" rx="3" fill="#c4442e"/>
+<text x="819" y="522" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">10.61</text>
+<text x="1003" y="521" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">10.55 – 10.64</text>
 <rect x="1032.00" y="483" width="107.00" height="39" rx="7" fill="#e1f3eb"/>
-<text x="1086" y="509" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">3.49×</text>
+<text x="1086" y="509" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">3.48×</text>
 <rect x="30.00" y="548" width="1120.00" height="1" rx="0" fill="#d9e3e7"/>
 <text x="38" y="588" text-anchor="start" font-family="Arial" font-size="20" font-weight="bold" fill="#152b38">Executable size</text>
 <text x="38" y="611" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">MiB</text>
 <rect x="296.00" y="571" width="415.00" height="17" rx="3" fill="#126890"/>
 <text x="819" y="586" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#126890">29.39</text>
 <text x="1003" y="585" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">—</text>
-<rect x="296.00" y="599" width="70.61" height="17" rx="3" fill="#c4442e"/>
-<text x="819" y="614" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">5.00</text>
+<rect x="296.00" y="599" width="70.84" height="17" rx="3" fill="#c4442e"/>
+<text x="819" y="614" text-anchor="end" font-family="Arial" font-size="18" font-weight="bold" fill="#c4442e">5.02</text>
 <text x="1003" y="613" text-anchor="end" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">—</text>
 <rect x="1032.00" y="575" width="107.00" height="39" rx="7" fill="#e1f3eb"/>
-<text x="1086" y="601" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">5.88×</text>
+<text x="1086" y="601" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#00624d">5.86×</text>
 <rect x="30.00" y="640" width="1120.00" height="1" rx="0" fill="#d9e3e7"/>
 <text x="38" y="671" text-anchor="start" font-family="Arial" font-size="17" font-weight="normal" fill="#152b38">Startup includes discovery and cache sync. Updates include the time to submit the changed specs.</text>
 <text x="38" y="700" text-anchor="start" font-family="Arial" font-size="16" font-weight="normal" fill="#475e6c">CPU and peak RSS cover each operator process. Ratios above 1× favor Blood. The Go executable is stripped.</text>
