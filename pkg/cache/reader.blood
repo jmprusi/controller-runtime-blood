@@ -105,77 +105,123 @@ priv fn reader_slot(reader: CacheReader, resource: Resource) -> Option<u64> {
     fallback
 }
 
+priv fn detached_row(obj: Object) -> Object from {} { obj.clone() }
+
 /// A missing name in a registered source returns None.
 pub fn CacheReader.get(reader: CacheReader, resource: Resource, name: str) -> Option<Object> from {} fails { Error } {
+    reader.project<Object>(resource, name, detached_row)?
+}
+
+/// Read one cached row without making a detached copy first. A pure,
+/// noncapturing function borrows the row under its store lock and returns
+/// an owned value. Keep it short. As with get, a missing key returns None.
+pub fn CacheReader.project<T: std.Storable>(reader: CacheReader, resource: Resource, name: str, extract: fn(Object) -> T)
+    -> Option<T> from {} fails { Error } {
     if multi_scope(resource.ns) { fail Error { message: "cache get requires a concrete namespace" } }
     if reader_slot(reader, resource) is .Some(slot) {
         let key = scope_key(reader.feeds.sources[slot].resource.ns, resource.ns, name)
         wait_cache(reader, slot, key)?
-        return reader.feeds.stores[slot].with { mut store => store.objects.get_cloned(key) }
+        return reader.feeds.stores[slot].with { mut store => project_one<T>(store, key, extract) }
     }
     let generation = wait_dynamic(reader, resource, name)?
-    dynamic_get(reader.feeds, reader.id, reader.root, resource, generation, name)?
+    let result = reader.feeds.dynamic.state.with { mut state =>
+        try dynamic_project<T>(state, reader, resource, generation, name, extract)
+    }
+    move result?
 }
 
-priv fn dynamic_get(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, name: str) -> Option<Object> from {} fails { Error } {
-    let scope = root_resource(feeds, id).ns
-    feeds.dynamic.state.with { mut state =>
-        let store = dynamic_store(state, scope, id, root, resource, generation)?
-        store.objects.get_cloned(name)
-    }
+priv fn project_one<T: std.Storable>(store: ReaderStore, key: str, extract: fn(Object) -> T) -> Option<T> from {} {
+    let .Some(obj) = store.objects.get_view(key) else { return .None }
+    .Some(extract(obj))
+}
+
+priv fn dynamic_project<T: std.Storable>(state: DynamicState, reader: CacheReader, resource: Resource,
+    generation: u64, name: str, extract: fn(Object) -> T) -> Option<T> from {} fails { Error } {
+    let scope = root_resource(reader.feeds, reader.id).ns
+    let store = dynamic_store(state, scope, reader.id, reader.root, resource, generation)?
+    project_one<T>(store, name, extract)
 }
 
 /// Return detached objects ordered by namespace/name. Explicit subsets
 /// can narrow a selection or wildcard. Each feed has its own snapshot.
 pub fn CacheReader.list(reader: CacheReader, resource: Resource, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
-    validate_cache_limit(query)?
-    if !multi_scope(resource.ns) { return list_source(reader, resource, query, 0)? }
-    validate_scope(resource)?
-    let target = resource.clone()
-    target.ns = "*"
-    if reader_slot(reader, target) is .Some(slot) {
-        let excluded = reader.feeds.sources[slot].excluded
-        if !excluded.is_empty() { return list_partitioned(reader, resource, query, slot, excluded)? }
-        // Narrow the wildcard index in one pass over its matching keys.
-        let id = reader.id
-        wait_cache(reader, slot, "")?
-        return reader.feeds.stores[slot].with { mut store => list_scoped(store, id, resource.ns, query)? }
-    }
-    list_namespaces(reader, resource, query, resource.ns.split("+"))?
+    reader.project_list<Object>(resource, query, detached_row)?
 }
+
+/// Apply the same scope, indexes, filters and list limit as list. Each
+/// physical feed has its own snapshot. As with project, the pure extractor
+/// runs on a borrowed row under the store lock. Return owned values only.
+/// A split wildcard can project a prefix of each partition before merging.
+pub fn CacheReader.project_list<T: std.Storable>(reader: CacheReader, resource: Resource, query: CacheQuery, extract: fn(Object) -> T)
+    -> Vec<T> from {} fails { Error } {
+    validate_cache_limit(query)?
+    let page = if !multi_scope(resource.ns) {
+        list_source<T>(reader, resource, query, 0, extract, false)?
+    } else {
+        validate_scope(resource)?
+        let target = resource.clone()
+        target.ns = "*"
+        if reader_slot(reader, target) is .Some(slot) {
+            let excluded = reader.feeds.sources[slot].excluded
+            if !excluded.is_empty() { return list_partitioned<T>(reader, resource, query, slot, excluded, extract)? }
+            list_static<T>(reader, slot, resource, query, 0, extract, false)?
+        } else {
+            list_namespaces<T>(reader, resource, query, resource.ns.split("+"), extract, false)?
+        }
+    }
+    let ProjectedPage { rows, .. } = move page
+    rows
+}
+
+// Retain ordering keys alongside projections only for a partitioned
+// wildcard. Each sorted prefix may supply rows to the final limited merge.
+priv struct ProjectedPage<T> { rows: Vec<T>, keyed: Vec<KeyedProjection<T>> }
+
+priv fn page_size<T: std.Storable>(page: ProjectedPage<T>) -> u64 { page.rows.len() + page.keyed.len() }
 
 // Even after the limit is reached, each namespace must be authorized and
 // every field index checked. Earlier matches cannot hide invalid requests.
-priv fn list_namespaces(reader: CacheReader, resource: Resource, query: CacheQuery, move namespaces: Vec<str>)
-    -> Vec<Object> from {} fails { Error } {
+priv fn list_namespaces<T: std.Storable>(reader: CacheReader, resource: Resource, query: CacheQuery, move namespaces: Vec<str>,
+    extract: fn(Object) -> T, keyed: bool) -> ProjectedPage<T> from {} fails { Error } {
     let target = resource.clone()
     namespaces.sort_by { a, b => "$a/".cmp("$b/") }
-    let result = Vec.new<Object>()
+    let result = ProjectedPage<T> { rows: [], keyed: [] }
     for ns in move namespaces {
         target.ns = move ns
-        let rows = list_source(reader, target, query, result.len())?
-        for item in move rows { result.push(move item) }
+        let page = list_source<T>(reader, target, query, page_size(result), extract, keyed)?
+        let ProjectedPage { rows, keyed: items } = move page
+        for item in move rows { result.rows.push(move item) }
+        for item in move items { result.keyed.push(move item) }
     }
     result
 }
 
-priv fn list_source(reader: CacheReader, resource: Resource, query: CacheQuery, used: u64) -> Vec<Object> from {} fails { Error } {
-    if reader_slot(reader, resource) is .Some(slot) {
-        let id = reader.id
-        wait_cache(reader, slot, "")?
-        return reader.feeds.stores[slot].with { mut store => list_scoped_after(store, id, resource.ns, query, used)? }
+priv fn list_static<T: std.Storable>(reader: CacheReader, slot: u64, resource: Resource, query: CacheQuery,
+    used: u64, extract: fn(Object) -> T, keyed: bool) -> ProjectedPage<T> from {} fails { Error } {
+    wait_cache(reader, slot, "")?
+    let result = reader.feeds.stores[slot].with { mut store =>
+        try list_scoped_after<T>(store, reader.id, resource.ns, query, used, extract, keyed)
     }
-    let generation = wait_dynamic(reader, resource, "")?
-    dynamic_list(reader.feeds, reader.id, reader.root, resource, generation, query, used)?
+    move result?
 }
 
-priv fn dynamic_list(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64,
-    query: CacheQuery, used: u64) -> Vec<Object> from {} fails { Error } {
-    let scope = root_resource(feeds, id).ns
-    feeds.dynamic.state.with { mut state =>
-        let store = dynamic_store(state, scope, id, root, resource, generation)?
-        list_scoped_after(store, 0, store.resource.ns, query, used)?
+priv fn list_source<T: std.Storable>(reader: CacheReader, resource: Resource, query: CacheQuery,
+    used: u64, extract: fn(Object) -> T, keyed: bool) -> ProjectedPage<T> from {} fails { Error } {
+    if reader_slot(reader, resource) is .Some(slot) {
+        return list_static<T>(reader, slot, resource, query, used, extract, keyed)?
     }
+    let generation = wait_dynamic(reader, resource, "")?
+    let result = reader.feeds.dynamic.state.with { mut state =>
+        try dynamic_list<T>(state, reader, resource, generation, query, used, extract, keyed)
+    }
+    move result?
+}
+
+priv fn dynamic_list<T: std.Storable>(state: DynamicState, reader: CacheReader, resource: Resource, generation: u64,
+    query: CacheQuery, used: u64, extract: fn(Object) -> T, keyed: bool) -> ProjectedPage<T> from {} fails { Error } {
+    let scope = root_resource(reader.feeds, reader.id).ns
+    let store = dynamic_store(state, scope, reader.id, reader.root, resource, generation)?
+    list_scoped_after<T>(store, 0, store.resource.ns, query, used, extract, keyed)?
 }
 
 priv struct Requirement { pos: u64, value: str }
@@ -185,24 +231,33 @@ priv fn list_reader(store: ReaderStore, query: CacheQuery) -> Vec<Object> from {
 }
 
 priv fn list_scoped(store: ReaderStore, id: u64, ns: str, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
-    list_scoped_after(store, id, ns, query, 0)?
+    list_detached_after(store, id, ns, query, 0)?
 }
 
-priv fn list_scoped_after(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64)
+priv fn list_detached_after(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64)
     -> Vec<Object> from {} fails { Error } {
+    let ProjectedPage { rows, .. } = move list_scoped_after<Object>(store, id, ns, query, used, detached_row, false)?
+    rows
+}
+
+priv fn list_scoped_after<T: std.Storable>(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64,
+    extract: fn(Object) -> T, keyed: bool) -> ProjectedPage<T> from {} fails { Error } {
     let requirements = resolve_fields(store, id, query)?
-    if query.limit != 0 && used >= query.limit { return [] }
+    let items = ProjectedPage<T> { rows: [], keyed: [] }
+    if query.limit != 0 && used >= query.limit { return items }
     let names = candidate_names(store, requirements)
     names.sort()
     let labels = query.labels.keys()
-    let items = Vec.new<Object>()
     for name in names {
         if !matches_fields(store, requirements, name) { continue }
         let .Some(obj) = store.objects.get_view(name) else { continue }
         if ns != "*" && !scope_accepts(ns, obj.metadata.ns) { continue }
         if !matches_labels(obj, query, labels) { continue }
-        items.push(obj.to_owned())
-        if query.limit != 0 && items.len() >= query.limit - used { break }
+        let value = extract(obj)
+        if keyed {
+            items.keyed.push(KeyedProjection<T> { key: "${obj.metadata.ns}/${obj.metadata.name}", value })
+        } else { items.rows.push(move value) }
+        if query.limit != 0 && page_size(items) >= query.limit - used { break }
     }
     items
 }

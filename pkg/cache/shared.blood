@@ -113,7 +113,7 @@ priv fn physical_feed_key(b: Binding, id: u64, ns: str, selector: str, filters: 
 }
 
 priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindings: Vec<Vec<Binding>>,
-    lifecycle: Lifecycle, members: u64, handoffs: Option<view FeedHandoffs>) -> SharedFeeds from { lifecycle, bindings, handoffs }
+    lifecycle: Lifecycle, members: u64, handoffs: Option<view FeedHandoffs>, cache_only: bool) -> SharedFeeds from { lifecycle, bindings, handoffs }
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let receiving = handoffs.is_some() && members == election_groups(m).late
     let roots = Vec.new<Resource>()
@@ -229,6 +229,8 @@ priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bin
                 message: "controller ${sources[i].controller} cache: $message", code, reason,
             },
         }
+        // A standalone store has no dispatcher to consume a second copy.
+        if cache_only { initial[i] = Initial { remaining: 0, items: [] } }
         pending.push(move store)
     }
     // Allocate linear resources after every list succeeds.
@@ -245,7 +247,9 @@ priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bin
     let stores = Vec.new_linear<std.sync.Mutex<ReaderStore>>()
     for store in move pending { stores.push_linear(std.sync.Mutex.new(move store)) }
     let channels = Vec.new_linear<std.sync.Channel<InformerUpdate>>()
-    for i in 0..bindings.len() { channels.push_linear(std.sync.Channel.new<InformerUpdate>(128)) }
+    if !cache_only {
+        for i in 0..bindings.len() { channels.push_linear(std.sync.Channel.new<InformerUpdate>(128)) }
+    }
     let dynamic = new_dynamic_registry(move credentials)
     dynamic.default_strip = m.default_strip_managed_fields
     dynamic.default_selectors = m.default_selectors.clone()

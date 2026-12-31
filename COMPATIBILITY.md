@@ -91,6 +91,7 @@ Go exposes [cache options and informer handles](https://pkg.go.dev/sigs.k8s.io/c
 - [x] Enable or disable ordinary watch bookmarks at manager, kind and namespace scope. Blood always requests the end marker for explicit streaming initialization. [Upstream](test/integration/envtest_namespace_transforms_test.go) · [Shared](test/conformance/watch_bookmarks_test.go)
 - [x] Watch metadata only, remove managed fields or status, or apply a custom cache transform. [Upstream](test/integration/envtest_upstream_rollout_test.go) · [Native](pkg/cache/cache_transform_callback_test.blood)
 - [x] Read cached objects and query registered indexes without issuing a live GET. [Shared](test/conformance/cache_reader_test.go)
+- [x] Read selected values by name or query without copying complete cached objects. The callback receives a read-only object. [Guide](docs/cache.md#read-selected-values-without-copying-the-object) · [Paired](test/reference/cache_projection_contract_test.go) · [Live](test/integration/envtest_cache_projection_test.go)
 - [x] Limit matching cache results across selected namespaces after label and field filtering. [Cache guide](docs/cache.md#read-the-shared-cache-from-a-reconciler) · [Shared](test/conformance/cache_limit_test.go) · [Live](test/integration/envtest_cache_limit_test.go)
 - [x] Choose live reads or explicit read-through and cache bypass for object and collection dependencies. [Upstream](test/integration/envtest_read_through_test.go)
 - [x] Page snapshots, restart expired lists, resume watches from resource versions and recover from HTTP 410. [Shared](test/conformance/list_recovery_test.go) · [Shared](test/conformance/watch_recovery_test.go)
@@ -106,7 +107,7 @@ Go exposes [cache options and informer handles](https://pkg.go.dev/sigs.k8s.io/c
 - [x] Start, synchronize, index, share and release an informer without a primary object. Stop the watch on final release and reacquire a fresh snapshot. [Upstream](test/integration/envtest_lazy_informer_test.go) · [Native](pkg/cache/cache_informer_test.blood)
 - [ ] Supply arbitrary informer constructors or replace existing static feeds at runtime. Explicit handles use the manager's dynamic feed configuration.
 - [x] Log retry, relist or stop once per failure that reaches the shared watch loop. Internal HTTP retries appear in [REST metrics](test/conformance/api_watch_retries_test.go). [Live](test/integration/envtest_watch_errors_test.go) · [Shared](test/conformance/watch_errors_test.go)
-- [ ] Configure the full set of default and per-object cache flags, including unsafe no-deep-copy reads and raw reflector callbacks.
+- [ ] Support mutable shared cache entries through `UnsafeDisableDeepCopy` or supply raw reflector callbacks. Blood limits borrowed access to read-only projections.
 
 ## Kubernetes client and types
 
@@ -208,7 +209,8 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [x] Link controllers across independently authenticated clusters with per-cluster cached reads and live writes under one manager and election. [Upstream](test/integration/envtest_cluster_link_test.go) · [Blood](test/bloodclient/src/cluster_link.blood) · [Native](pkg/cluster/cluster_link_test.blood)
 - [x] Configure worker clients per registration. Supply namespace, field owner, field validation, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
 - [x] Attach an application-owned client pool to a controller. Use independent credentials for remote reads and writes without a remote controller, LIST or watch. [Guide](docs/manager.md#attach-an-application-owned-client) · [Paired](test/reference/attached_client_contract_test.go) · [Live](test/integration/envtest_attached_client_test.go)
-- [ ] Supply arbitrary cache or client implementations or attach a cluster with an externally managed cache. Pool attachments provide direct clients.
+- [x] Run a standalone Kubernetes cache and grant individual controllers read-only access. The caller owns its watch and can keep it running after a manager stops. [Guide](docs/manager.md#attach-an-application-owned-cache) · [Paired](test/reference/scoped_cache_test.go) · [Live](test/integration/envtest_scoped_cache_test.go)
+- [ ] Replace the manager's entire cache or client with an arbitrary implementation. Explicit grants use native caches and client pools.
 
 ## Admission, authentication and conversion webhooks
 

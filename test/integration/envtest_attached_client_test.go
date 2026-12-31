@@ -32,6 +32,24 @@ func upstreamAttachedClient(ctx context.Context, home, replica *rest.Config, key
 	if err != nil {
 		return err
 	}
+	if err := runWithAttachment(ctx, home, key, func(ctx context.Context, src client.Reader) error {
+		return syncAttachedMap(ctx, src, peer, key)
+	}); err != nil {
+		return err
+	}
+	var after core.ConfigMap
+	if err := peer.Get(ctx, key, &after); err != nil {
+		return err
+	}
+	if after.Data["message"] != "desired" {
+		return fmt.Errorf("post-shutdown read did not see the desired value")
+	}
+	return nil
+}
+
+// Start one independent observer and one worker with the supplied grant.
+// Neither registration nor its manager owns the remote client or cache.
+func runWithAttachment(ctx context.Context, home *rest.Config, key client.ObjectKey, granted func(context.Context, client.Reader) error) error {
 	mgr, err := manager.New(home, manager.Options{
 		Metrics: metrics.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
 	})
@@ -41,7 +59,7 @@ func upstreamAttachedClient(ctx context.Context, home, replica *rest.Config, key
 	parent, stop := context.WithCancel(ctx)
 	defer stop()
 	var finished atomic.Int32
-	register := func(destination client.Client) error {
+	register := func(handle func(context.Context, client.Reader) error) error {
 		return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 			src := mgr.GetAPIReader()
 			var rows core.ConfigMapList
@@ -57,8 +75,8 @@ func upstreamAttachedClient(ctx context.Context, home, replica *rest.Config, key
 			if !found {
 				return fmt.Errorf("source did not list the requested key")
 			}
-			if destination != nil {
-				if err := syncAttachedMap(ctx, src, destination, key); err != nil {
+			if handle != nil {
+				if err := handle(ctx, src); err != nil {
 					return err
 				}
 			}
@@ -71,7 +89,7 @@ func upstreamAttachedClient(ctx context.Context, home, replica *rest.Config, key
 	if err := register(nil); err != nil {
 		return err
 	}
-	if err := register(peer); err != nil {
+	if err := register(granted); err != nil {
 		return err
 	}
 	if err := mgr.Start(parent); err != nil {
@@ -79,13 +97,6 @@ func upstreamAttachedClient(ctx context.Context, home, replica *rest.Config, key
 	}
 	if finished.Load() != 2 {
 		return fmt.Errorf("manager stopped before both readers finished")
-	}
-	var after core.ConfigMap
-	if err := peer.Get(ctx, key, &after); err != nil {
-		return err
-	}
-	if after.Data["message"] != "desired" {
-		return fmt.Errorf("post-shutdown read did not see the desired value")
 	}
 	return nil
 }

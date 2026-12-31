@@ -113,6 +113,32 @@ def live(race):
     print(f"Live contract passed. {len(tests)} top-level tests, {leaf_count(passed):,} cases, no skips.")
 
 
+def check_sdk_files(expected, selected):
+    missing = expected - selected
+    if not expected or missing:
+        raise ValueError(f"missing SDK contracts: {sorted(missing)}")
+
+
+def sdk_contract(tags, race):
+    """Run all reference and SDK adapter tests with the same build tags."""
+    flags = ["-tags=" + tags]
+    if race:
+        flags.append("-race")
+    # Use Go's actual build selection, including platform constraints. An
+    # omitted contract can otherwise disappear without producing a skip.
+    listing = json.loads(subprocess.check_output(
+        ["go", "list", "-C", "test", *flags, "-json=TestGoFiles,XTestGoFiles", "./reference"]))
+    expected = {p.name for p in Path("test/reference").glob("*_contract*_test.go")}
+    selected = set(listing.get("TestGoFiles", ())) | set(listing.get("XTestGoFiles", ()))
+    check_sdk_files(expected, selected)
+    passed = checked_events(["go", "test", "-C", "test", "-count=1", "-json", *flags,
+                             "./reference"], "SDK")
+    if any(n != 1 for n in passed.values()):
+        raise ValueError("duplicate SDK test names")
+    print(f"Reference and SDK contracts passed. {len(expected)} adapter files, "
+          f"{leaf_count(passed):,} cases, no skips.")
+
+
 def example_queues():
     """Run the same cases against the distributed example entry points."""
     selected = ["TestAssignments", "TestAssignmentsMetrics", "TestTypedConcurrentPriority",
@@ -150,6 +176,11 @@ esac
 
 
 def main(args):
+    if args[:1] == ["--sdk"]:
+        if len(args) < 2 or args[2:] not in ([], ["-race"]):
+            raise ValueError("expected --sdk TAGS [-race]")
+        sdk_contract(args[1], "-race" in args)
+        return
     if args == ["--examples"]:
         example_queues()
         return

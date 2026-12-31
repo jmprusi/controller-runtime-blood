@@ -1,4 +1,8 @@
 .DEFAULT_GOAL := build
+# Compile the complete SDK contract together. A single tag set keeps ordinary
+# tests, race tests and vet in sync while avoiding a build per adapter.
+SDK_TEST_TAGS := admissiontarget,apiwarnings,attachedclient,cacheprojection,fieldvalidation,protobufbinding,scopedcache,typedcreate,typedmerge,typedqueue
+
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
@@ -64,11 +68,16 @@ verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,attachedclient,protobufbinding,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
+	go vet -C test -tags=$(SDK_TEST_TAGS),stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
-test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation test-api-warnings test-attached-client
+test: test-unit test-contract test-sdk-contract test-parity test-podnode test-greeting test-crdgen \
+	test-webhookcert test-fake test-queue-drivers test-stream test-example-queues test-protobuf-codecs
+
+.PHONY: test-sdk-contract test-queue-drivers test-protobuf-codecs
+test-sdk-contract: bloodclient
+	python3 scripts/test-contract.py --sdk $(SDK_TEST_TAGS)
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
@@ -106,7 +115,13 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^Test(CertWatcherMetrics|Metrics(TLS|AuthFilter|ExtraHandlers))$$'
 test-metrics-tls: test-go test-unit test-blood
-.PHONY: test-admission-target test-field-validation test-api-warnings test-attached-client
+.PHONY: test-admission-target test-field-validation test-api-warnings test-attached-client test-cache-projection test-scoped-cache
+
+test-scoped-cache: bloodclient
+	go test -C test -tags=scopedcache -count=1 -v -run '^TestScopedCache' ./reference
+
+test-cache-projection: bloodclient
+	go test -C test -tags=cacheprojection -count=1 -v -run '^TestCacheProjection' ./reference
 
 test-api-warnings: bloodclient
 	go test -C test -tags=apiwarnings -count=1 -v -run '^Test(Manager)?APIWarnings' ./reference
@@ -165,9 +180,9 @@ test-managed-client: bloodclient setup-envtest
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "managed client" -k "client defaults"
 	go test -C test -tags=envtest,offline -count=1 -v -run '^Test(Kubernetes)?ManagedClientFactory$$' ./integration
 
-test-cluster-links: test-attached-client setup-envtest
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links" -k "attached client"
-	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetes(ClusterLink|AttachedClient)$$' ./integration
+test-cluster-links: test-attached-client test-scoped-cache setup-envtest
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links" -k "attached client" -k "scoped cache"
+	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetes(ClusterLink|AttachedClient|ScopedCache)$$' ./integration
 
 test-http2: TEST_FLAGS := -run '^TestHTTP2'
 test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
@@ -193,9 +208,11 @@ test-field-paths test-metadata test-list test-checks test-mixed test-transform t
 setup-envtest:
 	./scripts/setup-envtest.sh
 
-test-protobuf: bloodclient
+test-protobuf-codecs: bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "protobuf"
 	go test -C test -count=1 -tags=protobuf -v ./wirecontract
+
+test-protobuf: test-protobuf-codecs
 	go test -C test -count=1 -tags=protobufbinding -v -run '^TestProtobufBinding' ./reference
 
 test-envtest-race: LIVE_RACE := -race
@@ -292,12 +309,14 @@ test-provided-watch: bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "provided watch"
 	go test -C test -tags=offline -count=1 -v -run '^TestProvidedWatch$$' ./integration
 
-test-typed-queue: bloodclient
+test-queue-drivers: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
 	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue" -k "concurrent priority" -k "concurrent registration"
 	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver|ConcurrentPriorityOracle|TypedConcurrentPriorityOracle|RequeuePriorityOracle)$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "concurrent typed priority" -k "typed result priority" -k "requeue priority" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority" -k "request queue registration" -k "controller builder queue rollback"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
+
+test-typed-queue: test-queue-drivers
 	go test -C test -tags=typedqueue -count=1 -v -run '^Test(DefaultRequeuePriority|RequeuePriorityScope|Typed((Controller|Queue)Library|ConcurrentQueue.*|ConcurrentPriority.*|ResultPriority.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
 
 test-example-queues: reference controller-lab requests stream
@@ -328,7 +347,7 @@ test-race:
 # Refresh every host exercised by the combined integration tags. Running
 # go test alone can otherwise pick up binaries from an earlier checkout.
 test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
-	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings,attachedclient,protobufbinding ./reference
+	python3 scripts/test-contract.py --sdk $(SDK_TEST_TAGS) -race
 	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference

@@ -1,0 +1,93 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ProjectedConfigMap {
+    ns: str, name: str, uid: str, rv: str, message: str,
+}
+
+@derive(std.Json)
+priv struct ProjectionReply {
+    left: ProjectedConfigMap, right: ProjectedConfigMap, missing: bool,
+    matches: Vec<ProjectedConfigMap>, limited: Vec<ProjectedConfigMap>, scoped: Vec<ProjectedConfigMap>,
+    empty: Vec<ProjectedConfigMap>, outside: bool, unindexed: bool,
+}
+
+// Generic informer rows retain the wire image. Borrow that image and
+// decode only the selected leaf into an owned string.
+priv fn projection_message(raw: str) -> str from {} fails { std.json.Bad } {
+    std.json.Cursor.new(raw).field("data")?.field("message")?.as_str()?
+}
+
+priv fn project_config_map(obj: controller_runtime.Object) -> ProjectedConfigMap from {} {
+    ProjectedConfigMap {
+        ns: obj.metadata.ns.clone(), name: obj.metadata.name.clone(), uid: obj.metadata.uid.clone(),
+        rv: obj.metadata.version.clone(), message: projection_message(obj.raw) ?? "",
+    }
+}
+
+priv fn projection_rows(reader: controller_runtime.CacheReader, target: controller_runtime.Resource) -> str from {}
+    fails { controller_runtime.Error } {
+    let parts = target.ns.split("+")
+    if parts.len() != 2 { fail controller_runtime.Error { message: "expected two registered namespaces" } }
+    let one = target.clone()
+    one.ns = parts[0].clone()
+    let left = reader.project<ProjectedConfigMap>(one, "demo", project_config_map)? ??
+        fail controller_runtime.Error { message: "missing left ConfigMap" }
+    let missing = reader.project<ProjectedConfigMap>(one, "not-found", project_config_map)?.is_none()
+    let bad = controller_runtime.CacheQuery {}
+    bad.fields.insert("data.missing", "worker")
+    let unindexed = (try reader.project_list<ProjectedConfigMap>(one, bad, project_config_map)).is_err()
+    one.ns = parts[1].clone()
+    let right = reader.project<ProjectedConfigMap>(one, "demo", project_config_map)? ??
+        fail controller_runtime.Error { message: "missing right ConfigMap" }
+    let query = controller_runtime.CacheQuery {}
+    query.fields.insert("data.role", "worker")
+    query.labels.insert("team", "blue")
+    let matches = reader.project_list<ProjectedConfigMap>(target, query, project_config_map)?
+    let scoped = reader.project_list<ProjectedConfigMap>(one, query, project_config_map)?
+    one.ns = "default"
+    let outside_get = (try reader.project<ProjectedConfigMap>(one, "demo", project_config_map)).is_err()
+    let outside_list = (try reader.project_list<ProjectedConfigMap>(one, query, project_config_map)).is_err()
+    query.limit = 2
+    let limited = reader.project_list<ProjectedConfigMap>(target, query, project_config_map)?
+    query.limit = 0
+    query.labels.insert("team", "absent")
+    let empty = reader.project_list<ProjectedConfigMap>(target, query, project_config_map)?
+    std.json.encode(ProjectionReply { left, right, missing, matches, limited, scoped, empty, outside: outside_get && outside_list, unindexed })
+}
+
+@derive(Copy)
+priv struct ProjectionReader {
+    output: view std.sync.Channel<str>,
+    manager: controller_runtime.ManagerHandle,
+}
+
+impl controller_runtime.Reconciler for ProjectionReader {}
+impl controller_runtime.Managed for ProjectionReader {
+    fn predicate(r: ProjectionReader) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
+    fn source(r: ProjectionReader, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
+        let reader = emitter.cache_reader() ?? fail controller_runtime.Error { message: "missing synchronized cache" }
+        let _ = r.output.send(projection_rows(reader, emitter.resource())?)
+        let _ = r.manager.stop()
+    }
+}
+
+priv fn cache_projection(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let output = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move output)
+    let control = controller_runtime.ManagerControl.new(0)?
+    defer controller_runtime.ManagerControl.close(move control)
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let reg = controller_runtime.Registration.requests("kubeconfig", root, "")
+    reg.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let manager = controller_runtime.Manager.new<ProjectionReader>()
+    manager.share_informers = true
+    manager.handle = .Some(control.handle())
+    manager.register("projection", move reg, ProjectionReader { output, manager: control.handle() })?
+    manager.index_field("projection", root, "data.role")?
+    provide { CacheOnly } { controller_runtime.Manager.run_requests(move manager)? }
+    let .Ok(rows) = output.try_recv() else { fail controller_runtime.Error { message: "missing cache results" } }
+    std.sys.Stdio.write_out(rows)?
+}

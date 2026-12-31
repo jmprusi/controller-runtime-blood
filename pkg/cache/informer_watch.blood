@@ -52,6 +52,8 @@ priv fn inform_at(target: InformerTarget, move change: Change, version: str) nee
         },
         .Group { feeds, index, callbacks } => {
             publish_change(feeds, index, callbacks, change, version)?
+            // Standalone caches publish to the store and listeners only.
+            if feeds.channels.is_empty() { return }
             handoff_event(feeds, index, change, version)?
             let subscribers = feeds.sources[index].subscribers
             for i in 1..subscribers.len() {

@@ -23,10 +23,14 @@ type cacheLimitQuery struct {
 	limit             int64
 }
 
-func upstreamCacheLimit(t *testing.T, ctx context.Context, cfg *rest.Config, left, right string, queries []cacheLimitQuery) [][]string {
+func cachedConfigMaps(t *testing.T, ctx context.Context, cfg *rest.Config, names ...string) (cache.Cache, func()) {
 	t.Helper()
+	scopes := make(map[string]cache.Config, len(names))
+	for _, ns := range names {
+		scopes[ns] = cache.Config{}
+	}
 	reader, err := cache.New(cfg, cache.Options{
-		DefaultNamespaces: map[string]cache.Config{left: {}, right: {}},
+		DefaultNamespaces: scopes,
 		NewInformer:       listFirstInformer, ReaderFailOnMissingInformer: true,
 	})
 	checkAPI(t, err)
@@ -36,15 +40,57 @@ func upstreamCacheLimit(t *testing.T, ctx context.Context, cfg *rest.Config, lef
 	ctx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- reader.Start(ctx) }()
-	defer func() {
+	join := func() {
 		stop()
 		if err := <-done; err != nil {
 			t.Errorf("stopping cache: %v", err)
 		}
-	}()
+	}
 	if !reader.WaitForCacheSync(ctx) {
+		join()
 		t.Fatal("ConfigMap caches never synchronized")
 	}
+	return reader, join
+}
+
+func cacheQueryProxy(t *testing.T, left, right *testCluster) (*rest.Config, func()) {
+	t.Helper()
+	collection := func(ns string) string { return "/api/v1/namespaces/" + ns + "/configmaps" }
+	trace, front := proxyKubeconfigIntercept(t, left, true, func(r *http.Request, op string) bool {
+		switch op {
+		case "GET /api", "GET /apis", "GET /api/v1":
+			return false
+		case "GET " + collection(left.ns), "GET " + collection(right.ns), "WATCH " + collection(left.ns), "WATCH " + collection(right.ns):
+			q := r.URL.Query()
+			if q.Get("fieldSelector") != "" || q.Get("labelSelector") != "" || q.Get("continue") != "" {
+				t.Errorf("local cache filter leaked to feed %s", op)
+			}
+			if s := q.Get("limit"); s != "" && s != "500" {
+				t.Errorf("local limit %q leaked to feed %s", s, op)
+			}
+		default:
+			t.Errorf("unexpected API call %s", op)
+			return true
+		}
+		return false
+	})
+	return front, func() {
+		t.Helper()
+		for _, ns := range []string{left.ns, right.ns} {
+			// The cache can stop immediately after initial sync, before
+			// the follow-on watch completes its handshake.
+			path := collection(ns)
+			if trace.count("GET "+path) != 1 || trace.count("WATCH "+path) > 1 {
+				t.Fatalf("expected a single snapshot with no re-list for %s", ns)
+			}
+		}
+	}
+}
+
+func upstreamCacheLimit(t *testing.T, ctx context.Context, cfg *rest.Config, left, right string, queries []cacheLimitQuery) [][]string {
+	t.Helper()
+	reader, join := cachedConfigMaps(t, ctx, cfg, left, right)
+	defer join()
 	var rows [][]string
 	for _, q := range queries {
 		opts := []client.ListOption{client.Limit(q.limit)}
@@ -108,25 +154,7 @@ func TestKubernetesCacheLimit(t *testing.T) {
 				{team: "absent", limit: 1},
 				{role: "worker", limit: 2},
 			}
-			collection := func(ns string) string { return "/api/v1/namespaces/" + ns + "/configmaps" }
-			trace, front := proxyKubeconfigIntercept(t, left, true, func(r *http.Request, op string) bool {
-				switch op {
-				case "GET /api", "GET /apis", "GET /api/v1":
-					return false
-				case "GET " + collection(left.ns), "GET " + collection(right.ns), "WATCH " + collection(left.ns), "WATCH " + collection(right.ns):
-					q := r.URL.Query()
-					if q.Get("fieldSelector") != "" || q.Get("labelSelector") != "" || q.Get("continue") != "" {
-						t.Errorf("local cache filter leaked to feed %s", op)
-					}
-					if s := q.Get("limit"); s != "" && s != "500" {
-						t.Errorf("local limit %q leaked to feed %s", s, op)
-					}
-				default:
-					t.Errorf("unexpected API call %s", op)
-					return true
-				}
-				return false
-			})
+			front, checkReads := cacheQueryProxy(t, left, right)
 			var rows [][]string
 			if binary == "upstream" {
 				rows = upstreamCacheLimit(t, ctx, front, left.ns, right.ns, queries)
@@ -162,14 +190,7 @@ func TestKubernetesCacheLimit(t *testing.T) {
 					delete(matches, key)
 				}
 			}
-			for _, ns := range []string{left.ns, right.ns} {
-				// The cache can stop immediately after initial sync, before
-				// the follow-on watch completes its handshake.
-				path := collection(ns)
-				if trace.count("GET "+path) != 1 || trace.count("WATCH "+path) > 1 {
-					t.Fatalf("expected a single snapshot with no re-list for %s", ns)
-				}
-			}
+			checkReads()
 		})
 	}
 }

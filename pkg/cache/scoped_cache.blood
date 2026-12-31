@@ -1,0 +1,123 @@
+namespace controller_runtime
+
+/// Options for one application-owned cache. Register exact field paths
+/// before the first LIST. Zero selects the manager's 120s startup limit.
+pub struct CacheOptions {
+    pub indexes: Vec<str> = [],
+    pub sync_timeout_ms: u64 = 0,
+}
+
+/// A borrowed, read-only view over the scoped cache. It never issues a live
+/// GET, starts a new informer or exposes credentials. All copies and listeners
+/// must stay inside the with_cache callback.
+@derive(Copy)
+pub struct SyncedCache { priv reader: view CacheReader, priv data: AttachedCache }
+
+/// Return a detached object or None for a cache miss in the selected scope.
+pub fn SyncedCache.get(cache: SyncedCache, resource: Resource, name: str) -> Option<Object> from {}
+    fails { Error } {
+    cache.data.get(resource, name)?
+}
+
+/// Query the registered kind, namespaces and field indexes in memory.
+pub fn SyncedCache.list(cache: SyncedCache, resource: Resource, query: CacheQuery) -> Vec<Object> from {}
+    fails { Error } {
+    cache.data.list(resource, query)?
+}
+
+/// Subscribe to one physical feed, including its initial snapshot. Close
+/// the bounded listener before leaving the callback, including on failure.
+pub fn SyncedCache.listen(cache: SyncedCache, resource: Resource, capacity: u64)
+    -> CacheListener from { cache } fails { Error } {
+    cache.reader.listen(resource, capacity)?
+}
+
+// Use the normal registration, index, namespace and physical binding planner.
+// No dispatcher, queue, dynamic registry task, worker or election is started.
+priv fn scoped_cache_plan(config: Registration, options: CacheOptions) -> Manager<RequestController> from {} fails { Error } {
+    let retry = config.retry
+    let defaults = controller_runtime.workqueue.RetryPolicy {}
+    if config.legacy || config.keyed || config.sync_source || config.watch_slots != 0 ||
+        config.workers != 1 || config.sync_period_ms != 0 || !config.priority_annotation.is_empty() ||
+        active_filters(config.event_filters) || config.reconcile_timeout_ms != 0 || config.reconcile_qps != 0 ||
+        config.reconcile_burst != 0 || config.verify_after_ms != 0 || config.isolate_errors ||
+        retry.base_ms != defaults.base_ms || retry.max_ms != defaults.max_ms || retry.attempts != defaults.attempts ||
+        retry.fast_attempts != 0 || retry.qps != 0 || retry.burst != 0 {
+        fail Error { message: "standalone cache requires a plain registration without controller options" }
+    }
+    validate_selectors(WatchSelectors { label: config.selector.clone() })?
+    let plan = Manager.requests()
+    plan.share_informers = true
+    plan.cache_sync_timeout_ms = options.sync_timeout_ms
+    let watch = config.clone()
+    watch.watching = true
+    watch.cached = true
+    plan.register("cache", move watch, RequestController {})?
+    validate_cache_sync(plan)?
+    for path in options.indexes { plan.index_field("cache", config.resource, path)? }
+    move plan
+}
+
+// Run the application on the caller's task. A terminal feed failure cancels
+// blocking operations and takes precedence over their cancellation errors.
+// The scope joins all producers before the backing stores can be destroyed.
+priv fn scoped_cache_session<T: std.Storable>(plan: Manager<RequestController>, bindings: Vec<Vec<Binding>>, lifecycle: Lifecycle,
+    stop: std.tasks.CancelToken, run: SyncedCache -> Result<T, Error> from {}) -> T from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let feeds = shared_feeds(plan, bindings, lifecycle, 1, .None, true)?
+    defer close_feeds(move feeds)
+    let failures = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move failures)
+    let active = std.sync.Atomic.new(true)
+    let result = scope {
+        let producer = fork {
+            let outcome = try run_feeds(plan, feeds, bindings)
+            if active.load(.Acquire) && !stop.is_cancelled() {
+                let err = if move outcome is .Err(reason) { move reason }
+                    else { Error { message: "cache watch ended unexpectedly" } }
+                let _ = failures.try_send(move err)
+                stop.cancel()
+            }
+        }
+        defer { active.store(false, .Release); std.tasks.Task.cancel(move producer) }
+        let reader = CacheReader { feeds, id: 0 }
+        let slots = scoped_slots(reader)
+        run(SyncedCache { reader, data: scoped_data(reader, slots) })
+    }
+    if move failures.try_recv() is .Ok(reason) { fail reason }
+    result?
+}
+
+/// Discover, LIST and continuously watch a single resource in its configured
+/// namespace(s). Use Registration.new or ctrl.Config.registration, setting
+/// the endpoint, label selector, page size and transport as for a controller.
+/// Watching and caching are implicit. Worker options are rejected.
+///
+/// The callback starts after all LIST pages and indexes are complete. On
+/// expiration, reads use the last complete view until a relist replaces it.
+/// Returning, failing or cancelling tears down all watches before exit.
+pub fn with_cache<T: std.Storable>(config: Registration, options: CacheOptions,
+    run: SyncedCache -> Result<T, Error> from {}) -> T from {}
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let plan = scoped_cache_plan(config, options)?
+    let settings = registration_endpoint(config)?
+    defer drop_endpoint(move settings)
+    let binding = bind_resource(settings, config.resource, false, config.list_page_size, .None, .None, 0, .None)?
+    configure_managed_binding(mut binding, plan, 0)
+    let bindings: Vec<Vec<Binding>> = [[binding]]
+    let lifecycle = new_lifecycle(1)
+    let deadlines = cache_deadlines(plan, std.sync.wait_clock_ns(), 1)
+    let expired = std.sync.Atomic.new(0u64)
+    let result = scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let timer = fork { monitor_initial_sync(deadlines, lifecycle, stop, expired) }
+            let outcome = try scoped_cache_session<T>(plan, bindings, lifecycle, stop, run)
+            std.tasks.Task.cancel(move timer)
+            move outcome
+        }
+    }
+    if expired.load(.Acquire) != 0 { fail Error { message: "timed out waiting for cache sync" } }
+    result?
+}

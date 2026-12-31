@@ -1,0 +1,177 @@
+namespace controller_runtime
+
+priv fn projection_size(obj: Object) -> u64 { obj.raw.len() }
+priv fn projection_key(obj: Object) -> str from {} { "${obj.metadata.ns}/${obj.metadata.name}" }
+priv fn projection_uid(obj: Object) -> str from {} { obj.metadata.uid.clone() }
+
+test "cache projection of scalar data avoids copying the full cached payload" {
+    let source = reader_item("wide", "1", "null")
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    for _ in 0..1024 { bytes.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    source.raw = bytes.to_str()?
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, source)?
+    defer close_feeds(move feeds)
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(2000)) { verify_projection_allocations(feeds)? }
+    }
+}
+
+priv fn verify_projection_allocations(feeds: SharedFeeds) fails { Error } {
+    let reader = CacheReader { feeds, id: 0 }
+    let pod = root_resource(feeds, 0)
+    let query = CacheQuery {}
+    assert reader.project<u64>(pod, "wide", projection_size)? == .Some(65536)
+    assert reader.project_list<u64>(pod, query, projection_size)?.len() == 1
+    let before = std.perf.heap_bytes()
+    let size = reader.project<u64>(pod, "wide", projection_size)?
+    let rows = reader.project_list<u64>(pod, query, projection_size)?
+    let allocated = std.perf.heap_bytes() - before
+    assert size == .Some(65536) && rows.len() == 1 && rows[0] == 65536
+    assert allocated < 32768
+    let copy_before = std.perf.heap_bytes()
+    let .Some(copy) = reader.get(pod, "wide")? else { assert false; return }
+    assert std.perf.heap_bytes() - copy_before >= 65536 && copy.raw.len() == 65536
+}
+
+test "cache projection of owned values respects scoped indexed reads labels selectors and missing keys" {
+    let source = reader_item("c", "4", r#"["red","blue"]"#)
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, source)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pod = root_resource(feeds, 0)
+    feeds.stores[0].with { mut store =>
+        index_store_field(mut store, "spec.groups")?
+        index_store_field(mut store, "spec.node")?
+        change_reader(mut store, reader_item("a", "1", r#""blue""#), false)?
+        change_reader(mut store, reader_item("b", "2", r#""red""#), false)?
+        change_reader(mut store, reader_item("d", "5", r#""red""#), false)?
+    }
+    assert reader.project<str>(pod, "missing", projection_uid)?.is_none()
+    let .Some(uid) = reader.project<str>(pod, "c", projection_uid)? else { assert false; return }
+    let query = CacheQuery { limit: 1, selector: .Some(LabelSelector.parse("empty")?) }
+    query.fields.insert("spec.groups", "red")
+    query.fields.insert("spec.node", "west")
+    query.labels.insert("app", "worker")
+    let rows = reader.project_list<str>(pod, query, projection_uid)?
+    assert rows.len() == 1 && rows[0] == uid
+    let detached = reader.list(pod, query)?
+    assert detached.len() == 1 && detached[0].metadata.uid == uid
+    query.labels.insert("app", "other")
+    assert reader.project_list<str>(pod, query, projection_key)?.is_empty()
+    query.fields.insert("unknown", "bad")
+    assert (try reader.project_list<str>(pod, query, projection_key)).is_err()
+    assert (try reader.project_list<str>(pod, CacheQuery { limit: 9223372036854775808u64 }, projection_key)).is_err()
+    let outside = Resource { ns: "other", version: "v1", kind: "Pod" }
+    assert (try reader.project<str>(outside, "c", projection_uid)).is_err()
+    assert (try reader.project_list<str>(outside, CacheQuery {}, projection_key)).is_err()
+    feeds.stores[0].with { mut store => replace_reader(mut store, [])? }
+    assert reader.project<str>(pod, "c", projection_uid)?.is_none()
+    assert uid == "c-4" && rows[0] == uid
+}
+
+test "cache projection merges wildcard and concrete prefixes by key even when projected values sort differently" {
+    let dev = reader_item("same", "1", r#""red""#)
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "p"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let query = CacheQuery { limit: 1 }
+    query.fields.insert("spec.groups", "red")
+    {
+        let reader = CacheReader { feeds, id: 0 }
+        let selected = root_resource(feeds, 0)
+        let items = reader.project_list<str>(selected, query, projection_uid)?
+        assert items.len() == 1 && items[0] == "preview"
+        assert (try reader.project<str>(selected, "same", projection_uid)).is_err()
+        let bad = Resource { version: "v1", kind: "Pod", ns: "dev+unknown" }
+        assert (try reader.project_list<str>(bad, query, projection_uid)).is_err()
+        feeds.stores[0].with { mut store => store.indexes.clear() }
+        assert (try reader.project_list<str>(selected, query, projection_uid)).is_err()
+        feeds.stores[0].with { mut store => index_store_field(mut store, "spec.groups")? }
+    }
+    let all = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let residual = new_reader_store(all, ["spec.groups"])?
+    for ns in ["alpha", "other", "zulu"] {
+        let row = dev.clone()
+        row.metadata.ns = ns.clone()
+        row.metadata.uid = "z-$ns"
+        change_reader(mut residual, row, false)?
+    }
+    feeds.stores.push_linear(std.sync.Mutex.new(move residual))
+    feeds.sources.push(Feed {
+        resource: all.clone(), excluded: "dev+dev-preview+prod", controller: "test", selector: "",
+        version: "1", subscribers: Vec.new<Subscription>(), readable: true,
+    })
+    feeds.slots[0].push(3)
+    let reader = CacheReader { feeds, id: 0 }
+    query.limit = 3
+    let rows = reader.project_list<str>(all, query, projection_uid)?
+    assert rows.len() == 3 && rows[0] == "z-alpha" && rows[1] == "preview" && rows[2] == dev.metadata.uid
+    let subset = Resource { version: "v1", kind: "Pod", ns: "other+prod" }
+    let keys = reader.project_list<str>(subset, query, projection_key)?
+    assert keys.len() == 2 && keys[0] == "other/same" && keys[1] == "prod/same"
+    assert reader.project<str>(Resource { version: "v1", kind: "Pod", ns: "other" }, "same", projection_uid)? == .Some("z-other")
+}
+
+test "cache projection respects dynamic registration visibility generation and retired pins" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let other = CacheReader { feeds, id: 1 }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert !reader.watch_object(cm, "red", root)?
+    assert (try reader.project<str>(cm, "red", projection_uid)).is_err()
+    let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [dynamic_item("red", "1"), dynamic_item("blue", "1")] })?
+    assert reader.watch_object(cm, "red", root)?
+    assert reader.project<str>(cm, "red", projection_uid)? == .Some("red-1")
+    let query = CacheQuery { limit: 1 }
+    let old = reader.project_list<str>(cm, query, projection_uid)?
+    assert old.len() == 1 && old[0] == "blue-1"
+    assert (try other.project_list<str>(cm, query, projection_uid)).is_err()
+    dynamic_forget(feeds, 0, root)
+    assert reader.project<str>(cm, "red", projection_uid)?.is_some()
+    unpin_dynamic(reader)
+    assert (try reader.project_list<str>(cm, query, projection_uid)).is_err()
+    dynamic_observe(feeds, 0, root, true)
+    assert !reader.watch_object(cm, "red", root)?
+    let _ = dynamic_publish(feeds, 0, 2, .Replace { items: [dynamic_item("red", "2")] })?
+    assert reader.project<str>(cm, "red", projection_uid)? == .Some("red-2")
+    assert old[0] == "blue-1"
+}
+
+test "cache projection waits on read your writes barriers and cleans up interrupted reads" {
+    let root = reader_item("a", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = cache_test_feeds(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0 }
+    let pod = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    feeds.progress[0].with { mut state => state.pending.insert("dev/a", 3) }
+    assert reader.project<str>(pod, "another", projection_uid)?.is_none()
+    let bypass = reader.without_read_your_writes()
+    assert bypass.project<str>(pod, "a", projection_uid)? == .Some("a-1")
+    assert bypass.project_list<str>(pod, CacheQuery {}, projection_uid)?.len() == 1
+    provide { std.tasks.PoolTasks } { verify_projection_waits(reader, pod) }
+    publish_cache_event(feeds, 0, [], reader_item("a", "3", "null"), false)?
+    assert reader.project<str>(pod, "a", projection_uid)? == .Some("a-3")
+    assert reader.project_list<str>(pod, CacheQuery {}, projection_uid)?.len() == 1
+}
+
+priv fn verify_projection_waits(reader: CacheReader, pod: Resource) needs { std.tasks.Tasks } {
+    for i in 0..2 {
+        let expired = try {
+            with_timeout(std.time.millis(20)) {
+                if i == 0 { let _ = try reader.project<str>(pod, "a", projection_uid) }
+                else { let _ = try reader.project_list<str>(pod, CacheQuery {}, projection_uid) }
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert expired && reader.feeds.progress[0].with { mut state => state.waiters.is_empty() }
+    }
+}

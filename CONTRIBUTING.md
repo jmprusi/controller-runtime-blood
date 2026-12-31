@@ -53,6 +53,9 @@ make verify-live
 
 `make test-contract` runs the same conformance cases on the Go reference and
 the Blood host. It checks every test name, repeat count and skip.
+For a public SDK behavior such as a cache lookup or typed write, use
+`make test-sdk-contract`. It builds the [Blood client fixture](test/bloodclient/)
+and runs the Go reference and all SDK comparisons in one test binary.
 `make verify` adds the complete test suite, Go vet, module and dependency checks.
 `make test-race` checks the Go reference and shared cases, including
 child processes that are expected to fail. The [testing guide](docs/testing.md)
@@ -105,6 +108,15 @@ It leaves the shared Go build cache and downloaded modules in place.
    Preserve test names, expected requests and failure behavior across hosts.
 5. Update [the checklist](COMPATIBILITY.md) and link the evidence. Flag
    partial support and intentional differences. Run `make gaps` to review.
+
+For a new SDK comparison, keep the upstream test in an ordinary
+`*_test.go` file in `test/reference/`. Put the Blood adapter invocation
+in a tagged `*_contract_test.go` file next to it and add its build tag to
+`SDK_TEST_TAGS` in the [Makefile](Makefile). Both sides should use the
+same fixture and assertions. The [runner](scripts/test-contract.py) checks
+that Go selected every contract file, then rejects skipped and duplicate
+cases. `make test-integration-race` uses the same tags under the Go race
+detector.
 
 The [agent instructions](AGENTS.md) describe the same workflow with native
 Codex subagents. Do not edit generated Blood projections by hand. Reproduce

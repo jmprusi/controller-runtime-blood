@@ -88,6 +88,7 @@ pub struct Manager<R> {
     pub log_sink: Option<view std.sync.Channel<ReconcileLog>> = .None,
     priv log_sinks: Vec<LogDestination> = [],
     priv attached_clients: Vec<AttachedClient> = [],
+    priv attached_caches: Vec<CacheGrant> = [],
     priv log_plans: Map<str, ReconcileLogPlan> = Map.new<str, ReconcileLogPlan>(),
     /// One best-effort report per failed physical watch attempt. Keep the
     /// channel alive through the manager run. Full or closed sinks drop records.
@@ -196,6 +197,9 @@ pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
     } else if policy.registry.is_empty() { fail Error { message: "controller $name: empty policy" } }
     let target = config.resource
     validate_scope(target)?
+    for item in m.attached_caches {
+        if item.alias == name { fail Error { message: "controller name conflicts with an attached cache alias" } }
+    }
     for item in m.attached_clients {
         if item.alias == name { fail Error { message: "controller name conflicts with an attached client alias" } }
     }

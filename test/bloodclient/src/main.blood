@@ -50,6 +50,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body, false)? }
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
     if args.len() == 2 {
+        if args[0] == "--scoped-cache" { return check_scoped_cache(args[1])? }
         if args[0] == "--validation-warnings" { return check_validation_warnings(args[1], body)? }
         if args[0] == "--protobuf-binding" { return protobuf_binding(args[1], body)? }
         if args[0] == "--api-warnings" { return check_api_warnings(args[1], body)? }
@@ -66,12 +67,14 @@ priv fn run(args: Vec<str>)
                 return protobuf_writes(args[1], body, args[0] != "--protobuf-write-http1", args[0] == "--protobuf-reject-write")?
             }
             if args[0] == "--cache-limit" { return cache_limit(args[1], body)? }
+            if args[0] == "--cache-projection" { return cache_projection(args[1], body)? }
             if args[0] == "--protobuf-patches" { return protobuf_patches(args[1], body)? }
             if args[0] == "--protobuf-parent" { return protobuf_parent(args[1], body)? }
             if args[0] == "--protobuf-subresources" { return protobuf_subresources(args[1], body)? }
             if args[0] == "--protobuf" || args[0] == "--protobuf-metadata" {
                 return read_protobuf(args[1], body, args[0] == "--protobuf-metadata")?
             }
+            if args[0] == "--attached-cache" { return check_attached_cache(args[1], body)? }
             if args[0] == "--attached-client" { return check_attached_client(args[1], body)? }
             if args[0] == "--cluster-link" { return serve_cluster_link(args[1], body)? }
             if args[0] == "--lock-provider" { return serve_lock_provider(args[1], body)? }

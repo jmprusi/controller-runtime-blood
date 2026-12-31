@@ -39,6 +39,48 @@ updates. If a dispatcher falls behind and fills that buffer, the producer
 waits so it can deliver every update in order. A slow worker can keep
 working while the dispatcher receives updates.
 
+## Run a cache without a controller
+
+A one-off check or a second cluster may need an informer without a
+reconciler. Use `with_cache` to run the cache for the lifetime of a
+callback. The callback receives a read-only `SyncedCache` after the
+initial collection and its field indexes are ready.
+
+```blood
+let remote = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig {
+    path: "replica.yaml",
+})
+let maps = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+let source = remote.registration(maps, "team=blue")
+let options = controller_runtime.CacheOptions {
+    indexes: ["data.role"], sync_timeout_ms: 30000,
+}
+let query = controller_runtime.CacheQuery {}
+query.fields.insert("data.role", "worker")
+let rows = controller_runtime.with_cache<Vec<controller_runtime.Object>>(source, options) { cache =>
+    try cache.list(maps, query)
+}?
+```
+
+Use a plain registration from `ctrl.Config.registration` or
+`Registration.new`. Caching and watching are implicit. Worker options
+such as retries and concurrency are invalid here. The synchronization
+timeout covers initial collection loading after discovery. Zero selects
+the 120-second default.
+
+The registration describes one resource type. Kubernetes filters the
+collection by `team=blue`. The field lookup uses a local index and makes
+no API request. Use `cache.get` for one name, `cache.list` for a query
+or `cache.listen` for changes. Close listeners before the callback
+returns. Return owned values to use the results outside the callback.
+
+An expired watch triggers a replacement snapshot. The last complete
+snapshot stays readable during recovery. On exit the cache cancels and
+joins its watch tasks. The [paired test](../test/reference/scoped_cache_test.go)
+checks pagination, 150 updates, index replacement and closing a pending
+watch. To let a controller use this cache for part of its lifetime,
+[grant it read access](manager.md#attach-an-application-owned-cache).
+
 ## Set cache resync periods
 
 A quiet watch may still need periodic reconciliation. A cache resync
@@ -549,6 +591,45 @@ previous snapshot stays readable until all replacement pages and indexes
 are ready. Separate calls can observe different versions. Writes become
 visible through list and watch events. Reader-enabled feeds retain a
 shared object view in addition to the dispatchers' local routing state.
+
+### Read selected values without copying the object
+
+When a controller needs only a name, revision or small application value,
+use `reader.project` or `reader.project_list`. Each callback reads the
+cached object directly and returns an owned value. For example, collect
+the names of selected ConfigMaps in a single namespace.
+
+```blood
+fn cached_name(obj: controller_runtime.Object) -> str {
+    obj.metadata.name.clone()
+}
+
+let name = reader.project<str>(resource, "demo", cached_name)?
+let names = reader.project_list<str>(resource, query, cached_name)?
+```
+
+For arbitrary resources, the cached payload lives in `obj.raw`. The
+`data` map belongs to the dedicated ConfigMap decoder. A generic informer
+can leave that map empty even on a ConfigMap. To read a payload field
+without copying its siblings, start with `std.json.Cursor.new(obj.raw)`.
+The [projection example](../test/bloodclient/src/cache_projection.blood)
+extracts `data.message` this way. A metadata-only watch cannot supply
+fields it never received.
+
+The first call returns `.None` on a miss. The second uses the same
+field indexes, label selectors, namespace rules and result limit as
+`reader.list`. The query still needs candidate keys and storage for the
+result values. A projection does not change the objects stored by the
+feed or reduce the size of the Kubernetes response.
+
+Use a noncapturing function with a result that implements `std.Storable`.
+A view of the borrowed object cannot escape into the result. The function
+runs under the cache lock, so keep it short and do any I/O after the call
+completes.
+Use `get` or `list` when you need a whole detached object for a mutation.
+The [local API comparison](../test/integration/envtest_cache_projection_test.go)
+reads the same fields with upstream `client.UnsafeDisableDeepCopy` and
+checks that the lookups add no API requests.
 
 ## Start a watch from a reconciler
 

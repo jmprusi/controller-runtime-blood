@@ -19,7 +19,7 @@ for individual features and tests.
 | `manager` | [`ctrl.new_manager`](manager.md), `Manager` | Register controllers, choose a serve method and supply the application callbacks. |
 | `manager/signals` | [`Manager.serve_operators`](lifecycle.md) | Signal-aware serve methods own shutdown. The run methods allow the caller to control lifetime. |
 | `config` | [`ctrl.Options`](manager.md#set-worker-and-timeout-defaults), `ControllerDefaults` | Specify default concurrency, group and kind overrides, and deadlines in milliseconds. |
-| `cluster` | [`ManagedCluster`](manager.md#work-across-two-clusters) | Link two watched registrations or [attach a pool](manager.md#attach-an-application-owned-client) for direct calls to another cluster. |
+| `cluster` | [`ManagedCluster`](manager.md#work-across-two-clusters) | Link two watched registrations, [attach a pool](manager.md#attach-an-application-owned-client) for direct calls or [share a cache](manager.md#attach-an-application-owned-cache) for read-only access. |
 | `leaderelection` | [`LeaderElection`](lifecycle.md#run-replicas-with-leader-election) | Choose a Lease, ConfigMap or application lock. Check the shutdown and release policy. |
 | `builder` | [`ctrl.Config.controller`](builder.md) | Start with the watched resource, add routing and filters, then complete registration. |
 | `controller` | [`Registration`](controllers.md), `TypedController` | Choose a request key or a snapshot and set worker, retry and queue policies. |
@@ -38,7 +38,7 @@ for individual features and tests.
 | `client/interceptor` | [Operation interceptors](../pkg/client/interceptor/) | Scope an interceptor to a callback or configure it when the manager makes each worker client. |
 | `scheme` | [`Scheme`](../pkg/client/apiutil/scheme.blood) | Register the versions, defaults and codecs the application needs. |
 | `conversion` | [`Scheme.convert`](../pkg/client/apiutil/scheme.blood) | Supply conversions between versions. For the HTTP review endpoint see `webhook/conversion` below. |
-| `cache` | [`CacheReader`](cache.md) | Configure selectors, indexes and [resync periods by kind and namespace](cache.md#set-cache-resync-periods). Wait for sync and read the selected projection. |
+| `cache` | [`CacheReader`](cache.md) | Configure selectors, indexes and [resync periods by kind and namespace](cache.md#set-cache-resync-periods). Wait for sync and [read selected values](cache.md#read-selected-values-without-copying-the-object) without copying the full object. |
 | `cache/cacheapi` | [`CacheInformer`](../pkg/cache/cache_informer.blood), [`CacheListener`](../pkg/cache/cache_listener.blood) | Hold a resource handle while reading it. Stop listeners and release the handle when done. |
 | `event` | [`ObjectEvent`](../pkg/predicate/event_predicates.blood), [`InformerEvent<T>`](../pkg/source/informer_source.blood) | Distinguish initial delivery, ordinary changes and lost objects. For Kubernetes Event writes use `recorder`. |
 | `source` | [Typed sources and informer providers](../pkg/source/) | Attach a producer, a channel or an informer and provide the startup and stop behavior. |

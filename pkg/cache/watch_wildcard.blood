@@ -47,18 +47,21 @@ priv fn excluded_namespace(excluded: str, ns: str) -> bool {
     !excluded.is_empty() && scope_accepts(excluded, ns)
 }
 
+// Only partitioned wildcards need an ordering key separate from the
+// projection. An arbitrary result may have no name or namespace fields.
+priv struct KeyedProjection<T> { key: str, value: T }
+
 // Query each selected physical store only once. Never wait for the fallback
 // when all requested namespaces have their own consistency barriers.
-priv fn list_partitioned(reader: CacheReader, resource: Resource, query: CacheQuery, fallback: u64, excluded: str)
-    -> Vec<Object> from {} fails { Error } {
+priv fn list_partitioned<T: std.Storable>(reader: CacheReader, resource: Resource, query: CacheQuery, fallback: u64, excluded: str,
+    extract: fn(Object) -> T) -> Vec<T> from {} fails { Error } {
     let residual = resource.ns == "*" || for ns in resource.ns.split("+") {
         if !excluded_namespace(excluded, ns) { break true }
     } else { false }
-    let items = Vec.new<Object>()
+    let items = Vec.new<KeyedProjection<T>>()
     if residual {
-        let id = reader.id
-        wait_cache(reader, fallback, "")?
-        items = reader.feeds.stores[fallback].with { mut store => list_scoped(store, id, resource.ns, query)? }
+        let ProjectedPage { keyed, .. } = move list_static<T>(reader, fallback, resource, query, 0, extract, true)?
+        items = move keyed
     }
     // Take one bounded prefix from all overrides together and another
     // from the residual wildcard. Their union contains the global prefix.
@@ -66,12 +69,14 @@ priv fn list_partitioned(reader: CacheReader, resource: Resource, query: CacheQu
     for ns in move excluded.split("+") {
         if scope_accepts(resource.ns, ns) { names.push(move ns) }
     }
-    let rows = list_namespaces(reader, resource, query, move names)?
-    for item in move rows { items.push(move item) }
-    items.sort_by { a, b =>
-        if a.metadata.ns == b.metadata.ns { a.metadata.name.cmp(b.metadata.name) }
-        else { "${a.metadata.ns}/".cmp("${b.metadata.ns}/") }
-    }
+    let ProjectedPage { keyed, .. } = move list_namespaces<T>(reader, resource, query, move names, extract, true)?
+    for item in move keyed { items.push(move item) }
+    items.sort_by { a, b => a.key.cmp(b.key) }
     if query.limit != 0 && items.len() > query.limit { items.truncate(query.limit) }
-    items
+    let result = Vec.new<T>()
+    for item in move items {
+        let KeyedProjection { value, .. } = move item
+        result.push(move value)
+    }
+    result
 }

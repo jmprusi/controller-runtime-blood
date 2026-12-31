@@ -1,0 +1,77 @@
+namespace bloodclient
+
+priv fn attached_hit(rows: Vec<controller_runtime.Object>, current: controller_runtime.Object, expected: bool)
+    fails { controller_runtime.Error } {
+    if !expected && rows.is_empty() { return }
+    if expected && rows.len() == 1 && rows[0].metadata.ns == current.metadata.ns &&
+        rows[0].metadata.name == current.metadata.name && rows[0].metadata.version == current.metadata.version { return }
+    fail controller_runtime.Error.terminal("incorrect attached cache index")
+}
+
+priv layer CacheWorker(name: str, completed: std.sync.Channel<()>, denied: std.sync.Channel<()>): controller_runtime.Requests {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, _reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.json.Bad } {
+        if req.name != name { return controller_runtime.ReconcileResult {} }
+        if req.controller == "observer" {
+            if (try api.attached_cache("replica")).is_err() { let _ = denied.try_send(()) }
+            return controller_runtime.ReconcileResult {}
+        }
+        let cache = api.attached_cache("replica")?
+        let row = cache.get(req.resource, name)? ?? fail controller_runtime.Error.terminal("row not cached")
+        if setting(row)? != "before" || scoped_role(row)? != "worker" || (try api.attached_client("replica")).is_ok() {
+            fail controller_runtime.Error.terminal("incorrect cache attachment")
+        }
+        attached_hit(cache.list(req.resource, scoped_query("worker", true))?, row, true)?
+        attached_hit(cache.list(req.resource, scoped_query("leader", true))?, row, false)?
+        let _ = completed.try_send(())
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn use_attached_cache(endpoint: str, target: controller_runtime.Resource, name: str, cache: controller_runtime.SyncedCache)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let manager = controller_runtime.Manager.requests()
+    let reg = controller_runtime.Registration.requests("kubeconfig", target, "")
+    reg.options(["--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    reg.retry.attempts = 1
+    manager.register_request("observer", reg.clone())?
+    reg.reconcile_timeout_ms = 3000
+    manager.register_request("home", move reg)?
+    manager.attach_cache("home", "replica", cache)?
+    let completed = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move completed)
+    let denied = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move denied)
+    provide { CacheWorker(name, completed, denied) } { controller_runtime.Manager.run_requests(move manager)? }
+    if completed.try_recv().is_err() || denied.try_recv().is_err() {
+        fail controller_runtime.Error.terminal("incorrect worker access")
+    }
+    std.sys.Stdio.write_out("stopped\n")?
+    let row = wait_cached(cache, target, name, "")?
+    if scoped_role(row)? != "leader" { fail controller_runtime.Error.terminal("missing updated role") }
+    attached_hit(cache.list(target, scoped_query("worker", true))?, row, false)?
+    attached_hit(cache.list(target, scoped_query("leader", true))?, row, true)?
+}
+
+priv fn check_attached_cache(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<AttachedInput>(body)?
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: input.ns.clone() }
+    let cfg = controller_runtime.Kubeconfig { path: input.replica.clone(), server_options: true }
+    let remote = controller_runtime.Registration.from_kubeconfig(cfg, target, "")
+    remote.http2 = true
+    let opts = controller_runtime.CacheOptions { indexes: ["data.role"] }
+    controller_runtime.with_cache<()>(remote, opts) { cache =>
+        try {
+            use_attached_cache(endpoint, target, input.name, cache)?
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err(controller_runtime.Error.terminal("worker I/O failed")),
+            std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid row")),
+            err => Result.Err(err),
+        }
+    }?
+    std.sys.Stdio.write_out("ok\n")?
+}

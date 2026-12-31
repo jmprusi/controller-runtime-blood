@@ -61,11 +61,11 @@ cd "$work/solo/workqueue"
 cd "$sdk/app"
 "$compiler" check --db "$work/isolated.db"
 "$compiler" test --db "$work/isolated.db" \
-    -k "minimal controller" -k "ctrl " -k "native fixture" \
+    -k "minimal controller" -k "ctrl " -k "native fixture" -k "cache projection" \
     -k "protobuf" -k "concurrent typed workers" -k "concurrent typed priority" -k "typed result priority" -k "manager context" \
     -k "scheme" -k "managed client" -k "attached client" -k "fake strategic map delete" \
     -k "fake generated" -k "application metrics" -k "provided watch" \
-    -k "provided logs" -k "snapshot queue" -k "cache defaults" \
+    -k "provided logs" -k "snapshot queue" -k "cache defaults" -k "scoped cache" \
     -k "concurrent priority" -k "requeue priority" -k "request queue registration" -k "controller builder queue rollback" \
     -k "release on timeout" -k "concurrent FIFO metrics" -k "concurrent priority metrics" \
     -k "secondary resync" -k "cache sync policy" -k "API warnings" -k "certwatcher" \

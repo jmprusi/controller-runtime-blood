@@ -1,0 +1,146 @@
+namespace controller_runtime
+
+test "scoped cache preflights transport, selection, indexes, startup limit and incompatible worker settings" {
+    let source = Registration.new("8001", listener_pods("dev+qa"), "team=blue")
+    source.list_page_size = 100
+    let opts = CacheOptions { indexes: ["metadata.name", "spec.node"], sync_timeout_ms: 500 }
+    let plan = scoped_cache_plan(source, opts)?
+    assert !source.watching && !source.cached
+    assert plan.entries.len() == 1 && plan.entries[0].config.watching && plan.entries[0].config.cached
+    assert plan.entries[0].config.list_page_size == 100 && plan.entries[0].indexes.len() == 2
+    assert cache_deadlines(plan, 0, 1)[0].at == 500_000_000
+    assert (try scoped_cache_plan(source, CacheOptions { sync_timeout_ms: 86400001 })).is_err()
+    assert (try scoped_cache_plan(source, CacheOptions { indexes: ["spec.node", "spec.node"] })).is_err()
+    assert (try scoped_cache_plan(source, CacheOptions { indexes: ["spec..node"] })).is_err()
+    assert (try scoped_cache_plan(Registration.requests("8001", listener_pods("dev"), ""), opts)).is_err()
+    assert (try scoped_cache_plan(Registration.new("8001", listener_pods("dev+dev"), ""), opts)).is_err()
+    assert (try scoped_cache_plan(Registration.new("8001", listener_pods("dev"), "not in ("), opts)).is_err()
+    source.workers = 2
+    assert (try scoped_cache_plan(source, opts)).is_err()
+    source.workers = 1
+    source.retry.base_ms += 1
+    assert (try scoped_cache_plan(source, opts)).is_err()
+}
+
+test "scoped cache standalone publication never fills a dispatcher and owns bounded listeners through relists" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("a", "1"))?
+    defer close_feeds(move feeds)
+    assert feeds.channels.is_empty()
+    let reader = CacheReader { feeds, id: 0 }
+    let slots = scoped_slots(reader)
+    let cache = SyncedCache { reader, data: scoped_data(reader, slots) }
+    let pods = listener_pods("dev")
+    let listener = cache.listen(pods, 2)?
+    defer CacheListener.close(move listener)
+    assert notice(listener, "ADDED", "a", "", "1")?.initial
+    let callbacks = Vec.new<LocalIndex>()
+    let target = InformerTarget.Group { feeds, index: 0, callbacks }
+    provide { std.tasks.Tasks.Deterministic } {
+        for rv in 2..161 { inform(target, .Upsert { obj: listener_row("a", "$rv") })? }
+        let _ = notice(listener, "MODIFIED", "a", "1", "2")?
+        let _ = notice(listener, "MODIFIED", "a", "2", "3")?
+        let .Err(err) = try listener.try_next() else { assert false; return }
+        assert err.reason == "ListenerOverflow"
+        inform(target, .Expired)?
+        assert cache.get(pods, "a")? is .Some(row) && row.metadata.version == "160"
+        let active = cache.listen(pods, 4)?
+        defer CacheListener.close(move active)
+        assert notice(active, "ADDED", "a", "", "160")?.initial
+        inform_at(target, .Replace { items: [listener_row("b", "200")] }, "200")?
+        let first = active.try_next()? ?? fail Error.terminal("missing replacement notice")
+        let second = active.try_next()? ?? fail Error.terminal("missing replacement notice")
+        assert first.tombstone || second.tombstone
+        assert cache.get(pods, "a")?.is_none() && cache.get(pods, "b")?.is_some()
+    }
+    assert listener_count(feeds) == 0
+}
+
+test "scoped cache selected namespaces use physical keys and reject unregistered queries even past the limit" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, listener_row("same", "1"))?
+    defer close_feeds(move feeds)
+    feeds.roots.push(listener_pods("qa+dev"))
+    let source = Feed {
+        resource: listener_pods("qa"), controller: "test", selector: "", version: "2",
+        subscribers: [], readable: true,
+    }
+    let qa = listener_row("same", "2")
+    qa.metadata.ns = "qa"
+    let store = static_reader(source, [move qa], [])?
+    feeds.sources.push(move source)
+    feeds.stores.push_linear(std.sync.Mutex.new(move store))
+    feeds.slots[0].push(1)
+    let reader = CacheReader { feeds, id: 0 }
+    let slots = scoped_slots(reader)
+    let data = scoped_data(reader, slots)
+    assert data.get(listener_pods("dev"), "same")? is .Some(left) && left.metadata.version == "1"
+    assert data.get(listener_pods("qa"), "same")? is .Some(right) && right.metadata.version == "2"
+    assert data.get(listener_pods("dev"), "absent")?.is_none()
+    let all = data.list(listener_pods("qa+dev"), CacheQuery {})?
+    assert all.len() == 2 && all[0].metadata.ns == "dev" && all[1].metadata.ns == "qa"
+    assert data.list(listener_pods("dev+qa"), CacheQuery { limit: 1 })?.len() == 1
+    assert (try data.list(listener_pods("dev+zz"), CacheQuery { limit: 1 })).is_err()
+    assert (try data.list(listener_pods("*"), CacheQuery {})).is_err()
+    let unknown = CacheQuery {}
+    unknown.fields.insert("spec.node", "west")
+    assert (try data.list(listener_pods("dev"), unknown)).is_err()
+    assert (try data.get(listener_pods("qa+dev"), "same")).is_err()
+    assert (try data.get(listener_pods("other"), "same")).is_err()
+    assert (try data.get(Resource { ns: "dev", version: "v1", kind: "Secret" }, "same")).is_err()
+}
+
+test "scoped cache worker grants are registration-local and independent of live credentials" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let lifecycle = new_lifecycle(2)
+        let feeds = scoped_dynamic_fixture(lifecycle, listener_row("a", "1"), "*")?
+        defer close_feeds(move feeds)
+        let reader = CacheReader { feeds, id: 0 }
+        let slots = scoped_slots(reader)
+        let cache = SyncedCache { reader, data: scoped_data(reader, slots) }
+        let target = listener_pods("dev")
+        let plain = Manager.new<NoClientPolicy>()
+        plain.register("plain", Registration.new("8001", target, ""), NoClientPolicy {})?
+        assert (try plain.attach_cache("plain", "replica", cache)).is_err()
+        let m = Manager.requests()
+        let reg = Registration.requests("8001", target, "")
+        m.register_request("home", reg.clone())?
+        m.register_request("peer", reg.clone())?
+        assert (try m.attach_cache("absent", "replica", cache)).is_err()
+        for bad in ["home", "peer", "", "No", "a.b"] { assert (try m.attach_cache("home", bad, cache)).is_err() }
+        m.attach_cache("home", "replica", cache)?
+        assert (try m.attach_cache("home", "replica", cache)).is_err()
+        assert (try m.register_request("replica", reg.clone())).is_err()
+        assert worker_caches(m, 1).is_none() && m.attached_caches.len() == 1
+        m.attach_cache("peer", "other", cache)?
+        let home = Observer { lifecycle, id: 0, attached_caches: worker_caches(m, 0) }
+        let peer = Observer { lifecycle, id: 1, attached_caches: worker_caches(m, 1) }
+        let session = pool_template()
+        defer ApiClient.close(move session)
+        assert (try session.attached_cache("replica")).is_err()
+        session.observer = .Some(peer)
+        assert (try session.attached_cache("replica")).is_err()
+        session.observer = .Some(home)
+        assert (try session.attached_cache("other")).is_err()
+        assert (try session.attached_client("replica")).is_err()
+        let borrowed = session.attached_cache("replica")?
+        assert borrowed.get(target, "a")? is .Some(item) && item.metadata.version == "1"
+        assert borrowed.list(listener_pods("dev+qa"), CacheQuery {})?.len() == 1
+        assert (try borrowed.list(Resource { version: "v2", kind: "Pod", ns: "dev" }, CacheQuery {})).is_err()
+        assert (try borrowed.get(listener_pods(""), "a")).is_err()
+    }
+}
+
+test "scoped cache public callback never starts on invalid setup" {
+    provide { std.sys.MemFs(), std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed,
+              std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let config = Registration.new("8001", listener_pods("dev"), "team=blue")
+        let opts = CacheOptions { indexes: ["spec.node", "spec.node"] }
+        let started = std.sync.Atomic.new(false)
+        let rows: Option<Vec<Object>> = try with_cache<Vec<Object>>(config, opts) { cache =>
+            started.store(true, .Release)
+            try cache.list(config.resource, CacheQuery {})
+        }
+        assert rows.is_none() && !started.load(.Acquire)
+    }
+}

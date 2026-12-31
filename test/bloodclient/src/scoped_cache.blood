@@ -1,0 +1,88 @@
+namespace bloodclient
+
+priv fn scoped_role(obj: controller_runtime.Object) -> str from {} fails { controller_runtime.Error, std.json.Bad } {
+    let doc = controller_runtime.Unstructured.new(obj.raw)?
+    doc.nested_string(["data", "role"])? ?? fail controller_runtime.Error.terminal("missing role")
+}
+
+priv fn scoped_query(role: str, blue: bool) -> controller_runtime.CacheQuery from {} {
+    let filter = controller_runtime.CacheQuery {}
+    filter.fields.insert("data.role", role.clone())
+    if blue { filter.labels.insert("team", "blue") }
+    move filter
+}
+
+@derive(std.Json)
+priv struct ScopedReport {
+    name: str, uid: str, rv: str, role: str, count: u64, indexed: str, stale: u64, missing: bool, denied: bool,
+}
+
+priv fn invalid_cache_queries(cache: controller_runtime.SyncedCache, target: controller_runtime.Resource) -> bool {
+    let other = target.clone()
+    other.ns = "other"
+    let extra = target.clone()
+    extra.kind = "Secret"
+    let filter = controller_runtime.CacheQuery {}
+    filter.fields.insert("data.message", "x")
+    (try cache.get(other, "demo")).is_err() && (try cache.list(other, controller_runtime.CacheQuery {})).is_err() &&
+        (try cache.get(extra, "demo")).is_err() && (try cache.list(target, filter)).is_err()
+}
+
+priv fn wait_cached(cache: controller_runtime.SyncedCache, target: controller_runtime.Resource, name: str,
+    revision: str) -> controller_runtime.Object from {}
+    needs { std.tasks.Tasks, std.sys.Clock } fails { controller_runtime.Error, std.json.Bad } {
+    let end = std.sys.Clock.now().saturating_add(8_000_000_000)
+    loop {
+        if cache.get(target, name)? is .Some(row) {
+            if revision.is_empty() {
+                if setting(row)? == "after" { return row.clone() }
+            } else if row.metadata.version == revision { return row.clone() }
+        }
+        if revision == "10" || std.sys.Clock.now() >= end { fail controller_runtime.Error.terminal("cache revision missing") }
+        std.tasks.sleep(std.time.millis(5)) ?? fail controller_runtime.Error.terminal("cache wait cancelled")
+    }
+}
+
+priv fn report_cache(cache: controller_runtime.SyncedCache, target: controller_runtime.Resource)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let denied = invalid_cache_queries(cache, target)
+    let copy = cache.get(target, "demo")? ?? fail controller_runtime.Error.terminal("missing initial row")
+    copy.raw = ""
+    if cache.get(target, "demo")? is .Some(repeated) && repeated.raw == copy.raw {
+        fail controller_runtime.Error.terminal("GET result aliases cached data")
+    }
+    for stage in [["demo", "10", "marker", "absent"], ["demo", "160", "worker", "absent"],
+                  ["replacement", "200", "marker", "demo"], ["replacement", "201", "leader", "gone"]] {
+        let row = wait_cached(cache, target, stage[0], stage[1])?
+        let role = scoped_role(row)?
+        let count = cache.list(target, controller_runtime.CacheQuery {})?.len()
+        let hits = cache.list(target, scoped_query(role, true))?
+        let indexed = if hits.len() == 1 { hits[0].metadata.name.clone() } else { "" }
+        let stale = cache.list(target, scoped_query(stage[2], false))?.len()
+        let missing = cache.get(target, stage[3])?.is_none()
+        let report = ScopedReport { name: row.metadata.name.clone(), uid: row.metadata.uid.clone(),
+            rv: row.metadata.version.clone(), role, count, indexed, stale, missing, denied }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    }
+}
+
+priv fn check_scoped_cache(port: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let reg = controller_runtime.Registration.new(port, target, "team=blue")
+    reg.list_page_size = 500
+    let opts = controller_runtime.CacheOptions { indexes: ["data.role"] }
+    controller_runtime.with_cache<()>(reg, opts) { cache =>
+        try {
+            report_cache(cache, target)?
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err(controller_runtime.Error.terminal("report failed")),
+            std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid row")),
+            err => Result.Err(err),
+        }
+    }?
+    std.sys.Stdio.write_out("ok\n")?
+}

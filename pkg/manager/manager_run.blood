@@ -44,7 +44,7 @@ priv fn run_sources<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bind
         run_subscribers(m, bindings, lifecycle, members, .None)?
         return
     }
-    let feeds = shared_feeds(m, bindings, lifecycle, members, handoffs)?
+    let feeds = shared_feeds(m, bindings, lifecycle, members, handoffs, false)?
     defer close_feeds(move feeds)
     let readers = for i in 0..m.entries.len() {
         if (members & (1u64 << i)) != 0 && reads_cache(m.entries[i].reconciler.predicate()) { break true }

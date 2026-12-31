@@ -37,6 +37,13 @@ class ContractTests(unittest.TestCase):
             with self.subTest(other=other), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ValueError):
                 runner["compare"](Counter(["TestFirst"]), Counter(other))
 
+    def test_sdk_inventory(self):
+        required = {"a_contract_test.go", "b_contract_queue_test.go"}
+        runner["check_sdk_files"](required, required | {"ordinary_test.go"})
+        for expected, selected in ((required, {"a_contract_test.go"}), (set(), set())):
+            with self.subTest(selected=selected), self.assertRaises(ValueError):
+                runner["check_sdk_files"](expected, selected)
+
     def test_exact_batch_membership(self):
         selected = ["TestFirst", "TestSecond"]
         runner["check_batch"](selected, Counter([*selected, "TestFirst/case"]))

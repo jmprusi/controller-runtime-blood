@@ -302,6 +302,45 @@ uses two disposable API servers. It denies remote LIST and WATCH, forces
 a conflict, checks preservation of a concurrent edit and runs the operator
 again to verify it makes no further writes.
 
+### Attach an application-owned cache
+
+Use [`with_cache`](cache.md#run-a-cache-without-a-controller) when a controller should read a second cluster's cached
+objects but should receive no client credentials for live calls. The
+application starts the cache, waits for its initial snapshot and indexes,
+then runs a callback with a `SyncedCache`. The callback can start a manager
+and grant read access to a named registration.
+
+```blood
+manager.attach_cache("home", "replica", cache)?
+```
+
+Inside a worker for `home`, read the remote copy by name or query an
+index configured by the cache owner.
+
+```blood
+let remote = api.attached_cache("replica")?
+let row = remote.get(config_maps, "demo")?
+let query = controller_runtime.CacheQuery {}
+query.fields.insert("data.role", "worker")
+let workers = remote.list(config_maps, query)?
+```
+
+The worker receives an `AttachedCache` with `get` and `list` only. A
+miss stays local. The owner keeps the right to create listeners. Workers
+receive no dynamic informer or client credentials through this grant.
+Use a DNS label distinct from the controller names. Each controller can
+use a cache alias once, with up to 64 grants per manager. Client and cache
+grants are independent, even when they use the same alias.
+
+A cache grant by itself does not enqueue work for `home`. Use an
+[explicit source](controllers.md) to start reconciliations on changes.
+
+The remote watch continues after the inner manager joins. It ends when
+the application leaves the cache callback. The [live comparison](../test/integration/envtest_scoped_cache_test.go)
+limits the remote credential to LIST and WATCH. It changes a ConfigMap
+after the manager stops and checks that the original cache still updates
+its field index.
+
 ## Watch selected namespaces
 
 A plus-separated namespace selection watches only the named namespaces.
