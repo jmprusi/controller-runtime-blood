@@ -1,5 +1,12 @@
 namespace ctrl
 
+test "cache defaults pass through watch mode and are rejected by one shot" {
+    let filters = controller_runtime.WatchSelectors { label: "team=red", field: "metadata.name!=old" }
+    let manager = new_manager(Options { default_selectors: filters.clone() })?
+    assert manager.default_selectors == filters
+    assert (try new_manager(Options { mode: .Once, default_selectors: filters })).is_err()
+}
+
 test "ctrl kubeconfig selection and HTTP version carry through a watched builder" {
     let source = controller_runtime.Kubeconfig { paths: ["/a", "/b"], context: "worker", server_options: true }
     let cluster = Config.kubeconfig(source)

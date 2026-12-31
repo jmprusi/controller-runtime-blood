@@ -246,6 +246,7 @@ priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bin
     for i in 0..bindings.len() { channels.push_linear(std.sync.Channel.new<InformerUpdate>(128)) }
     let dynamic = new_dynamic_registry(move credentials)
     dynamic.default_strip = m.default_strip_managed_fields
+    dynamic.default_selectors = m.default_selectors.clone()
     dynamic.default_bookmarks = m.default_enable_watch_bookmarks ?? true
     dynamic.options = move options
     let gate: Option<FeedGate> = if m.watch_list {

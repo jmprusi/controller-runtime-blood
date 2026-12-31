@@ -1,0 +1,56 @@
+namespace controller_runtime
+
+// Validate the envelope before invoking user code. Value validation remains
+// after defaulting, as an application may fill otherwise required fields.
+priv fn scheme_default_list(raw: str, entry: SchemeEntry, bound: u64) -> str from {} fails { Error, std.json.Bad } {
+    let .Custom { hook } = entry.list_defaults else { fail Error { message: "no custom list default" } }
+    let t = entry.descriptor
+    let before = std.json.Cursor.new(raw).field("items")?
+    if !(before.kind()? is .Null) {
+        if !(before.kind()? is .Array) { fail Error { message: "expected a collection items array" } }
+        let rows = before
+        loop {
+            let .Some(row) = rows.next_elem()? else { break }
+            let _ = scheme_item_headers(row, t)?
+        }
+    }
+    let input = ConversionItem { raw: raw.clone(), source: t.version.clone(), target: t.version.clone() }
+    let result = hook(input)
+    let output = match move result {
+        .Ok(value) => {
+            if value.len() > bound { fail Error { message: "defaulted list exceeds document limit" } }
+            value.clone()
+        },
+        .Err(err) => fail err.clone(),
+    }
+    let doc = document(output)?
+    unique_patch_keys(doc)?
+    if doc.field("apiVersion")?.as_str()? != t.version || doc.field("kind")?.as_str()? != t.list_kind {
+        fail Error { message: "a list default changed collection type" }
+    }
+    scheme_check_metadata(doc, true)?
+    scheme_guard_items(before, doc.field("items")?, t)?
+    move output
+}
+
+// Walk both arrays in lockstep. Do not retain decoded rows or index by name:
+// detached objects may legitimately lack names, namespaces and revisions.
+priv fn scheme_guard_items(before: std.json.Cursor, after: std.json.Cursor, t: SchemeType)
+    fails { Error, std.json.Bad } {
+    if before.kind()? is .Null && after.kind()? is .Null { return }
+    if !(before.kind()? is .Array) || !(after.kind()? is .Array) {
+        fail Error { message: "a list default changed collection shape" }
+    }
+    let old = before
+    let rows = after
+    loop {
+        let .Some(item) = old.next_elem()? else { break }
+        let row = rows.next_elem()? ?? fail Error { message: "a list default removed an item" }
+        let fields = scheme_item_headers(row, t)?
+        if item.get_field("apiVersion")?.is_some() != fields.version || item.get_field("kind")?.is_some() != fields.kind ||
+                scheme_metadata(item)? != scheme_metadata(row)? {
+            fail Error { message: "a list default changed item identity" }
+        }
+    }
+    if rows.next_elem()?.is_some() { fail Error { message: "a list default added an item" } }
+}

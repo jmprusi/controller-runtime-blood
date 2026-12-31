@@ -11,10 +11,11 @@ priv fn retired_feed_error() -> Error {
 }
 
 priv fn dynamic_barrier_enabled(feeds: SharedFeeds, id: u64, resource: Resource) -> bool {
-    if feeds.progress.len() <= feeds.sources.len() { return false }
+    // Every nonempty default remains a restriction, even when replaced by
+    // another filter. A filtered feed can permanently hide a successful write.
+    if feeds.progress.len() <= feeds.sources.len() || filtered_watch(feeds.dynamic.default_selectors) { return false }
     if dynamic_options(feeds.dynamic, id, resource) is .Some(opts) {
-        // Filtered feeds can permanently hide a successful write.
-        return opts.selectors.label.is_empty() && opts.selectors.field.is_empty()
+        return !filtered_watch(opts.selectors)
     }
     true
 }

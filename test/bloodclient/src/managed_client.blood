@@ -1,0 +1,80 @@
+namespace bloodclient
+
+priv struct ClientPolicy { ns: str }
+impl controller_runtime.Reconciler for ClientPolicy {}
+impl controller_runtime.Managed for ClientPolicy {
+    fn predicate(p: ClientPolicy) -> controller_runtime.Predicate {
+        controller_runtime.Predicate.operator(|_obj| true)
+    }
+    fn client_operation(p: ClientPolicy, request: controller_runtime.OperationRequest) -> controller_runtime.OperationDecision {
+        let op = request.op
+        if op.ns != p.ns { return .Reject { error: controller_runtime.Error.terminal("unscoped request") } }
+        if op.verb == "get" && op.name == "denied" {
+            return .Reject { error: controller_runtime.Error.terminal("client denied this request") }
+        }
+        if op.verb == "get" && op.name == "synthetic" {
+            let body = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"synthetic","namespace":"dev","uid":"provided","resourceVersion":"5"},"data":{"value":"local"}}"#.replace(r#""dev""#, std.json.encode(p.ns))
+            return .Reply(controller_runtime.OperationReply { status: 200, body })
+        }
+        .Delegate
+    }
+}
+
+priv layer ManagedChecks: controller_runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        let get = controller_runtime.Operation { verb: "get", version: "v1", kind: "ConfigMap", name: req.name.clone(), ns: "other" }
+        let foreign: Option<str> = try api.execute(get, "")
+        if foreign.is_some() { fail controller_runtime.Error.terminal("permitted foreign namespace") }
+        get.ns = ""
+        get.name = "denied"
+        let denied = try { let _ = api.execute(get, "")?; false } catch {
+            controller_runtime.Error { message, .. } => message == "client denied this request",
+            err => fail err,
+        }
+        if !denied { fail controller_runtime.Error.terminal("expected rejection") }
+        get.name = "synthetic"
+        let local = api.execute(get, "")?
+        if std.json.Cursor.new(local).field("data")?.field("value")?.as_str()? != "local" {
+            fail controller_runtime.Error.terminal("expected synthetic reply")
+        }
+        get.name = req.name.clone()
+        let live = api.execute(get, "")?
+        if std.json.Cursor.new(live).field("data")?.field("value")?.as_str()? != "original" {
+            fail controller_runtime.Error.terminal("expected delegated GET")
+        }
+        let edit = controller_runtime.Operation { verb: "patch", version: "v1", kind: "ConfigMap", name: req.name.clone() }
+        if req.name == "second" { edit.manager = "explicit" }
+        let _ = api.execute(edit, r#"{"data":{"value":"desired"}}"#)?
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn check_managed_client(endpoint: str, mode: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let manager = controller_runtime.Manager.new<ClientPolicy>()
+    let live = endpoint.starts_with("--kubeconfig=")
+    let ns = if live { mode.clone() } else { "dev" }
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let reg = controller_runtime.Registration.requests(if live { "kubeconfig" } else { endpoint.clone() }, target, "")
+    if live { reg.options(["--http2", "--kubeconfig-server-options", endpoint.clone()])? }
+    reg.workers = 2
+    reg.retry.attempts = 1
+    if live || mode == "bloodclient-timed" { reg.reconcile_timeout_ms = 3000 }
+    manager.register("worker", move reg, ClientPolicy { ns: ns.clone() })?
+    let name = "managed operator"
+    manager.configure_client("worker") { info =>
+        if info.controller != "worker" || info.resource.ns != ns || !info.keyed || info.workers != 2 || info.watching {
+            fail controller_runtime.Error.terminal("incorrect registration inputs")
+        }
+        controller_runtime.ManagedClientOptions {
+            defaults: controller_runtime.ClientDefaults { ns: ns.clone(), field_owner: name.clone(), dry_run: true },
+            intercept: true,
+        }
+    }?
+    provide { ManagedChecks } {
+        controller_runtime.Manager.run_requests(move manager)?
+    }
+}

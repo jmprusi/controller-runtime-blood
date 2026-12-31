@@ -411,6 +411,16 @@ func runManager(ctx context.Context, args []string) error {
 		} else if strings.HasPrefix(flag, "--default-watch-bookmarks=") || strings.HasPrefix(flag, "--watch-bookmarks=") ||
 			strings.HasPrefix(flag, "--namespace-watch-bookmarks=") {
 			bookmarkFlags = append(bookmarkFlags, flag)
+		} else if value, ok := strings.CutPrefix(flag, "--default-label-selector="); ok {
+			if value == "" || m.DefaultSelectors.Label != "" {
+				return fmt.Errorf("expected a single nonempty --default-label-selector")
+			}
+			m.DefaultSelectors.Label = value
+		} else if value, ok := strings.CutPrefix(flag, "--default-field-selector="); ok {
+			if value == "" || m.DefaultSelectors.Field != "" {
+				return fmt.Errorf("expected a single nonempty --default-field-selector")
+			}
+			m.DefaultSelectors.Field = value
 		} else if flag == "--default-strip-managed-fields" {
 			if m.DefaultStripManagedFields {
 				return fmt.Errorf("duplicate --default-strip-managed-fields")

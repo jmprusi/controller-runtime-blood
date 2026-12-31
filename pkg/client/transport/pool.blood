@@ -82,7 +82,7 @@ priv fn run_pool_workers<R: Reconciler + std.Shareable, M: Managed + std.Shareab
                         if std.tasks.scope_cancelled() { break }
                         let started = start_attempt(observer)
                         api.log_context = start_log(pool, job.name, started, managed)
-                        let outcome = run_attempt(mut api, binding, observer, config.keyed, job, r, operator, false)
+                        let outcome = managed_attempt(mut api, binding, observer, config.keyed, job, r, managed, operator, false)
                         report_attempt(pool, managed, move job, move outcome, started, false, api.log_context)
                         api.log_context = .None
                     }
@@ -138,6 +138,35 @@ priv fn report_attempt<M: Managed>(pool: Pool, managed: M, move job: Job, move o
 }
 
 priv struct AttemptTrace { timed: bool, uid: str = "" }
+
+// Construct the operation handler inside its worker's task. No borrowed
+// callback or interceptor channel crosses a worker or deadline boundary.
+priv fn managed_attempt<R: Reconciler, M: Managed + std.Shareable>(mut api: ApiClient,
+    binding: Binding, observer: Observer, keyed: bool, job: Job, r: R, managed: M,
+    operator: Option<Predicate>, timed: bool) -> Outcome from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } {
+    if binding.worker_options is .Some(options) && options.intercept {
+        let bridge = open_hook_bridge(mut api, .Operation)
+        defer close_hook_bridge(mut api, move bridge)
+        return scope {
+            let token = std.tasks.scope_token()
+            let worker = fork {
+                serve_hook(bridge, token, .Operation, ignore_request, ignore_reply, unused_transform,
+                    unused_reply_change, delegate_fake, { request => managed.client_operation(request) })
+            }
+            defer {
+                stop_hook(bridge, token)
+                std.tasks.Task.join_ok(move worker)
+            }
+            if !hook_ready(api, bridge) {
+                Outcome.Failed { error: Error { message: "expected a concurrent task scheduler" } }
+            } else {
+                run_attempt(mut api, binding, observer, keyed, job, r, operator, timed)
+            }
+        }
+    }
+    run_attempt(mut api, binding, observer, keyed, job, r, operator, timed)
+}
 
 priv fn run_attempt<R: Reconciler>(mut api: ApiClient, binding: Binding, observer: Observer, keyed: bool, job: Job, r: R,
     operator: Option<Predicate>, timed: bool) -> Outcome from {}

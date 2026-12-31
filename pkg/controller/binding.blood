@@ -3,6 +3,7 @@ namespace controller_runtime
 // One immutable discovery result per controller scope. Workers open separate
 // connections using the same CA, credentials, addresses and collection path.
 priv struct Binding {
+    worker_options: Option<ManagedClientOptions> = .None,
     max_retries: u64 = 0,
     watch_retries: u64 = 0,
     rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>> = .None,
@@ -71,7 +72,9 @@ priv fn worker_client(bindings: Vec<Binding>) -> ApiClient from {} {
             discovered.insert(list.version.clone(), list.clone())
         }
     }
-    ApiClient { connection: binding_client(bindings[0]), discovered, owner_versions: bindings[0].owner_versions.clone() }
+    let api = ApiClient { connection: binding_client(bindings[0]), discovered, owner_versions: bindings[0].owner_versions.clone() }
+    apply_worker_options(mut api, bindings[0])
+    move api
 }
 
 priv fn binding_list(binding: Binding, mut client: Client, selector: str, continuation: str) -> Response

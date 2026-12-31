@@ -4,6 +4,7 @@ namespace controller_runtime
 // supplies its own scoped observer when it resumes a timed callback.
 priv linear struct OwnedClient {
     connection: Client,
+    defaults: ClientDefaults = ClientDefaults {},
     discovered: Map<str, Discovery>,
     mapper_indexes: Map<str, MapperVersion> = Map.new<str, MapperVersion>(),
     groups: Map<str, Vec<str>>,
@@ -13,14 +14,14 @@ priv linear struct OwnedClient {
 }
 
 priv fn park_client(move api: ApiClient) -> OwnedClient from {} {
-    let ApiClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age, interceptors, .. } = move api
+    let ApiClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age, interceptors, .. } = move api
     close_interceptors(move interceptors)
-    OwnedClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
+    OwnedClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
 }
 
 priv fn unpark_client(move session: OwnedClient) -> ApiClient from {} {
-    let OwnedClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age } = move session
-    ApiClient { connection, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
+    let OwnedClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age } = move session
+    ApiClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
 }
 
 priv fn close_session(move session: OwnedClient) needs { std.sys.Net, std.sys.Poll } {

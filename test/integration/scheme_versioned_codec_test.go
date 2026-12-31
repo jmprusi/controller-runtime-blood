@@ -176,3 +176,106 @@ func TestSchemeVersionedCodec(t *testing.T) {
 		})
 	}
 }
+
+// A list defaulter is registered per concrete type. It sees the source
+// collection once, in place of (not alongside) previous traversal hooks.
+func TestSchemeListDefault(t *testing.T) {
+	for _, host := range []string{"upstream", "bloodclient"} {
+		t.Run(host, func(t *testing.T) {
+			for _, mode := range []string{"custom", "items-last", "empty", "custom-kind"} {
+				formats := []string{"json", "protobuf"}
+				if mode == "custom-kind" {
+					formats = []string{"json"}
+				} // No generated protobuf type for an application alias.
+				for _, format := range formats {
+					t.Run(mode+"/"+format, func(t *testing.T) {
+						s := versionedCodecScheme(t, true)
+						list := &beta.DeploymentList{
+							TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1beta1", Kind: "DeploymentList"},
+							ListMeta: metav1.ListMeta{ResourceVersion: "rv-7", Continue: "cursor", RemainingItemCount: new(int64(9007199254740993))},
+						}
+						if mode == "custom-kind" {
+							list.Kind = "Inventory"
+							s.AddKnownTypeWithName(beta.SchemeGroupVersion.WithKind(list.Kind), &beta.DeploymentList{})
+						}
+						if mode != "empty" {
+							list.Items = []beta.Deployment{
+								{ObjectMeta: metav1.ObjectMeta{Name: "one", UID: "a", ResourceVersion: "9"}},
+								{ObjectMeta: metav1.ObjectMeta{Name: "two", UID: "b", ResourceVersion: "11"}, Spec: beta.DeploymentSpec{Replicas: new(int32(0))}},
+							}
+						}
+						s.AddTypeDefaultingFunc(&apps.DeploymentList{}, func(obj any) { obj.(*apps.DeploymentList).Continue = "unexpected-target-default" })
+						s.AddTypeDefaultingFunc(&beta.DeploymentList{}, func(obj any) { obj.(*beta.DeploymentList).Continue = "unexpected-earlier-default" })
+						s.AddTypeDefaultingFunc(&beta.DeploymentList{}, func(obj any) {
+							source := obj.(*beta.DeploymentList)
+							source.Continue += "/custom"
+							for i := range source.Items {
+								spec := &source.Items[i].Spec
+								if spec.Replicas == nil {
+									spec.Replicas = new(int32(7))
+								}
+								spec.MinReadySeconds++
+							}
+						})
+						if mode == "items-last" {
+							s.AddTypeDefaultingFunc(&beta.DeploymentList{}, func(obj any) {
+								source := obj.(*beta.DeploymentList)
+								for i := range source.Items {
+									s.Default(&source.Items[i])
+								}
+							})
+						}
+						raw, err := json.Marshal(list)
+						if format == "protobuf" {
+							raw, err = runtime.Encode(protobuf.NewSerializer(s, s), list)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := &apps.DeploymentList{
+							TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, ListMeta: list.ListMeta,
+						}
+						count := int32(7)
+						if mode == "items-last" {
+							count = 3
+						} else {
+							want.Continue += "/custom"
+						}
+						if mode != "empty" {
+							want.Items = []apps.Deployment{
+								{ObjectMeta: list.Items[0].ObjectMeta, Spec: apps.DeploymentSpec{Replicas: &count, MinReadySeconds: count + 10}},
+								{ObjectMeta: list.Items[1].ObjectMeta, Spec: apps.DeploymentSpec{Replicas: new(int32(0)), MinReadySeconds: 10}},
+							}
+						}
+						var got runtime.Object
+						if host == "upstream" {
+							got, err = runtime.Decode(serializer.NewCodecFactory(s).UniversalDecoder(apps.SchemeGroupVersion), raw)
+							if err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+							defer cancel()
+							cmd := exec.CommandContext(ctx, "../../.build/bloodclient", "--scheme-list-default", mode)
+							cmd.Env = []string{"PATH=", "HOME=" + t.TempDir(), "KUBECONFIG="}
+							cmd.Stdin = bytes.NewReader(raw)
+							output, err := cmd.Output()
+							if err != nil {
+								t.Fatal(err)
+							}
+							got = &apps.DeploymentList{}
+							if err = json.Unmarshal(output, got); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if !equality.Semantic.DeepEqual(got, want) {
+							actual, _ := json.Marshal(got)
+							expected, _ := json.Marshal(want)
+							t.Fatalf("got %s, want %s", actual, expected)
+						}
+					})
+				}
+			}
+		})
+	}
+}

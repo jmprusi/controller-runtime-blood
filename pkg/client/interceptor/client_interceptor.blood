@@ -100,6 +100,80 @@ priv fn interceptor_scope<T>(mut api: ApiClient, phase: HookPhase,
     client_hook_scope<T>(mut api, phase, check, after, transform, unused_reply_change, fake, delegate_operation, work)?
 }
 
+// Both scoped client hooks and manager-installed handlers use the same
+// bounded exchange. Only the owner of the client may push or remove it.
+priv struct HookBridge {
+    ready: std.sync.Channel<()>,
+    requests: std.sync.Channel<ClientCheck>,
+    answers: std.sync.Sink<HookResult>,
+}
+
+priv fn open_hook_bridge(mut api: ApiClient, phase: HookPhase) -> HookBridge from {} {
+    let requests = std.sync.Channel.new<ClientCheck>(1)
+    let decisions = std.sync.Channel.new<HookResult>(1)
+    let answers = decisions.sink()
+    api.interceptors.push_linear(ClientInterceptor { phase, requests: requests.sink(), decisions })
+    HookBridge { ready: std.sync.Channel.new<()>(1), requests, answers }
+}
+
+priv fn close_hook_bridge(mut api: ApiClient, move bridge: HookBridge) {
+    pop_interceptor(mut api)
+    let HookBridge { ready, requests, answers } = move bridge
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move requests)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn hook_ready(api: ApiClient, bridge: HookBridge) -> bool {
+    let _ = bridge.ready.try_send(())
+    let gate = api.interceptors[api.interceptors.len()-1]
+    gate.decisions.recv_timeout(2_000_000_000).is_ok()
+}
+
+priv fn stop_hook(bridge: HookBridge, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    // A hook can be waiting on application I/O even after its caller
+    // stopped waiting. Interrupt that work before joining the task.
+    std.sync.Channel.close(bridge.requests)
+    token.cancel()
+}
+
+priv fn serve_hook(bridge: HookBridge, token: std.tasks.CancelToken, phase: HookPhase,
+    check: (Operation, str) -> ClientDecision from {},
+    after: (Operation, ClientReply) -> ClientDecision from {},
+    transform: (Operation, str) -> Result<str, Error> from {},
+    reply_change: (Operation, ClientReply) -> Result<str, Error> from {},
+    fake: (Operation, str) -> FakeDecision from {},
+    operation: OperationRequest -> OperationDecision from {}) needs { std.tasks.Tasks } {
+    defer std.sync.Sink.close(bridge.answers)
+    // An inline-only scheduler cannot service a client concurrently.
+    // Bound the startup handshake so it fails closed in that case.
+    if bridge.ready.recv_timeout(1_000_000_000).is_ok() {
+        let _ = bridge.answers.try_send(.Proceed)
+        loop {
+            let req = bridge.requests.recv() ?? break
+            if token.is_cancelled() { break }
+            let decision = match phase {
+                .Request => hook_result(check(req.op, req.payload.body)),
+                .Response => hook_result(after(req.op, req.payload)),
+                .Fake => fake_result(fake(req.op, req.payload.body)),
+                .Operation => {
+                    let ClientCheck { op, payload, response_kind, response_version } = move req
+                    operation_result(operation(OperationRequest { op, body: move payload.body, response_kind, response_version }))
+                },
+                .ReplyTransform => match move reply_change(req.op, req.payload) {
+                    .Ok(body) => HookResult.Replace { body },
+                    .Err(error) => HookResult.Reject { error },
+                },
+                .Transform | .ListTransform | .WriteTransform | .PatchTransform | .RequestTransform => match move transform(req.op, req.payload.body) {
+                    .Ok(body) => HookResult.Replace { body },
+                    .Err(error) => HookResult.Reject { error },
+                },
+            }
+            if token.is_cancelled() || bridge.answers.send(move decision).is_err() { break }
+        }
+    }
+}
+
 priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
     check: (Operation, str) -> ClientDecision from {},
     after: (Operation, ClientReply) -> ClientDecision from {},
@@ -108,60 +182,16 @@ priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
     fake: (Operation, str) -> FakeDecision from {},
     operation: OperationRequest -> OperationDecision from {},
     work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
-    let ready = std.sync.Channel.new<()>(1)
-    defer std.sync.Channel.release(move ready)
-    let requests = std.sync.Channel.new<ClientCheck>(1)
-    defer std.sync.Channel.release(move requests)
-    let decisions = std.sync.Channel.new<HookResult>(1)
-    let answers = decisions.sink()
-    defer std.sync.Sink.release(move answers)
-    api.interceptors.push_linear(ClientInterceptor { phase, requests: requests.sink(), decisions })
-    defer pop_interceptor(mut api)
+    let bridge = open_hook_bridge(mut api, phase)
+    defer close_hook_bridge(mut api, move bridge)
     scope {
         let token = std.tasks.scope_token()
-        let worker = fork {
-            defer std.sync.Sink.close(answers)
-            // An inline-only scheduler cannot service a client concurrently.
-            // Bound the startup handshake so it fails closed in that case.
-            if ready.recv_timeout(1_000_000_000).is_ok() {
-                let _ = answers.try_send(.Proceed)
-                loop {
-                    let req = requests.recv() ?? break
-                    if token.is_cancelled() { break }
-                    let decision = match phase {
-                        .Request => hook_result(check(req.op, req.payload.body)),
-                        .Response => hook_result(after(req.op, req.payload)),
-                        .Fake => fake_result(fake(req.op, req.payload.body)),
-                        .Operation => {
-                            let ClientCheck { op, payload, response_kind, response_version } = move req
-                            operation_result(operation(OperationRequest { op, body: move payload.body, response_kind, response_version }))
-                        },
-                        .ReplyTransform => match move reply_change(req.op, req.payload) {
-                            .Ok(body) => HookResult.Replace { body },
-                            .Err(error) => HookResult.Reject { error },
-                        },
-                        .Transform | .ListTransform | .WriteTransform | .PatchTransform | .RequestTransform => match move transform(req.op, req.payload.body) {
-                            .Ok(body) => HookResult.Replace { body },
-                            .Err(error) => HookResult.Reject { error },
-                        },
-                    }
-                    if token.is_cancelled() || answers.send(move decision).is_err() { break }
-                }
-            }
-        }
+        let worker = fork { serve_hook(bridge, token, phase, check, after, transform, reply_change, fake, operation) }
         defer {
-            std.sync.Channel.close(requests)
-            // A cancelled child request closes the input gate, but a hook
-            // already serving it may still be waiting on application I/O
-            // under this outer scope. Interrupt that wait before joining.
-            token.cancel()
+            stop_hook(bridge, token)
             std.tasks.Task.join_ok(move worker)
         }
-        let _ = ready.try_send(())
-        let gate = api.interceptors[api.interceptors.len()-1]
-        if gate.decisions.recv_timeout(2_000_000_000).is_err() {
-            fail Error { message: "expected a concurrent task scheduler" }
-        }
+        if !hook_ready(api, bridge) { fail Error { message: "expected a concurrent task scheduler" } }
         work(mut api)
     }
 }

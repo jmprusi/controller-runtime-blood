@@ -10,6 +10,11 @@ pub trait Managed {
     /// retries and delayed checks still verify that UID with a live GET.
     fn request_queue(r: Self, call: RequestQueueCall) -> RequestQueueReply from {} { RequestQueueReply.disabled() }
     fn predicate(r: Self) -> Predicate;
+    /// Optional outer hook enabled with ManagedClientOptions.intercept.
+    /// A forgotten implementation must not silently forward a request.
+    fn client_operation(r: Self, request: OperationRequest) -> OperationDecision from {} {
+        .Reject { error: Error.terminal("managed client interceptor was not implemented") }
+    }
     /// Construct public fields and choose a destination once per logged
     /// request or object attempt. Workers may call this concurrently.
     /// Keep it fast. A registered static plan overrides this policy.
@@ -93,6 +98,10 @@ pub struct Manager<R> {
     /// this interval before sending a cumulative PATCH. Zero disables batching.
     pub event_batch_ms: u64 = 0,
     pub share_informers: bool = false,
+    /// Restrict all shared cache LIST and WATCH calls, including on-demand
+    /// informers. Nonempty kind and namespace filters override each dimension
+    /// separately. Direct worker reads and writes never use these selectors.
+    pub default_selectors: WatchSelectors = WatchSelectors {},
     /// Remove managedFields on shared cache feeds without a more specific
     /// transform. Live reads and explicit bypass clients remain unchanged.
     pub default_strip_managed_fields: bool = false,
@@ -111,6 +120,7 @@ pub struct Manager<R> {
 }
 
 priv struct Entry<R> {
+    worker_options: Option<ManagedClientOptions> = .None,
     cluster_links: u64 = 0,
     election: Option<ControllerElection> = .None,
     name: str,
@@ -271,6 +281,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
     needs { ElectionLocks, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests, Runnables }
     fails { Error } {
     if m.entries.is_empty() { fail Error { message: "manager requires at least one controller" } }
+    validate_default_selectors(m)?
     if m.default_enable_watch_bookmarks.is_some() && !m.share_informers {
         fail Error { message: "default watch bookmarks require shared informers" }
     }
@@ -385,14 +396,14 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
                 chain.push(bind_resource(endpoints[i], mapping.resource, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
             }
             bind_owner_versions(mut chain, entry.owner_versions)?
+            chain[0].worker_options = entry.worker_options.clone()
         } catch {
             Error { message, code, reason, .. } => fail Error { message: "controller $name: $message", code, reason },
             std.sys.IoError { path, kind } => fail Error { message: "controller $name: $path: $kind" },
             std.json.Bad { .. } => fail Error { message: "controller $name: invalid discovery response" },
         }
         for binding in mut chain {
-            binding.bookmarks = m.default_enable_watch_bookmarks ?? true
-            configure_binding(mut binding, entry.sources, m.default_strip_managed_fields)
+            configure_managed_binding(mut binding, m, i)
             binding.watch_retries = m.api_watch_retries
             binding.watch_errors = watch_sink(m)
         }

@@ -1,0 +1,50 @@
+namespace controller_runtime
+
+test "fake strategic map delete clears an existing object and skips an absent map in a keyed list" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let seed = STRATEGIC_POD.replace(r#""uid":"pod-uid","resourceVersion":"7","#, "")
+        .replace(r#""image":"v1""#, r#""image":"v1","securityContext":{"runAsUser":9007199254740993}"#)
+    let original = fake_exchange(fake, "POST", POD_PATH, seed)?
+    assert original.code == 201
+    let old = Object.from_json(original.body)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let edit = r#"{"metadata":{"labels":{"\u0024patch":"delete"}},"spec":{"containers":[{"name":"app","securityContext":{"$patch":"delete"}},{"name":"side","securityContext":{"$patch":"delete"}}]}}"#
+    let response = strategic_request(fake, FAKE_POD_DEMO, edit)?
+    assert response.code == 200
+    let changed = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    assert changed.raw == response.body && changed.metadata.uid == old.metadata.uid
+    assert changed.metadata.version != old.metadata.version && changed.metadata.generation == old.metadata.generation + 1
+    let expected = seed.replace(r#"{"runAsUser":9007199254740993}"#, "{}")
+    assert child_matches(document(expected)?.field("spec")?, document(changed.raw)?.field("spec")?, true)?
+    assert review_raw(document(changed.raw)?.field("metadata")?.field("labels")?)? == "{}"
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == response.body && stream.try_next()?.is_none()
+}
+
+test "fake strategic map delete rejects protected targets scalars and conflicting edits atomically" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    for edit in [
+        r#"{"$patch":"delete"}"#,
+        r#"{"kind":{"$patch":"delete"}}"#,
+        r#"{"apiVersion":{"$patch":"delete"}}"#,
+        r#"{"metadata":{"$patch":"delete"}}"#,
+        r#"{"metadata":{"uid":{"$patch":"delete"}}}"#,
+        r#"{"metadata":{"labels":{"$patch":"delete","app":"conflict"}}}"#,
+        r#"{"metadata":{"annotations":{"$patch":"delete","$retainKeys":[]}}}"#,
+        r#"{"metadata":{"labels":{"$patch":"delete","\u0024patch":"delete"}}}"#,
+        r#"{"metadata":{"labels":{"$patch":"delete"}},"spec":{"containers":[{"name":"app","image":{"$patch":"delete"}}]}}"#,
+        r#"{"spec":{"containers":{"$patch":"delete"}}}"#,
+    ] {
+        assert strategic_request(fake, FAKE_POD_DEMO, edit)?.code == 422
+        assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == old.raw && stream.try_next()?.is_none()
+    }
+    let schema = strategic_pod_schema()?
+    schema.restricted.insert("spec.containers.securityContext.runAsUser", true)
+    let invalid: Option<str> = try fake_strategic_patch(schema, old.raw, r#"{"spec":{"containers":[{"name":"app","securityContext":{"$patch":"delete"}}]}}"#)
+    assert invalid.is_none()
+}

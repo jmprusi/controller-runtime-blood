@@ -20,7 +20,8 @@ priv fn run(args: Vec<str>)
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     if args.len() < 1 || args.len() > 2 { fail controller_runtime.Error { message: "expected a test mode and optional endpoint" } }
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
-    if args.len() == 1 && args[0] == "--scheme-versioned" { return scheme_versioned(bytes.view_of())? }
+    if args.len() == 1 && args[0] == "--scheme-versioned" { return scheme_versioned(bytes.view_of(), "")? }
+    if args.len() == 2 && args[0] == "--scheme-list-default" { return scheme_versioned(bytes.view_of(), args[1])? }
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
     if args.len() == 1 && args[0] == "--provided-logs" { return provided_logs()? }
     if args.len() == 1 && args[0] == "--provided-watch" { return provided_watch()? }
@@ -32,6 +33,10 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body, false)? }
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
     if args.len() == 2 {
+        if args[0] == "--managed-client" { return check_managed_client(args[1], body)? }
+        if args[0] == "--fake-strategic-directives" {
+            return std.sys.Stdio.write_out(replacement_trace(body, args[1] == "absent", args[1] == "preview")?)?
+        }
         if args[0] == "--application-metrics" { return serve_application_metrics(args[1], body)? }
         if args[0] == "--typed-merge" { return edit_deployment(args[1], body)? }
         if args[0] == "--typed-create" { return create_config_map(args[1], body)? }

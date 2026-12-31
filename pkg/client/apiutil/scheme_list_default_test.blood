@@ -1,0 +1,116 @@
+namespace controller_runtime
+
+priv fn codec_custom_list(item: ConversionItem) -> Result<str, Error> {
+    if item.source != "lab/v1beta1" || item.target != item.source {
+        return .Err(Error { message: "expected source collection" })
+    }
+    let raw = item.raw.replace(r#""continue":"cursor""#, r#""continue":"next""#)
+        .replace(r#""flag":false"#, r#""flag":true,"count":9223372036854775807"#)
+    .Ok(move raw)
+}
+
+priv fn codec_list_error(item: ConversionItem) -> Result<str, Error> {
+    .Err(Error { message: "rejected list", code: 403 })
+}
+
+test "scheme list default last registration wins without changing standalone or target defaults" {
+    let s = codec_scheme()?
+    assert (try s.set_list_default("lab/v1beta1", "Inventory", scheme_same)).is_err()
+    assert (try s.set_list_default("lab/v9", "Sample", scheme_same)).is_err()
+    let source = "lab/v1beta1"
+    s.set_list_default("lab/v1", "Sample", codec_list_error)?
+    s.set_list_default("lab/v2", "Sample", codec_list_error)?
+    s.default_items(source, "Sample")?
+    s.set_list_default(source, "Sample", codec_list_error)?
+    s.set_list_default(source, "Sample", codec_custom_list)?
+    let input = wire_text(r#"{"apiVersion":"lab/v1beta1","kind":"Inventory","metadata":{"continue":"cursor","resourceVersion":"7"},"items":[{"metadata":{"name":"first"},"flag":false},{"kind":"Sample","apiVersion":"lab/v1beta1","flag":false}]}"#)
+    let list = s.decode_versioned(input.view_of(), "lab/v2", 1024)?
+    assert list.nested_string(["kind"])? == .Some("Records")
+    assert list.nested_string(["metadata","continue"])? == .Some("next")
+    assert list.nested_string(["metadata","resourceVersion"])? == .Some("7")
+    assert !list.raw().contains("defaulted")
+    let rows = document(list.json)?.field("items")?
+    for i in 0..2 {
+        let .Some(row) = rows.next_elem()? else { assert false; return }
+        assert row.field("count")?.as_i64()? == 9223372036854775807 && row.field("flag")?.as_bool()?
+        assert row.field("toHub")?.as_str()? == source && row.field("fromHub")?.as_str()? == "lab/v1"
+        if i == 0 { assert row.get_field("kind")?.is_none() && row.get_field("apiVersion")?.is_none() }
+        else { assert row.field("apiVersion")?.as_str()? == "lab/v2" }
+    }
+    let object = wire_text(r#"{"apiVersion":"lab/v1beta1","kind":"Sample","flag":false}"#)
+    let single = s.decode_versioned(object.view_of(), source, 1024)?
+    assert single.nested_string(["defaulted"])? == .Some(source.clone()) && single.nested_bool(["flag"])? == .Some(false)
+    let exact = s.decode_versioned(input.view_of(), source, 1024)?.raw().len()
+    assert s.decode_versioned(input.view_of(), source, exact)?.raw().len() == exact
+    let short: Option<Unstructured> = try s.decode_versioned(input.view_of(), source, exact - 1)
+    assert short.is_none()
+    s.default_items(source, "Sample")?
+    let traversal = s.decode_versioned(input.view_of(), source, 1024)?
+    assert traversal.raw().contains("defaulted") && !traversal.raw().contains("count")
+    assert traversal.nested_string(["metadata","continue"])? == .Some("cursor")
+}
+
+// Supply an adversarial result without capturing any test state.
+priv fn codec_list_candidate(item: ConversionItem) -> Result<str, Error> {
+    let field = std.json.Cursor.new(item.raw).field("candidate") ?? return .Err(Error { message: "missing candidate" })
+    let raw = field.as_str() ?? return .Err(Error { message: "invalid candidate" })
+    .Ok(move raw)
+}
+
+test "scheme list default checks identity order type shape and duplicate fields before conversion" {
+    let s = codec_scheme()?
+    s.set_list_default("lab/v1", "Sample", codec_list_candidate)?
+    let base = r#"{"apiVersion":"lab/v1","kind":"Page","items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}]}"#
+    for candidate in [
+        base.clone(),
+        "{",
+        r#"{"apiVersion":"lab/v1","kind":"Page"}"#,
+        base.replace("Page", "Sample"),
+        base.replace("lab/v1", "lab/v2"),
+        base.replace(r#""name":"b""#, r#""name":"a""#),
+        base.replace(r#""metadata""#, r#""kind":"Sample","metadata""#),
+        base.replace(r#""metadata""#, r#""apiVersion":"lab/v1","metadata""#),
+        base.replace(r#""metadata""#, r#""x":1,"\u0078":2,"metadata""#),
+        base.replace(r#""items""#, r#""metadata":{"continue":7},"items""#),
+        base.replace(r#""items""#, r#""metadata":{"remainingItemCount":-1},"items""#),
+        base.replace(r#"[{"metadata""#, r#"[{},{"metadata""#),
+        base.replace(r#",{"metadata":{"name":"b"}}"#, ""),
+        base.replace(r#"{"metadata":{"name":"b"}}"#, "null"),
+        r#"{"apiVersion":"lab/v1","kind":"Page","items":null}"#,
+    ] {
+        let input = wire_text(set_review_field(base, "candidate", std.json.encode(candidate))?)
+        let decoded: Option<Unstructured> = try s.decode_versioned(input.view_of(), "lab/v2", 2048)
+        assert decoded.is_some() == (candidate == base)
+    }
+}
+
+test "scheme list default refuses malformed input before hooks and preserves hook errors on protobuf" {
+    let s = Scheme.new()
+    s.register_hub(SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }, .None)?
+    s.set_list_default("v1", "ConfigMap", codec_list_error)?
+    for raw in [
+        r#"{"apiVersion":"v1","kind":"ConfigMapList","items":{}}"#,
+        r#"{"apiVersion":"v1","kind":"ConfigMapList","items":[{"kind":"Secret"}]}"#,
+        r#"{"apiVersion":"v1","kind":"ConfigMapList","items":[{"apiVersion":"v2"}]}"#,
+        r#"{"apiVersion":"v1","kind":"ConfigMapList","items":[{"metadata":{"uid":42}}]}"#,
+    ] {
+        let data = wire_text(raw)
+        let rejected = try {
+            let _ = s.decode_versioned(data.view_of(), "v1", 1024)?
+            false
+        } catch {
+            Error { code, .. } => code != 403,
+            std.json.Bad { .. } => true,
+        }
+        assert rejected
+    }
+    let binary = Unstructured.new(r#"{"apiVersion":"v1","kind":"ConfigMapList","items":[]}"#)?.to_protobuf(1024)?
+    let denied = try {
+        let _ = s.decode_versioned(binary.view_of(), "v1", 1024)?
+        false
+    } catch {
+        Error { code, .. } => code == 403,
+        std.json.Bad { .. } => false,
+    }
+    assert denied
+}

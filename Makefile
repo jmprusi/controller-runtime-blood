@@ -129,12 +129,16 @@ test-webhook-client-auth: TEST_FLAGS := -run '^TestWebhookClientAuth'
 test-webhook-client-auth: test-go test-unit test-blood
 test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks|GracefulShutdownTimeout)'
 test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
-test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
+test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheDefaults|ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
 test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
 test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs)'
-.PHONY: test-kubeconfig test-cluster-links
+.PHONY: test-kubeconfig test-cluster-links test-managed-client
 test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
 test-kubeconfig: test-go test-unit test-blood
+test-managed-client: bloodclient setup-envtest
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "managed client" -k "client defaults"
+	go test -C test -tags=envtest,offline -count=1 -v -run '^Test(Kubernetes)?ManagedClientFactory$$' ./integration
+
 test-cluster-links: bloodclient setup-envtest
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links"
 	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetesClusterLink$$' ./integration

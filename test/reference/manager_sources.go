@@ -52,6 +52,9 @@ func (m *Manager) configureSource(name string, key Resource, add watchSource) er
 			return fmt.Errorf("controller %s: cache bypass requires a worker API client", name)
 		}
 		if add.bypass && !add.dynamic {
+			if m.DefaultSelectors != (WatchSelectors{}) {
+				return fmt.Errorf("controller %s: static bypass conflicts with default selectors", name)
+			}
 			if key == entry.resource.kindKey() && entry.policy.Selector != "" {
 				return fmt.Errorf("controller %s: static bypass conflicts with root selector", name)
 			}
@@ -118,6 +121,14 @@ func (m *Manager) configureSource(name string, key Resource, add watchSource) er
 }
 
 func (m *Manager) validateSources() error {
+	if m.DefaultSelectors != (WatchSelectors{}) {
+		if !m.ShareInformers {
+			return fmt.Errorf("default selectors require shared informers")
+		}
+		if err := m.DefaultSelectors.validate(); err != nil {
+			return err
+		}
+	}
 	if m.DefaultEnableWatchBookmarks != nil && !m.ShareInformers {
 		return fmt.Errorf("default watch bookmarks require shared informers")
 	}
@@ -129,6 +140,9 @@ func (m *Manager) validateSources() error {
 			return fmt.Errorf("controller %s: namespace selectors require shared informers", entry.name)
 		}
 		for key, source := range entry.sources {
+			if source.bypass && !source.dynamic && m.DefaultSelectors != (WatchSelectors{}) {
+				return fmt.Errorf("controller %s: static bypass conflicts with default selectors", entry.name)
+			}
 			if source.bookmarks != nil && !m.ShareInformers {
 				return fmt.Errorf("watch bookmarks require shared informers")
 			}

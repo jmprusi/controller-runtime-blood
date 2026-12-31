@@ -23,8 +23,7 @@ priv fn dynamic_stream<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, f
     let kind = request.resource.kind
     try {
         let binding = dynamic_binding(bindings[request.id][0], request.resource)?
-        binding.bookmarks = m.default_enable_watch_bookmarks ?? true
-        configure_binding(mut binding, m.entries[request.id].sources, m.default_strip_managed_fields)
+        configure_managed_binding(mut binding, m, request.id)
         let target = InformerTarget.Dynamic { feeds, index: request.index, generation: request.generation }
         let transform = cache_transform(m.entries[request.id].reconciler, binding)?
         if m.watch_list {

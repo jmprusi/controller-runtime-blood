@@ -26,7 +26,14 @@ priv fn valid_field_manager(name: str) -> bool {
 /// operations reject foreign namespaces. Cluster-wide kinds remain unbound.
 pub fn ApiClient.with_defaults<T>(mut api: ApiClient, policy: ClientDefaults,
     work: (mut ApiClient) -> T from {} fails E) -> T from {} fails { Error, E } {
-    let next = api.defaults.clone()
+    let next = merged_client_defaults(api.defaults, policy)?
+    let before = std.mem.replace(mut api.defaults, move next)
+    defer { api.defaults = move before }
+    work(mut api)?
+}
+
+priv fn merged_client_defaults(current: ClientDefaults, policy: ClientDefaults) -> ClientDefaults from {} fails { Error } {
+    let next = current.clone()
     if !policy.ns.is_empty() {
         if !valid_name(policy.ns, false) || (!next.ns.is_empty() && next.ns != policy.ns) {
             fail Error { message: "invalid or conflicting client namespace" }
@@ -40,9 +47,7 @@ pub fn ApiClient.with_defaults<T>(mut api: ApiClient, policy: ClientDefaults,
         next.field_owner = policy.field_owner.clone()
     }
     next.dry_run = next.dry_run || policy.dry_run
-    let before = std.mem.replace(mut api.defaults, move next)
-    defer { api.defaults = move before }
-    work(mut api)?
+    move next
 }
 
 // Apply request options before validation. Only the discovered parent decides

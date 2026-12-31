@@ -257,8 +257,12 @@ to clear its environment.
 
 An existing nested map such as `metadata.labels` accepts the same
 directive alongside the new fields. If the nested map was absent, the
-upstream fake drops that marked map. Mixed list directives, competing
-order instructions and protected identity edits fail. See the
+upstream fake drops that marked map. Use `{"$patch":"delete"}` on a nested
+map to clear an existing map to `{}` or keep a missing map absent. The
+[paired deletion tests](../test/integration/fake_strategic_directives_test.go)
+combine this with a sibling row deletion, list reordering and a nested
+replacement. The fake rejects delete markers with extra payload, replacing
+and ordering or deleting on the same list, and protected identity edits. See the
 [paired replacement tests](../test/integration/fake_strategic_replace_test.go)
 and [native guard checks](../pkg/client/fake/api_fake_strategic_replace_test.blood).
 

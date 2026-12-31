@@ -8,6 +8,7 @@ pub enum Mode { Watch, Once }
 pub struct Options {
     pub mode: Mode = .Watch,
     pub watch_list: bool = false,
+    pub default_selectors: controller_runtime.WatchSelectors = controller_runtime.WatchSelectors {},
     pub strip_managed_fields: bool = false,
     pub watch_bookmarks: Option<bool> = .None,
     pub read_your_writes: bool = false,
@@ -23,11 +24,13 @@ pub fn new_manager(move options: Options) -> controller_runtime.Manager<controll
     let manager = controller_runtime.Manager.operators()
     manager.share_informers = options.mode == .Watch
     if options.mode == .Once && (options.watch_list || options.strip_managed_fields ||
+       !options.default_selectors.label.is_empty() || !options.default_selectors.field.is_empty() ||
        options.watch_bookmarks.is_some() || options.read_your_writes || options.cache_sync_timeout_ms != 0 ||
        options.graceful_shutdown_timeout_ms != 0 || options.leader_election.is_some()) {
         fail controller_runtime.Error { message: "one-shot manager cannot use watch or election options" }
     }
     manager.watch_list = options.watch_list
+    manager.default_selectors = move options.default_selectors
     manager.default_strip_managed_fields = options.strip_managed_fields
     manager.default_enable_watch_bookmarks = options.watch_bookmarks
     manager.read_your_writes = options.read_your_writes

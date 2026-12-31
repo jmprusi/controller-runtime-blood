@@ -1,17 +1,36 @@
 namespace controller_runtime
 
+priv enum SchemeListDefaults {
+    Off,
+    Items,
+    Custom { hook: fn(ConversionItem) -> Result<str, Error> },
+}
+
 /// Register list defaulting for an item GVK. Like a generated Kubernetes list
 /// defaulter, this visits each item with the source version's object defaults.
-/// Without this option decode_versioned only defaults standalone objects.
+/// Replaces a previous set_list_default for the same item GVK.
 pub fn Scheme.default_items(mut scheme: Scheme, version: str, kind: str) fails { Error } {
     let index = scheme_index(scheme, version, kind)?
-    scheme.entries[index].default_items = true
+    scheme.entries[index].list_defaults = .Items
+}
+
+/// Register a whole-list defaulter using the item GVK, as for default_items.
+/// The last list registration wins. The callback sees the decoded source
+/// collection once before conversion (source == target), including omitted
+/// item TypeMeta. It may edit ListMeta and item content, preserving the item
+/// count, per-position metadata and type fields. Standalone defaults and
+/// other decoders are unaffected. By default there is no list traversal.
+pub fn Scheme.set_list_default(mut scheme: Scheme, version: str, kind: str,
+    defaults: fn(ConversionItem) -> Result<str, Error>) fails { Error } {
+    let index = scheme_index(scheme, version, kind)?
+    scheme.entries[index].list_defaults = .Custom { hook: defaults }
 }
 
 /// Decode one detached self-describing JSON or Kubernetes protobuf document.
 /// Default the source, then convert to the registered target version. A list
 /// uses its registered collection kind and preserves omitted item TypeMeta,
-/// ordering and pagination. The byte limit covers input and output.
+/// ordering and pagination unless explicitly defaulted. The byte limit
+/// covers the input, any whole-list callback result and the final output.
 pub fn Scheme.decode_versioned(scheme: Scheme, data: [u8], target: str, limit: u64)
     -> Unstructured from {} fails { Error, std.json.Bad } {
     let bound = std.num.min(limit, 64 * 1024 * 1024)
@@ -31,7 +50,12 @@ pub fn Scheme.decode_versioned(scheme: Scheme, data: [u8], target: str, limit: u
             return Unstructured { json: move raw }
         }
         let out = std.text.Builder.new()
-        scheme_decode_list(mut out, scheme, entry, end, doc, bound)?
+        if entry.list_defaults is .Custom { .. } {
+            let raw = scheme_default_list(input.json, entry, bound)?
+            scheme_decode_list(mut out, scheme, entry, end, std.json.Cursor.new(raw), bound)?
+        } else {
+            scheme_decode_list(mut out, scheme, entry, end, doc, bound)?
+        }
         // Recheck combined depth after nesting callback output under items.
         let raw = std.text.Builder.finish(move out)
         let _ = document(raw)?
@@ -69,25 +93,37 @@ priv fn scheme_decode_value(scheme: Scheme, entry: SchemeEntry, end: SchemeEntry
     scheme_convert_checked(scheme, raw, entry, end)?
 }
 
+priv struct SchemeItemHeaders {
+    version: bool,
+    kind: bool,
+}
+
 // The collection supplies only absent fields. Never mask a conflicting or
-// malformed item type; callbacks always receive complete source TypeMeta.
-priv fn scheme_decode_item(scheme: Scheme, entry: SchemeEntry, row: std.json.Cursor, end: SchemeEntry)
-    -> str from {} fails { Error, std.json.Bad } {
+// malformed item type, even if a list default would have repaired it.
+priv fn scheme_item_headers(row: std.json.Cursor, t: SchemeType)
+    -> SchemeItemHeaders from {} fails { Error, std.json.Bad } {
     if !(row.kind()? is .Object) { fail Error { message: "expected a collection item" } }
     scheme_check_metadata(row, false)?
     let version = row.get_field("apiVersion")?
     let kind = row.get_field("kind")?
-    let t = entry.descriptor
     if version is .Some(v) && v.as_str()? != t.version { fail Error { message: "unexpected list item version" } }
     if kind is .Some(k) && k.as_str()? != t.kind { fail Error { message: "unexpected list item kind" } }
+    SchemeItemHeaders { version: version.is_some(), kind: kind.is_some() }
+}
+
+priv fn scheme_decode_item(scheme: Scheme, entry: SchemeEntry, row: std.json.Cursor, end: SchemeEntry)
+    -> str from {} fails { Error, std.json.Bad } {
+    let t = entry.descriptor
+    let fields = scheme_item_headers(row, t)?
+    let defaults = entry.list_defaults is .Items
     if t.version == end.descriptor.version && entry.validate.is_none() &&
-            (!entry.default_items || entry.defaults.is_none()) { return review_raw(row)? }
+            (!defaults || entry.defaults.is_none()) { return review_raw(row)? }
     let item = Unstructured { json: review_raw(row)? }
-    if version.is_none() { item.set_nested_json(["apiVersion"], std.json.encode(t.version))? }
-    if kind.is_none() { item.set_nested_json(["kind"], std.json.encode(t.kind))? }
-    let output = Unstructured { json: scheme_decode_value(scheme, entry, end, item.json, entry.default_items)? }
-    if version.is_none() { let _ = output.remove_nested(["apiVersion"])? }
-    if kind.is_none() { let _ = output.remove_nested(["kind"])? }
+    if !fields.version { item.set_nested_json(["apiVersion"], std.json.encode(t.version))? }
+    if !fields.kind { item.set_nested_json(["kind"], std.json.encode(t.kind))? }
+    let output = Unstructured { json: scheme_decode_value(scheme, entry, end, item.json, defaults)? }
+    if !fields.version { let _ = output.remove_nested(["apiVersion"])? }
+    if !fields.kind { let _ = output.remove_nested(["kind"])? }
     move output.json
 }
 

@@ -163,7 +163,18 @@ priv fn fake_strategic_map(schema: StrategicSchema, path: str, before: str, patc
     let changes = fake_fields(review_raw(patch)?)?
     if changes.remove(r#"$patch"#) is .Some(marker) {
         allow_fake_replacement(schema, path)?
-        if document(marker)?.as_str()? != "replace" {
+        let directive = document(marker)?.as_str()?
+        if directive == "delete" {
+            // strategicpatch clears an existing map to {}. On insertion
+            // removeDirectives instead discards the directive-bearing map.
+            // Never ignore payload fields or erase a scalar as a side effect.
+            if changes.len() != 0 || (!before.is_empty() && before != "null" && !before.starts_with("{")) {
+                fail Error { message: "expected a standalone strategic map deletion" }
+            }
+            if before.starts_with("{") { return .Some("{}") }
+            return .None
+        }
+        if directive != "replace" {
             fail Error { message: "unsupported strategic map directive" }
         }
         let replacement = fake_object(changes)

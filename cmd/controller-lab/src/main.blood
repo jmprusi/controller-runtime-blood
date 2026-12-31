@@ -253,6 +253,18 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
             if pair.before.is_empty() { fail controller_runtime.Error { message: "expected a parent monitor" } }
             add_monitor(mut manager, mut monitors, pair.before, pair.after)?
         }
+        else if arg.starts_with("--default-label-selector=") {
+            if !manager.default_selectors.label.is_empty() || arg.len() == 25 {
+                fail controller_runtime.Error { message: "expected a single nonempty --default-label-selector" }
+            }
+            manager.default_selectors.label = arg[25..].clone()
+        }
+        else if arg.starts_with("--default-field-selector=") {
+            if !manager.default_selectors.field.is_empty() || arg.len() == 25 {
+                fail controller_runtime.Error { message: "expected a single nonempty --default-field-selector" }
+            }
+            manager.default_selectors.field = arg[25..].clone()
+        }
         else if arg.starts_with("--default-watch-bookmarks=") {
             if manager.default_enable_watch_bookmarks.is_some() { fail controller_runtime.Error { message: "duplicate --default-watch-bookmarks" } }
             manager.default_enable_watch_bookmarks = .Some(bookmark_value(arg[26..])?)

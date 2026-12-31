@@ -1,0 +1,94 @@
+namespace controller_runtime
+
+priv struct NoClientPolicy {}
+impl Reconciler for NoClientPolicy {}
+impl Managed for NoClientPolicy {
+    fn predicate(p: NoClientPolicy) -> Predicate {
+        let predicate = Predicate.operator(|_obj| true)
+        predicate.with_client = false
+        predicate.registry.controllers.push(Controller { name: "value", annotation: "example.com/value" })
+        predicate
+    }
+}
+
+test "managed client rejects a registration without a worker client before running the factory" {
+    let m = Manager.new<NoClientPolicy>()
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    m.register("plain", Registration.new("8001", target, ""), NoClientPolicy {})?
+    let called = false
+    let invalid = try m.configure_client("plain") { _ =>
+        called = true
+        ManagedClientOptions {}
+    }
+    assert invalid.is_err() && !called && m.entries[0].worker_options.is_none()
+}
+
+test "managed client configures a named worker once and rejects invalid defaults atomically" {
+    let m = Manager.requests()
+    let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+    m.register_request("primary", Registration.requests("8001", target, ""))?
+    m.register_request("other", Registration.requests("8002", target, ""))?
+    let missing = try m.configure_client("absent") { _ => ManagedClientOptions {} }
+    assert missing.is_err()
+    let bad_ns = try m.configure_client("primary") { _ =>
+        ManagedClientOptions { defaults: ClientDefaults { ns: "invalid/boundary" } }
+    }
+    let bad_owner = try m.configure_client("primary") { _ =>
+        ManagedClientOptions { defaults: ClientDefaults { field_owner: "bad\nname" } }
+    }
+    assert bad_ns.is_err() && bad_owner.is_err() && m.entries[0].worker_options.is_none()
+    let failure = try m.configure_client("primary") { _ =>
+        fail Error { message: "missing application state" }
+    }
+    assert failure.is_err() && m.entries[0].worker_options.is_none()
+    let calls = 0u64
+    m.configure_client("primary") { info =>
+        calls += 1
+        assert info.controller == "primary" && info.resource.ns == "dev"
+        assert info.keyed && !info.watching && info.workers == 1
+        ManagedClientOptions { defaults: ClientDefaults { ns: "dev", field_owner: "owned", dry_run: true } }
+    }?
+    let duplicate = try m.configure_client("primary") { _ =>
+        calls += 1
+        ManagedClientOptions {}
+    }
+    assert duplicate.is_err() && calls == 1
+    let .Some(policy) = m.entries[0].worker_options else { assert false; return }
+    assert policy.defaults.dry_run && policy.defaults.field_owner == "owned"
+    assert m.entries[1].worker_options.is_none()
+}
+
+test "managed client worker defaults survive timed handoff without changing bindings and peers" {
+    let b = Binding {
+        resource: Resource { ns: "dev", version: "v1", kind: "Pod" },
+        collection: "/api/v1/namespaces/dev/pods", legacy: false,
+        discovery: .Some(tracked_subresources()),
+        endpoint: Endpoint { authority: "local", addresses: [], token: "", config: .None },
+    }
+    b.worker_options = .Some(ManagedClientOptions {
+        defaults: ClientDefaults { ns: "dev", field_owner: "operator", dry_run: true },
+        refresh_on_miss: true, discovery_ttl_ms: 600, protobuf: .Some(true), protobuf_writes: .Some(true),
+    })
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = worker_client([b.clone()])
+        let resumed = unpark_client(park_client(move api))
+        defer ApiClient.close(move resumed)
+        assert resumed.defaults.ns == "dev" && resumed.defaults.dry_run && resumed.defaults.field_owner == "operator"
+        assert resumed.refresh_on_miss && resumed.discovery_age.ttl_ms == 600
+        assert resumed.connection.endpoint.protobuf && resumed.connection.endpoint.protobuf_writes
+        assert resumed.discovered.is_empty() && resumed.interceptors.is_empty()
+        assert !b.endpoint.protobuf && !b.endpoint.protobuf_writes
+        let rejected = try resumed.with_defaults<()>(ClientDefaults { ns: "other" }) { mut _api => assert false }
+        assert rejected.is_err()
+        resumed.with_defaults<()>(ClientDefaults { field_owner: "nested" }) { mut scoped =>
+            assert scoped.defaults.dry_run && scoped.defaults.field_owner == "nested"
+        }?
+        assert resumed.defaults.field_owner == "operator"
+        b.worker_options = .None
+        let peer = worker_client([b.clone()])
+        defer ApiClient.close(move peer)
+        assert !peer.refresh_on_miss && !scoped_defaults(peer.defaults)
+        assert !peer.connection.endpoint.protobuf && !peer.connection.endpoint.protobuf_writes
+        assert peer.discovered.contains("v1")
+    }
+}

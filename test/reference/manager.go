@@ -157,6 +157,10 @@ type Manager struct {
 	EventSeriesMS     uint64
 	EventBatchMS      uint64
 	ShareInformers    bool
+	// DefaultSelectors restrict every shared LIST/WATCH, including lazy
+	// dependencies. A kind or namespace can override either field separately.
+	// They never constrain a direct request made by a worker.
+	DefaultSelectors WatchSelectors
 	// DefaultStripManagedFields removes managedFields from shared cache
 	// feeds without a more specific transform. Live reads are unchanged.
 	DefaultStripManagedFields bool
@@ -604,7 +608,8 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 			b.api.watchRetries = m.APIWatchRetries
 			b.api.listPageSize = opts.ListPageSize
 			source := entry.sources[resource.kindKey()]
-			b.metadataOnly, b.selectors = source.metadataOnly, source.selectors
+			b.metadataOnly = source.metadataOnly
+			b.selectors = m.DefaultSelectors.overriddenBy(source.selectors)
 			b.stripManagedFields = source.stripFor(m.DefaultStripManagedFields)
 			b.noBookmarks = source.disableBookmarks(m.DefaultEnableWatchBookmarks)
 			b.transform = source.transform

@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,444 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,472 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -76,6 +76,7 @@ Go exposes [cache options and informer handles](https://pkg.go.dev/sigs.k8s.io/c
 
 - [x] Share initial lists, watches and cached data across compatible registrations. [Shared](test/conformance/informer_test.go)
 - [x] Watch all namespaces, selected namespaces, one namespace or cluster-scoped resources. [Upstream](test/integration/envtest_namespaces_test.go) · [Live](test/integration/envtest_dynamic_cluster_test.go)
+- [x] Set manager-wide cache label and field selectors. Inherit each independently through kind and namespace overrides, including dynamic feeds. [Guide](docs/cache.md#set-manager-wide-cache-selectors) · [Shared](test/conformance/cache_defaults_test.go) · [Live](test/integration/envtest_cache_defaults_test.go) · [Native](pkg/cache/watch_defaults_test.blood)
 - [x] Scope label and field selectors by kind and namespace. [Upstream](test/integration/envtest_namespace_filters_test.go)
 - [x] Combine a global fallback with per-namespace selectors and exclude explicitly configured namespaces from the global watch. [Upstream](test/integration/envtest_namespace_filters_test.go) · [Shared](test/conformance/wildcard_namespace_selectors_test.go) · [Native](pkg/cache/watch_wildcard_test.blood)
 - [x] Configure managed-field removal by default, per kind or per namespace, including explicit opt-outs. [Upstream](test/integration/envtest_namespace_transforms_test.go) · [Shared](test/conformance/namespace_transforms_test.go)
@@ -148,7 +149,8 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [x] Generate revision-aware typed operations for 39 JSON subresources in the test server, including scale and status. Deployment scale and status have live GET, PUT, merge and apply comparisons. [Inventory](test/integration/envtest_generated_builtins_test.go) · [Live](test/integration/envtest_generated_subobjects_test.go) · [Native](pkg/client/typed/typed_subresource_test.blood)
 - [x] Decode standalone JSON and registered protobuf envelopes by their own version and kind. Read unstructured objects, lists, metadata and Status, or validate stored objects against a typed binding. [Guide](docs/client.md#decode-a-detached-kubernetes-document) · [Native](pkg/runtime/wire_codec_test.blood) · [Comparison](test/wirecontract/roundtrip_test.go)
 - [x] Decode detached JSON and protobuf objects and lists into another registered version. Run source defaults before conversion and opt into list traversal. [Guide](docs/client.md#decode-into-another-registered-version) · [Upstream](test/integration/scheme_versioned_codec_test.go)
-- [ ] Supply built-in conversion and defaulting for every served Kubernetes version, custom list-level rewrites and arbitrary binary codecs.
+- [x] Run a defaulting function once on the source list, including empty lists, before conversion. Preserve item identity and validate the returned collection. [Blood](pkg/client/apiutil/scheme_list_default.blood) · [Tests](pkg/client/apiutil/scheme_list_default_test.blood)
+- [ ] Supply built-in conversion and defaulting for every served Kubernetes version and arbitrary binary codecs.
 
 ## Operator helpers
 
@@ -189,7 +191,8 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [x] Opt into ordered shutdown with a shared deadline. Join all-replica tasks before leader tasks, then stop shared caches, drain admitted webhooks and finish diagnostics before releasing a held Lease. [Shared](test/conformance/manager_shutdown_order_test.go) · [Live](test/integration/envtest_shutdown_order_test.go) · [Blood](pkg/manager/manager_shutdown_order.blood)
 - [ ] Match upstream warmup, independently managed cache and server lifetimes for every group. A controller's private cache still stops with the controller.
 - [x] Link controllers across independently authenticated clusters with per-cluster cached reads and live writes under one manager and election. [Upstream](test/integration/envtest_cluster_link_test.go) · [Blood](test/bloodclient/src/cluster_link.blood) · [Native](pkg/cluster/cluster_link_test.blood)
-- [ ] Supply arbitrary cache or client constructors and attach externally managed cluster implementations.
+- [x] Configure worker clients per registration. Supply namespace, field owner, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
+- [ ] Supply arbitrary cache or client implementations and attach externally managed clusters. A worker factory configures native clients.
 
 ## Admission and conversion webhooks
 
@@ -257,6 +260,7 @@ Compare the [fake client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Own composite list rows and scalar set members independently, with generated CRD rules and matching field selectors. [Upstream](test/integration/fake_apply_collection_test.go) · [Live](test/integration/envtest_generated_collections_test.go) · [Native](pkg/client/fake/api_fake_apply_collection_test.blood)
 - [x] Apply structural spec defaults in handwritten or generated fakes, including nullable fields and nested arrays. Compare value and ownership changes with Kubernetes. [Native](pkg/client/fake/api_fake_defaults_test.blood) · [Live](test/integration/envtest_generated_defaults_test.go)
 - [x] Replace or clear a keyed list and replace a nested map with raw `$patch` directives. Optionally keep the seeded generation fixed when spec changes. [Upstream](test/integration/fake_strategic_replace_test.go) · [Native](pkg/client/fake/api_fake_generation_test.blood)
+- [x] Delete a nested map with `$patch` and combine that change with independent list ordering, row deletion and nested replacement. [Upstream](test/integration/fake_strategic_directives_test.go) · [Native](pkg/client/fake/api_fake_strategic_delete_test.blood)
 - [ ] Model all admission defaults, system field ownership and every strategic directive in the fake.
 - [x] Share a tracker across independent fake-client sessions and tasks, including revisions, watches and isolated client wrappers. [Upstream](test/integration/fake_tracker_test.go) · [Native](pkg/client/fake/api_fake_tracker_test.blood)
 - [x] Inject scoped fake responses for typed objects, writes, status, subresources and paginated lists without changing the tracker. [Upstream](test/integration/fake_interceptor_test.go) · [Native](pkg/client/fake/api_fake_interceptor_test.blood)

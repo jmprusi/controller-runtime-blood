@@ -16,7 +16,7 @@ priv struct SchemeEntry {
     to_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
     from_hub: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
     defaults: Option<fn(ConversionItem) -> Result<str, Error>> = .None,
-    default_items: bool = false,
+    list_defaults: SchemeListDefaults = .Off,
 }
 
 /// A local table of resource kinds and pure callbacks. Conversion never

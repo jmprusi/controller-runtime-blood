@@ -1,0 +1,78 @@
+namespace controller_runtime
+
+test "cache defaults inherit independently through kind and namespace before physical sharing" {
+    let m = Manager.requests()
+    m.share_informers = true
+    m.default_selectors = WatchSelectors { label: "team=red", field: "metadata.name!=old" }
+    let pods = Resource { version: "v1", kind: "Pod", ns: "*" }
+    m.register_request("work", Registration.requests("8001", pods, "enabled=true"))?
+    m.select_watch("work", "v1", "Pod", WatchSelectors { label: "team=blue" })?
+    m.select_namespace_watch("work", "v1", "Pod", "qa", WatchSelectors { field: "metadata.name=sample" })?
+    let b = Binding {
+        resource: pods, legacy: false, collection: "/api/v1/pods",
+        endpoint: Endpoint { authority: "", token: "", addresses: [], config: .None },
+    }
+    configure_managed_binding(mut b, m, 0)
+    let entry = m.entries[0]
+    let qa = partition_filters(entry, b, "qa", "qa")
+    let fallback = partition_filters(entry, b, "*", "qa")
+    assert qa.field == "metadata.name=sample" && qa.label == "team=blue"
+    assert fallback.field == "metadata.namespace!=qa,metadata.name!=old"
+    assert watch_labels(entry.config.selector, fallback.label) == "enabled=true,team=blue"
+    assert m.default_selectors.label == "team=red" && b.selectors.field == "metadata.name!=old"
+}
+
+test "cache defaults keep live only dependencies separate and reject static bypass in either order" {
+    let m = Manager.requests()
+    m.share_informers = true
+    let pods = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    m.register_request("work", Registration.requests("8001", pods, ""))?
+    m.default_selectors.label = "app=web"
+    m.bypass_cache("work", "v1", "ConfigMap")?
+    validate_default_selectors(m)?
+    assert (try m.bypass_static_cache("work", "v1", "Pod")).is_err()
+    m.default_selectors.label = ""
+    m.bypass_static_cache("work", "v1", "Pod")?
+    m.default_selectors.field = "metadata.name!=old"
+    assert (try validate_default_selectors(m)).is_err()
+}
+
+test "cache defaults share equivalent explicit informer handles and isolate different filters" {
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, reader_item("root", "1", "null"))?
+    defer close_feeds(move feeds)
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    feeds.dynamic.default_selectors = WatchSelectors { label: "team=red", field: "metadata.name!=old" }
+    feeds.dynamic.options.push([])
+    feeds.dynamic.options.push([WatchSource { resource: resource.clone(), dynamic: true,
+        options: WatchOptions { selectors: WatchSelectors { label: "team=red" } } }])
+    let a = CacheReader { feeds, id: 0 }
+    let b = CacheReader { feeds, id: 1 }
+    let _ = {
+        let left = a.acquire_informer(resource)?
+        defer CacheInformer.close(move left)
+        let right = b.acquire_informer(resource)?
+        defer CacheInformer.close(move right)
+        assert left.index == right.index && dynamic_request(feeds, 1).is_none()
+        let _ = dynamic_publish(feeds, 0, 1, .Replace { items: [] })?
+        assert left.has_synced() && right.has_synced()
+    }
+    // Same transport, resource and namespace, but the second registration
+    // now asks for an independent label filter.
+    feeds.dynamic.options[1][0].options.selectors.label = "team=blue"
+    let left = CacheReader { feeds, id: 0 }.acquire_informer(resource)?
+    defer CacheInformer.close(move left)
+    let right = CacheReader { feeds, id: 1 }.acquire_informer(resource)?
+    defer CacheInformer.close(move right)
+    assert left.index != right.index && dynamic_request(feeds, 1).is_some()
+}
+
+test "cache defaults exclude filtered dynamic sources from write confirmation" {
+    let lifecycle = new_lifecycle(1)
+    let feeds = consistent_dynamic_feeds(lifecycle, reader_item("root", "1", "null"))?
+    defer close_feeds(move feeds)
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    assert dynamic_barrier_enabled(feeds, 0, resource)
+    feeds.dynamic.default_selectors.label = "team=red"
+    assert !dynamic_barrier_enabled(feeds, 0, resource)
+}

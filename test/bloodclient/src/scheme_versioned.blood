@@ -35,16 +35,57 @@ priv fn deployment_conversion(item: controller_runtime.ConversionItem) -> Result
     .Ok(move raw)
 }
 
-priv fn scheme_versioned(data: [u8]) needs { std.sys.Stdio }
+priv fn deployment_collection(item: controller_runtime.ConversionItem)
+    -> str from {} fails { controller_runtime.Error, std.json.Bad } {
+    let list = controller_runtime.Unstructured.new(item.raw)?
+    let token = list.nested_string(["metadata", "continue"])? ?? ""
+    list.set_nested_json(["metadata", "continue"], std.json.encode("$token/custom"))?
+    let rows = std.json.Cursor.new(item.raw).field("items")?
+    if rows.kind()? is .Null { return list.raw() }
+    let items = Vec.new<str>()
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        let raw = std.bytes.to_str(row.raw()?) ?? fail controller_runtime.Error { message: "expected JSON row" }
+        let obj = controller_runtime.Unstructured.new(raw)?
+        if obj.nested_i64(["spec", "replicas"])?.is_none() {
+            obj.set_nested_json(["spec", "replicas"], "7")?
+        }
+        let value = deployment_fields(controller_runtime.ConversionItem {
+            source: item.source.clone(), target: item.target.clone(), raw: obj.raw(),
+        }, false)?
+        items.push(move value)
+    }
+    let values = std.text.join(items, ",")
+    list.set_nested_json(["items"], "[$values]")?
+    list.raw()
+}
+
+priv fn deployment_list_default(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    let raw = deployment_collection(item) ?? return .Err(controller_runtime.Error { message: "list default failed" })
+    .Ok(move raw)
+}
+
+priv fn unexpected_list_default(item: controller_runtime.ConversionItem) -> Result<str, controller_runtime.Error> {
+    .Err(controller_runtime.Error { message: "unexpected list default for ${item.source}" })
+}
+
+priv fn scheme_versioned(data: [u8], mode: str) needs { std.sys.Stdio }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let scheme = controller_runtime.Scheme.new()
     let deployment = controller_runtime.SchemeType { version: "apps/v1", kind: "Deployment", namespaced: true }
     scheme.register_hub(deployment, .None)?
     scheme.set_default(deployment.version, deployment.kind, deployment_defaults)?
+    if !mode.is_empty() { scheme.set_list_default(deployment.version, deployment.kind, unexpected_list_default)? }
     deployment.version = "apps/v1beta1"
+    if mode == "custom-kind" { deployment.list_kind = "Inventory" }
     scheme.register_spoke(deployment, .None, deployment_conversion, |item| Result.Ok(item.raw.clone()))?
     scheme.set_default(deployment.version, deployment.kind, deployment_defaults)?
     scheme.default_items(deployment.version, deployment.kind)?
+    if !mode.is_empty() {
+        scheme.set_list_default(deployment.version, deployment.kind, unexpected_list_default)?
+        scheme.set_list_default(deployment.version, deployment.kind, deployment_list_default)?
+        if mode == "items-last" { scheme.default_items(deployment.version, deployment.kind)? }
+    }
     let obj = scheme.decode_versioned(data, "apps/v1", 8388608)?
     std.sys.Stdio.write_out(obj.raw())?
 }

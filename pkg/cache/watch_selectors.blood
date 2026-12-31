@@ -8,6 +8,34 @@ pub struct WatchSelectors {
     pub field: str = "",
 }
 
+priv fn filtered_watch(filters: WatchSelectors) -> bool {
+    !filters.label.is_empty() || !filters.field.is_empty()
+}
+
+// Each dimension falls through independently: namespace, kind, manager.
+// The registration's own root label is added separately by watch_labels.
+priv fn effective_selectors(defaults: WatchSelectors, local: WatchSelectors) -> WatchSelectors from {} {
+    WatchSelectors {
+        label: if local.label.is_empty() { defaults.label.clone() } else { local.label.clone() },
+        field: if local.field.is_empty() { defaults.field.clone() } else { local.field.clone() },
+    }
+}
+
+priv fn validate_default_selectors<R: Reconciler + Managed + std.Shareable>(m: Manager<R>) fails { Error } {
+    if !filtered_watch(m.default_selectors) { return }
+    if !m.share_informers { fail Error { message: "default selectors require shared informers" } }
+    validate_selectors(m.default_selectors)?
+    // Public defaults may have been set after registration. Static bypass
+    // promises a complete, unfiltered collection. Dynamic bypass is live only.
+    for entry in m.entries {
+        for source in entry.sources {
+            if source.options.bypass && !source.dynamic {
+                fail Error { message: "controller ${entry.name}: static bypass conflicts with default selectors" }
+            }
+        }
+    }
+}
+
 // Field values support exactly three escape sequences. An empty value is
 // valid, but empty terms, malformed paths and raw equals in a value are not.
 priv fn valid_field_selector(raw: str) -> bool {

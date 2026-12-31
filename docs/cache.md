@@ -2,6 +2,7 @@
 
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
+- [Set manager-wide cache selectors](#set-manager-wide-cache-selectors)
 - [Filter what Kubernetes sends](#filter-what-kubernetes-sends)
 - [Choose projections and bookmarks per namespace](#choose-projections-and-bookmarks-per-namespace)
 - [Map changes by field value](#map-changes-by-field-value)
@@ -36,6 +37,47 @@ label selector uses a separate stream. Each subscriber has room for 128
 updates. If a dispatcher falls behind and fills that buffer, the producer
 waits so it can deliver every update in order. A slow worker can keep
 working while the dispatcher receives updates.
+
+## Set manager-wide cache selectors
+
+Use `Manager.default_selectors` or `ctrl.Options.default_selectors` to
+filter shared informer traffic. This example caches resources labelled
+`team=blue` and omits the object named `hold`.
+
+```blood
+let manager = ctrl.new_manager(ctrl.Options {
+    default_selectors: controller_runtime.WatchSelectors {
+        label: "team=blue", field: "metadata.name!=hold",
+    },
+})?
+```
+
+The label and field selectors inherit independently. For each one,
+first use a namespace override, then the per-kind selector, then the
+manager default. An empty value inherits. There is no explicit clear
+operation. A root registration's own label constraint still applies.
+Wildcard feeds exclude namespaces served by their own physical watches.
+
+```sh
+.build/controller-lab manager 8001 --watch --cache --share-informers \
+  --controller=messages,lab.example/v1,Person,dev,message \
+  --map=messages,v1,ConfigMap,metadata.name,spec.configName \
+  --default-label-selector=team=blue \
+  '--default-field-selector=metadata.name!=hold' \
+  --watch-label-selector=messages,v1,ConfigMap,team=green
+```
+
+Here the Person watch selects blue and the ConfigMap watch selects green.
+Both omit `hold`. A field selector must be valid for every kind that
+inherits it. Selectors apply to paged and streaming snapshots, watches
+and relists. Direct GETs and mutations keep their original scope.
+Choose the cache defaults before starting the manager.
+
+Filtered dynamic watches cannot confirm every write. Dynamic dependencies
+that bypass the cache still use a live client. The manager rejects a
+static cache bypass combined with default selectors. The [shared tests](../test/conformance/cache_defaults_test.go)
+and [upstream comparison](../test/integration/envtest_cache_defaults_test.go)
+cover independent inheritance, watch sharing and reads of excluded objects.
 
 ## Filter what Kubernetes sends
 

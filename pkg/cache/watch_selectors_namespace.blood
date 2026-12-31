@@ -12,10 +12,7 @@ priv fn namespace_filters<R: Reconciler + Managed + std.Shareable>(entry: Entry<
     if entry.namespace_selectors.is_empty() { return defaults.clone() }
     let key = namespace_selector_key(resource, ns)
     let .Some(local) = entry.namespace_selectors.get_view(key) else { return defaults.clone() }
-    WatchSelectors {
-        label: if local.label.is_empty() { defaults.label.clone() } else { local.label.clone() },
-        field: if local.field.is_empty() { defaults.field.clone() } else { local.field.clone() },
-    }
+    effective_selectors(defaults, local)
 }
 
 /// Override the label or field filter for one namespace of a selected or

@@ -36,6 +36,10 @@ provide { Notes } { controller_runtime.Manager.serve_operators(move manager, "0"
 ```
 
 [Manager options](manager.blood) default to `.Watch` with shared informers.
+Set `default_selectors` to a `controller_runtime.WatchSelectors` value
+to filter shared cache traffic by label or field. Read about
+[selector precedence](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/cache.md#set-manager-wide-cache-selectors)
+before overriding individual kinds and namespaces.
 Set `mode: .Once` to list, reconcile and exit. Watch-specific settings and
 leader election are rejected in that mode. Each builder can be completed
 only once. The [tests](config_test.blood) show both modes and their

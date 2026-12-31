@@ -67,6 +67,7 @@ type dynamicSource struct {
 }
 
 type dynamicRegistry struct {
+	defaultSelectors WatchSelectors
 	defaultStrip     bool
 	defaultBookmarks *bool
 	waitMetrics      *consistencyMetrics
@@ -122,8 +123,9 @@ func (r *CacheReader) forRoot(obj *Object) *CacheReader {
 func (d *dynamicRegistry) key(id int, resource Resource) sourceKey {
 	key := d.keys[id]
 	source := d.options[id][resource.kindKey()]
-	key.resource, key.collection, key.selector = resource, "", source.selectors.Label
-	key.fieldSelector, key.metadataOnly = source.selectors.Field, source.metadataOnly
+	filters := d.defaultSelectors.overriddenBy(source.selectors)
+	key.resource, key.collection, key.selector = resource, "", filters.Label
+	key.fieldSelector, key.metadataOnly = filters.Field, source.metadataOnly
 	key.stripManagedFields = source.stripFor(d.defaultStrip)
 	key.noBookmarks = source.disableBookmarks(d.defaultBookmarks)
 	key.transform = source.transform

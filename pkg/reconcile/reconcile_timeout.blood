@@ -14,16 +14,16 @@ priv fn close_timed(move state: TimedClient) needs { std.sys.Net, std.sys.Poll }
     close_session(move session)
 }
 
-priv fn timed_callback<R: Reconciler, M: Managed>(owner: std.sync.Mutex<Option<TimedClient>>,
+priv fn timed_callback<R: Reconciler, M: Managed + std.Shareable>(owner: std.sync.Mutex<Option<TimedClient>>,
     binding: Binding, observer: Observer, keyed: bool, job: Job, r: R, managed: M, with_client: bool, context: Option<ReconcileContext>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator, Requests } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } {
     let .Some(local) = move owner.with { mut item => item.take() } else { assert false; return }
     let TimedClient { session, .. } = move local
     let api = unpark_client(move session)
     api.log_context = context.clone()
     if with_client { api.observer = .Some(observer) }
     let operator: Option<Predicate> = if with_client { Option.Some(managed.predicate()) } else { Option.None }
-    let completed = run_attempt(mut api, binding, observer, keyed, job, r, operator, true)
+    let completed = managed_attempt(mut api, binding, observer, keyed, job, r, managed, operator, true)
     let local = TimedClient { session: park_client(move api), completed: .Some(move completed) }
     let old = owner.with { mut item => std.mem.replace(mut item, .Some(move local)) }
     if move old is .Some(stale) { close_timed(move stale); assert false }

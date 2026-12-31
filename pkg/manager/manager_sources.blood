@@ -35,6 +35,14 @@ priv fn configure_binding(mut binding: Binding, sources: Vec<WatchSource>, defau
     } else { binding.strip_managed_fields = default_strip }
 }
 
+priv fn configure_managed_binding<R: Reconciler + Managed + std.Shareable>(mut binding: Binding, m: Manager<R>, id: u64) {
+    binding.bookmarks = m.default_enable_watch_bookmarks ?? true
+    configure_binding(mut binding, m.entries[id].sources, m.default_strip_managed_fields)
+    if filtered_watch(m.default_selectors) {
+        binding.selectors = effective_selectors(m.default_selectors, binding.selectors)
+    }
+}
+
 priv fn watches_kind<R: Reconciler + Managed + std.Shareable>(entry: Entry<R>, resource: Resource) -> bool {
     static_resource(entry, resource).is_some()
 }
@@ -108,6 +116,9 @@ priv fn configure_source<R: Reconciler + Managed + std.Shareable>(mut m: Manager
             fail Error { message: "controller $name: cache bypass requires a worker API client" }
         }
         if options.bypass && !dynamic {
+            if filtered_watch(m.default_selectors) {
+                fail Error { message: "controller $name: static bypass conflicts with default selectors" }
+            }
             if same_kind(config.resource, resource) && !config.selector.is_empty() {
                 fail Error { message: "controller $name: static bypass conflicts with root selector" }
             }

@@ -65,6 +65,7 @@ priv linear struct DynamicState {
 }
 
 priv struct DynamicRegistry {
+    default_selectors: WatchSelectors = WatchSelectors {},
     default_strip: bool = false,
     default_bookmarks: bool = true,
     keys: Vec<FeedKey>,
@@ -195,6 +196,12 @@ priv fn dynamic_options(registry: DynamicRegistry, id: u64, resource: Resource)
     watch_options(registry.options[id], resource)
 }
 
+// Compare the effective filters without cloning strings while the registry
+// lock is held. An explicit copy of the default can share the same feed.
+priv fn same_selector(a: str, b: str, fallback: str) -> bool {
+    a == b || (a.is_empty() && b == fallback) || (b.is_empty() && a == fallback)
+}
+
 priv fn same_watch_options(registry: DynamicRegistry, a: u64, b: u64, resource: Resource) -> bool {
     let left = dynamic_options(registry, a, resource)
     let right = dynamic_options(registry, b, resource)
@@ -205,7 +212,9 @@ priv fn same_watch_options(registry: DynamicRegistry, a: u64, b: u64, resource: 
     x.cluster == y.cluster && x.metadata_only == y.metadata_only &&
         (x.bookmarks ?? registry.default_bookmarks) == (y.bookmarks ?? registry.default_bookmarks) &&
         effective_strip(x, registry.default_strip) == effective_strip(y, registry.default_strip) &&
-        x.selectors == y.selectors && transform_identity(x.transform, a) == transform_identity(y.transform, b)
+        same_selector(x.selectors.label, y.selectors.label, registry.default_selectors.label) &&
+        same_selector(x.selectors.field, y.selectors.field, registry.default_selectors.field) &&
+        transform_identity(x.transform, a) == transform_identity(y.transform, b)
 }
 
 // Pin only for a successful watch on the current invocation. Retiring

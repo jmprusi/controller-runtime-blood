@@ -297,6 +297,7 @@ func (m Manager) startFeeds(ctx context.Context, bindings [][]*Binding, health *
 			}
 			dynamic = newDynamicRegistry(ctx, keys, &health.pending)
 			dynamic.defaultStrip = m.DefaultStripManagedFields
+			dynamic.defaultSelectors = m.DefaultSelectors
 			dynamic.defaultBookmarks = m.DefaultEnableWatchBookmarks
 			dynamic.consistent = m.ReadYourWrites
 			dynamic.waitMetrics = health.consistency

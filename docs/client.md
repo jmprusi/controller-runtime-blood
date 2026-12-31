@@ -165,8 +165,19 @@ scheme.default_items("apps/v1beta1", "Deployment")?
 let current = scheme.decode_versioned(data, "apps/v1", 8388608)?
 ```
 
-Without `default_items`, list conversion leaves item defaults alone.
-Conversion retains list metadata, pagination, order and omissions of
+For a rule that needs the whole collection, call
+`scheme.set_list_default("apps/v1beta1", "Deployment", deployment_list_default)?`.
+The hook takes a `ConversionItem` and returns `Result<str, controller_runtime.Error>`.
+It runs once on the decoded list before any item changes version, even
+when `items` is empty or null. Both version fields refer to the source.
+The hook may edit list metadata and item content. It must keep the list
+type, null or array shape, item count and the type fields and metadata
+at each position. Anonymous items with identical metadata cannot be
+distinguished by this check.
+
+The last call to `set_list_default` or `default_items` for the source
+item type wins. Without either, lists skip defaulting. Subsequent
+conversion retains list metadata, pagination, order and omissions of
 item `apiVersion` or `kind`. An unexpected item type rejects the whole
 document. The size limit applies to the input, decoded JSON and output,
 up to 64 MiB. This API operates on detached documents. It leaves network
@@ -174,7 +185,7 @@ reads and other decoding methods unchanged.
 
 The [example](../test/bloodclient/src/scheme_versioned.blood) and
 [paired tests](../test/integration/scheme_versioned_codec_test.go) cover
-both encodings and both list defaulting modes.
+both encodings, the two list hooks and a custom JSON list kind.
 
 ## Send protobuf creates and updates
 
@@ -345,6 +356,9 @@ The [read](../test/conformance/api_request_retries_test.go) and
 headers, token and certificate changes, cancellation and request identity.
 
 ## Scope client defaults
+
+Use a [manager client factory](manager.md#configure-a-controllers-worker-clients)
+to apply these defaults to every worker of a named controller.
 
 Use `with_defaults` to set a namespace, field owner or dry-run policy for
 a block of calls. This example asks the API server to evaluate an apply

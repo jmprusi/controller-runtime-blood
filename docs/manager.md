@@ -85,6 +85,50 @@ must also accept the event. Inspect `ObjectEvent.delete_state_unknown`
 still update the cache and indexes, so a later accepted event routes from
 the most recent state. See the [live routing test](../test/integration/envtest_request_map_test.go).
 
+## Configure a controller's worker clients
+
+Call [`configure_client`](../pkg/manager/client_factory.blood) after
+registering a controller and before starting the manager. The factory
+runs once for that registration. It receives the name, primary resource,
+worker count and watch and key modes. Each worker gets its own client.
+The client keeps the chosen settings across timed attempts.
+
+```blood
+manager.configure_client("messages") { info =>
+    controller_runtime.ManagedClientOptions {
+        defaults: controller_runtime.ClientDefaults {
+            ns: "dev", field_owner: info.controller.clone(), dry_run: true,
+        },
+        refresh_on_miss: true,
+    }
+}?
+```
+
+An explicit field owner overrides the default. Dry run remains enabled in
+nested scopes. Named requests outside the selected namespace fail before
+the object request. See [client defaults](client.md#scope-client-defaults)
+for LIST, delete and cluster-scoped behavior. Use `discovery_ttl_ms` to
+refresh worker discovery and `protobuf` or `protobuf_writes` to override
+the registration's format for worker calls.
+
+To supply a client operation handler, implement `Managed.client_operation`
+on your policy and set `intercept: true` in the factory. The hook receives
+a detached object request or one LIST page after defaults and validation.
+It can delegate, reject or supply a [validated reply](client.md#supply-a-response-for-an-object-operation).
+A scoped operation interceptor runs first. An enabled hook without an
+implementation rejects object operations. Handlers run concurrently across
+workers. Avoid blocking on unrelated work or exposing request bodies in logs.
+
+These settings apply to the API client passed to the reconciler. Informer
+traffic, cache reads, linked cluster clients, background tasks and leader
+election keep their own settings. Use Kubernetes RBAC to enforce permissions.
+In particular, setting a worker namespace does not restrict its cache reader.
+
+The [complete example](../test/bloodclient/src/managed_client.blood) uses
+two workers. The [paired HTTP test](../test/integration/managed_client_test.go)
+checks each request. The [local Kubernetes comparison](../test/integration/envtest_managed_client_test.go)
+checks that dry-run patches leave stored values and revisions unchanged.
+
 ## Work across two clusters
 
 Register each watched resource with its own `Registration` and kubeconfig.

@@ -1,0 +1,49 @@
+namespace controller_runtime
+
+/// Detached registration inputs. A factory never receives credentials or a
+/// mutable reference to the manager, cache or transport.
+pub struct ManagedClientInfo {
+    pub controller: str,
+    pub resource: Resource,
+    pub keyed: bool,
+    pub watching: bool,
+    pub workers: u64,
+}
+
+/// Application defaults and optional dispatch through Managed.client_operation.
+/// The callback receives the post-default operation on the worker client.
+pub struct ManagedClientOptions {
+    pub defaults: ClientDefaults = ClientDefaults {},
+    pub intercept: bool = false,
+    pub refresh_on_miss: bool = false,
+    pub discovery_ttl_ms: u64 = 0,
+    pub protobuf: Option<bool> = .None,
+    pub protobuf_writes: Option<bool> = .None,
+}
+
+/// Configure one registration after registering it and before starting
+/// the manager. Build once and copy the result into each independent
+/// worker connection. Informers, cluster grants, leader election and
+/// manager tasks retain their own settings. This policy does not constrain
+/// cache reads or change the credentials a registration can access.
+pub fn Manager.configure_client<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    build: ManagedClientInfo -> ManagedClientOptions from {} fails E) fails { Error, E } {
+    let i = link_index(m, name)?
+    let entry = m.entries[i]
+    if entry.worker_options.is_some() { fail Error { message: "duplicate managed client factory" } }
+    if !entry.reconciler.predicate().with_client { fail Error { message: "registration has no worker client" } }
+    let config = entry.config
+    let options = build(ManagedClientInfo { controller: entry.name.clone(), resource: config.resource.clone(),
+        keyed: config.keyed, watching: config.watching, workers: config.workers })?
+    let _ = merged_client_defaults(ClientDefaults {}, options.defaults)?
+    m.entries[i].worker_options = .Some(move options)
+}
+
+priv fn apply_worker_options(mut api: ApiClient, binding: Binding) {
+    let .Some(options) = binding.worker_options else { return }
+    api.defaults = options.defaults.clone()
+    api.set_refresh_on_miss(options.refresh_on_miss)
+    api.set_discovery_ttl(options.discovery_ttl_ms)
+    if options.protobuf is .Some(enabled) { api.use_protobuf(enabled) }
+    if options.protobuf_writes is .Some(enabled) { api.use_protobuf_writes(enabled) }
+}

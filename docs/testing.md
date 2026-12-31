@@ -10,13 +10,13 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,444 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 968 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,472 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 981 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 125 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 620 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 138 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 622 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 247 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Examples and offline integration | 278 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
 | Last full local API server run | 532 | 529 Kubernetes cases including 40 protobuf checks, plus two queue checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
@@ -152,6 +152,7 @@ nor client needs curl at runtime.
 | `make test-operator` | Exercise finalizers, child ownership, conditions, status conflicts, election and recovery on both hosts |
 | `make test-greeting` | Build and test the standalone Blood operator and check an offline export |
 | `make test-kubeconfig` | Check explicit kubeconfigs, proxy tunnels, client certificates and watch rotation |
+| `make test-managed-client` | Compare worker defaults, dry-run patches and operation hooks with an upstream manager and a disposable API server |
 | `make test-cluster-links` | Run the linked cache and client tests plus the two-cluster replication comparison |
 | `make test-http2` | Require negotiated HTTP/2 for discovery, bounded transfers, watch streams, Pod logs and manager operations |
 | `make test-assignments` | Check shared-cache projection, typed keys, worker conflicts and shutdown |
@@ -168,7 +169,7 @@ nor client needs curl at runtime.
 | `make test-metrics-tls` | Check dedicated HTTPS metrics, client certificates, rotation and delegated scrape permissions |
 | `make test-webhook` | Test admission, conversion, Service identity, Secret rotation, standby and shutdown over native TLS |
 | `make test-webhookcert` | Verify offline certificate issuance, permissions, expiry and Service DNS names |
-| `make test-selectors` | Check server filters, per-controller notifications and set-based cache selectors |
+| `make test-selectors` | Check manager, kind and namespace defaults, server filters, per-controller notifications and local cache selectors |
 | `make test-package` | Rebuild both archives and compile the extracted SDK without fetching dependencies |
 | `make test-native-envtest` | Run a Blood-managed control plane, CRD installation and shutdown checks |
 | `make test-envtest` | Start disposable local kube-apiserver and etcd processes for the upstream and project tests |
