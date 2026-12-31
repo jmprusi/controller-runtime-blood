@@ -669,3 +669,38 @@ The [live test](../test/integration/envtest_queue_driver_test.go) holds one work
 sends shards 1, 2, 2, 3 and observes 3, 2, 1 at the API server. One HTTP 500
 produces a single retry of shard 1. It also checks cancellation while the
 worker is waiting.
+
+### Concurrent typed queues
+
+Use a [concurrent driver](../pkg/workqueue/concurrent_driver.blood) when each
+worker should claim its own key. Register the source with
+`plan.complete_typed_concurrent<K>(mut manager, controller)?` or
+`manager.register_typed_concurrent<K>(name, move source, controller)?`.
+Keep the same projection and channel. Create one queue per manager run
+in the leader runnable.
+
+```blood
+let queue = controller_runtime.workqueue.ConcurrentQueue.new<str>()
+defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+route.run_managed_concurrent_with_context(api, input, name, queue) { key, logger =>
+    reconcile(key, logger)
+}?
+```
+
+`run_managed_concurrent` takes a key-only callback. Use the context variant
+above for manager values, a reconcile ID and application logs. A pooled
+HTTP session has no manager scope. The [live example](../test/bloodclient/src/live_concurrent_driver.blood)
+gets its namespace from the callback and borrows one client per request.
+For standalone workers, call `controller.run_concurrent(input, queue, callback)?`.
+
+The controller applies `workers` and `reconcile_timeout_ms`. The queue owns
+capacity, deduplication, delayed work and rate limiting. This interface
+ignores event priority, server retry hints and the controller's retry budget.
+Use the dispatcher-owned factory above if you need those controls.
+
+Keep the input open during the run. Cancel the enclosing task to stop.
+The driver must wake every blocked call on shutdown. Workers return each
+claimed key exactly once before the runnable exits. Cancellation may leave
+pending work unprocessed. The [shutdown test](../test/integration/envtest_concurrent_driver_test.go)
+holds two API reads open and verifies that both disconnect without starting
+a third request.

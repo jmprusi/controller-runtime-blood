@@ -35,6 +35,13 @@ func (event TypedEvent[K]) projected(ctx context.Context) TypedEvent[K] {
 func RegisterTyped[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
 	project func(Request, *Object) (TypedEvent[K], bool, error),
 	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error)) error {
+	return registerTyped(m, name, resource, cfg, project, handler, runTyped[K])
+}
+
+func registerTyped[K comparable](m *Manager, name string, resource Resource, cfg TypedController,
+	project func(Request, *Object) (TypedEvent[K], bool, error),
+	handler func(context.Context, K, *OperatorClient) (reconcile.Result, error),
+	dispatch func(context.Context, TypedController, <-chan TypedEvent[K], reconcile.TypedReconciler[K], *controllerMetrics) (TypedReport, error)) error {
 	if m == nil || !m.ShareInformers || !m.Options.Watch || !m.Options.Cache {
 		return errors.New("typed registration requires shared watched caches")
 	}
@@ -78,7 +85,7 @@ func RegisterTyped[K comparable](m *Manager, name string, resource Resource, cfg
 		if metrics != nil {
 			defer metrics.queue.retire()
 		}
-		_, err := runTyped(ctx, cfg, ctx.Value(key).(chan TypedEvent[K]), reconciler, metrics)
+		_, err := dispatch(ctx, cfg, ctx.Value(key).(chan TypedEvent[K]), reconciler, metrics)
 		return err
 	}
 

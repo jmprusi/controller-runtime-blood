@@ -1,0 +1,36 @@
+namespace controller_runtime.workqueue
+
+/// A queue shared by a source and concurrent typed workers. Implementations
+/// own scheduling, capacity, per-key rate history and duplicate suppression.
+/// All methods may run concurrently. Never return the same key to another
+/// worker before queue_done. A dirty key becomes available again on Done.
+///
+/// queue_get returns an owned key or None on shutdown. The controller masks
+/// task cancellation during Get, so queue_shut_down must wake every blocked
+/// Get and any blocked producers. Shutdown must not wait for Done. Other
+/// operations should be bounded and tolerate racing shutdown. The owner
+/// releases storage after the controller returns and all callers have joined.
+pub trait ConcurrentDriver<K> {
+    /// Number of ready keys. Excludes delayed and running work.
+    fn queue_len(q: Self) -> u64;
+    fn queue_add(q: Self, key: K);
+    fn queue_get(q: Self) -> Option<K> from {};
+    fn queue_done(q: Self, key: K) -> bool;
+    fn queue_forget(q: Self, key: K);
+    fn queue_add_after(q: Self, key: K, delay_ms: u64);
+    fn queue_add_rate_limited(q: Self, key: K);
+    fn queue_shutting_down(q: Self) -> bool;
+    fn queue_shut_down(q: Self);
+}
+
+impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for ConcurrentQueue<K> {
+    fn queue_len(q: ConcurrentQueue<K>) -> u64 { q.len() }
+    fn queue_add(q: ConcurrentQueue<K>, key: K) { q.add(key) }
+    fn queue_get(q: ConcurrentQueue<K>) -> Option<K> { q.get() ?? .None }
+    fn queue_done(q: ConcurrentQueue<K>, key: K) -> bool { q.done(key) }
+    fn queue_forget(q: ConcurrentQueue<K>, key: K) { q.forget(key) }
+    fn queue_add_after(q: ConcurrentQueue<K>, key: K, delay_ms: u64) { q.add_after(key, delay_ms) }
+    fn queue_add_rate_limited(q: ConcurrentQueue<K>, key: K) { q.add_rate_limited(key) }
+    fn queue_shutting_down(q: ConcurrentQueue<K>) -> bool { q.shutting_down() }
+    fn queue_shut_down(q: ConcurrentQueue<K>) { q.shut_down() }
+}

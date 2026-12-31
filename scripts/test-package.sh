@@ -56,7 +56,7 @@ cd "$work/solo/workqueue"
 
 cd "$sdk/app"
 "$compiler" check --db "$work/isolated.db"
-"$compiler" test --db "$work/isolated.db" -k "minimal controller" -k "ctrl " -k "native fixture" -k "protobuf"
+"$compiler" test --db "$work/isolated.db" -k "minimal controller" -k "ctrl " -k "native fixture" -k "protobuf" -k "concurrent typed workers"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"
 code=0
 "$work/minimal" 2>"$work/usage" || code=$?

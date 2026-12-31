@@ -96,12 +96,9 @@ priv fn run_driver<K: Eq + std.Hash + std.Clone + std.Portable, Q>(
                     loop {
                         let item = jobs.recv() ?? break
                         if token.is_cancelled() { break }
-                        let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
-                        let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
-                        let (outcome, expired) = timed_typed(config.reconcile_timeout_ms) {
-                            typed_outcome(callback(item.key))
+                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, false, callback) {
+                            _key, _logger => Result.Ok(ReconcileResult {})
                         }
-                        if observer is .Some(o) { report_typed(o, outcome, started, expired, context) }
                         if completions.send(TypedCompletion { item, outcome }).is_err() { break }
                     }
                 }

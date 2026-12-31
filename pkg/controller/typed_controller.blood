@@ -256,14 +256,7 @@ priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: T
                     loop {
                         let item = jobs.recv() ?? break
                         if token.is_cancelled() { break }
-                        let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
-                        let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
-                        let logger = ReconcileLogger { observer, info: context }
-                        let (outcome, expired) = timed_typed(config.reconcile_timeout_ms) {
-                            if contextual { typed_outcome(with_context(item.key, logger)) }
-                            else { typed_outcome(callback(item.key)) }
-                        }
-                        if observer is .Some(o) { report_typed(o, outcome, started, expired, context) }
+                        let outcome = typed_attempt(item.key, config.reconcile_timeout_ms, observer, contextual, callback, with_context)
                         if completions.send(TypedCompletion { item, outcome }).is_err() { break }
                     }
                 }
@@ -279,4 +272,21 @@ priv fn run_typed_workers<K: Eq + std.Hash + std.Clone + std.Portable>(config: T
         }
         result?
     }
+}
+
+// Use the same attempt identity, deadline, metrics and logger with every
+// queue. The key stays opaque to both telemetry and the manager context.
+priv fn typed_attempt<K>(key: K, timeout: u64, observer: Option<view Observer>, contextual: bool,
+    callback: K -> Result<ReconcileResult, Error>,
+    with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>) -> TypedOutcome from {}
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let started = if observer is .Some(o) { start_attempt(o) } else { 0u64 }
+    let context = if observer is .Some(o) { start_attempt_log(o, "", "", started) } else { Option.None<ReconcileContext> }
+    let logger = ReconcileLogger { observer, info: context }
+    let (outcome, expired) = timed_typed(timeout) {
+        if contextual { typed_outcome(with_context(key, logger)) }
+        else { typed_outcome(callback(key)) }
+    }
+    if observer is .Some(o) { report_typed(o, outcome, started, expired, context) }
+    outcome
 }

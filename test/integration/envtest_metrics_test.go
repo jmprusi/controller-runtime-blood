@@ -3,8 +3,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -99,8 +101,13 @@ func readPrometheus(t *testing.T, client *http.Client, address string) (map[stri
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("metrics HTTP %d", resp.StatusCode)
 	}
+	// Consume the entire response under the HTTP deadline. Parsing the
+	// process-wide registry can be expensive in a long race-instrumented
+	// suite and must not consume the time left for network reads.
+	body, err := io.ReadAll(resp.Body)
+	checkAPI(t, err)
 	parser := expfmt.NewTextParser(model.LegacyValidation)
-	all, err := parser.TextToMetricFamilies(resp.Body)
+	all, err := parser.TextToMetricFamilies(bytes.NewReader(body))
 	checkAPI(t, err)
 	return all, true
 }

@@ -45,6 +45,17 @@ implements `Eq`, `std.Hash` and `ConcurrentKey.owned_key`. See the
 [concurrency tests](concurrent_queue_test.blood) for task scopes, colliding
 keys, cancellation and a 10,000-key example.
 
+## Concurrent queue drivers
+
+`ConcurrentQueue<K>` implements [ConcurrentDriver](concurrent_driver.blood).
+Pass it to `TypedController.run_concurrent` or to a managed typed route.
+An application can implement the trait to store and schedule its own work.
+The source and workers call the driver concurrently. Keep each claimed key
+exclusive until `queue_done` and coalesce intervening offers. Wake blocked
+calls from `queue_shut_down` without waiting for workers to finish.
+Report only ready keys from `queue_len`. Exclude running and delayed work.
+The caller owns the queue and releases its storage after all workers join.
+
 ## Single dispatcher
 
 The [queue](queue.blood) coalesces repeated events. If an event arrives

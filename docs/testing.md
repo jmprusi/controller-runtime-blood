@@ -11,13 +11,13 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 | Check | Result | What the check covers |
 | --- | ---: | --- |
 | [Shared contract](../test/conformance/) | 4,281 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 888 | Native tests with the verdict cache disabled |
+| Blood workspace | 895 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 74 | Offline application, manager configuration, test fixture and protobuf checks |
-| [Go reference](../test/reference/) | 594 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 81 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 597 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 204 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Local API server suite | 505 | 502 Kubernetes cases including 32 protobuf checks, plus two queue checks and a certificate check |
+| Examples and offline integration | 206 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Local API server suite | 507 | 504 Kubernetes cases including 32 protobuf checks, plus two queue checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -86,7 +86,7 @@ Run `make verify-blood` to check the native workspace, generated bindings,
 standalone example, documentation and packages without Go. Use `make test-live-blood` to add the minimal operator and a two-version CRD on a
 disposable API server. The [comparison harness](../test/) is separate.
 
-Run `make test` with Go 1.26 or newer, Make and a native linker.
+Run `make test` with Go 1.26 or newer, Python 3.9 or newer, Make and a native linker.
 The first build uses curl, tar, patch and a SHA-256 utility to install the pinned
 [Blood 0.0.25 compiler](../scripts/setup-blood.sh) and the matching
 [native TLS, HTTP, YAML and protobuf sources](../scripts/setup-packages.sh) under `.tools/`. Both archives
@@ -117,7 +117,7 @@ nor client needs curl at runtime.
 | `make test-scope` | Check selected namespaces, all-namespace roots and explicit cross-scope event mapping |
 | `make test-runnables` | Check background tasks, standby behavior, failure and cancellation |
 | `make test-timeout` | Interrupt stalled reconciles and verify other keys, watches, retries and metrics |
-| `make test-typed-queue` | Compare object queue storage, typed queue factories, retry outcomes and source backpressure |
+| `make test-typed-queue` | Compare object queues, typed factories, concurrent worker shutdown, retries and source backpressure |
 | `make test-stream` | Exercise the standalone channel controller, validation and HTTP/2 session reuse |
 | `make test-protobuf` | Check the registry, encoder, decoder and framed watch events against the Kubernetes serializers |
 | `make test-typed-create` | Check creation, generated names and typed response handling in Go and Blood |
@@ -163,6 +163,7 @@ nor client needs curl at runtime.
 | `make test-package` | Rebuild both archives and compile the extracted SDK without fetching dependencies |
 | `make test-native-envtest` | Run a Blood-managed control plane, CRD installation and shutdown checks |
 | `make test-envtest` | Start disposable local kube-apiserver and etcd processes for the upstream and project tests |
+| `make test-envtest-race` | Run the same inventory with the Go race detector enabled in the harness and upstream manager |
 | `make bench-scale` | Stress one dynamic dependency with 10,000 waiting roots |
 | `make test-client` | Run the discovery, resource, watch and TLS cases on both binaries |
 | `make test-manager` | Check controller isolation, discovery, owner routing, probes, shutdown, election, metrics and Events on both binaries |
@@ -178,6 +179,7 @@ nor client needs curl at runtime.
 | `make test-podnode` | Build and run the standalone Blood Pod controller against a local fixture |
 | `make test-unit` | Run the Blood unit tests |
 | `make test` | Run the unit tests, shared fixtures and direct parity comparison |
+| `make test-contract` | Run the shared suite on both hosts and check identical test names, run counts and zero skips |
 | `make test-controllers` | Check controller selection, shared watches and combined patches |
 | `make test-parity` | Compare 4,608 combinations, check eight controllers running together and test leader handoff |
 | `make bench` | [Compare CPU time, peak RSS, binary size and elapsed time](../BENCHMARKS.md) on macOS or Linux |
@@ -220,6 +222,18 @@ loopback and creates temporary service accounts and RBAC. It also checks
 [protobuf writes](../test/integration/envtest_protobuf_write_test.go) and
 [watch recovery](../test/integration/envtest_protobuf_informer_test.go). No ambient
 kubeconfig or external cluster is needed.
+
+The live runner builds one integration binary, lists its tests and runs
+groups of at most 16 in fresh processes. This bounds the number of earlier
+managers still represented in upstream's global Prometheus registry. It
+compares the completed tests against the inventory and fails on skips or
+missing and duplicate top-level tests. Use `make test-envtest-race` for
+the same checks with Go race instrumentation.
+
+The [shared runner](../scripts/test-contract.py) reads Go test events for each host.
+It fails for an empty selection, a skip, an unfinished test or any difference in
+the test names and run counts. Its summary counts distinct tests without
+children. For a smaller comparison, run `make test-contract TEST_FLAGS='-run ^TestManagerWatchList'`.
 
 The [direct comparison](../test/integration/parity_test.go) varies the source and
 annotation for each controller independently. Each can be absent, empty,

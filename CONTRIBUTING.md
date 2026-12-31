@@ -51,7 +51,9 @@ make test-race
 make verify-live
 ```
 
-`make verify` adds conformance, Go vet, module and dependency checks.
+`make test-contract` runs the same conformance cases on the Go reference and
+the Blood host. It checks every test name, repeat count and skip.
+`make verify` adds the complete test suite, Go vet, module and dependency checks.
 `make test-race` checks the Go reference and shared cases, including
 child processes that are expected to fail. The [testing guide](docs/testing.md)
 lists focused targets and standalone commands for shells that restrict

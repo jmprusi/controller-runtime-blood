@@ -21,6 +21,7 @@ priv fn run(args: Vec<str>)
     if args.len() < 1 || args.len() > 2 { fail controller_runtime.Error { message: "expected a test mode and optional endpoint" } }
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
+    if args.len() == 1 && args[0] == "--concurrent-driver" { return concurrent_driver()? }
     if args.len() == 1 && args[0] == "--encode-protobuf" { return encode_protobuf(body)? }
     if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body, false)? }
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
@@ -52,6 +53,7 @@ priv fn run(args: Vec<str>)
             if args[0] == "--protobuf-watch-metadata" { return protobuf_watch_metadata(args[1], body)? }
             if args[0] == "--object-delays" { return serve_object_delays(args[1], body)? }
             if args[0] == "--object-queue" { return serve_object_queue(args[1], body)? }
+            if args[0] == "--live-concurrent-driver" { return serve_concurrent_driver(args[1], body)? }
             if args[0] == "--typed-driver" { return serve_typed_driver(args[1], body)? }
             if args[0] == "--typed-builder" { return serve_typed_builder(args[1], body)? }
             if args[0] == "--external-jobs" { return serve_external_jobs(args[1], body)? }

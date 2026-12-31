@@ -501,7 +501,8 @@ For producers and workers in separate tasks, use
 It exposes the worker operations of client-go's `TypedRateLimitingInterface`.
 Workers may schedule future offers while a key is in flight. They must call
 `done` once per successful `get`. See the [client-go comparison](../test/integration/concurrent_workqueue_test.go).
-The manager's custom dispatcher callbacks still run serially.
+Managed typed workers can [call a shared queue directly](operators.md#concurrent-typed-queues).
+Primary object storage callbacks still run on one dispatcher.
 
 [`controller_runtime.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
 has no Kubernetes or HTTP dependencies. One dispatcher owns its state.

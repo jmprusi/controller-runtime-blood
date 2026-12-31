@@ -1,0 +1,95 @@
+namespace bloodclient
+
+priv fn concurrent_batch(req: controller_runtime.Request, obj: Option<controller_runtime.Object>)
+    -> Result<Vec<controller_runtime.TypedRequest<str>>, controller_runtime.Error> from {} {
+    if obj.is_none() { return .Ok([]) }
+    let keys: Vec<str> = match req.name {
+        "hold" => ["hold"],
+        "batch" => ["hold", "hold", "hold", "peer"],
+        "stop" => ["left", "right", "pending"],
+        _ => return .Ok([]),
+    }
+    let batch = Vec.new<controller_runtime.TypedRequest<str>>()
+    for key in keys { batch.push(controller_runtime.TypedRequest { key: key.clone() }) }
+    .Ok(move batch)
+}
+
+priv layer ConcurrentBurst(route: controller_runtime.TypedRoute<str>,
+    input: std.sync.Channel<controller_runtime.TypedRequest<str>>): controller_runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        route.project_many(input, req, reader, concurrent_batch)?
+    }
+}
+
+priv fn read_concurrent_marker(mut session: controller_runtime.ApiClient, ns: str, key: str)
+    -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+        let _ = session.get_object(root, "gated-$key")?
+        Result.Ok(controller_runtime.ReconcileResult {})
+    } catch {
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "I/O interrupted" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid marker")),
+        err => Result.Err(err),
+    }
+}
+
+priv layer ConcurrentDispatch(route: controller_runtime.TypedRoute<str>,
+    input: std.sync.Channel<controller_runtime.TypedRequest<str>>, progress: std.sync.Mutex<DriverProgress>): controller_runtime.Runnables
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(name: str, mut api: controller_runtime.ApiClient) fails { controller_runtime.Error } {
+        let changed = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move changed)
+        let release = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move release)
+        let inner = controller_runtime.workqueue.ConcurrentQueue.with_policy<str>(controller_runtime.workqueue.RetryPolicy {})
+        defer controller_runtime.workqueue.ConcurrentQueue.close(move inner)
+        let queue = ObservedQueue { inner, progress, changed, release }
+        let pool = route.pool(api)?
+        defer controller_runtime.ApiClientPool.close(move pool)
+        let clients = pool.borrow()
+        route.run_managed_concurrent_with_context(api, input, name, queue) { key, logger =>
+            try {
+                let ns = logger.context_value("namespace") ?? fail controller_runtime.Error.terminal("missing manager context")
+                clients.with_client<Result<controller_runtime.ReconcileResult, controller_runtime.Error>> { mut session =>
+                    read_concurrent_marker(mut session, ns, key)
+                }?
+            } catch {
+                err => Result.Err(err),
+            }
+        }?
+    }
+}
+
+priv fn serve_concurrent_driver(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let progress = std.sync.Mutex.new(DriverProgress {})
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    serve_observed_queue(endpoint, ns, progress)?
+    let result = progress.with { mut state => try check_driver(state) }
+    let _ = result?
+}
+
+priv fn serve_observed_queue(endpoint: str, ns: str, progress: std.sync.Mutex<DriverProgress>)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let manager = controller_runtime.Manager.requests()
+    manager.share_informers = true
+    manager.context_values.insert("namespace", ns.clone())
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let config = controller_runtime.Registration.requests("kubeconfig", root, "watched=yes")
+    config.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let builder = controller_runtime.ControllerBuilder.new(move config)
+    builder.name = "concurrent"
+    // The supplied queue owns capacity, including a burst larger than one.
+    let route = builder.complete_typed_concurrent<str>(mut manager, controller_runtime.TypedController { workers: 2, max_pending: 1 })?
+    let input = route.input()
+    defer std.sync.Channel.release(move input)
+    provide { ConcurrentBurst(route, input), ConcurrentDispatch(route, input, progress) } {
+        controller_runtime.Manager.serve_requests_with_runnables(move manager, "0")?
+    }
+}

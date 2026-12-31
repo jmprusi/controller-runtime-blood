@@ -1,0 +1,189 @@
+namespace bloodclient
+
+// Instrument the public queue interface. The probe lock protects only
+// counters and traces, never a queue call or a blocking callback.
+@derive(std.Json)
+priv struct DriverTrace {
+    @std.Json(rename: "peakGets") peak_gets: u64 = 0,
+    @std.Json(rename: "waitingAtStop") waiting_at_stop: u64 = 0,
+    @std.Json(rename: "stoppedGets") stopped_gets: u64 = 0,
+    shutdowns: u64 = 0,
+    @std.Json(rename: "peakActive") peak_active: u64 = 0,
+    traces: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+priv struct DriverProgress {
+    report: DriverTrace = DriverTrace {},
+    waiting: u64 = 0,
+    active: u64 = 0,
+    finished: u64 = 0,
+    borrowed: Map<str, bool> = Map.new<str, bool>(),
+    invalid: bool = false,
+    totals: Option<controller_runtime.TypedReport> = .None,
+}
+
+@derive(Copy)
+priv struct ObservedQueue {
+    inner: view controller_runtime.workqueue.ConcurrentQueue<str>,
+    progress: view std.sync.Mutex<DriverProgress>,
+    changed: view std.sync.Channel<()>,
+    release: view std.sync.Channel<()>,
+}
+
+priv fn driver_record(mut state: DriverProgress, key: str, action: str) {
+    if !state.report.traces.contains(key) {
+        state.report.traces.insert(key.clone(), Vec.new<str>())
+    }
+    let _ = state.report.traces.modify(key) { mut row => row.push(action.clone()) }
+}
+
+impl controller_runtime.workqueue.ConcurrentDriver<str> for ObservedQueue {
+    fn queue_len(q: ObservedQueue) -> u64 { q.inner.len() }
+    fn queue_add(q: ObservedQueue, key: str) { q.inner.add(key) }
+
+    fn queue_get(q: ObservedQueue) -> Option<str> {
+        q.progress.with { mut state =>
+            state.waiting += 1
+            if state.waiting > state.report.peak_gets { state.report.peak_gets = state.waiting }
+        }
+        let _ = q.changed.try_send(())
+        let item = q.inner.get() ?? .None
+        q.progress.with { mut state =>
+            state.waiting -= 1
+            if item is .Some(key) {
+                if state.borrowed.contains(key) { state.invalid = true }
+                state.borrowed.insert(key.clone(), true)
+            } else { state.report.stopped_gets += 1 }
+        }
+        move item
+    }
+
+    fn queue_done(q: ObservedQueue, key: str) -> bool {
+        q.progress.with { mut state =>
+            if !state.borrowed.contains(key) { state.invalid = true }
+            let _ = state.borrowed.remove(key)
+            driver_record(mut state, key, "done")
+            state.finished += 1
+        }
+        q.inner.done(key)
+    }
+
+    fn queue_forget(q: ObservedQueue, key: str) {
+        q.progress.with { mut state => driver_record(mut state, key, "forget") }
+        q.inner.forget(key)
+    }
+
+    fn queue_add_after(q: ObservedQueue, key: str, delay_ms: u64) {
+        q.progress.with { mut state => driver_record(mut state, key, "after:$delay_ms") }
+        q.inner.add_after(key, delay_ms)
+    }
+
+    fn queue_add_rate_limited(q: ObservedQueue, key: str) {
+        q.progress.with { mut state => driver_record(mut state, key, "rate") }
+        q.inner.add_rate_limited(key)
+    }
+
+    fn queue_shutting_down(q: ObservedQueue) -> bool { q.inner.shutting_down() }
+
+    fn queue_shut_down(q: ObservedQueue) {
+        q.progress.with { mut state =>
+            state.report.waiting_at_stop = state.waiting
+            state.report.shutdowns += 1
+        }
+        q.inner.shut_down()
+    }
+}
+
+priv fn driver_callback(q: ObservedQueue, key: str) -> Result<controller_runtime.ReconcileResult, controller_runtime.Error> from {} {
+    let count = q.inner.num_requeues(key)
+    let first = q.progress.with { mut state =>
+        let initial = !state.report.traces.contains(key)
+        state.active += 1
+        if state.active > state.report.peak_active { state.report.peak_active = state.active }
+        driver_record(mut state, key, "run:$count")
+        initial
+    }
+    defer q.progress.with { mut state => state.active -= 1 }
+    let _ = q.changed.try_send(())
+    if first {
+        match key {
+            "hold" => { let _ = q.release.recv() ?? () },
+            "retry" => return .Err(controller_runtime.Error { message: "transient" }),
+            "poll" => return .Ok(controller_runtime.ReconcileResult { requeue: true }),
+            "after" => return .Ok(controller_runtime.ReconcileResult { requeue_after_ms: 250 }),
+            "terminal" => return .Err(controller_runtime.Error.terminal("stop")),
+            _ => return .Err(controller_runtime.Error.terminal("unknown key")),
+        }
+    }
+    .Ok(controller_runtime.ReconcileResult {})
+}
+
+// A state transition notifies a buffered channel. Coalesced notifications
+// are safe because each wake rechecks the full predicate under the mutex.
+priv fn driver_barrier(q: ObservedQueue, waiting: u64, finished: u64) fails { controller_runtime.Error } {
+    let deadline = std.sync.wait_clock_ns() + 3_000_000_000
+    loop {
+        if (q.progress.with { mut state =>
+            state.waiting == waiting && state.active == 2 - waiting && state.finished == finished
+        }) { return }
+        let left = deadline.saturating_sub(std.sync.wait_clock_ns())
+        if left == 0 || q.changed.recv_timeout(left).is_err() {
+            fail controller_runtime.Error { message: "concurrent queue stalled at $finished completions" }
+        }
+    }
+}
+
+priv fn drive_concurrent(q: ObservedQueue, source: std.sync.Channel<controller_runtime.TypedRequest<str>>)
+    fails { controller_runtime.Error } {
+    let stopped = controller_runtime.Error { message: "concurrent driver stopped" }
+    driver_barrier(q, 2, 0)?
+    if source.send(controller_runtime.TypedRequest { key: "hold" }).is_err() { fail stopped }
+    driver_barrier(q, 1, 0)?
+    for key in ["hold", "hold", "hold", "retry", "poll", "after", "terminal"] {
+        if source.send(controller_runtime.TypedRequest { key: key.clone() }).is_err() { fail stopped }
+    }
+    driver_barrier(q, 1, 7)?
+    if q.inner.num_requeues("retry") != 0 || q.inner.num_requeues("poll") != 0 {
+        fail controller_runtime.Error { message: "rate history survived successful retries" }
+    }
+    if q.release.send(()).is_err() { fail stopped }
+    driver_barrier(q, 2, 9)?
+}
+
+priv fn check_driver(state: DriverProgress) fails { controller_runtime.Error } {
+    if state.invalid || state.borrowed.len() != 0 || state.report.shutdowns != 1 {
+        fail controller_runtime.Error.terminal("unbalanced concurrent queue claims or shutdown")
+    }
+}
+
+priv fn concurrent_driver()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let source = std.sync.Channel.new<controller_runtime.TypedRequest<str>>(8)
+    defer std.sync.Channel.release(move source)
+    let changed = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move changed)
+    let release = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move release)
+    let inner = controller_runtime.workqueue.ConcurrentQueue.with_policy<str>(
+        controller_runtime.workqueue.RetryPolicy { base_ms: 100, max_ms: 1000 })
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move inner)
+    let state = std.sync.Mutex.new(DriverProgress {})
+    let q = ObservedQueue { inner, progress: state, changed, release }
+    let config = controller_runtime.TypedController { workers: 2 }
+    let result = scope {
+        let runner = fork {
+            let report = try config.run_concurrent(source, q) { key => driver_callback(q, key) }
+            if report is .Ok(done) { state.with { mut value => value.totals = .Some(done) } }
+        }
+        let exercised = try drive_concurrent(q, source)
+        std.tasks.Task.cancel(move runner)
+        move exercised
+    }
+    let progress = std.sync.Mutex.into_inner(move state)
+    let _ = result?
+    check_driver(progress)?
+    let expected = controller_runtime.TypedReport { attempts: 9, successes: 7, errors: 2, retries: 1, terminal: 1 }
+    if progress.totals != .Some(expected) { fail controller_runtime.Error.terminal("wrong concurrent worker totals") }
+    std.sys.Stdio.write_out(std.json.encode(progress.report))?
+}

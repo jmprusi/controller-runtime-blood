@@ -2,7 +2,7 @@
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
-.PHONY: test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: test-contract test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
 .PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
@@ -53,13 +53,14 @@ verify-blood: build lint test-unit test-minimal standalone test-crdgen test-pack
 	python3 scripts/check-docs.py
 
 verify: verify-blood test
+	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
 	go vet -C test -tags=typedmerge,typedqueue,typedcreate,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
-test: test-go test-unit test-blood test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-protobuf
+test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-protobuf
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
@@ -166,8 +167,9 @@ test-protobuf: bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "protobuf"
 	go test -C test -count=1 -tags=protobuf -v ./wirecontract
 
-test-envtest: setup-envtest reference controller-lab greeting rollout requests podnode bloodclient webhookcert stream crdgen
-	go test -C test -tags=envtest -count=1 -timeout=25m -v ./integration
+test-envtest-race: LIVE_RACE := -race
+test-envtest test-envtest-race: setup-envtest reference controller-lab greeting rollout requests podnode bloodclient webhookcert stream crdgen
+	python3 scripts/test-contract.py --envtest $(LIVE_RACE)
 
 test-webhookcert: webhookcert
 	go test -C test -tags=webhookcert -count=1 -v ./integration
@@ -246,10 +248,10 @@ test-cache: test-go test-unit test-blood
 test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
 	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue"
-	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver"
+	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver)$$' ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^TestTyped(Controller|Queue)Library$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^TestTyped((Controller|Queue)Library|ConcurrentQueue.*)$$' ./reference
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration
@@ -273,8 +275,13 @@ test-unit: setup-blood
 test-race:
 	./scripts/test-race.sh $(TEST_FLAGS)
 
-test-go: reference
+test-reference: reference
 	go test -C test -count=1 -v ./reference
+
+test-contract: reference controller-lab
+	python3 scripts/test-contract.py $(TEST_FLAGS)
+
+test-go: test-reference
 	CONTROLLER="$(CURDIR)/.build/reference" go test -C test -count=1 -v $(TEST_FLAGS) ./conformance
 
 test-blood: controller-lab

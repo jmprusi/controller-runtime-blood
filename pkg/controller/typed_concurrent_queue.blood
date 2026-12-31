@@ -1,0 +1,165 @@
+namespace controller_runtime
+
+// Normalize before registration too. The manager uses the configured
+// worker count to size metrics and the route's optional client pool.
+priv fn concurrent_config(config: TypedController) -> TypedController {
+    TypedController { workers: config.workers, reconcile_timeout_ms: config.reconcile_timeout_ms }
+}
+
+/// Register a projected typed route whose concurrent queue will be
+/// supplied by the runnable. Reuse run_managed_concurrent with a fresh
+/// queue and route.input() for each manager run.
+pub fn Manager.register_typed_concurrent<K: Eq + std.Hash + std.Clone + std.Portable>(
+    mut m: Manager<RequestController>, name: str, move source: Registration, controller: TypedController)
+    -> TypedRoute<K> from {} fails { Error } {
+    m.register_typed<K>(name, move source, concurrent_config(controller))?
+}
+
+/// Complete a builder with the same worker sizing and callback deadline
+/// as register_typed_concurrent, preserving the builder's source settings.
+pub fn ControllerBuilder.complete_typed_concurrent<K: Eq + std.Hash + std.Clone + std.Portable>(
+    b: ControllerBuilder, mut m: Manager<RequestController>, controller: TypedController)
+    -> TypedRoute<K> from {} fails { Error } {
+    b.complete_typed<K>(mut m, concurrent_config(controller))?
+}
+
+/// Borrow a fresh concurrent queue and an open channel for one run. Only
+/// workers and reconcile_timeout_ms apply. The queue controls capacity,
+/// retries and delays. Event priority and retry hints are ignored.
+///
+/// Cancel the enclosing task to stop. Pending work may be dropped. The
+/// controller shuts down the queue, joins all workers and returns their
+/// completed counts. Early source closure or queue shutdown is an error.
+/// Callers still own both handles and must release them after return.
+pub fn TypedController.run_concurrent<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q,
+    callback: K -> Result<ReconcileResult, Error>) -> TypedReport
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    run_concurrent_queue(config, input, queue, .None, false, callback) { _key, _logger => Result.Ok(ReconcileResult {}) }?
+}
+
+/// Use from the registered leader runnable with a fresh queue for that
+/// manager run. Reconciliations inherit the route's metrics and logger.
+pub fn TypedRoute.run_managed_concurrent<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    route: TypedRoute<K>, api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str, queue: Q,
+    callback: K -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    require_concurrent_route(route, api, name)?
+    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, false, callback) {
+        _key, _logger => Result.Ok(ReconcileResult {})
+    }?
+}
+
+/// Supply the manager's read-only values and the per-attempt logger to
+/// each worker. Borrowed HTTP pool sessions do not carry that context.
+pub fn TypedRoute.run_managed_concurrent_with_context<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    route: TypedRoute<K>, api: ApiClient, input: std.sync.Channel<TypedRequest<K>>, name: str, queue: Q,
+    callback: (K, ReconcileLogger) -> Result<ReconcileResult, Error>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    require_concurrent_route(route, api, name)?
+    let _ = run_concurrent_queue(route.config, input, queue, api.typed_observer, true, { _key => Result.Ok(ReconcileResult {}) }, callback)?
+}
+
+priv fn require_concurrent_route<K>(route: TypedRoute<K>, api: ApiClient, name: str) fails { Error } {
+    if name != route.name { fail Error { message: "wrong typed runnable" } }
+    if api.typed_observer is .Some(o) && o.name != name { fail Error { message: "wrong typed runnable client" } }
+}
+
+priv fn stop_concurrent(token: std.tasks.CancelToken, failure: std.sync.Mutex<Option<Error>>, message: str)
+    needs { std.tasks.Tasks } {
+    if token.is_cancelled() { return }
+    failure.with { mut cause => if cause.is_none() { cause = .Some(Error.terminal(message)) } }
+    token.cancel()
+}
+
+// A blocked Get must observe queue shutdown before it leaves. Blood masks
+// cancellation in a defer. Only this call is shielded, never the callback.
+priv fn concurrent_get<K, Q: ?Discard + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    queue: Q, mut item: Option<K>) {
+    defer { item = queue.queue_get() }
+}
+
+priv fn concurrent_disposition<K, Q: ?Discard + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    queue: Q, key: K, outcome: TypedOutcome, cancelled: bool, mut report: TypedReport) {
+    report.attempts += 1
+    match outcome {
+        .Failure { terminal, .. } => {
+            report.errors += 1
+            if terminal {
+                // A terminal result leaves existing rate history intact.
+                report.terminal += 1
+            } else if !cancelled && !queue.queue_shutting_down() {
+                queue.queue_add_rate_limited(key)
+                report.retries += 1
+            }
+        },
+        .Success { delay_ms, poll } => {
+            report.successes += 1
+            if delay_ms > 0 {
+                queue.queue_forget(key)
+                queue.queue_add_after(key, delay_ms)
+            } else if poll { queue.queue_add_rate_limited(key) }
+            else { queue.queue_forget(key) }
+        },
+        .Invalid => (),
+    }
+}
+
+priv fn run_concurrent_queue<K: std.Portable, Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<K>>(
+    config: TypedController, input: std.sync.Channel<TypedRequest<K>>, queue: Q, observer: Option<view Observer>,
+    contextual: bool, callback: K -> Result<ReconcileResult, Error>,
+    with_context: (K, ReconcileLogger) -> Result<ReconcileResult, Error>) -> TypedReport
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let workers = typed_workers(concurrent_config(config))?
+    if queue.queue_shutting_down() { fail Error { message: "typed queue already stopped" } }
+    let failure = std.sync.Mutex.new(Option.None<Error>)
+    let total = TypedReport {}
+    scope {
+        let token = std.tasks.scope_token()
+        scope {
+            let source = fork {
+                while !token.is_cancelled() {
+                    let event = input.recv() ?? break
+                    if token.is_cancelled() { break }
+                    queue.queue_add(event.key)
+                }
+                stop_concurrent(token, failure, "typed input closed while running")
+            }
+            let tasks = Vec.new_linear<std.tasks.Task<TypedReport, std.tasks.NoError>>()
+            for _i in 0..workers {
+                let worker = fork {
+                    let report = TypedReport {}
+                    while !token.is_cancelled() {
+                        let item = Option.None<K>
+                        concurrent_get(queue, mut item)
+                        let .Some(key) = move item else {
+                            stop_concurrent(token, failure, "typed queue stopped while running")
+                            break
+                        }
+                        if !token.is_cancelled() && !queue.queue_shutting_down() {
+                            let outcome = typed_attempt(key, config.reconcile_timeout_ms, observer, contextual, callback, with_context)
+                            if outcome is .Invalid { stop_concurrent(token, failure, "typed callbacks cannot return annotation changes") }
+                            concurrent_disposition(queue, key, outcome, token.is_cancelled(), mut report)
+                        }
+                        if !queue.queue_done(key) { stop_concurrent(token, failure, "typed queue rejected Done") }
+                    }
+                    report
+                }
+                tasks.push_linear(move worker)
+            }
+            token.wait()
+            if !queue.queue_shutting_down() { queue.queue_shut_down() }
+            std.tasks.Task.join_ok(move source)
+            for task in move tasks {
+                let report = std.tasks.Task.join_ok(move task)
+                total.attempts += report.attempts
+                total.successes += report.successes
+                total.errors += report.errors
+                total.retries += report.retries
+                total.terminal += report.terminal
+            }
+        }
+    }
+    if std.sync.Mutex.into_inner(move failure) is .Some(error) { fail error }
+    total
+}
