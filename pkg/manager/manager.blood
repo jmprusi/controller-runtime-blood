@@ -2,7 +2,14 @@ namespace controller_runtime
 
 /// Construct dispatcher callbacks inside the task that owns them.
 pub trait Managed {
+    /// Optionally bind a fresh ConcurrentDriver<RequestKey> for a shared
+    /// watched request controller. Delegate every call to call.use_queue(q).
+    fn request_queue(r: Self, call: RequestQueueCall) -> RequestQueueReply from {} { RequestQueueReply.disabled() }
     fn predicate(r: Self) -> Predicate;
+    /// Construct public fields and choose a destination once per logged
+    /// request or object attempt. Workers may call this concurrently.
+    /// Keep it fast. A registered static plan overrides this policy.
+    fn log_constructor(r: Self, req: LogRequest) -> ReconcileLogPlan from {} { ReconcileLogPlan {} }
     /// Resolve a pure application diagnostic handler for an explicitly registered GET path.
     fn metrics_handler(r: Self, path: str) -> Option<fn(MetricsRequest) -> MetricsResponse> { .None }
     /// Optional pure predicate per static secondary. Called after built-in
@@ -59,6 +66,8 @@ pub struct Manager<R> {
     pub context_values: Map<str, str> = Map.new<str, str>(),
     /// Application-owned, nonblocking sink. A full or closed channel drops records.
     pub log_sink: Option<view std.sync.Channel<ReconcileLog>> = .None,
+    priv log_sinks: Vec<LogDestination> = [],
+    priv log_plans: Map<str, ReconcileLogPlan> = Map.new<str, ReconcileLogPlan>(),
     /// One best-effort report per failed physical watch attempt. Keep the
     /// channel alive through the manager run. Full or closed sinks drop records.
     pub watch_errors: Option<view std.sync.Channel<WatchError>> = .None,
@@ -146,6 +155,7 @@ pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
     validate_options(config)?
     let policy = reconciler.predicate()
     validate_retry_delay(config, policy)?
+    config.concurrent_requests = check_request_queue(reconciler, config, policy)?
     if config.keyed && !policy.with_client { fail Error { message: "requests require a worker client" } }
     if policy.with_client {
         if !policy.registry.is_empty() || config.legacy { fail Error { message: "controller $name: invalid operator registration" } }
@@ -321,6 +331,8 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
             }
         }
     }
+    // Stop pre-created queues even if discovery fails or leadership never starts.
+    defer stop_request_queues(m)
     // Load and validate all identities before discovery. Bindings borrow
     // these handles for the lifetime of the joined manager task group.
     let endpoints = Vec.new_linear<PreparedEndpoint>()

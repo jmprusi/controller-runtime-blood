@@ -2,7 +2,7 @@
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
-.PHONY: test-contract test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: test-contract test-integration-race test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
 .PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
@@ -131,7 +131,7 @@ test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks
 test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
 test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
 test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
-test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|WatchErrors|WebhookAdmissionLogs)'
+test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|WatchErrors|WebhookAdmissionLogs)'
 .PHONY: test-kubeconfig test-cluster-links
 test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
 test-kubeconfig: test-go test-unit test-blood
@@ -141,7 +141,7 @@ test-cluster-links: bloodclient setup-envtest
 
 test-http2: TEST_FLAGS := -run '^TestHTTP2'
 test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
-test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel)'
+test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel|ConcurrentQueue)'
 test-requeue: TEST_FLAGS := -run '^TestRequeue'
 test-timeout: TEST_FLAGS := -run '^TestReconcileTimeout'
 test-requeue test-timeout: test-go test-unit test-blood
@@ -213,7 +213,7 @@ test-controllers: TEST_FLAGS := -run TestMirror/controllers
 test-controllers: test-go test-unit test-blood
 
 test-dynamic: TEST_FLAGS := -run '^TestManagerDynamic(Informer|Cluster|Collection)'
-test-reader: TEST_FLAGS := -run '^Test(Manager(CacheReader|CallbackIndex)|Request(ReadThrough|ListThrough|StaticBypass))'
+test-reader: TEST_FLAGS := -run '^Test(Manager(CacheReader|CacheLimit|CallbackIndex)|Request(ReadThrough|ListThrough|StaticBypass))'
 test-informers: TEST_FLAGS := -run '^TestManagerInformer'
 test-results: TEST_FLAGS := -run '^Test(ReconcileResults|RequeueUntilLabel|ReconcileTimeout)'
 test-owns: TEST_FLAGS := -run '^Test(ManagerOwns|ManagerMatchEveryOwner|OwnerVersion|ClientOwner)'
@@ -239,7 +239,7 @@ test-watch: test-go test-blood
 	go test -C test -tags=offline -count=1 -v -run '^TestWatchInterceptor$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "watch interceptor"
 
-test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver'
+test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue'
 test-queue: test-go test-unit test-blood
 
 test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|WatchBookmarks)'
@@ -249,9 +249,9 @@ test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
 	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue"
 	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^TestTyped((Controller|Queue)Library|ConcurrentQueue.*)$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*)$$' ./reference
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration
@@ -274,6 +274,12 @@ test-unit: setup-blood
 
 test-race:
 	./scripts/test-race.sh $(TEST_FLAGS)
+
+# Refresh every host exercised by the combined integration tags. Running
+# go test alone can otherwise pick up binaries from an earlier checkout.
+test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
+	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue ./reference
+	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference
 	go test -C test -count=1 -v ./reference

@@ -58,10 +58,10 @@ priv fn timed_loop<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(mo
         if move std.sync.Mutex.into_inner(move owner) is .Some(state) { close_timed(move state) }
     }
     loop {
-        let job = pool.jobs.recv() ?? break
+        let job = next_job(pool, managed) ?? break
         if std.tasks.scope_cancelled() { break }
         let started = start_attempt(pool.observer)
-        let context = start_log(pool, job.name, started)
+        let context = start_log(pool, job.name, started, managed)
         let expired = try {
             with_timeout(budget) { timed_callback(owner, binding, observer, pool.config.keyed, job, r, managed, with_client, context) }
             false
@@ -79,6 +79,6 @@ priv fn timed_loop<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(mo
         let old = owner.with { mut item => std.mem.replace(mut item, .Some(move state)) }
         if move old is .Some(stale) { close_timed(move stale); assert false }
         let outcome = deadline_outcome(move completed, job)
-        report_attempt(pool, move job, move outcome, started, expired, context)
+        report_attempt(pool, managed, move job, move outcome, started, expired, context)
     }
 }

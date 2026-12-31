@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,8 +37,23 @@ func requestTargetHandler() handler.EventHandler {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: obj.GetNamespace(), Name: target}}}
 	})
 }
-func upstreamRequestMap(ctx context.Context, cfg *rest.Config, ns string, filtered bool) error {
-	return runUpstreamRequests(ctx, cfg, ns, filtered, requestTargetHandler())
+
+func requestMapOptions() controller.Options {
+	return controller.Options{SkipNameValidation: new(true), MaxConcurrentReconciles: 1}
+}
+
+func upstreamRequestMap(ctx context.Context, cfg *rest.Config, ns string, filtered, concurrent bool) error {
+	if !concurrent {
+		return runUpstreamRequests(ctx, cfg, ns, filtered, requestTargetHandler())
+	}
+	return serveUpstreamRequests(ctx, cfg, ns, filtered, requestTargetHandler(), func(_ manager.Manager, b *builder.Builder) error {
+		options := requestMapOptions()
+		options.NewQueue = func(_ string, _ workqueue.TypedRateLimiter[reconcile.Request]) workqueue.TypedRateLimitingInterface[reconcile.Request] {
+			return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		}
+		b.WithOptions(options)
+		return nil
+	})
 }
 
 func runUpstreamRequests(ctx context.Context, cfg *rest.Config, ns string, filtered bool, enqueue handler.EventHandler) error {
@@ -57,8 +73,7 @@ func serveUpstreamRequests(ctx context.Context, cfg *rest.Config, ns string, fil
 	if err != nil {
 		return err
 	}
-	repeat := true
-	b := builder.ControllerManagedBy(mgr).Named("request-map").For(&core.ConfigMap{})
+	b := builder.ControllerManagedBy(mgr).Named("request-map").For(&core.ConfigMap{}).WithOptions(requestMapOptions())
 	if filtered {
 		b.Watches(&core.ServiceAccount{}, enqueue, builder.WithPredicates(predicate.LabelChangedPredicate{}))
 	} else {
@@ -69,12 +84,10 @@ func serveUpstreamRequests(ctx context.Context, cfg *rest.Config, ns string, fil
 			return err
 		}
 	}
-	err = b.
-		WithOptions(controller.Options{SkipNameValidation: &repeat, MaxConcurrentReconciles: 1}).
-		Complete(reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-			err := mgr.GetAPIReader().Get(ctx, req.NamespacedName, &core.ConfigMap{})
-			return reconcile.Result{}, client.IgnoreNotFound(err)
-		}))
+	err = b.Complete(reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		err := mgr.GetAPIReader().Get(ctx, req.NamespacedName, &core.ConfigMap{})
+		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}))
 	if err != nil {
 		return err
 	}
@@ -86,14 +99,18 @@ func serveUpstreamRequests(ctx context.Context, cfg *rest.Config, ns string, fil
 // one. Compare the resulting successful and not-found GETs through the same
 // gateway and with identical RBAC on all four implementations.
 func TestKubernetesRequestMap(t *testing.T) {
-	exerciseRequestMap(t, false)
+	exerciseRequestMap(t, false, false)
 }
 
 func TestKubernetesWatchFilter(t *testing.T) {
-	exerciseRequestMap(t, true)
+	exerciseRequestMap(t, true, false)
 }
 
-func exerciseRequestMap(t *testing.T, filtered bool) {
+func TestKubernetesConcurrentQueue(t *testing.T) {
+	exerciseRequestMap(t, false, true)
+}
+
+func exerciseRequestMap(t *testing.T, filtered, concurrent bool) {
 	t.Helper()
 	cfg, _ := startControlPlane(t)
 	for _, binary := range []string{"upstream", "reference", controllerLab, "requests"} {
@@ -121,12 +138,15 @@ func exerciseRequestMap(t *testing.T, filtered bool) {
 			trace, front := proxyKubeconfig(t, c)
 			var upstream func(context.Context) error
 			if binary == "upstream" {
-				upstream = func(ctx context.Context) error { return upstreamRequestMap(ctx, front, c.ns, filtered) }
+				upstream = func(ctx context.Context) error { return upstreamRequestMap(ctx, front, c.ns, filtered, concurrent) }
 			}
 			args := []string{"kubeconfig", "v1", "ConfigMap", c.ns, "--watch", "--workers=1", "--kubeconfig-server-options", "--selector=watched=yes",
 				`--map-request=v1,ServiceAccount,metadata.annotations["lab.example/request"]`}
 			if filtered {
 				args = append(args, "--watch-filter=requests,v1,ServiceAccount,labels")
+			}
+			if concurrent {
+				args = append(args, "--concurrent-queue=requests")
 			}
 			if binary != "requests" {
 				args = append([]string{"requests"}, args...)

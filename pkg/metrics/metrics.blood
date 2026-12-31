@@ -3,6 +3,7 @@ namespace controller_runtime
 // Allocate once at startup. The registration list is immutable while
 // workers update counters and the HTTP tasks take snapshots.
 priv struct ControllerMetrics {
+    external_queue: bool = false,
     name: str,
     active: std.sync.Atomic<u64>,
     success: std.sync.Atomic<u64>,
@@ -41,7 +42,9 @@ priv fn managed_lifecycle<R: Reconciler + Managed + std.Shareable>(m: Manager<R>
     for entry in m.entries {
         if typed { state.typed_activation.push(std.sync.WaitFlag.new()) }
         if entry.config.sync_source { state.sync_sources |= 1u64 << state.controllers.len() }
-        state.controllers.push(controller_metrics(entry.name))
+        let counts = controller_metrics(entry.name)
+        counts.external_queue = entry.config.concurrent_requests
+        state.controllers.push(move counts)
     }
     state
 }

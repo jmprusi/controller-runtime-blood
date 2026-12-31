@@ -21,6 +21,9 @@ func (r *CacheReader) collection(resource Resource, slot string, query CacheQuer
 }
 
 func (r *CacheReader) subscribeCollection(resource Resource, slot string, query CacheQuery, root *Object) (bool, error) {
+	if err := query.validateLimit(); err != nil {
+		return false, err
+	}
 	// Validate before changing the old subscription. Indexes are installed
 	// atomically with the new edge, including for an already active feed.
 	var paths []string

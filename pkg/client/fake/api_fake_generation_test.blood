@@ -1,0 +1,53 @@
+namespace controller_runtime
+
+test "fake preserve generation fixes the creation value across PUT patch status scale and apply" {
+    let entry = scalable_fake("Deployment")
+    entry.preserve_generation = true
+    entry.apply = true
+    let fake = ApiFake.new([entry])?
+    defer ApiFake.close(move fake)
+    let base = "/apis/apps/v1/namespaces/dev/deployments"
+    let seed = r#"{"metadata":{"name":"demo","generation":7},"spec":{"replicas":1}}"#
+    let created = Object.from_json(fake_exchange(fake, "POST", base, seed)?.body)?
+    assert created.metadata.generation == 7
+    let resource = Resource { ns: "dev", version: "apps/v1", kind: "Deployment" }
+    let stream = fake.watch(resource)?
+    defer FakeWatch.close(move stream)
+    let body = r#"{"metadata":{"name":"demo","resourceVersion":"1"},"spec":{"replicas":2}}"#
+    assert fake_exchange(fake, "PUT", "$base/demo", body)?.code == 200
+    let edited = r#"{"metadata":{"generation":99},"spec":{"replicas":3}}"#
+    assert fake_exchange(fake, "PATCH", "$base/demo", edited)?.code == 200
+    assert fake_exchange(fake, "PATCH", "$base/demo/status", r#"{"status":{"replicas":3}}"#)?.code == 200
+    assert fake_exchange(fake, "PATCH", "$base/demo/scale", r#"{"spec":{"replicas":4}}"#)?.code == 200
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let manager = ApplyOptions { field_manager: "owner", force: true }
+        let fields = r#"{"spec":{"replicas":5}}"#
+        let result = api.apply_object(resource, "demo", fields, manager)?
+        assert result.metadata.generation == 7
+        assert document(result.raw)?.field("spec")?.field("replicas")?.as_u64()? == 5
+    }
+    for version in ["2", "3", "4", "5", "6"] {
+        let event = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+        assert event.metadata.generation == 7 && event.metadata.version == version
+        assert event.metadata.uid == created.metadata.uid
+    }
+    assert stream.try_next()?.is_none()
+}
+
+test "fake preserve generation leaves an absent generation absent on apply create and update" {
+    let descriptor = SchemeType { version: "lab.example/v1", kind: "Widget", namespaced: true }
+    let entry = FakeResource { descriptor, plural: "widgets", apply: true, preserve_generation: true }
+    let fake = ApiFake.new([entry])?
+    defer ApiFake.close(move fake)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let owner = ApplyOptions { field_manager: "owner" }
+        for fields in [r#"{"spec":{"x":1}}"#, r#"{"spec":{"x":2}}"#] {
+            let result = api.apply_object(apply_widget(), "sample", fields, owner)?
+            assert document(result.raw)?.field("metadata")?.get_field("generation")?.is_none()
+        }
+    }
+}

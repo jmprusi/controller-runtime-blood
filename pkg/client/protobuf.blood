@@ -1,9 +1,10 @@
 namespace controller_runtime
 
 /// Prefer Kubernetes Protobuf for supported GET, LIST and WATCH requests.
-/// Metadata projections also work for custom resources. JSON remains
-/// available to the server. Discovery, subresources, writes and unsupported
-/// full objects keep their normal encoding. Pools inherit this preference.
+/// Also negotiate responses for discovered status and autoscaling/v1 Scale
+/// GET and merge PATCH on registered resources. Metadata projections work
+/// for custom resources. JSON remains available to the server. This setting
+/// never changes request bodies. Pools inherit this preference.
 pub fn ApiClient.use_protobuf(mut api: ApiClient, enabled: bool) {
     api.connection.endpoint.protobuf = enabled
 }

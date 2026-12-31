@@ -27,6 +27,7 @@ priv fn subscribe_collection(reader: CacheReader, resource: Resource, slot: str,
 /// Local filters only affect the rows returned. Any member can wake the root.
 pub fn CacheReader.read_collection(reader: CacheReader, resource: Resource, slot: str, query: CacheQuery,
     root: Object) -> Option<Vec<Object>> from {} fails { Error } {
+    validate_cache_limit(query)?
     if !watch_collection_fields(reader, resource, slot, query.fields.keys(), root)? { return .None }
     .Some(reader.list(resource, query)?)
 }

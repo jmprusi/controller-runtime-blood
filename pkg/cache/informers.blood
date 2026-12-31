@@ -92,6 +92,7 @@ priv fn route_matches(mut src: Source, move names: Vec<str>) {
         let .Some(item) = src.store.get_view(name) else { continue }
         if item.metadata.uid.is_empty() || !eligible(item) { continue }
         let priority = source_priority(src, item)
+        if src.concurrent { src.offers.push(move name); continue }
         let uid = item.metadata.uid.clone()
         src.queue.add_priority(name, priority)
         src.live.insert(move name, move uid)
@@ -246,7 +247,7 @@ priv fn accept_update(mut src: Source, mut routes: InformerRoutes, observer: Obs
 // Feed the usual queue without dispatching callbacks. Once the Lease is
 // ours, finish updates already queued at activation and any pending relists.
 // A continuous stream cannot indefinitely postpone takeover.
-priv fn warmup(mut src: Source, mut routes: InformerRoutes, observer: Observer,
+priv fn warmup<M: Managed>(managed: M, resource: Resource, mut src: Source, mut routes: InformerRoutes, observer: Observer,
     updates: std.sync.Channel<InformerUpdate>, shared: Option<view SharedFeeds>, mut stale: Map<u64, bool>,
     mut slot: std.sync.IoSlot, input: std.sync.ChanSource<InformerUpdate>, gate: std.sync.Channel<()>)
     needs { std.sys.Poll } fails { Error, std.sys.IoError } {
@@ -269,6 +270,7 @@ priv fn warmup(mut src: Source, mut routes: InformerRoutes, observer: Observer,
             pending = updates.len()
         } else if slot.chan_recv(input) is .Ok(update) {
             accept_update(mut src, mut routes, observer, updates, shared, mut stale, move update, false)?
+            flush_requests(managed, mut src, resource)?
             pending = pending.saturating_sub(1)
         }
     }
@@ -277,7 +279,7 @@ priv fn warmup(mut src: Source, mut routes: InformerRoutes, observer: Observer,
 
 // Wake on an update, a worker completion or the earliest deadline. No stream
 // owns the queue, and an idle watch never blocks unrelated work.
-priv fn multiplex(mut src: Source, mut routes: InformerRoutes, pool: Pool, updates: std.sync.Channel<InformerUpdate>,
+priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerRoutes, pool: Pool, updates: std.sync.Channel<InformerUpdate>,
     shared: Option<view SharedFeeds>)
     needs { std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     let slot = std.sync.IoSlot.new()
@@ -293,8 +295,9 @@ priv fn multiplex(mut src: Source, mut routes: InformerRoutes, pool: Pool, updat
     let stale = Map.new<u64, bool>()
     let observer = pool.observer
     if activation_for(observer) is .Some(start) {
-        warmup(mut src, mut routes, observer, updates, shared, mut stale, mut slot, input, start)?
+        warmup(managed, pool.config.resource, mut src, mut routes, observer, updates, shared, mut stale, mut slot, input, start)?
     }
+    if src.concurrent { std.sync.Channel.close(pool.jobs) }
     let period = pool.config.sync_period_ms * 1_000_000
     let next = if period > 0 { std.sys.Clock.now().saturating_add(period) } else { 0 }
     loop {
@@ -309,7 +312,7 @@ priv fn multiplex(mut src: Source, mut routes: InformerRoutes, pool: Pool, updat
                 next = next_resync(next, period, std.sys.Clock.now())
             }
         }
-        pump(mut src, pool)?
+        if !src.concurrent { pump(mut src, pool)? }
         let deadline: Option<u64> = if src.queue.running() < pool.limit { dispatch_deadline(src) } else { Option.None }
         // Promote custom timers even if every worker or dispatch token is
         // busy. There is still just one deadline on the dispatcher.
@@ -322,10 +325,12 @@ priv fn multiplex(mut src: Source, mut routes: InformerRoutes, pool: Pool, updat
             err => fail err,
         }
         if ready == .Some(0) {
+            if src.concurrent { fail Error.terminal("invalid concurrent request queue result") }
             if slot.chan_recv(results) is .Ok(done) { complete(mut src, move done, observer)? }
         } else if ready == .Some(1) {
             let .Ok(update) = slot.chan_recv(input) else { continue }
             accept_update(mut src, mut routes, observer, updates, shared, mut stale, move update, true)?
+            flush_requests(managed, mut src, pool.config.resource)?
         }
     }
 }
@@ -335,7 +340,7 @@ priv fn dispatch_informers<M: Managed + std.Shareable>(managed: M, bindings: Vec
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Error, std.sys.IoError } {
     let src = Source {
-        priority_annotation: pool.config.priority_annotation.clone(), gate: dispatch_gate(pool.config),
+        concurrent: pool.config.concurrent_requests, priority_annotation: pool.config.priority_annotation.clone(), gate: dispatch_gate(pool.config),
         queue: controller_queue(pool, bindings[0], policy)?,
         live: Map.new<str, str>(),
         store: ObjectStore.new(bindings[0].resource.ns, bindings[0].legacy),
@@ -370,18 +375,19 @@ priv fn dispatch_sources<M: Managed + std.Shareable>(managed: M, bindings: Vec<B
         } else { informer_list(bindings[i], if i == 0 { selector } else { "" }, cache_transform(managed, bindings[i])?)? }
         replace_level(mut src, mut routes, pool.observer.reader, i, move items)?
         check_workqueue(src.queue)?
+        flush_requests(managed, mut src, pool.config.resource)?
         versions.push(move version)
     }
     src.initial = false
     if pool.config.sync_source {
         let .Some(feeds) = shared else { fail Error { message: "source sync requires shared informers" } }
-        await_source_sync(mut src, mut routes, pool.observer, feed_channel(feeds, pool.observer.id), shared)?
+        await_source_sync(managed, pool.config.resource, mut src, mut routes, pool.observer, feed_channel(feeds, pool.observer.id), shared)?
     }
     first_cache_sync(pool.observer.lifecycle, pool.observer.id)
     let warming = activation_for(pool.observer).is_some()
     if !warming { set_ready(pool.observer.lifecycle, pool.observer.id, true) }
     if shared is .Some(feeds) {
-        multiplex(mut src, mut routes, pool, feed_channel(feeds, pool.observer.id), shared)?
+        multiplex(managed, mut src, mut routes, pool, feed_channel(feeds, pool.observer.id), shared)?
         return
     }
     // A held initial worker must not block periodic work on other keys.
@@ -399,7 +405,7 @@ priv fn dispatch_sources<M: Managed + std.Shareable>(managed: M, bindings: Vec<B
             }
         }
         let outcome: Option<Error> = try {
-            multiplex(mut src, mut routes, pool, updates, .None)?
+            multiplex(managed, mut src, mut routes, pool, updates, .None)?
             Option.None
         } catch {
             std.sys.IoError { path, kind } => Option.Some(Error { message: "$path: $kind" }),

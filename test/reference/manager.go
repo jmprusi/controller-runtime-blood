@@ -151,6 +151,8 @@ type Manager struct {
 	ReconcileLogSink  chan<- ReconcileLog // Optional best-effort, nonblocking application sink.
 	WatchErrors       chan<- WatchError   // Optional best-effort sink per physical feed. Keep open through Run.
 	LogFields         map[string]string   // Public, non-sensitive static tags.
+	logConstructors   map[string]LogConstructor
+	logSinks          map[string]chan<- ReconcileLog
 	RecordEvents      bool
 	EventSeriesMS     uint64
 	EventBatchMS      uint64
@@ -453,6 +455,11 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		return fmt.Errorf("manager runnables require --watch")
 	}
 	for _, entry := range m.controllers {
+		if entry.policy.NewConcurrentQueue != nil {
+			if err := validateConcurrentQueue(entry.policy, m.Options, m.ShareInformers); err != nil {
+				return err
+			}
+		}
 		if entry.policy.NewQueue != nil && (!m.ShareInformers || !opts.Cache || !opts.Watch || entry.policy.Priority != nil || opts.PriorityAnnotation != "") {
 			return fmt.Errorf("custom workqueues require shared watched caches without explicit priority")
 		}
@@ -540,7 +547,9 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		health.controllers[i].name = entry.name
 		health.controllers[i].logger = logger
 		if enabled {
-			health.controllers[i].queue = &queueMetrics{}
+			if entry.policy.NewConcurrentQueue == nil {
+				health.controllers[i].queue = &queueMetrics{}
+			}
 			health.controllers[i].runtime = &reconcileMetrics{workers: opts.Workers}
 		}
 		if entry.typedWorkers > 0 && (enabled || logger != nil) {

@@ -21,7 +21,10 @@ priv fn fake_result(move decision: FakeDecision) -> HookResult from {} {
     match move decision {
         .Delegate => .Proceed,
         .Reject { error } => .Reject { error },
-        .Reply { reply } => .Reply { reply },
+        .Reply { reply } => {
+            let FakeReply { status, body, retry_after_ms } = move reply
+            .Reply { reply: OperationReply { status, body, retry_after_ms } }
+        },
     }
 }
 
@@ -67,7 +70,7 @@ priv fn intercept_fake(api: ApiClient, op: Operation, target: ResourceTarget, bo
     .None
 }
 
-priv fn validate_fake_reply(script: ApiScript, op: Operation, target: ResourceTarget, body: str, reply: FakeReply)
+priv fn validate_fake_reply(script: ApiScript, op: Operation, target: ResourceTarget, body: str, reply: OperationReply)
     fails { Error, std.json.Bad } {
     let code = reply.status
     let deleting = op.verb == "delete" || op.verb == "delete-collection"

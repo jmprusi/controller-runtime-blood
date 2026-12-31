@@ -1,0 +1,225 @@
+namespace controller_runtime
+
+/// A detached object call after defaults, discovery, request transforms
+/// and preflight checks. The body is prepared JSON, including DeleteOptions
+/// when applicable. It can contain sensitive object data. The projection
+/// or discovered subresource may have a different GVK from the parent.
+pub struct OperationRequest {
+    pub op: Operation,
+    pub body: str,
+    pub response_version: str,
+    pub response_kind: str,
+}
+
+/// An independent response, never a transport acknowledgement. Supply a
+/// complete JSON object, list page or Kubernetes Status. Bodies use the
+/// 128 MiB API limit. A failure (400..599) may omit the body or provide
+/// a v1 Status with status Failure and a matching code. DELETE may use
+/// an empty 204. Retry hints have the same maximum as HTTP Retry-After.
+pub struct OperationReply {
+    pub status: u64,
+    pub body: str = "",
+    pub retry_after_ms: u64 = 0,
+}
+
+pub enum OperationDecision {
+    Delegate,
+    Reject { error: Error },
+    Reply(OperationReply),
+}
+
+/// Intercept an object operation or one physical LIST page. The handler
+/// runs in a scoped task and may capture shareable application state. Use
+/// a concurrent scheduler. No client, transport credentials or headers are
+/// passed. A live client may already have performed discovery. ApiScript
+/// with discovery steps is sufficient for entirely offline use.
+///
+/// Delegate continues to enclosing operation handlers, then the original
+/// client. A rejection or malformed reply stops dispatch. Supplied replies
+/// pass through response hooks and normal result decoding, without transport
+/// retries, write accounting, cache acknowledgement or tracker mutation.
+/// Discovery, streaming, recorder and cache reads aren't intercepted.
+/// A transient action needs a decision of the discovered type, or a v1
+/// Status for an eviction or binding. It must not supply a persisted UID
+/// or resource version.
+pub fn ApiClient.with_operation_interceptor<T>(mut api: ApiClient,
+    handler: OperationRequest -> OperationDecision from {},
+    work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
+    client_hook_scope<T>(mut api, .Operation, ignore_request, ignore_reply, unused_transform,
+        unused_reply_change, delegate_fake, handler, work)?
+}
+
+priv fn delegate_operation(_request: OperationRequest) -> OperationDecision from {} { .Delegate }
+
+priv fn operation_result(move decision: OperationDecision) -> HookResult from {} {
+    match move decision {
+        .Delegate => .Proceed,
+        .Reject { error } => .Reject { error },
+        .Reply(reply) => .Reply { reply },
+    }
+}
+
+priv fn operation_check(op: Operation, target: ResourceTarget, body: str, list_kind: str) -> ClientCheck from {} {
+    let data = if has_delete_options(op) { delete_options_body(op) } else { body.clone() }
+    let version = if op.metadata_only { METADATA_VERSION }
+        else if !target.version.is_empty() { target.version.clone() } else { op.version.clone() }
+    let kind = if op.metadata_only {
+        if op.verb == "list" { METADATA_LIST_KIND } else { METADATA_KIND }
+    } else if op.verb == "list" { list_kind.clone() }
+    else if !target.kind.is_empty() { target.kind.clone() } else { op.kind.clone() }
+    if transient_action(op) && action_returns_status(op, version, kind) {
+        version = "v1"
+        kind = "Status"
+    }
+    let payload = ClientReply { http_code: 0, code: 0, retry_after_ms: 0, body: data }
+    ClientCheck { op: op.clone(), payload, response_version: version, response_kind: kind }
+}
+
+priv fn intercept_operation(api: ApiClient, op: Operation, target: ResourceTarget, body: str, list_kind: str)
+    -> Option<Response> from {} fails { Error, std.json.Bad } {
+    let i = api.interceptors.len()
+    while i > 0 {
+        i -= 1
+        let gate = api.interceptors[i]
+        if gate.phase != .Operation { continue }
+        if op.verb == "watch" { fail Error { message: "use watch for streaming" } }
+        if body.len() > response_limit(.API) { fail Error { message: "oversized operation body" } }
+        if !body.is_empty() { unique_patch_keys(document(body)?)? }
+        let collection = if op.verb == "list" { transform_collection_kind(api, op, list_kind) } else { "" }
+        let request = operation_check(op, target, body, collection)
+        if request.payload.body.len() > response_limit(.API) { fail Error { message: "oversized operation body" } }
+        match move exchange_hook_request(gate, move request)? {
+            .Proceed => {},
+            .Reject { error } => fail error,
+            .Replace { .. } => fail Error { message: "unexpected operation transformation" },
+            .Reply { reply } => {
+                // Do not surface arbitrary object fields in validation errors.
+                let valid: Option<()> = try validate_operation_reply(api, op, target, body, collection, reply)
+                if valid.is_none() { fail Error { message: "invalid supplied operation reply" } }
+                return .Some(api_response(reply.status, move reply.body, reply.retry_after_ms))
+            },
+        }
+    }
+    .None
+}
+
+priv fn validate_operation_reply(api: ApiClient, op: Operation, target: ResourceTarget, body: str, list_kind: str,
+    reply: OperationReply) fails { Error, std.json.Bad } {
+    let status = reply.status
+    let invalid = Error { message: "invalid operation response" }
+    if reply.body.len() > response_limit(.API) || reply.retry_after_ms > 4294967295000 { fail invalid }
+    let deleting = op.verb == "delete" || op.verb == "delete-collection"
+    if status == 204 && deleting && reply.body.is_empty() { return }
+    let failed = status >= 400 && status <= 599
+    if failed && reply.body.is_empty() { return }
+    let doc = document(reply.body)?
+    unique_patch_keys(doc)?
+    check_transform_names(doc, op.verb == "list")?
+    if failed {
+        let parsed = decode_api_status(reply.body)?
+        check_created_keys(doc, ["reason", "code", "details", "message"])?
+        if doc.field("apiVersion")?.as_str()? != "v1" || doc.field("status")?.as_str()? != "Failure" ||
+            parsed.code != status || (parsed.reason == "NotFound") != (status == 404) { fail invalid }
+        return
+    }
+    if status != 200 && !(status == 201 && (op.verb == "create" || op.verb == "apply" || op.verb == "patch")) &&
+       !(status == 202 && deleting) { fail invalid }
+    if transient_action(op) { return validate_operation_action(op, target, body, doc, status)? }
+    if doc.field("kind")?.as_str()? == "Status" {
+        check_created_keys(doc, ["reason", "code", "details", "message"])?
+        if !deleting || doc.field("apiVersion")?.as_str()? != "v1" || doc.field("status")?.as_str()? != "Success" ||
+            doc.u64_or("code", status)? != status { fail invalid }
+        return
+    }
+    if op.verb == "delete-collection" { fail invalid }
+    if op.verb == "list" { return validate_operation_page(api, op, list_kind, reply.body)? }
+    check_supplied_metadata(doc)?
+    let scope = Resource { ns: op.ns.clone(), version: op.version.clone(), kind: op.kind.clone() }
+    if !target.kind.is_empty() {
+        scope.version = target.version.clone()
+        scope.kind = target.kind.clone()
+    }
+    let obj = if op.metadata_only { metadata_object(doc, scope, false, false)? } else { resource_object(doc, scope, false)? }
+    let meta = obj.metadata
+    check_key(meta, op.ns, false)?
+    if meta.uid.is_empty() || (meta.version.is_empty() && !(op.dry_run && (op.verb == "create" || op.verb == "apply"))) {
+        fail invalid
+    }
+    if !op.name.is_empty() && meta.name != op.name { fail invalid }
+    if !op.precondition_uid.is_empty() && meta.uid != op.precondition_uid { fail invalid }
+    if !has_body(op) || op.patch_type == "json" { return }
+    let original = document(body)?
+    check_transform_names(original, false)?
+    if original.get_field("metadata")? is .Some(input) {
+        check_created_keys(input, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+        match_identity(input, "uid", meta.uid)?
+    }
+    if op.verb == "create" {
+        let input = original.field("metadata")?
+        let name = input.str_or("name", "")?
+        if !name.is_empty() {
+            if name != meta.name { fail invalid }
+        } else {
+            let prefix = input.field("generateName")?.as_str()?
+            if !object_name(prefix) || meta.name == prefix || !meta.name.starts_with(prefix) { fail invalid }
+            match_identity(doc.field("metadata")?, "generateName", prefix)?
+        }
+    }
+}
+
+priv fn transient_action(op: Operation) -> bool {
+    op.verb == "create" && (!op.create_only_collection.is_empty() || !op.subresource.is_empty())
+}
+
+priv fn validate_operation_action(op: Operation, target: ResourceTarget, body: str, doc: std.json.Cursor, status: u64)
+    fails { Error, std.json.Bad } {
+    let input = op.clone()
+    if !op.subresource.is_empty() {
+        input.version = target.version.clone()
+        input.kind = target.kind.clone()
+    }
+    let request = document(body)?
+    check_transform_names(request, false)?
+    let name = op.name.clone()
+    if request.get_field("metadata")? is .Some(meta) {
+        check_created_keys(meta, ["name", "namespace"])?
+        if name.is_empty() { name = meta.str_or("name", "")? }
+    }
+    check_action_response(input, name, doc)?
+    let invalid = Error { message: "invalid supplied action" }
+    if action_returns_status(input, input.version, input.kind) {
+        check_created_keys(doc, ["reason", "code", "details", "message"])?
+        if doc.u64_or("code", status)? != status { fail invalid }
+    }
+    if doc.get_field("metadata")? is .Some(meta) {
+        check_created_keys(meta, ["uid", "resourceVersion"])?
+        if !meta.str_or("uid", "")?.is_empty() || !meta.str_or("resourceVersion", "")?.is_empty() { fail invalid }
+    }
+}
+
+priv fn check_supplied_metadata(doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let meta = doc.field("metadata")?
+    check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+    for field in ["uid", "resourceVersion"] { check_precondition(meta.str_or(field, "")?)? }
+}
+
+priv fn validate_operation_page(api: ApiClient, op: Operation, list_kind: str, raw: str)
+    fails { Error, std.json.Bad } {
+    let target = Resource { ns: op.ns.clone(), version: op.version.clone(), kind: op.kind.clone() }
+    let scope = resolved_list_scope(api.discovered, target)?
+    let page = ObjectList { api_version: op.version.clone(), kind: list_kind.clone() }
+    let keys = Map.new<str, bool>()
+    let opts = ListOptions { list_kind: list_kind.clone(), metadata_only: op.metadata_only }
+    append_page(mut page, scope, raw, mut keys, opts)?
+    let doc = document(raw)?
+    check_created_keys(doc.field("metadata")?, ["continue", "resourceVersion", "remainingItemCount"])?
+    check_precondition(page.continuation)?
+    check_precondition(page.resource_version)?
+    let rows = doc.field("items")?
+    if rows.kind()? is .Null { return }
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        check_transform_names(row, false)?
+        check_supplied_metadata(row)?
+    }
+}

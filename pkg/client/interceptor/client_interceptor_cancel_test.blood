@@ -1,0 +1,85 @@
+namespace controller_runtime
+
+// Cancel only the requesting child, after the outer interceptor has entered
+// the application callback. The surrounding client scope remains usable.
+priv fn cancel_child_get(mut api: ApiClient, started: std.sync.Channel<()>) -> bool
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let active = started.recv_timeout(2_000_000_000).is_ok()
+            token.cancel()
+            active
+        }
+        let response: Option<Option<Object>> = try api.get_object(edit_resource(), "x")
+        let active = std.tasks.Task.join_ok(move cancel)
+        active && response.is_none()
+    }
+}
+
+test "client interceptor nested cancellation interrupts a blocked provider before joining" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let paused = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move paused)
+    let interrupted = std.sync.Atomic.new<bool>(false)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let cancelled = api.with_operation_interceptor<bool>({ _req =>
+            let _ = started.try_send(())
+            // The timeout is a deadlock guard. Only cancellation can close
+            // this wait, so the assertion needs no wall-clock threshold.
+            let result = paused.recv_timeout(2_000_000_000)
+            interrupted.store(result is .Err(.Closed), .SeqCst)
+            OperationDecision.Delegate
+        }) { mut scoped =>
+            cancel_child_get(mut scoped, started)
+        }?
+        assert cancelled && api.interceptors.is_empty()
+        assert interrupted.load(.SeqCst)
+        assert api.get_object(edit_resource(), "x")?.is_some()
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "client interceptor nested cancellation cannot authorize a later call with a stale reply" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let resume = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move resume)
+    let finished = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move finished)
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let safe = api.with_operation_interceptor<bool>({ _req =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            let _ = started.try_send(())
+            if resume.recv_timeout(2_000_000_000).is_err() { return OperationDecision.Delegate }
+            // Same identity, so ordinary validation alone cannot detect
+            // that this reply belongs to the previous call.
+            let body = DEFAULTS_SUBJECT.replace(r#""uid":"u""#, r#""uid":"stale""#)
+            let _ = finished.try_send(())
+            OperationDecision.Reply(OperationReply { status: 200, body })
+        }) { mut scoped =>
+            if !cancel_child_get(mut scoped, started) { return false }
+            if resume.try_send(()).is_err() || finished.recv_timeout(2_000_000_000).is_err() { return false }
+            let next: Option<Option<Object>> = try scoped.get_object(edit_resource(), "x")
+            next.is_none()
+        }?
+        assert safe && calls.load(.SeqCst) == 1 && api.interceptors.is_empty()
+        let .Some(fresh) = api.get_object(edit_resource(), "x")? else { assert false; return }
+        assert fresh.metadata.uid == "u"
+    }
+    assert script.verify()?.len() == 2
+}

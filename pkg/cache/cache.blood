@@ -35,6 +35,8 @@ pub fn ObjectStore.evict(mut store: ObjectStore, name: str) {
 }
 
 priv struct Source {
+    concurrent: bool = false,
+    offers: Vec<str> = [],
     queue: controller_runtime.workqueue.Queue,
     live: Map<str, str>,
     isolate: bool = false,
@@ -67,6 +69,7 @@ priv fn enqueue(mut src: Source, name: str) {
 }
 
 priv fn enqueue_at(mut src: Source, name: str, priority: i32) {
+    if src.concurrent { src.offers.push(name.clone()); return }
     if src.queue.waiting_requeue(name) { let _ = src.live.remove(name) }
     src.queue.add_priority(name, priority)
 }

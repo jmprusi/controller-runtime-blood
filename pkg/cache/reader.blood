@@ -6,6 +6,13 @@ pub struct CacheQuery {
     pub labels: Map<str, str> = Map.new<str, str>(),
     pub fields: Map<str, str> = Map.new<str, str>(),
     pub selector: Option<LabelSelector> = .None,
+    /// Maximum LIST rows after all local filters, across requested namespaces.
+    /// Zero is unlimited. Never used as an API page size or a count limit.
+    pub limit: u64 = 0,
+}
+
+priv fn validate_cache_limit(query: CacheQuery) fails { Error } {
+    if query.limit > 9223372036854775807 { fail Error { message: "cache list limit exceeds signed 64-bit range" } }
 }
 
 /// A registration can read only its own feeds. Results are detached copies.
@@ -121,7 +128,8 @@ priv fn dynamic_get(feeds: SharedFeeds, id: u64, root: Option<view Object>, reso
 /// Return detached objects ordered by namespace/name. Explicit subsets
 /// can narrow a selection or wildcard. Each feed has its own snapshot.
 pub fn CacheReader.list(reader: CacheReader, resource: Resource, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
-    if !multi_scope(resource.ns) { return list_source(reader, resource, query)? }
+    validate_cache_limit(query)?
+    if !multi_scope(resource.ns) { return list_source(reader, resource, query, 0)? }
     validate_scope(resource)?
     let target = resource.clone()
     target.ns = "*"
@@ -133,32 +141,40 @@ pub fn CacheReader.list(reader: CacheReader, resource: Resource, query: CacheQue
         wait_cache(reader, slot, "")?
         return reader.feeds.stores[slot].with { mut store => list_scoped(store, id, resource.ns, query)? }
     }
-    let namespaces = resource.ns.split("+")
+    list_namespaces(reader, resource, query, resource.ns.split("+"))?
+}
+
+// Even after the limit is reached, each namespace must be authorized and
+// every field index checked. Earlier matches cannot hide invalid requests.
+priv fn list_namespaces(reader: CacheReader, resource: Resource, query: CacheQuery, move namespaces: Vec<str>)
+    -> Vec<Object> from {} fails { Error } {
+    let target = resource.clone()
     namespaces.sort_by { a, b => "$a/".cmp("$b/") }
     let result = Vec.new<Object>()
     for ns in move namespaces {
         target.ns = move ns
-        let rows = list_source(reader, target, query)?
+        let rows = list_source(reader, target, query, result.len())?
         for item in move rows { result.push(move item) }
     }
     result
 }
 
-priv fn list_source(reader: CacheReader, resource: Resource, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+priv fn list_source(reader: CacheReader, resource: Resource, query: CacheQuery, used: u64) -> Vec<Object> from {} fails { Error } {
     if reader_slot(reader, resource) is .Some(slot) {
         let id = reader.id
         wait_cache(reader, slot, "")?
-        return reader.feeds.stores[slot].with { mut store => list_scoped(store, id, resource.ns, query)? }
+        return reader.feeds.stores[slot].with { mut store => list_scoped_after(store, id, resource.ns, query, used)? }
     }
     let generation = wait_dynamic(reader, resource, "")?
-    dynamic_list(reader.feeds, reader.id, reader.root, resource, generation, query)?
+    dynamic_list(reader.feeds, reader.id, reader.root, resource, generation, query, used)?
 }
 
-priv fn dynamic_list(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+priv fn dynamic_list(feeds: SharedFeeds, id: u64, root: Option<view Object>, resource: Resource, generation: u64,
+    query: CacheQuery, used: u64) -> Vec<Object> from {} fails { Error } {
     let scope = root_resource(feeds, id).ns
     feeds.dynamic.state.with { mut state =>
         let store = dynamic_store(state, scope, id, root, resource, generation)?
-        list_reader(store, query)?
+        list_scoped_after(store, 0, store.resource.ns, query, used)?
     }
 }
 
@@ -169,7 +185,13 @@ priv fn list_reader(store: ReaderStore, query: CacheQuery) -> Vec<Object> from {
 }
 
 priv fn list_scoped(store: ReaderStore, id: u64, ns: str, query: CacheQuery) -> Vec<Object> from {} fails { Error } {
+    list_scoped_after(store, id, ns, query, 0)?
+}
+
+priv fn list_scoped_after(store: ReaderStore, id: u64, ns: str, query: CacheQuery, used: u64)
+    -> Vec<Object> from {} fails { Error } {
     let requirements = resolve_fields(store, id, query)?
+    if query.limit != 0 && used >= query.limit { return [] }
     let names = candidate_names(store, requirements)
     names.sort()
     let labels = query.labels.keys()
@@ -178,7 +200,9 @@ priv fn list_scoped(store: ReaderStore, id: u64, ns: str, query: CacheQuery) -> 
         if !matches_fields(store, requirements, name) { continue }
         let .Some(obj) = store.objects.get_view(name) else { continue }
         if ns != "*" && !scope_accepts(ns, obj.metadata.ns) { continue }
-        if matches_labels(obj, query, labels) { items.push(obj.to_owned()) }
+        if !matches_labels(obj, query, labels) { continue }
+        items.push(obj.to_owned())
+        if query.limit != 0 && items.len() >= query.limit - used { break }
     }
     items
 }

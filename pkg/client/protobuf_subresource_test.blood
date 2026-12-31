@@ -1,0 +1,123 @@
+namespace controller_runtime
+
+priv const NEGOTIATED_SCALE: str = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"demo","namespace":"dev","uid":"uid-1","resourceVersion":"42"},"spec":{"replicas":3},"status":{"replicas":2,"selector":"app=demo"}}"#
+
+test "protobuf scale requires discovered GVK and separate read or write preference" {
+    let list = Discovery { version: "apps/v1", resources: [
+        APIResource { name: "deployments", namespaced: true, kind: "Deployment" },
+        APIResource { name: "deployments/scale", namespaced: true, kind: "Scale",
+            group: "autoscaling", version: "v1", verbs: .Some(["get", "update", "patch"]) },
+    ] }
+    let op = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", name: "demo", verb: "get", subresource: "scale" }
+    let prefix = "/apis/apps/v1"
+    let get = resolve_resource(list, prefix, op)?
+    assert !protobuf_subresource(op, get, false, true)
+    assert protobuf_subresource(op, get, true, false)
+    op.verb = "update"
+    op.dry_run = true
+    let put = resolve_resource(list, prefix, op)?
+    assert put.path == "/apis/apps/v1/namespaces/dev/deployments/demo/scale?dryRun=All"
+    assert !protobuf_writable(op)
+    assert !protobuf_subresource(op, put, true, false)
+    assert protobuf_subresource(op, put, false, true)
+    assert !protobuf_subresource(op, ResourceTarget { path: put.path.clone() }, true, true)
+    validate_typed_body(op, NEGOTIATED_SCALE, put.kind, put.version)?
+    let raw = NEGOTIATED_SCALE
+    for body in [raw.replace("autoscaling/v1", "autoscaling/v2"), raw.replace("Scale", "Deployment"),
+                 raw.replace("demo", "other"), raw.replace("dev", "qa")] {
+        let valid: Option<()> = try validate_typed_body(op, body, put.kind, put.version)
+        assert valid.is_none()
+    }
+    list.resources[1].version = "v2"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[1].version = "v1"
+    list.resources[1].kind = "Other"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    op.version = "example.org/v1"
+    assert !protobuf_subresource(op, put, true, true)
+    op.version = "apps/v1"
+    op.subresource = "custom"
+    assert !protobuf_subresource(op, put, true, true)
+    op.subresource = "scale"
+    for verb in ["create", "apply", "delete"] {
+        op.verb = verb.clone()
+        assert !protobuf_subresource(op, put, true, true)
+    }
+}
+
+test "protobuf status requires matching discovery and only negotiates responses for merge patches" {
+    let list = Discovery { version: "apps/v1", resources: [
+        APIResource { name: "deployments", namespaced: true, kind: "Deployment" },
+        APIResource { name: "deployments/status", namespaced: true, kind: "Deployment",
+            verbs: .Some(["get", "update", "patch"]) },
+    ] }
+    let prefix = "/apis/apps/v1"
+    let op = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", name: "demo", verb: "get", status: true }
+    let get = resolve_resource(list, prefix, op)?
+    assert protobuf_subresource(op, get, true, false)
+    op.verb = "update"
+    assert !protobuf_writable(op)
+    assert protobuf_subresource(op, resolve_resource(list, prefix, op)?, false, true)
+    op.status = false
+    op.subresource = "status"
+    op.verb = "patch"
+    let patch = resolve_resource(list, prefix, op)?
+    assert !protobuf_subresource(op, patch, false, true)
+    for kind in ["", "merge", "json", "strategic"] {
+        op.patch_type = kind.clone()
+        assert protobuf_subresource(op, patch, true, false) == (kind == "" || kind == "merge")
+    }
+    op.patch_type = ""
+    list.resources[1].group = "apps"
+    list.resources[1].version = "v1"
+    assert protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[1].group = "other"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[1].group = "apps"
+    list.resources[1].version = "v2"
+    assert !protobuf_subresource(op, resolve_resource(list, prefix, op)?, true, true)
+    list.resources[1].kind = "Other"
+    assert (try resolve_resource(list, prefix, op)).is_err()
+}
+
+test "protobuf scale response validation checks identity with JSON fallback and binary replies" {
+    let op = Operation { version: "autoscaling/v1", kind: "Scale", ns: "dev", name: "demo", verb: "update" }
+    let raw = NEGOTIATED_SCALE
+    let read = protobuf_write_target(op, raw)?
+    let encoded = controller_runtime.protobuf.encode(raw, op.version, op.kind, 4096)?
+    let decoded = negotiated_payload(move encoded, read, true, 200, 4096)?
+    assert document(decoded)?.field("spec")?.field("replicas")?.as_i64()? == 3
+    assert negotiated_payload(negotiated_test_bytes(raw), read, false, 200, 4096)? == raw
+    for bad in [raw.replace("uid-1", "uid-2"), raw.replace("demo", "other"), raw.replace("dev", "qa"), raw.replace("42", "")] {
+        let wire = controller_runtime.protobuf.encode(bad, op.version, op.kind, 4096)?
+        assert (try negotiated_payload(move wire, read, true, 200, 4096)).is_err()
+        assert (try negotiated_payload(negotiated_test_bytes(bad), read, false, 200, 4096)).is_err()
+    }
+    let parent = raw.replace("autoscaling/v1", "apps/v1").replace("Scale", "Deployment")
+    assert (try validate_negotiated_body(parent, read, 200)).is_err()
+}
+
+test "protobuf subresource preferences leave scripts on their original JSON contract" {
+    let discovery = r#"{"groupVersion":"apps/v1","resources":[{"name":"deployments","kind":"Deployment","namespaced":true},{"name":"deployments/scale","kind":"Scale","group":"autoscaling","version":"v1","namespaced":true,"verbs":["get","update"]}]}"#
+    let path = "/apis/apps/v1/namespaces/dev/deployments/demo/scale"
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/apps/v1", reply: discovery },
+        ApiStep { method: "GET", path: path.clone(), reply: NEGOTIATED_SCALE },
+        ApiStep { method: "PUT", path: "$path?dryRun=All", reply: NEGOTIATED_SCALE },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.use_protobuf(true)
+        api.use_protobuf_writes(true)
+        let op = Operation { version: "apps/v1", kind: "Deployment", ns: "dev", name: "demo", verb: "get", subresource: "scale" }
+        assert api.execute(op, "")? == NEGOTIATED_SCALE
+        op.verb = "update"
+        op.dry_run = true
+        assert api.execute(op, NEGOTIATED_SCALE)? == NEGOTIATED_SCALE
+    }
+    let calls = script.verify()?
+    assert calls[2].body == NEGOTIATED_SCALE && calls[2].media == "application/json"
+    for call in calls { assert call.accept == "application/json" }
+}

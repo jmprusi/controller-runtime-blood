@@ -96,29 +96,34 @@ func (r *CacheReader) listPartitioned(resource Resource, query CacheQuery, exclu
 	}
 	var result []*Object
 	if includeFallback {
-		rows, err := r.listSource(resource, query)
+		rows, err := r.listSource(resource, query, 0)
 		if err != nil {
 			return nil, err
 		}
 		result = rows
 	}
+	// The residual wildcard and all overrides form two sorted sets. Their
+	// first N rows suffice for the global first N, regardless of feed count.
+	var names []string
 	for ns := range strings.SplitSeq(excluded, "+") {
-		if !resource.acceptsNamespace(ns) {
-			continue
+		if resource.acceptsNamespace(ns) {
+			names = append(names, ns)
 		}
-		part := resource
-		part.Namespace = ns
-		rows, err := r.listSource(part, query)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, rows...)
 	}
+	rows, err := r.listNamespaces(resource, query, names)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, rows...)
 	slices.SortFunc(result, func(a, b *Object) int {
 		if a.Namespace == b.Namespace {
 			return strings.Compare(a.Name, b.Name)
 		}
 		return strings.Compare(a.Namespace+"/", b.Namespace+"/")
 	})
+	if query.Limit > 0 && int64(len(result)) > query.Limit {
+		clear(result[query.Limit:])
+		result = result[:query.Limit]
+	}
 	return result, nil
 }

@@ -70,6 +70,18 @@ stale updates and independent concurrent writers. The
 of the same revision. The tracker performs the revision check and mutation
 under one lock so only one update can succeed.
 
+### Choose generation behavior
+
+The fake normally sets `metadata.generation` to 1 for a new object with a
+spec. Changing that spec advances generation. For tests that seed a
+particular value and expect the controller-runtime fake's behavior, set
+`preserve_generation: true` on that `FakeResource`. The value supplied at
+creation stays fixed, including when it was absent. Later attempts to set
+generation explicitly have no effect. Resource versions still advance on
+committed writes. See the [generation tests](../pkg/client/fake/api_fake_generation_test.blood).
+
+### Provide storage
+
 To replace storage, use `ApiFake.with_object_tracker<T>` with
 `std.tasks.PoolTasks`. Pass the resource registrations, initial `FakeRows`,
 a synchronous storage callback and the test body. The callback takes
@@ -233,6 +245,22 @@ returns 405. Unknown directives, ambiguous merge keys
 and invalid orders return 422 without changing the store. The
 [upstream tests](../test/integration/fake_strategic_test.go) cover concurrent
 writes, conflicts, dry runs and status isolation.
+
+A raw strategic patch can replace a keyed list with one unkeyed
+`{"$patch":"replace"}` marker. For example, the following patch changes
+only the environment of the `app` container. Leave out the `NEW` entry
+to clear its environment.
+
+```json
+{"spec":{"containers":[{"name":"app","env":[{"$patch":"replace"},{"name":"NEW","value":"one"}]}]}}
+```
+
+An existing nested map such as `metadata.labels` accepts the same
+directive alongside the new fields. If the nested map was absent, the
+upstream fake drops that marked map. Mixed list directives, competing
+order instructions and protected identity edits fail. See the
+[paired replacement tests](../test/integration/fake_strategic_replace_test.go)
+and [native guard checks](../pkg/client/fake/api_fake_strategic_replace_test.blood).
 
 Use [`ApiFake.watch`](../pkg/client/fake/api_fake_watch.blood) to observe future
 writes by any client of this store. Supply the collection's API version,

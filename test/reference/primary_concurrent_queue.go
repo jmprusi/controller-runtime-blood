@@ -1,0 +1,157 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+
+	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+// ConcurrentQueueFactory returns a fresh, empty queue for this registration
+// and run. The controller owns ShutDown. Add must accept initial population
+// and warm standby events before any workers start. Get may block; ShutDown
+// must wake all callers without waiting for Done. Other calls must be bounded.
+// Equal namespace/name pairs must never run simultaneously.
+//
+// The queue owns deduplication, capacity, timers, rate history and any
+// workqueue instrumentation. It receives ordinary Add calls without priority.
+// Retry-After hints cannot be combined with AddRateLimited. Controller metrics,
+// logs, per-attempt timeouts and the worker limit still apply.
+type ConcurrentQueueFactory func(name string) workqueue.TypedRateLimitingInterface[client.ObjectKey]
+
+func concurrentRequestFIFO(_ string) workqueue.TypedRateLimitingInterface[client.ObjectKey] {
+	return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey]())
+}
+
+func validateConcurrentQueue(policy Controller, raw RunOptions, shared bool) error {
+	if err := policy.validate(); err != nil {
+		return err
+	}
+	if !shared || !raw.Cache || !raw.Watch {
+		return errors.New("concurrent queues require shared watched caches")
+	}
+	// A synthetic notification may only enqueue a completely idle key.
+	// Len and NumRequeues cannot identify active or delayed work.
+	if raw.SyncPeriod != 0 || raw.PriorityAnnotation != "" || raw.ReconcileQPS != 0 ||
+		raw.MaxAttempts != 0 || raw.RetryBase != 0 || raw.RetryMax != 0 || raw.RetryFastAttempts != 0 || raw.RetryQPS != 0 {
+		return errors.New("concurrent queues cannot use resync, priority, dispatch rate, attempt or retry options")
+	}
+	return nil
+}
+
+var errConcurrentQueueStopped = errors.New("concurrent request queue stopped while running")
+
+func (q *workQueue) installConcurrent(ctx context.Context, name string, factory ConcurrentQueueFactory) (func(), error) {
+	impl := factory(name)
+	if impl == nil || reflect.ValueOf(impl).Kind() == reflect.Pointer && reflect.ValueOf(impl).IsNil() || impl.ShuttingDown() {
+		return nil, errors.New("concurrent requests require a live queue")
+	}
+	if impl.Len() != 0 {
+		impl.ShutDown()
+		return nil, errors.New("concurrent request queue must start empty")
+	}
+	q.concurrent = impl
+	stop := sync.OnceFunc(impl.ShutDown)
+	// Cover cancellation during initial population as well as parked Gets.
+	unregister := context.AfterFunc(ctx, stop)
+	return func() {
+		unregister()
+		stop()
+	}, nil
+}
+
+// Start only after shared cache sync and leader activation. The dispatcher
+// alone updates stores and routing indexes. Workers access the synchronized
+// reader via the keyed prepare path and never read the dispatcher's store.
+func (q *workQueue) runConcurrentRequests(parent context.Context, s source, workers int, updates <-chan informerUpdate,
+	process func(informerUpdate) (bool, error), stop func()) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	var group sync.WaitGroup
+	group.Go(func() {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case event, open := <-updates:
+				if !open {
+					cancel(errors.New("concurrent request input closed"))
+					return
+				}
+				keep, err := process(event)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				if !keep {
+					cancel(errors.New("concurrent request input ended"))
+					return
+				}
+			}
+		}
+	})
+	var running sync.Map
+	for range workers {
+		group.Go(func() {
+			for ctx.Err() == nil {
+				key, stopped := q.concurrent.Get()
+				if stopped {
+					cancel(errConcurrentQueueStopped)
+					return
+				}
+				if err := q.concurrentAttempt(ctx, s, key, &running); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	<-ctx.Done()
+	stop()
+	group.Wait()
+	return context.Cause(ctx)
+}
+
+func (q *workQueue) concurrentAttempt(ctx context.Context, s source, key client.ObjectKey, running *sync.Map) error {
+	driver := q.concurrent
+	defer driver.Done(key) // including every successful Get racing cancellation
+	if ctx.Err() != nil {
+		return nil
+	}
+	if driver.ShuttingDown() {
+		return errConcurrentQueueStopped
+	}
+	if !s.binding.resource.acceptsNamespace(key.Namespace) || !validObjectName(key.Name) {
+		return errors.New("concurrent queue returned invalid request key")
+	}
+	if _, duplicate := running.LoadOrStore(key, struct{}{}); duplicate {
+		return errors.New("concurrent queue delivered an already running request")
+	}
+	defer running.Delete(key)
+	call := completion{key: key}
+	call.execute(ctx, s.prepare(key, false, ""), q.options.ReconciliationTimeout, q.metrics)
+	if ctx.Err() != nil || driver.ShuttingDown() {
+		return nil
+	}
+	switch {
+	case errors.Is(call.err, reconcile.TerminalError(nil)):
+		// controller-runtime leaves prior rate history intact on terminal errors.
+	case call.err != nil:
+		driver.AddRateLimited(key)
+		if q.metrics != nil {
+			q.metrics.retries.Add(1)
+		}
+	case call.result.RequeueAfter > 0:
+		driver.Forget(key)
+		driver.AddAfter(key, call.result.RequeueAfter)
+	case call.result.Requeue:
+		driver.AddRateLimited(key)
+	default:
+		driver.Forget(key)
+	}
+	return nil
+}

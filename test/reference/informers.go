@@ -335,7 +335,15 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 		c.store = map[client.ObjectKey]*Object{}
 	}
 	q := workQueue{metrics: r.metrics, options: r.options}
-	if entry != nil && entry.policy.NewQueue != nil {
+	var stopConcurrent func()
+	if entry != nil && entry.policy.NewConcurrentQueue != nil {
+		var err error
+		stopConcurrent, err = q.installConcurrent(ctx, entry.name, entry.policy.NewConcurrentQueue)
+		if err != nil {
+			return err
+		}
+		defer stopConcurrent()
+	} else if entry != nil && entry.policy.NewQueue != nil {
 		if err := q.installDriver(entry.policy.NewQueue, entry.name, entry.resource.Namespace); err != nil {
 			return err
 		}
@@ -445,6 +453,9 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 			}
 			warming = false
 			r.health.setReady(r.id, true)
+		}
+		if q.concurrent != nil {
+			return q.runConcurrentRequests(ctx, c.source, workers, feed.updates, process, stopConcurrent)
 		}
 		if r.options.SyncPeriod > 0 {
 			q.resync = &cacheResync{next: time.Now().Add(r.options.SyncPeriod), enqueue: c.resync}

@@ -1,0 +1,115 @@
+namespace controller_runtime
+
+/// Resource and concrete request key for an object or keyed request attempt.
+/// Opaque typed stages use fixed plans and never supply a LogRequest.
+pub struct LogRequest {
+    pub controller: str,
+    pub version: str,
+    pub kind: str,
+    pub ns: str,
+    pub name: str,
+}
+
+/// An empty destination selects the default sink. A disabled or invalid
+/// dynamic plan drops the attempt's logs without affecting reconciliation.
+/// Fixed plans must resolve their destinations and field names at startup.
+pub struct ReconcileLogPlan {
+    pub disabled: bool = false,
+    pub destination: str = "",
+    pub fields: Map<str, str> = Map.new<str, str>(),
+}
+
+priv struct LogDestination { name: str, sink: view std.sync.Channel<ReconcileLog> }
+
+/// Keep the channel alive through manager shutdown. The manager never
+/// waits for a consumer, closes the channel, or retries on another sink.
+pub fn Manager.add_log_sink<R>(mut m: Manager<R>, name: str, sink: std.sync.Channel<ReconcileLog>) fails { Error } {
+    if !log_identifier(name) || m.log_sinks.len() >= 32 { fail Error { message: "invalid log destination" } }
+    for target in m.log_sinks {
+        if target.name == name { fail Error { message: "duplicate log destination" } }
+    }
+    m.log_sinks.push(LogDestination { name: name.clone(), sink })
+}
+
+priv fn log_resource<R>(m: Manager<R>, name: str) -> Resource from {} fails { Error } {
+    for entry in m.entries {
+        if entry.name == name { return entry.config.resource.clone() }
+    }
+    for task in m.runnables {
+        if task.typed_workers > 0 && name == "${task.name}/typed" { return m.entries[task.entry].config.resource.clone() }
+    }
+    fail Error { message: "unknown log constructor target" }
+}
+
+/// Use a fixed plan for a registered controller or its separate NAME/typed
+/// target. Opaque keys are never sent to constructors. Static plans let
+/// Manager.requests users route records without a custom Managed policy.
+pub fn Manager.set_log_plan<R>(mut m: Manager<R>, name: str, move plan: ReconcileLogPlan) fails { Error } {
+    let _ = log_resource(m, name)?
+    if m.log_plans.contains(name) || !valid_log_fields(plan.fields) ||
+        (!plan.destination.is_empty() && !log_identifier(plan.destination)) {
+        fail Error { message: "invalid or duplicate log plan" }
+    }
+    m.log_plans.insert(name.clone(), move plan)
+}
+
+priv fn attempt_logs_enabled(state: Lifecycle) -> bool {
+    state.log_sink.is_some() || !state.log_sinks.is_empty()
+}
+
+priv fn attempt_sink(state: Lifecycle, name: str) -> Option<ReconcileSink> from { state } {
+    if name.is_empty() { return state.log_sink }
+    for target in state.log_sinks {
+        if target.name == name { return .Some(.Direct { sink: target.sink }) }
+    }
+    .None
+}
+
+priv fn join_log_fields(base: Map<str, str>, fields: Map<str, str>) -> Option<Map<str, str>> from {} {
+    if base.len() + fields.len() > 16 || !valid_log_fields(fields) { return .None }
+    let tags = base.clone()
+    for key in fields.keys() {
+        if tags.contains(key) { return .None }
+        tags.insert(key.clone(), fields.get_cloned(key) ?? return .None)
+    }
+    .Some(move tags)
+}
+
+priv fn configure_attempt_logs<R>(m: Manager<R>, mut state: Lifecycle) fails { Error } {
+    if !valid_log_fields(m.log_fields) { fail Error { message: "invalid public log fields" } }
+    if !m.log_sinks.is_empty() { state.log_sinks = m.log_sinks.clone() }
+    state.log_plans = m.log_plans.clone()
+    if m.cli_logs is .Some(logs) {
+        if m.log_sink.is_some() || m.watch_errors.is_some() || !m.log_fields.is_empty() {
+            fail Error { message: "expected one destination for manager logs" }
+        }
+        if logs.reconciles {
+            state.log_sink = .Some(.Combined { sink: logs.sink })
+            state.log_fields = logs.fields.clone()
+            for name in logs.constructors.keys() {
+                let resource = log_resource(m, name)?
+                if state.log_plans.contains(name) { fail Error { message: "duplicate log constructor" } }
+                let plan = ReconcileLogPlan { disabled: logs.constructors.lookup(name) == .Some("off") }
+                if !plan.disabled {
+                    let group = scheme_group(resource.version)
+                    plan.fields.insert("controllerGroup", if group.is_empty() { "core" } else { group.clone() })
+                    plan.fields.insert("controllerKind", resource.kind.clone())
+                }
+                state.log_plans.insert(name.clone(), move plan)
+            }
+        }
+    } else {
+        if m.log_sink is .Some(sink) { state.log_sink = .Some(.Direct { sink }) }
+        state.log_fields = m.log_fields.clone()
+    }
+    if !attempt_logs_enabled(state) && (!state.log_fields.is_empty() || !state.log_plans.is_empty()) {
+        fail Error { message: "log fields and plans require a reconcile log sink" }
+    }
+    for name in state.log_plans.keys() {
+        let .Some(plan) = state.log_plans.get_view(name) else { continue }
+        if !plan.disabled && (attempt_sink(state, plan.destination).is_none() ||
+            join_log_fields(state.log_fields, plan.fields).is_none()) {
+            fail Error { message: "invalid log destination or field overlap" }
+        }
+    }
+}

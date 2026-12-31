@@ -1,6 +1,6 @@
 namespace controller_runtime
 
-/// Read a complete collection in lexical key order. Static entries use
+/// Filter and limit a complete collection in lexical key order. Static entries use
 /// their registered indexes. Otherwise the first read subscribes to all
 /// members unless this registration explicitly enabled a live bypass.
 /// Queries filter local results only. None means initial sync or stale UID.
@@ -33,6 +33,7 @@ priv enum CollectionPlan {
 
 priv fn plan_collection(reader: CacheReader, worker: Option<ReadWorker>, resource: Resource, slot: str,
     query: CacheQuery, root: Object) -> CollectionPlan from {} fails { Error } {
+    validate_cache_limit(query)?
     let observed = observed_worker(reader, root)?
     let route = read_route(reader, worker, resource, slot)?
     let private_slot = "@$slot"

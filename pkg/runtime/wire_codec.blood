@@ -1,0 +1,55 @@
+namespace controller_runtime
+
+// A detached document has no HTTP headers or request type to consult.
+// Binary envelopes carry an exact Kubernetes prefix. A failed decode
+// never retries with a different format or leaks payload bytes.
+priv fn wire_json(data: [u8], limit: u64) -> str from {} fails { Error } {
+    if data.is_empty() || data.len() > limit || data.len() > 64 * 1024 * 1024 {
+        fail Error { message: "invalid Kubernetes document size" }
+    }
+    if data.len() >= 4 && data[0] == 'k' && data[1] == '8' && data[2] == 's' && data[3] == 0 {
+        return controller_runtime.protobuf.decode_any(data, limit)
+            ?? fail Error { message: "invalid or unsupported Kubernetes protobuf document" }
+    }
+    data.to_str() ?? fail Error { message: "invalid Kubernetes document encoding" }
+}
+
+priv fn wire_type(raw: str) -> Resource from {} fails { Error, std.json.Bad } {
+    // Callers hold an Unstructured value whose JSON is already validated.
+    let doc = std.json.Cursor.new(raw)
+    let target = Resource { version: doc.field("apiVersion")?.as_str()?, kind: doc.field("kind")?.as_str()? }
+    validate_scope(target)?
+    move target
+}
+
+/// Decode a single self-describing JSON object or Kubernetes protobuf envelope.
+/// Accepts unpersisted objects, lists, metadata and Status. Custom types use
+/// JSON. The byte limit applies to both the input and the decoded document.
+pub fn Unstructured.from_wire(data: [u8], limit: u64) -> Unstructured from {} fails { Error, std.json.Bad } {
+    let raw = wire_json(data, limit)?
+    let item = Unstructured.new(raw)?
+    let _ = wire_type(item.json)?
+    move item
+}
+
+/// Encode a registered type using the object's current apiVersion and kind.
+/// An unsupported type is an error. This method always returns binary data.
+pub fn Unstructured.to_protobuf(obj: Unstructured, limit: u64) -> std.bytes.Bytes from {} fails { Error, std.json.Bad } {
+    if obj.json.len() > limit { fail Error { message: "invalid Kubernetes document size" } }
+    let target = wire_type(obj.json)?
+    controller_runtime.protobuf.encode(obj.json, target.version, target.kind, limit)
+        ?? fail Error { message: "unsupported or invalid Kubernetes protobuf object" }
+}
+
+/// Decode a stored resource. Require the same name, UID and resourceVersion
+/// as Object.from_json, independent of the wire format.
+pub fn Object.from_wire(data: [u8], limit: u64) -> Object from {} fails { Error, std.json.Bad } {
+    Object.from_json(wire_json(data, limit)?)?
+}
+
+/// Decode a stored resource and validate it against this typed binding.
+/// Retain the full original observation alongside the application view.
+pub fn TypedResource.observe_wire<T: std.Json>(binding: TypedResource<T>, data: [u8], limit: u64)
+    -> TypedObject<T> from {} fails { Error, std.json.Bad } {
+    binding.observe(Object.from_wire(data, limit)?)?
+}

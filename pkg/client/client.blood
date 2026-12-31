@@ -486,6 +486,21 @@ priv fn commit_prepared(mut api: ApiClient, op: Operation, target: ResourceTarge
 priv fn commit_reserved(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str,
     ticket: Option<CacheTicket>, acknowledgement: Operation) -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
+    // A provider can return an independent observation. Retire the ticket
+    // without confirming a cache revision or counting a server-side patch.
+    if !api.interceptors.is_empty() {
+        let local = try { intercept_operation(api, op, target, body, "")? } catch {
+            err => {
+                if ticket is .Some(write) { cancel_cache_write(api.observer, write) }
+                fail err
+            },
+        }
+        if move local is .Some(reply) {
+            if ticket is .Some(write) { cancel_cache_write(api.observer, write) }
+            client_response_target(api, op, "", target.kind, target.version, mut reply)?
+            return move reply
+        }
+    }
     let reply = try { send_operation(mut api, op, target, body)? } catch {
         err => {
             if ticket is .Some(write) { cancel_cache_write(api.observer, write) }
@@ -510,6 +525,9 @@ priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget
     fails { Error, std.sys.IoError, std.json.Bad } {
     if !api.interceptors.is_empty() && move intercept_fake(api, op, target, body)? is .Some(reply) { return move reply }
     let path = target.path
+    if api.script.is_none() && protobuf_subresource(op, target, api.connection.endpoint.protobuf, api.connection.endpoint.protobuf_writes) {
+        return send_protobuf_subresource(mut api, op, target, body)?
+    }
     if api.connection.endpoint.protobuf_writes && api.script.is_none() && protobuf_writable(op) {
         return write_protobuf_object(mut api, op, path, body)?
     }

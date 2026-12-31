@@ -5,6 +5,7 @@ namespace controller_runtime
 priv enum Outcome { Done, Poll { expected: str }, Requeue { delay: u64, expected: str }, Retry { code: u64, floor_ms: u64, expected: str }, Failed { error: Error } }
 priv struct Completion { name: str, uid: str, outcome: Outcome }
 priv struct Pool {
+    receipts: Option<view std.sync.Mutex<Map<str, bool>>> = .None,
     observer: view Observer,
     config: view Registration,
     jobs: std.sync.Channel<Job>,
@@ -23,14 +24,27 @@ impl Managed for Standalone {
 priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bindings: Vec<Binding>, config: Registration,
     r: R, managed: M, policy: Predicate, observer: Observer, move maps: MappingState, feeds: Option<view SharedFeeds>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
+    if config.concurrent_requests {
+        let active = std.sync.Mutex.new(Map.new<str, bool>())
+        defer release_interrupted(managed, config.resource, move active)
+        run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .Some(active))?
+    } else {
+        run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .None)?
+    }
+}
+
+priv fn run_pool_workers<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bindings: Vec<Binding>, config: Registration,
+    r: R, managed: M, policy: Predicate, observer: Observer, move maps: MappingState, feeds: Option<view SharedFeeds>,
+    receipts: Option<view std.sync.Mutex<Map<str, bool>>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
     let binding = bindings[0]
     let workers = config.workers
     let with_client = policy.with_client
     let filtered = active_filters(config.event_filters) || policy.filter.is_some()
     let pool = Pool {
-        observer, config,
+        observer, config, receipts,
         jobs: std.sync.Channel.new<Job>(0),
-        results: std.sync.Channel.new<Completion>(0),
+        results: std.sync.Channel.new<Completion>(if config.concurrent_requests { 1u64 } else { 0u64 }),
         limit: workers,
     }
     // The dispatcher may exit before a worker finishes. Preserve queue
@@ -55,12 +69,12 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
                     let operator: Option<Predicate> = if with_client { Option.Some(managed.predicate()) } else { Option.None }
                     if with_client { api.observer = .Some(observer) }
                     loop {
-                        let job = pool.jobs.recv() ?? break
+                        let job = next_job(pool, managed) ?? break
                         if std.tasks.scope_cancelled() { break }
                         let started = start_attempt(observer)
-                        api.log_context = start_log(pool, job.name, started)
+                        api.log_context = start_log(pool, job.name, started, managed)
                         let outcome = run_attempt(mut api, binding, observer, config.keyed, job, r, operator, false)
-                        report_attempt(pool, move job, move outcome, started, false, api.log_context)
+                        report_attempt(pool, managed, move job, move outcome, started, false, api.log_context)
                         api.log_context = .None
                     }
                 }
@@ -80,7 +94,8 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
             std.json.Bad { .. } => Option.Some(Error { message: "invalid API response" }),
             std.sys.IoError { path, kind } => Option.Some(Error { message: "$path: $kind" }),
         }
-        std.sync.Channel.close(pool.jobs)
+        if config.concurrent_requests { let _ = managed.request_queue(RequestQueueCall { action: .Stop }) }
+        if !pool.jobs.is_closed() { std.sync.Channel.close(pool.jobs) }
         if error.is_some() { std.tasks.Task.cancel(move tasks) }
         else { std.tasks.Task.join_ok(move tasks) }
         error
@@ -93,10 +108,10 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
 
 priv fn start_attempt(observer: Observer) -> u64 needs { std.sys.Clock } {
     worker_started(observer.lifecycle, observer.id)
-    if observer.lifecycle.measures.is_some() || observer.lifecycle.log_sink.is_some() { std.sys.Clock.now() } else { 0u64 }
+    if observer.lifecycle.measures.is_some() || attempt_logs_enabled(observer.lifecycle) { std.sys.Clock.now() } else { 0u64 }
 }
 
-priv fn report_attempt(pool: Pool, move job: Job, move outcome: Outcome, started: u64, expired: bool,
+priv fn report_attempt<M: Managed>(pool: Pool, managed: M, move job: Job, move outcome: Outcome, started: u64, expired: bool,
     context: Option<ReconcileContext>) needs { std.sys.Clock } {
     let observer = pool.observer
     if observer.lifecycle.measures is .Some(meters) {
@@ -104,6 +119,10 @@ priv fn report_attempt(pool: Pool, move job: Job, move outcome: Outcome, started
     }
     worker_finished(observer.lifecycle, observer.id, outcome is .Done || outcome is .Poll { .. } || outcome is .Requeue { .. })
     if context is .Some(info) { finish_log(observer.lifecycle, info, outcome, std.sys.Clock.now().saturating_sub(started), expired) }
+    if pool.config.concurrent_requests {
+        complete_request(pool, managed, job.name, outcome)
+        return
+    }
     let _ = pool.results.send(Completion { name: job.name, uid: job.uid, outcome })
 }
 

@@ -386,6 +386,24 @@ namespace or `*` when listing. Supply a concrete namespace for `get`,
 `revisions` and `count_matches` on namespaced sources. The revision
 lookup returns a map with missing names omitted and copies no payloads.
 
+Set `CacheQuery.limit` to cap the number of matching objects returned by
+`list` or `list_through`. The default of zero returns every match. Labels
+and indexed fields are evaluated before the limit, and all selected
+namespaces share one budget. Every requested scope must be registered,
+even when the first namespace fills the result.
+
+```blood
+let query = controller_runtime.CacheQuery { limit: 2 }
+query.labels.insert("tier", "frontend")
+let rows = reader.list(resource, query)?
+```
+
+The limit bounds detached results. The reader can still inspect the index
+and evaluate more candidates. It has no continuation token. A bypass read
+still fetches the relevant pages before local filtering. Use the
+[API client's list options](client.md#read-a-complete-collection) to control
+server pagination. `count_matches` continues to count the full selection.
+
 `--cache-selector=NAME,SELECTOR` adds a label selector to a static or
 dynamic count policy. Quote selectors containing spaces or parentheses,
 for example `'--cache-selector=counts,env in (dev,test),!paused'`. It
@@ -664,7 +682,9 @@ name while two namespaces share a Node and retain independent root keys.
 
 Use `--watch-collection-count=CONTROLLER,API_VERSION,KIND` to count a
 whole kind in the root's namespace. For a cluster-scoped dependency, use
-`--watch-cluster-collection-count`. A confirmed empty collection produces
+`--watch-cluster-collection-count`. Append `,limit=2` to either option
+to count at most two locally matching objects. Zero or an omitted limit
+counts the full collection. A confirmed empty collection produces
 `0`. The worker leaves the annotation untouched while the first snapshot
 is loading.
 

@@ -15,10 +15,13 @@ import (
 type Controller struct {
 	// NewQueue supplies an independent non-priority scheduler to this
 	// manager registration. Requires shared, watched caches.
-	NewQueue   QueueFactory
-	Name       string
-	Annotation string
-	Desired    func(*Object) (string, bool, error)
+	NewQueue QueueFactory
+	// NewConcurrentQueue replaces dispatch scheduling only for a watched,
+	// shared Request controller. See ConcurrentQueueFactory for its contract.
+	NewConcurrentQueue ConcurrentQueueFactory
+	Name               string
+	Annotation         string
+	Desired            func(*Object) (string, bool, error)
 	// Only the built-in projections opt into dropping old LIST rows.
 	// Arbitrary Desired callbacks can depend on seeing both revisions.
 	pureDesired bool
@@ -114,6 +117,9 @@ func (r Mirror) after(ctx context.Context, obj *Object, patched bool) (reconcile
 }
 
 func (c Controller) validate() error {
+	if c.NewConcurrentQueue != nil && (c.Request == nil || c.NewQueue != nil || c.Priority != nil || c.RateLimiter != nil || c.RetryDelay != nil) {
+		return fmt.Errorf("a concurrent queue requires a keyed controller without another queue, priority or limiter")
+	}
 	if c.RateLimiter != nil && c.RetryDelay != nil {
 		return fmt.Errorf("only one retry policy can own a queue")
 	}

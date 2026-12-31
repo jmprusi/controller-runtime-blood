@@ -4,6 +4,7 @@ namespace controller_runtime
 /// filter to the same snapshot. No matching objects are copied out.
 pub fn CacheReader.count_matches(reader: CacheReader, resource: Resource, set: WatchSet, filters: CacheQuery)
     -> u64 fails { Error } {
+    validate_cache_limit(filters)?
     if multi_scope(resource.ns) { fail Error { message: "count_matches requires a concrete namespace" } }
     if reader_slot(reader, resource) is .Some(slot) {
         let id = reader.id

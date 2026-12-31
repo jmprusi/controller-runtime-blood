@@ -5,7 +5,11 @@ import "fmt"
 // CountMatches counts distinct objects in the union of the named and indexed
 // matches that also satisfy every filter. Read one snapshot even when several
 // routes overlap or an object moves from one indexed bucket to another.
+// The LIST limit never truncates a count.
 func (r *CacheReader) CountMatches(resource Resource, set WatchSet, filters CacheQuery) (int, error) {
+	if err := filters.validateLimit(); err != nil {
+		return 0, err
+	}
 	if multiScope(resource.Namespace) {
 		return 0, fmt.Errorf("CountMatches requires a concrete namespace")
 	}

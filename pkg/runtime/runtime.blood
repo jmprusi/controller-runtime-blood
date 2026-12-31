@@ -91,6 +91,7 @@ pub struct Registration {
     pub retry: controller_runtime.workqueue.RetryPolicy = controller_runtime.workqueue.RetryPolicy {},
     priv legacy: bool = false,
     priv keyed: bool = false,
+    priv concurrent_requests: bool = false,
 }
 
 /// Discover the requested resource once, then reuse the binding across every

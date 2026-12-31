@@ -49,7 +49,10 @@ keys, cancellation and a 10,000-key example.
 
 `ConcurrentQueue<K>` implements [ConcurrentDriver](concurrent_driver.blood).
 Pass it to `TypedController.run_concurrent` or to a managed typed route.
-An application can implement the trait to store and schedule its own work.
+For a watched request controller, pass a fresh empty `ConcurrentQueue<RequestKey>`
+to `RequestQueueCall.use_queue` from `Managed.request_queue`. Supply a separate
+queue for each registration. An application can implement the trait to store
+and schedule its own work.
 The source and workers call the driver concurrently. Keep each claimed key
 exclusive until `queue_done` and coalesce intervening offers. Wake blocked
 calls from `queue_shut_down` without waiting for workers to finish.

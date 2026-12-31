@@ -16,7 +16,9 @@ priv fn decode_protobuf(body: str, watch: bool) needs { std.sys.Stdio } fails { 
             if watch {
                 controller_runtime.protobuf.decode_watch(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
             } else {
-                controller_runtime.protobuf.decode(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+                let explicit = controller_runtime.protobuf.decode(bytes.view_of(), row.version, row.kind, 8388608) ?? "null"
+                let detected: Option<controller_runtime.Unstructured> = try controller_runtime.Unstructured.from_wire(bytes.view_of(), 8388608)
+                if detected is .Some(doc) && doc.raw() == explicit { explicit } else { "null" }
             }
         } else { "null" }
         std.sys.Stdio.write_out(result)?

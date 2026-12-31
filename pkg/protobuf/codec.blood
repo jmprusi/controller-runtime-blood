@@ -73,7 +73,20 @@ pub fn decode(bytes: [u8], version: str, kind: str, limit: u64) -> str from {} f
     decode_object(bytes, version, kind, limit, true)?
 }
 
+/// Read one registered Kubernetes envelope using its own type metadata.
+/// Use decode when an API operation already specifies the expected type.
+pub fn decode_any(bytes: [u8], limit: u64) -> str from {} fails { Invalid } {
+    read_envelope(bytes, limit, .None)?
+}
+
+@derive(Copy)
+priv struct ExpectedType { version: view str, kind: view str, allow_status: bool }
+
 priv fn decode_object(bytes: [u8], version: str, kind: str, limit: u64, allow_status: bool) -> str from {} fails { Invalid } {
+    read_envelope(bytes, limit, .Some(ExpectedType { version, kind, allow_status }))?
+}
+
+priv fn read_envelope(bytes: [u8], limit: u64, expected: Option<ExpectedType>) -> str from {} fails { Invalid } {
     if bytes.len() < 4 || bytes.len() > limit || bytes.len() > MAX_MESSAGE ||
         bytes[0] != 'k' || bytes[1] != '8' || bytes[2] != 's' || bytes[3] != 0 { fail Invalid {} }
     let data = bytes[4..]
@@ -96,7 +109,8 @@ priv fn decode_object(bytes: [u8], version: str, kind: str, limit: u64, allow_st
         }
     }
     let (api_version, actual) = type_meta(mut budget, bytes_of(data, meta ?? fail Invalid {})?)?
-    if (version != api_version || kind != actual) && (!allow_status || api_version != "v1" || actual != "Status") { fail Invalid {} }
+    if expected is .Some(want) && (want.version != api_version || want.kind != actual) &&
+        (!want.allow_status || api_version != "v1" || actual != "Status") { fail Invalid {} }
     let id = root_id(api_version, actual)
     if id == 0 { fail Invalid {} }
     let raw = bytes_of(data, body ?? fail Invalid {})?

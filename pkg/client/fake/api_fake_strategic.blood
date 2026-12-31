@@ -47,6 +47,40 @@ priv fn fake_live_list(raw: str, key: str) -> FakeStrategicList from {} fails { 
     list
 }
 
+// A replace marker belongs to the whole keyed list and can occur anywhere.
+// Read the other rows as complete values, including rows with an existing
+// key. Reusing the ordinary row merge would retain stale nested fields.
+priv fn fake_replacement_list(raw: str) -> Option<str> from {} fails { Error, std.json.Bad } {
+    if !raw.contains(r#"$"#) && !raw.contains(r#"\u0024"#) { return .None }
+    let rows = document(raw)?
+    let replacement = false
+    let items = Vec.new<str>()
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        if row.get_field(r#"$patch"#)? is .Some(marker) && marker.as_str()? == "replace" {
+            if replacement || fake_fields(review_raw(row)?)?.len() != 1 {
+                fail Error { message: "expected one standalone strategic list replacement" }
+            }
+            replacement = true
+        } else { items.push(review_raw(row)?) }
+    }
+    if !replacement { return .None }
+    .Some(strategic_array(items))
+}
+
+// Keep the same protected OpenAPI subtrees even if a parent is replaced.
+priv fn allow_fake_replacement(schema: StrategicSchema, path: str) fails { Error } {
+    if path.is_empty() || path == "kind" || path == "apiVersion" || path == "metadata" ||
+        (path.starts_with("metadata.") && path != "metadata.labels" && path != "metadata.annotations") {
+        fail Error { message: "cannot replace strategic object identity" }
+    }
+    for field in schema.restricted.keys_view() {
+        if field == path || field.starts_with("$path.") {
+            fail Error { message: "unsupported strategic patch policy at $field" }
+        }
+    }
+}
+
 priv fn fake_patch_rows(schema: StrategicSchema, path: str, key: str, changes: str, mut list: FakeStrategicList)
     -> Vec<str> from {} fails { Error, std.json.Bad } {
     let patch = document(changes)?
@@ -69,7 +103,7 @@ priv fn fake_patch_rows(schema: StrategicSchema, path: str, key: str, changes: s
             }
             continue
         }
-        let updated = fake_strategic_map(schema, path, old, row)?
+        let updated = fake_strategic_map(schema, path, old, row)? ?? fail Error { message: "missing strategic row" }
         list.rows.insert(id.clone(), move updated)
         written.push(move id)
     }
@@ -125,9 +159,24 @@ priv fn fake_interleave(list: FakeStrategicList, order: Vec<str>) -> str from {}
 }
 
 priv fn fake_strategic_map(schema: StrategicSchema, path: str, before: str, patch: std.json.Cursor)
-    -> str from {} fails { Error, std.json.Bad } {
-    let fields = if before.starts_with("{") { fake_fields(before)? } else { Map.new<str, str>() }
+    -> Option<str> from {} fails { Error, std.json.Bad } {
     let changes = fake_fields(review_raw(patch)?)?
+    if changes.remove(r#"$patch"#) is .Some(marker) {
+        allow_fake_replacement(schema, path)?
+        if document(marker)?.as_str()? != "replace" {
+            fail Error { message: "unsupported strategic map directive" }
+        }
+        let replacement = fake_object(changes)
+        if !before.starts_with("{") {
+            // strategicpatch.removeDirectives drops a directive-bearing
+            // map on first insertion. Validate even the discarded value.
+            let types = Map.new<str, bool>()
+            check_strategic_tree(schema, path, document(replacement)?, mut types)?
+            return .None
+        }
+        return .Some(move replacement)
+    }
+    let fields = if before.starts_with("{") { fake_fields(before)? } else { Map.new<str, str>() }
     if changes.remove(r#"$retainKeys"#) is .Some(keep) {
         if !schema.retain.contains(path) { fail Error { message: "retain keys require a registered map or row" } }
         fake_retain_keys(mut fields, changes, keep)?
@@ -167,6 +216,12 @@ priv fn fake_strategic_map(schema: StrategicSchema, path: str, before: str, patc
         if value == "null" && order.is_none() && deleted.is_none() { continue }
         if value.is_empty() || value.starts_with("[") {
             if policy is .Some(key) && !key.is_empty() {
+                if !strategic_primitive(key) && fake_replacement_list(value)? is .Some(replacement) {
+                    if order.is_some() { fail Error { message: "cannot reorder a strategic replacement list" } }
+                    allow_fake_replacement(schema, child)?
+                    fields.insert(field.clone(), move replacement)
+                    continue
+                }
                 let list = fake_live_list(old, key)?
                 let written = if value.is_empty() { Vec.new<str>() }
                     else { fake_patch_rows(schema, child, key, value, mut list)? }
@@ -183,19 +238,21 @@ priv fn fake_strategic_map(schema: StrategicSchema, path: str, before: str, patc
             }
         } else {
             if policy.is_some() { fail Error { message: "expected strategic list value" } }
-            let updated = if value.starts_with("{") { fake_strategic_map(schema, child, old, document(value)?)? }
-                else { value.clone() }
-            fields.insert(field.clone(), move updated)
+            if value.starts_with("{") {
+                if fake_strategic_map(schema, child, old, document(value)?)? is .Some(updated) {
+                    fields.insert(field.clone(), move updated)
+                }
+            } else { fields.insert(field.clone(), value.clone()) }
         }
     }
-    fake_object(fields)
+    .Some(fake_object(fields))
 }
 
 priv fn fake_strategic_patch(schema: StrategicSchema, old: str, body: str) -> str from {}
     fails { Error, std.json.Bad } {
     let key_types = Map.new<str, bool>()
     check_strategic_tree(schema, "", document(old)?, mut key_types)?
-    let result = fake_strategic_map(schema, "", old, document(body)?)?
+    let result = fake_strategic_map(schema, "", old, document(body)?)? ?? fail Error { message: "missing strategic root" }
     // Reject malformed replacement values, hidden directives, duplicate keys
     // and key-type changes before handing a complete document to fake_update.
     check_strategic_tree(schema, "", document(result)?, mut key_types)?

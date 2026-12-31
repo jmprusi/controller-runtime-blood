@@ -102,7 +102,10 @@ priv fn read_pages(mut api: ApiClient, resource: Resource, options: ListOptions,
         }
         client_preflight(api, op, "")?
         let target = ResourceTarget { path: "$path${query_for(op)}" }
-        let reply = if !api.interceptors.is_empty() && move intercept_fake(api, op, target, "")? is .Some(synthetic) {
+        let reply = if !api.interceptors.is_empty() &&
+            move intercept_operation(api, op, target, "", options.list_kind)? is .Some(supplied) {
+            move supplied
+        } else if !api.interceptors.is_empty() && move intercept_fake(api, op, target, "")? is .Some(synthetic) {
             move synthetic
         } else { read_object_request(mut api, op, target.path, options.list_kind)? }
         if !api.interceptors.is_empty() { client_response_with_kind(api, op, result.kind, mut reply)? }

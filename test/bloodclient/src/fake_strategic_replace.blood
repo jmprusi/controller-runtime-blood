@@ -1,0 +1,67 @@
+namespace bloodclient
+
+// Each operation starts from a new store with one seeded Pod, observed by
+// a subscription opened after creation. Return actual API and watch images.
+priv const REPLACE_POD: str = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"dev","generation":7,"labels":{"app":"demo","old":"drop"},"annotations":{"keep":"safe"}},"spec":{"containers":[{"name":"app","image":"v1","args":["old","args"],"env":[{"name":"Z","value":"drop"},{"name":"A","value":"first"},{"name":"C","value":"keep"},{"name":"B","value":"drop"}],"ports":[{"name":"web","containerPort":8080},{"name":"debug","containerPort":9000}]},{"name":"side","image":"helper"},{"name":"gone","image":"gone"}]}}"#
+
+priv fn replacement_trace(body: str, absent: bool, dry: bool) -> str from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let schema = controller_runtime.StrategicSchema.new("v1", "Pod")?
+    schema.merge_list("spec.containers", "name")?
+    schema.merge_list("spec.containers.env", "name")?
+    schema.merge_list("spec.containers.ports", "containerPort")?
+    schema.replace_list("spec.containers.args")?
+    let descriptor = controller_runtime.SchemeType { version: "v1", kind: "Pod", namespaced: true }
+    let fake = controller_runtime.ApiFake.new([controller_runtime.FakeResource {
+        descriptor, plural: "pods", status: true, preserve_generation: true, strategic: .Some(move schema),
+    }])?
+    defer controller_runtime.ApiFake.close(move fake)
+    let api = fake.client()
+    defer controller_runtime.ApiClient.close(move api)
+    let seed = if absent { REPLACE_POD.replace(r#""labels":{"app":"demo","old":"drop"},"#, "") }
+        else { REPLACE_POD }
+    let _ = api.execute(controller_runtime.Operation { verb: "create", version: "v1", kind: "Pod", ns: "dev" }, seed)?
+    let watch = fake.watch(controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" })?
+    defer controller_runtime.FakeWatch.close(move watch)
+    let get = controller_runtime.Operation { verb: "get", version: "v1", kind: "Pod", ns: "dev", name: "demo" }
+    let before = api.execute(get, "")?
+    let patch = controller_runtime.Operation {
+        verb: "patch", patch_type: "strategic", version: "v1", kind: "Pod", ns: "dev", name: "demo", dry_run: dry,
+    }
+    let outcome = try {
+        let _ = api.execute(patch, body)?
+        "ok"
+    } catch {
+        controller_runtime.Error { code: 409, .. } => "conflict",
+        controller_runtime.Error { code: 422, .. } => "invalid",
+        e => fail e,
+    }
+    let after = api.execute(get, "")?
+    let event = "null"
+    let kind = ""
+    if watch.try_next()? is .Some(notice) {
+        kind = notice.event_type.clone()
+        event = notice.object.raw.clone()
+    }
+    if watch.try_next()?.is_some() { fail controller_runtime.Error { message: "extra strategic watch notification" } }
+    "{\"before\":$before,\"after\":$after,\"event\":$event,\"type\":${std.json.encode(kind)},\"outcome\":${std.json.encode(outcome)}}"
+}
+
+priv fn fake_strategic_replace()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let one = r#"{"spec":{"containers":[{"name":"app","env":[{"$patch":"replace"},{"name":"NEW","value":"one"}]}]}}"#
+    let clear = r#"{"spec":{"containers":[{"name":"app","env":[{"$patch":"replace"}]}]}}"#
+    let labels = r#"{"metadata":{"labels":{"$patch":"replace","team":"blue"}}}"#
+    let stale = r#"{"metadata":{"resourceVersion":"0","labels":{"$patch":"replace","team":"blue"}}}"#
+    let invalid = r#"{"metadata":{"labels":{"$patch":"replace","team":"blue"}},"spec":{"containers":[{"name":"app","env":[{"$patch":"delete"}]}]}}"#
+    let rows: Vec<str> = [
+        replacement_trace(one, false, false)?, replacement_trace(clear, false, false)?,
+        replacement_trace(labels, false, false)?, replacement_trace(labels, true, false)?,
+        replacement_trace(one, false, true)?, replacement_trace(stale, false, false)?,
+        replacement_trace(invalid, false, false)?,
+    ]
+    let raw = std.text.join(rows, ",")
+    std.sys.Stdio.write_out("[$raw]")?
+}

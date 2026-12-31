@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,9 +39,11 @@ type ReconcileLog struct {
 }
 
 type reconcileLogger struct {
-	sink   chan<- ReconcileLog
-	cli    chan<- any
-	fields map[string]string
+	bindings     map[string]logBinding
+	destinations map[string]chan<- ReconcileLog
+	sink         chan<- ReconcileLog
+	cli          chan<- any
+	fields       map[string]string
 }
 
 type attemptLogKey struct{}
@@ -91,20 +95,28 @@ func logTags(static, extra map[string]string) map[string]string {
 }
 
 func (m Manager) reconcileLogger(ctx context.Context) (*reconcileLogger, error) {
+	l := &reconcileLogger{sink: m.ReconcileLogSink, destinations: maps.Clone(m.logSinks)}
 	if cli, ok := ctx.Value(cliLoggerKey{}).(*reconcileLogger); ok {
-		return cli, nil
-	}
-	if m.ReconcileLogSink == nil {
-		if len(m.LogFields) != 0 {
-			return nil, fmt.Errorf("log fields require a reconcile log sink")
+		l.cli, l.fields = cli.cli, cli.fields
+	} else {
+		if l.sink == nil && len(l.destinations) == 0 {
+			if len(m.logConstructors) != 0 {
+				return nil, fmt.Errorf("log constructors require a reconcile log sink")
+			}
+			if len(m.LogFields) != 0 {
+				return nil, fmt.Errorf("log fields require a reconcile log sink")
+			}
+			return nil, nil
 		}
-		return nil, nil
+		l.fields = logTags(m.LogFields, nil)
+		if l.fields == nil {
+			return nil, fmt.Errorf("invalid reconcile log fields")
+		}
 	}
-	fields := logTags(m.LogFields, nil)
-	if fields == nil {
-		return nil, fmt.Errorf("invalid reconcile log fields")
+	if err := m.buildLoggers(ctx, l); err != nil {
+		return nil, err
 	}
-	return &reconcileLogger{sink: m.ReconcileLogSink, fields: fields}, nil
+	return l, nil
 }
 
 // A full or closed application channel cannot stop reconciliation. Keep
@@ -131,6 +143,13 @@ func offerLog[T any](sink chan<- T, event T) (sent bool) {
 }
 
 func (l *reconcileLogger) start(controller string, key client.ObjectKey) *attemptLog {
+	if strings.HasSuffix(controller, "/typed") {
+		key = client.ObjectKey{}
+	}
+	l = l.forAttempt(controller, key)
+	if l == nil {
+		return nil
+	}
 	id := "r-" + strconv.FormatUint(nextReconcileID.Add(1), 36)
 	attempt := &attemptLog{ReconcileContext: ReconcileContext{controller, key.Namespace, key.Name, id}, logger: l}
 	l.emit(ReconcileLog{ReconcileContext: attempt.ReconcileContext, Event: "start", Fields: logTags(l.fields, nil)})
@@ -161,7 +180,7 @@ func (a *attemptLog) finish(elapsed time.Duration, result reconcile.Result, err 
 // ReconcileContextFrom returns the active attempt when logging is enabled.
 func ReconcileContextFrom(ctx context.Context) (ReconcileContext, bool) {
 	a, ok := ctx.Value(attemptLogKey{}).(*attemptLog)
-	if !ok || a.finished.Load() {
+	if !ok || a == nil || a.finished.Load() {
 		return ReconcileContext{}, false
 	}
 	return a.ReconcileContext, true
@@ -170,11 +189,43 @@ func ReconcileContextFrom(ctx context.Context) (ReconcileContext, bool) {
 // LogReconcile submits a stable event identifier and public, bounded tags.
 // Never pass object fields, credentials, response bodies or error strings.
 func LogReconcile(ctx context.Context, message string, fields map[string]string) bool {
-	a, ok := ctx.Value(attemptLogKey{}).(*attemptLog)
-	if !ok || a.finished.Load() || !logIdentifier(message) {
+	logger, ok := ReconcileLoggerFrom(ctx)
+	return ok && logger.LogReconcile(message, fields)
+}
+
+// ReconcileLogger is valid only for the lifetime of one attempt.
+type ReconcileLogger struct {
+	attempt *attemptLog
+	fields  map[string]string
+}
+
+func ReconcileLoggerFrom(ctx context.Context) (ReconcileLogger, bool) {
+	a, _ := ctx.Value(attemptLogKey{}).(*attemptLog)
+	if a == nil || a.finished.Load() {
+		return ReconcileLogger{}, false
+	}
+	return ReconcileLogger{attempt: a, fields: a.logger.fields}, true
+}
+
+// WithValues derives a logger for a nested operation. Existing fields may
+// not be shadowed. The parent and any siblings remain unchanged.
+func (l ReconcileLogger) WithValues(fields map[string]string) (ReconcileLogger, bool) {
+	if l.attempt == nil || l.attempt.finished.Load() {
+		return ReconcileLogger{}, false
+	}
+	tags := logTags(l.fields, fields)
+	if tags == nil {
+		return ReconcileLogger{}, false
+	}
+	return ReconcileLogger{attempt: l.attempt, fields: tags}, true
+}
+
+func (l ReconcileLogger) LogReconcile(message string, fields map[string]string) bool {
+	a := l.attempt
+	if a == nil || a.finished.Load() || !logIdentifier(message) {
 		return false
 	}
-	tags := logTags(a.logger.fields, fields)
+	tags := logTags(l.fields, fields)
 	if tags == nil {
 		return false
 	}

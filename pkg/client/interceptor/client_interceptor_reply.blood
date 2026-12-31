@@ -50,7 +50,7 @@ priv fn client_response_target(api: ApiClient, op: Operation, list_kind: str, ki
     let wire = if reply.http_code == 0 { reply.code } else { reply.http_code }
     for i in 0..api.interceptors.len() {
         let hook = api.interceptors[i]
-        if hook.phase == .Request || hook.phase == .RequestTransform || hook.phase == .Fake ||
+        if hook.phase == .Request || hook.phase == .RequestTransform || hook.phase == .Operation || hook.phase == .Fake ||
             hook.phase == .WriteTransform || hook.phase == .PatchTransform { continue }
         if hook.phase == .ReplyTransform && (op.metadata_only || wire == 204 ||
             (op.verb != "get" && !has_body(op))) { continue }

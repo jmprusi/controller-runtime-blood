@@ -85,6 +85,19 @@ with exponential backoff. Set `--max-attempts=N` to cap consecutive
 errors for a key. In watch mode, `--verify-after-ms=N` schedules another
 read after each successful GET that found an object.
 
+### Share a queue across workers
+
+```sh
+.build/requests 8001 v1 Pod dev --watch --concurrent-queue=requests --workers=2
+```
+
+The source and workers use one queue of namespace and name pairs. Events
+for an in-flight key coalesce into one follow-up. This mode requires
+`--watch` and uses the queue's own retry policy. Leave priority, resync,
+controller rate limits, retry and other queue options unset. See the
+[queue contract](../../docs/controllers.md#concurrent-request-queues) to
+provide your own driver.
+
 ### Poll until a label matches
 
 ```sh

@@ -55,7 +55,7 @@ priv fn check_warmup(observer: Observer, updates: std.sync.Channel<InformerUpdat
     }
     let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
     let stale = Map.new<u64, bool>()
-    warmup(mut src, mut routes, observer, updates, .None, mut stale, mut slot, input, gate)?
+    warmup(Standalone {}, Resource { version: "v1", kind: "Pod", ns: "dev" }, mut src, mut routes, observer, updates, .None, mut stale, mut slot, input, gate)?
     assert is_ready(observer.lifecycle) && stale.is_empty() && gate.is_closed()
     assert src.queue.pending() == 2 && src.queue.running() == 0
     assert src.queue.take(0) == .Some("coalesced") && src.queue.take(0) == .Some("marker")

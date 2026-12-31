@@ -41,8 +41,10 @@ priv fn fake_store(mut store: FakeStore, key: FakeKey, move fields: Map<str, str
     meta.insert("resourceVersion", std.json.encode("$next"))
     if creating {
         meta.insert("uid", std.json.encode("fake-$next"))
-        if fields.contains("spec") { meta.insert("generation", "1") }
-        else { let _ = meta.remove("generation") }
+        if !store.resources[key.id].preserve_generation {
+            if fields.contains("spec") { meta.insert("generation", "1") }
+            else { let _ = meta.remove("generation") }
+        }
     }
     let expose = store.resources[key.id].return_managed_fields
     if expose { let _ = meta.remove("managedFields") }
@@ -205,10 +207,14 @@ priv fn fake_update(mut store: FakeStore, target: FakeTarget, old: Object, body:
     let original = if target.status { Option.None<str> } else {
         default_fake_spec(store.resources[target.key.id], mut fields, FAKE_DEFAULT_BUDGET)?
     }
-    let generation = old.metadata.generation
-    if !target.status && fake_spec_changed(previous, fields)? { generation += 1 }
-    if generation != 0 { meta.insert("generation", "$generation") }
-    else { let _ = meta.remove("generation") }
+    if store.resources[target.key.id].preserve_generation {
+        fake_copy(mut meta, fake_fields(previous.get_cloned("metadata") ?? "{}")?, "generation")
+    } else {
+        let generation = old.metadata.generation
+        if !target.status && fake_spec_changed(previous, fields)? { generation += 1 }
+        if generation != 0 { meta.insert("generation", "$generation") }
+        else { let _ = meta.remove("generation") }
+    }
     fake_store(mut store, target.key, move fields, move meta, false, .None, target.manager, original)?
 }
 

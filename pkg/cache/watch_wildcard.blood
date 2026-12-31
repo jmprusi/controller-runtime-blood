@@ -60,16 +60,18 @@ priv fn list_partitioned(reader: CacheReader, resource: Resource, query: CacheQu
         wait_cache(reader, fallback, "")?
         items = reader.feeds.stores[fallback].with { mut store => list_scoped(store, id, resource.ns, query)? }
     }
-    let target = resource.clone()
+    // Take one bounded prefix from all overrides together and another
+    // from the residual wildcard. Their union contains the global prefix.
+    let names = Vec.new<str>()
     for ns in move excluded.split("+") {
-        if !scope_accepts(resource.ns, ns) { continue }
-        target.ns = move ns
-        let rows = list_source(reader, target, query)?
-        for item in move rows { items.push(move item) }
+        if scope_accepts(resource.ns, ns) { names.push(move ns) }
     }
+    let rows = list_namespaces(reader, resource, query, move names)?
+    for item in move rows { items.push(move item) }
     items.sort_by { a, b =>
         if a.metadata.ns == b.metadata.ns { a.metadata.name.cmp(b.metadata.name) }
         else { "${a.metadata.ns}/".cmp("${b.metadata.ns}/") }
     }
+    if query.limit != 0 && items.len() > query.limit { items.truncate(query.limit) }
     items
 }

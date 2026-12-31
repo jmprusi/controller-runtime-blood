@@ -28,6 +28,16 @@ func registerCachePolicy(m *Manager, flag string, selectors cacheSelectors) erro
 	collection := mode == "--watch-collection-count" || mode == "--watch-cluster-collection-count"
 	byController := mode == "--index-controller-uid"
 	count := mode == "--cache-count" || mode == "--watch-count" || mode == "--watch-cluster-count"
+	var limit uint64
+	if collection && len(parts) == 4 {
+		raw, ok := strings.CutPrefix(parts[3], "limit=")
+		n, err := strconv.ParseUint(raw, 10, 63)
+		if !ok || err != nil {
+			return fmt.Errorf("expected limit=0..9223372036854775807 for %s", mode)
+		}
+		limit = n
+		parts = parts[:3]
+	}
 	noPaths := collection || byController
 	if noPaths && len(parts) != 3 || !noPaths && (len(parts) < 5 || !count && len(parts) != 5) {
 		return fmt.Errorf("invalid %s arguments", mode)
@@ -82,7 +92,7 @@ func registerCachePolicy(m *Manager, flag string, selectors cacheSelectors) erro
 	}
 	annotation := entry.policy.Annotation
 	if collection {
-		query := CacheQuery{Selector: selectors[name]}
+		query := CacheQuery{Selector: selectors[name], Limit: int64(limit)}
 		delete(selectors, name)
 		entry.policy.DesiredCached = func(obj *Object, reader *CacheReader) (string, bool, error) {
 			current, present := obj.Annotations[annotation]

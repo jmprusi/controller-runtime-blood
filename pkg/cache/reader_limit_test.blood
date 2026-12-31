@@ -1,0 +1,94 @@
+namespace controller_runtime
+
+test "cache list limit applies after indexing and selection without truncating counts" {
+    let source = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let store = new_reader_store(source, ["spec.groups"])?
+    let hidden = reader_item("a", "1", r#""red""#)
+    hidden.metadata.labels = .None
+    replace_reader(mut store, [reader_item("d", "1", r#""red""#),
+        reader_item("c", "1", r#"["red","red"]"#), reader_item("b", "1", r#""green""#), move hidden])?
+    let query = CacheQuery { limit: 1, selector: .Some(LabelSelector.parse("app=worker")?) }
+    query.fields.insert("spec.groups", "red")
+    let result = list_reader(store, query)?
+    assert result.len() == 1 && result[0].metadata.name == "c"
+    result[0].metadata.name = "detached"
+    let set = WatchSet { names: ["a", "b", "c", "d"] }
+    assert count_reader(store, set, query)? == 2
+    for limit in [0u64, 2u64, 9223372036854775807u64] {
+        query.limit = limit
+        let rows = list_reader(store, query)?
+        assert rows.len() == 2 && rows[0].metadata.name == "c" && rows[1].metadata.name == "d"
+    }
+}
+
+test "cache list limit shares one budget across selected and wildcard partitions" {
+    let dev = reader_item("same", "1", r#""red""#)
+    let prod = dev.clone()
+    prod.metadata.ns = "prod"
+    prod.metadata.uid = "other"
+    let lifecycle = new_lifecycle(0)
+    let feeds = selected_reader_fixture(lifecycle, dev, prod)?
+    defer close_feeds(move feeds)
+    let query = CacheQuery { limit: 1 }
+    query.fields.insert("spec.groups", "red")
+    {
+        let reader = CacheReader { feeds, id: 0 }
+        let items = reader.list(root_resource(feeds, 0), query)?
+        assert items.len() == 1 && items[0].metadata.ns == "dev-preview"
+        let bad = Resource { version: "v1", kind: "Pod", ns: "dev+missing" }
+        assert (try reader.list(bad, query)).is_err()
+        feeds.stores[0].with { mut store => store.indexes.clear() }
+        assert (try reader.list(root_resource(feeds, 0), query)).is_err()
+        feeds.stores[0].with { mut store => index_store_field(mut store, "spec.groups")? }
+    }
+
+    let all = Resource { version: "v1", kind: "Pod", ns: "*" }
+    let residual = new_reader_store(all, ["spec.groups"])?
+    for ns in ["alpha", "other", "zulu"] {
+        let row = dev.clone()
+        row.metadata.ns = ns.clone()
+        row.metadata.uid = ns.clone()
+        change_reader(mut residual, row, false)?
+    }
+    feeds.stores.push_linear(std.sync.Mutex.new(move residual))
+    feeds.sources.push(Feed {
+        resource: all.clone(), excluded: "dev+dev-preview+prod", controller: "test", selector: "",
+        version: "1", subscribers: Vec.new<Subscription>(), readable: true,
+    })
+    feeds.slots[0].push(3)
+    let reader = CacheReader { feeds, id: 0 }
+    query.limit = 3
+    let items = reader.list(all, query)?
+    assert items.len() == 3 && items[0].metadata.ns == "alpha"
+    assert items[1].metadata.ns == "dev-preview" && items[2].metadata.ns == "dev"
+    query.limit = 0
+    assert reader.list(all, query)?.len() == 6
+}
+
+test "cache list limit preserves full dynamic subscriptions and rejects invalid requests before binding" {
+    let root = reader_item("root", "1", "null")
+    let lifecycle = new_lifecycle(0)
+    let feeds = dynamic_fixture(lifecycle, root)?
+    defer close_feeds(move feeds)
+    let reader = CacheReader { feeds, id: 0, root: .Some(root) }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let invalid = CacheQuery { limit: 9223372036854775808u64 }
+    assert (try reader.read_collection(cm, "members", invalid, root)).is_err()
+    assert (try cached_collection(reader, cm, invalid, root)).is_err()
+    assert (try reader.list(root_resource(feeds, 0), invalid)).is_err()
+    assert (try reader.count_matches(root_resource(feeds, 0), WatchSet {}, invalid)).is_err()
+    assert dynamic_request(feeds, 0).is_none()
+    let one = CacheQuery { limit: 1 }
+    assert reader.read_collection(cm, "members", one, root)?.is_none()
+    let initial = dynamic_publish(feeds, 0, 1, .Replace { items: [
+        dynamic_item("z", "1"), dynamic_item("a", "1"),
+    ] })?
+    assert initial.len() == 1
+    let .Some(rows) = reader.read_collection(cm, "members", one, root)? else { assert false; return }
+    assert rows.len() == 1 && rows[0].metadata.name == "a"
+    assert cached_collection(reader, cm, one, root)? is .Some(limited) && limited.len() == 1
+    assert dynamic_publish(feeds, 0, 1, .Upsert { obj: dynamic_item("z", "2") })?.len() == 1
+    let .Some(all) = reader.read_collection(cm, "members", CacheQuery {}, root)? else { assert false; return }
+    assert all.len() == 2 && all[1].metadata.version == "2"
+    assert dynamic_current(feeds, 0, 1) && dynamic_request(feeds, 1).is_none()
+}

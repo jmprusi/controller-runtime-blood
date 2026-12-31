@@ -20,6 +20,7 @@ pub enum ManagerLog {
 }
 
 pub struct ManagerLogs {
+    priv constructors: Map<str, str> = Map.new<str, str>(),
     priv reconciles: bool,
     priv watches: bool,
     priv admissions: bool,
@@ -30,6 +31,7 @@ pub struct ManagerLogs {
 pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Channel<ManagerLog>)
     -> ManagerLogs from { sink } fails { Error } {
     let remaining = Vec.new<str>()
+    let constructors = Map.new<str, str>()
     let admissions = false
     let watches = false
     for arg in args {
@@ -37,18 +39,25 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
         else if arg.starts_with("--log-watch-errors") { fail Error { message: "invalid watch log option" } }
         else if arg == "--log-admission" && !admissions { admissions = true }
         else if arg.starts_with("--log-admission") { fail Error { message: "invalid admission log option" } }
+        else if arg.starts_with("--log-constructor=") {
+            let bad = Error { message: "invalid log constructor" }
+            let opt = std.text.split_once(arg[18..], ",") ?? fail bad
+            if opt.before.is_empty() || constructors.contains(opt.before) ||
+                (opt.after != "off" && opt.after != "resource") { fail bad }
+            constructors.insert(opt.before, opt.after)
+        }
         else { remaining.push(arg.clone()) }
     }
     let reconciles = log_requested(remaining)
     if !reconciles {
-        if !watches && !admissions { fail Error { message: "missing log option" } }
+        if !constructors.is_empty() || (!watches && !admissions) { fail Error { message: "missing log option" } }
         for arg in remaining {
             if arg.starts_with("--log-") { fail Error { message: "unexpected log option" } }
             rest.push(arg.clone())
         }
         return ManagerLogs { reconciles, watches, admissions, fields: Map.new<str, str>(), sink }
     }
-    ManagerLogs { reconciles, watches, admissions, fields: log_options(remaining, mut rest)?, sink }
+    ManagerLogs { constructors, reconciles, watches, admissions, fields: log_options(remaining, mut rest)?, sink }
 }
 
 /// Remove CLI log flags. Only public, bounded tags may be supplied.

@@ -19,6 +19,7 @@ import (
 // A single dispatcher owns all state, including one removable timer per key.
 type workQueue struct {
 	driver          *checkedObjectQueue
+	concurrent      workqueue.TypedRateLimitingInterface[client.ObjectKey]
 	defaultPriority int32 // low only during initial or synthetic notifications
 	resync          *cacheResync
 	metrics         *controllerMetrics
@@ -66,6 +67,10 @@ func (q *workQueue) add(key client.ObjectKey) {
 }
 
 func (q *workQueue) addPriority(key client.ObjectKey, priority int32) {
+	if q.concurrent != nil {
+		q.concurrent.Add(key)
+		return
+	}
 	if d := q.driver; d != nil {
 		if d.broken || q.keys[key] == nil && len(q.keys) >= d.capacity || !d.impl.Offer(key) {
 			d.broken = true

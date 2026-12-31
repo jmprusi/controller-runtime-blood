@@ -18,6 +18,16 @@ type CacheQuery struct {
 	Labels   map[string]string
 	Fields   map[string]string
 	Selector labels.Selector
+	// Limit bounds LIST results after all local filters, across all requested
+	// namespaces. Zero is unlimited. Never used as an API page size.
+	Limit int64
+}
+
+func (q CacheQuery) validateLimit() error {
+	if q.Limit < 0 {
+		return fmt.Errorf("cache list limit cannot be negative")
+	}
+	return nil
 }
 
 // CacheReader exposes only this controller's feeds. Each operation observes
@@ -95,8 +105,11 @@ func (r *CacheReader) Get(resource Resource, name string) (*Object, error) {
 // A selection can narrow an authorized namespace set or wildcard. Each feed
 // has its own cursor, so the union is not a single cluster-wide snapshot.
 func (r *CacheReader) List(resource Resource, query CacheQuery) ([]*Object, error) {
+	if err := query.validateLimit(); err != nil {
+		return nil, err
+	}
 	if !multiScope(resource.Namespace) {
-		return r.listSource(resource, query)
+		return r.listSource(resource, query, 0)
 	}
 	if err := resource.validateScope(); err != nil {
 		return nil, err
@@ -108,17 +121,22 @@ func (r *CacheReader) List(resource Resource, query CacheQuery) ([]*Object, erro
 			return r.listPartitioned(resource, query, excluded)
 		}
 		// Query a wildcard index once, including only the requested members.
-		return r.listSource(resource, query)
+		return r.listSource(resource, query, 0)
 	}
 	if resource.Namespace == "*" {
-		return r.listSource(resource, query)
+		return r.listSource(resource, query, 0)
 	}
-	namespaces := strings.Split(resource.Namespace, "+")
+	return r.listNamespaces(resource, query, strings.Split(resource.Namespace, "+"))
+}
+
+// Retain per-source validation and consistency checks even when earlier
+// namespaces filled the result. A limit must never hide an unauthorized read.
+func (r *CacheReader) listNamespaces(resource Resource, query CacheQuery, namespaces []string) ([]*Object, error) {
 	slices.SortFunc(namespaces, func(a, b string) int { return strings.Compare(a+"/", b+"/") })
 	var items []*Object
 	for _, ns := range namespaces {
 		resource.Namespace = ns
-		rows, err := r.listSource(resource, query)
+		rows, err := r.listSource(resource, query, len(items))
 		if err != nil {
 			return nil, err
 		}
@@ -127,7 +145,7 @@ func (r *CacheReader) List(resource Resource, query CacheQuery) ([]*Object, erro
 	return items, nil
 }
 
-func (r *CacheReader) listSource(resource Resource, query CacheQuery) ([]*Object, error) {
+func (r *CacheReader) listSource(resource Resource, query CacheQuery, used int) ([]*Object, error) {
 	target := resource
 	if selectedScope(target.Namespace) {
 		target.Namespace = "*"
@@ -141,7 +159,7 @@ func (r *CacheReader) listSource(resource Resource, query CacheQuery) ([]*Object
 		return nil, err
 	}
 	store.mu.RLock()
-	items, err := store.view.selectObjects(resource.Namespace, query)
+	items, err := store.view.selectObjects(resource.Namespace, query, used)
 	store.mu.RUnlock()
 	if err != nil {
 		return nil, err
@@ -263,7 +281,7 @@ func (v *readerSnapshot) apply(obj *Object, deleted bool, affected map[string][]
 	return true, nil
 }
 
-func (v *readerSnapshot) selectObjects(namespace string, query CacheQuery) ([]*Object, error) {
+func (v *readerSnapshot) selectObjects(namespace string, query CacheQuery, used int) ([]*Object, error) {
 	// Start at the smallest reverse bucket, then test the other memberships.
 	var candidates map[string]struct{}
 	for field, value := range query.Fields {
@@ -278,16 +296,26 @@ func (v *readerSnapshot) selectObjects(namespace string, query CacheQuery) ([]*O
 			candidates = names
 		}
 	}
+	if query.Limit != 0 && int64(used) >= query.Limit {
+		return nil, nil
+	}
 	var names []string
 	if candidates == nil {
 		names = slices.Sorted(maps.Keys(v.objects.objects))
 	} else {
 		names = slices.Sorted(maps.Keys(candidates))
 	}
-	items := make([]*Object, 0, len(names))
+	capacity := len(names)
+	if query.Limit > 0 {
+		capacity = int(min(int64(capacity), query.Limit-int64(used)))
+	}
+	items := make([]*Object, 0, capacity)
 	for _, name := range names {
 		if obj := v.matchingObject(namespace, name, query); obj != nil {
 			items = append(items, obj)
+			if len(items) == capacity {
+				break
+			}
 		}
 	}
 	return items, nil

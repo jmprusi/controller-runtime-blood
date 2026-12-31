@@ -1,0 +1,80 @@
+namespace bloodclient
+
+// Evaluate every query against the two shared primary stores. No callback
+// needs a live object or separate discovery to inspect this cache.
+@derive(Copy)
+priv struct LimitedReader {
+    output: view std.sync.Channel<str>,
+    manager: controller_runtime.ManagerHandle,
+}
+
+priv struct LimitQuery {
+    ns: str, limit: u64 = 0, team: str = "", worker: bool = false,
+}
+
+priv fn limited_rows(reader: controller_runtime.CacheReader, target: controller_runtime.Resource) -> str from {}
+    fails { controller_runtime.Error } {
+    let parts = target.ns.split("+")
+    if parts.len() != 2 { fail controller_runtime.Error { message: "expected two registered namespaces" } }
+    let result = Vec.new<Vec<str>>()
+    let selection = target.clone()
+    for q in [
+        LimitQuery { ns: target.ns.clone() },
+        LimitQuery { ns: target.ns.clone(), limit: 1 },
+        LimitQuery { ns: target.ns.clone(), team: "blue", worker: true, limit: 3 },
+        LimitQuery { ns: target.ns.clone(), team: "blue", worker: true },
+        LimitQuery { ns: parts[0].clone(), team: "blue", worker: true, limit: 1 },
+        LimitQuery { ns: parts[1].clone(), team: "blue", worker: true, limit: 9223372036854775807 },
+        LimitQuery { ns: target.ns.clone(), team: "absent", limit: 1 },
+        LimitQuery { ns: target.ns.clone(), worker: true, limit: 2 },
+    ] {
+        selection.ns = q.ns.clone()
+        let filter = controller_runtime.CacheQuery { limit: q.limit }
+        if q.worker { filter.fields.insert("data.role", "worker") }
+        if !q.team.is_empty() { filter.labels.insert("team", q.team.clone()) }
+        let rows = reader.list(selection, filter)?
+        let names = Vec.new<str>()
+        for item in rows { names.push("${item.metadata.ns}/${item.metadata.name}") }
+        result.push(move names)
+    }
+    selection.ns = "default"
+    if (try reader.list(selection, controller_runtime.CacheQuery { limit: 1 })).is_ok() {
+        fail controller_runtime.Error { message: "unexpected out-of-scope cache access" }
+    }
+    std.json.encode(result)
+}
+
+impl controller_runtime.Reconciler for LimitedReader {}
+impl controller_runtime.Managed for LimitedReader {
+    fn predicate(r: LimitedReader) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
+    fn source(r: LimitedReader, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
+        let reader = emitter.cache_reader() ?? fail controller_runtime.Error { message: "missing synchronized cache" }
+        let _ = r.output.send(limited_rows(reader, emitter.resource())?)
+        let _ = r.manager.stop()
+    }
+}
+
+priv layer CacheOnly: controller_runtime.Requests {
+    fn reconcile(_req: controller_runtime.Request, mut _api: controller_runtime.ApiClient, _reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult { controller_runtime.ReconcileResult {} }
+}
+
+priv fn cache_limit(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let output = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move output)
+    let control = controller_runtime.ManagerControl.new(0)?
+    defer controller_runtime.ManagerControl.close(move control)
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: ns.clone() }
+    let reg = controller_runtime.Registration.requests("kubeconfig", root, "")
+    reg.options(["--watch", "--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    let manager = controller_runtime.Manager.new<LimitedReader>()
+    manager.share_informers = true
+    manager.handle = .Some(control.handle())
+    manager.register("limit", move reg, LimitedReader { output, manager: control.handle() })?
+    manager.index_field("limit", root, "data.role")?
+    provide { CacheOnly } { controller_runtime.Manager.run_requests(move manager)? }
+    let .Ok(rows) = output.try_recv() else { fail controller_runtime.Error { message: "missing cache results" } }
+    std.sys.Stdio.write_out(rows)?
+}

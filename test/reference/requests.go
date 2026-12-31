@@ -58,7 +58,7 @@ func runRequests(ctx context.Context, args []string) error {
 	var mappings []requestRoute
 	var watchFilters []string
 	m := Manager{Endpoint: args[0]}
-	var bounded, metadataOnly, watchList, readYourWrites bool
+	var bounded, metadataOnly, watchList, readYourWrites, concurrent, retryBounds bool
 	var metrics string
 	var until *pollLabel
 	var filters []EventPredicate
@@ -208,9 +208,17 @@ func runRequests(ctx context.Context, args []string) error {
 			}
 			selector = value
 			continue
+		case "--concurrent-queue":
+			if concurrent || value != "requests" {
+				return fmt.Errorf("expected a single --concurrent-queue=requests")
+			}
+			concurrent = true
+			continue
+		case "--retry-base-ms", "--retry-max-ms":
+			retryBounds = true
 		case "--max-attempts":
 			bounded = true
-		case "--watch", "--list-page-size", "--sync-period-ms", "--reconcile-timeout-ms", "--verify-after-ms", "--workers", "--retry-base-ms", "--retry-max-ms", "--retry-fast-attempts",
+		case "--watch", "--list-page-size", "--sync-period-ms", "--reconcile-timeout-ms", "--verify-after-ms", "--workers", "--retry-fast-attempts",
 			"--retry-qps", "--retry-burst", "--ca-file", "--token-file", "--client-cert-file", "--client-key-file", "--kubeconfig", "--kubeconfig-list", "--kubeconfig-server-options", "--kubeconfig-proxy", "--kubeconfig-proxy-auth", "--kubeconfig-proxy-ca-file", "--kubeconfig-proxy-server-name", "--http2", "--reload-client-certificate", "--client-certificate-refresh-ms", "--context":
 		default:
 			return fmt.Errorf("unsupported requests flag %s", flag)
@@ -230,9 +238,17 @@ func runRequests(ctx context.Context, args []string) error {
 	if !bounded {
 		opts.MaxAttempts = 0
 	}
+	// controllerFlags normalizes default retry bounds. Restore omitted
+	// options for the manager's explicit scheduler conflict checks.
+	if concurrent && !retryBounds {
+		opts.RetryBase, opts.RetryMax = 0, 0
+	}
 	opts.Cache = true
 	m.MetricsBindAddress, m.Options, m.ShareInformers, m.WatchList, m.ReadYourWrites = metrics, opts, opts.Watch, watchList, readYourWrites
 	policy := Controller{Name: "requests", Selector: selector}
+	if concurrent {
+		policy.NewConcurrentQueue = concurrentRequestFIFO
+	}
 	if delay != 0 && len(keys) == 0 {
 		return fmt.Errorf("--enqueue-after-ms requires --enqueue-key")
 	}

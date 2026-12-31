@@ -1,0 +1,196 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv struct ProbedRequests {
+    queue: view controller_runtime.workqueue.ConcurrentQueue<RequestKey>,
+    takes: view std.sync.Atomic<u64>,
+    dones: view std.sync.Atomic<u64>,
+    stops: view std.sync.Atomic<u64>,
+}
+
+priv fn count_driver_call(counter: std.sync.Atomic<u64>) { let _ = counter.fetch_add(1, .SeqCst) }
+
+impl controller_runtime.workqueue.ConcurrentDriver<RequestKey> for ProbedRequests {
+    fn queue_len(r: ProbedRequests) -> u64 { r.queue.len() }
+    fn queue_add(r: ProbedRequests, key: RequestKey) { r.queue.add(key) }
+    fn queue_get(r: ProbedRequests) -> Option<RequestKey> {
+        count_driver_call(r.takes)
+        r.queue.get() ?? .None
+    }
+    fn queue_done(r: ProbedRequests, key: RequestKey) -> bool {
+        count_driver_call(r.dones)
+        r.queue.done(key)
+    }
+    fn queue_forget(r: ProbedRequests, key: RequestKey) { r.queue.forget(key) }
+    fn queue_add_after(r: ProbedRequests, key: RequestKey, delay_ms: u64) { r.queue.add_after(key, delay_ms) }
+    fn queue_add_rate_limited(r: ProbedRequests, key: RequestKey) { r.queue.add_rate_limited(key) }
+    fn queue_shutting_down(r: ProbedRequests) -> bool { r.queue.shutting_down() }
+    fn queue_shut_down(r: ProbedRequests) {
+        count_driver_call(r.stops)
+        r.queue.shut_down()
+    }
+}
+
+impl Managed for ProbedRequests {
+    fn predicate(r: ProbedRequests) -> Predicate { Predicate.operator(|_obj| true) }
+    fn request_queue(r: ProbedRequests, call: RequestQueueCall) -> RequestQueueReply { call.use_queue(r) }
+}
+impl Reconciler for ProbedRequests {}
+
+test "primary concurrent queue validation probes a live driver without consuming work or changing the manager" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let manager = Manager.new<ProbedRequests>()
+    manager.share_informers = true
+    for i in 0..6 {
+        let bad = sync_registration()
+        match i {
+            0 => bad.watching = false,
+            1 => bad.retry.attempts = 3,
+            2 => bad.cached = false,
+            3 => bad.priority_annotation = "rank",
+            4 => bad.sync_period_ms = 10,
+            _ => bad.retry.base_ms = 19,
+        }
+        let policy = ProbedRequests { queue, takes, dones, stops }
+        assert (try manager.register("primary", move bad, move policy)).is_err()
+        assert manager.entries.is_empty() && !queue.shutting_down()
+    }
+    let seeded = RequestKey { ns: "dev", name: "unrelated" }
+    queue.add(seeded)
+    let seed_policy = ProbedRequests { queue, takes, dones, stops }
+    assert (try manager.register("primary", sync_registration(), move seed_policy)).is_err()
+    assert manager.entries.is_empty() && !queue.shutting_down() && queue.len() == 1
+    assert queue.get()? == .Some(seeded.clone()) && queue.done(seeded)
+    let valid = sync_registration()
+    manager.register("primary", move valid, ProbedRequests { queue, takes, dones, stops })?
+    assert manager.entries[0].config.concurrent_requests
+    assert takes.load(.Acquire) == 0 && queue.len() == 0 && dones.load(.Acquire) == 0 && stops.load(.Acquire) == 0
+    stop_request_queues(manager)
+    stop_request_queues(manager)
+    assert stops.load(.Acquire) == 1
+}
+
+test "primary concurrent queue rejects out of scope keys and releases every rejected receipt" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let policy = ProbedRequests { queue, takes, dones, stops }
+    let config = sync_registration()
+    config.resource.ns = "dev+qa"
+    config.concurrent_requests = true
+    let state = new_lifecycle(1)
+    let observer = Observer { lifecycle: state, id: 0 }
+    let active = std.sync.Mutex.new(Map.new<str, bool>())
+    let pool = Pool {
+        observer, config, limit: 2, receipts: .Some(active),
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(1),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    std.sync.Channel.close(pool.jobs)
+    for key in [RequestKey { ns: "prod", name: "same" }, RequestKey { ns: "dev", name: "x/y" }] {
+        queue.add(key)
+        assert next_job(pool, policy).is_none() && pool.results.try_recv().is_ok()
+        assert !queue.done(key)
+    }
+    for ns in ["dev", "qa"] { queue.add(RequestKey { ns: ns.clone(), name: "same" }) }
+    assert next_job(pool, policy) is .Some(job) && job.name == "dev/same"
+    assert next_job(pool, policy) is .Some(job) && job.name == "qa/same"
+    complete_request(pool, policy, "dev/same", .Done)
+    release_interrupted(policy, config.resource, move active)
+    assert takes.load(.Acquire) == 4 && dones.load(.Acquire) == 4
+}
+
+priv layer HeldRequest(started: std.sync.Channel<str>, hold: std.sync.Channel<()>): Requests {
+    fn reconcile(req: Request, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        if reader.is_none() || req.observed_uid != "seed-1" || req.resource.ns != "dev" || !req.metadata_only {
+            fail Error.terminal("missing cached request identity")
+        }
+        let _ = started.send(req.name.clone())
+        let _ = hold.recv() ?? ()
+        ReconcileResult {}
+    }
+}
+
+priv fn check_primary_activation(elected: bool, timed: bool, bad_seed: bool)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error } {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let policy = ProbedRequests { queue, takes, dones, stops }
+    let gate = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move gate)
+    let logs = std.sync.Channel.new<ReconcileLog>(8)
+    defer std.sync.Channel.release(move logs)
+    let state = new_lifecycle(1)
+    state.controllers.push(controller_metrics("test"))
+    state.log_sink = .Some(.Direct { sink: logs })
+    state.activation = .Some(gate)
+    state.warming = 1
+    let seed = reader_item("seed", "1", "null")
+    let feeds = dynamic_fixture(state, seed)?
+    if bad_seed { seed.metadata.ns = "prod" }
+    feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(2))
+    feeds.initial.with { mut snapshots => snapshots.push(Initial { remaining: 1, items: [seed.clone()] }) }
+    defer close_feeds(move feeds)
+    let config = sync_registration()
+    config.workers = 2
+    config.concurrent_requests = true
+    if timed { config.reconcile_timeout_ms = 5000 }
+    let observer = Observer { name: "test", lifecycle: state, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let bindings: Vec<Binding> = [Binding {
+        resource: config.resource.clone(), metadata_only: true, collection: "/testing", legacy: false,
+        endpoint: Endpoint { authority: "unused", addresses: [], token: "", config: .None },
+    }]
+    let updates = feed_channel(feeds, 0)
+    let started = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move started)
+    let hold = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move hold)
+    provide { NoOperator, HeldRequest(started, hold) } {
+        if bad_seed {
+            let result = try run_pool(bindings, config, policy, policy, policy.predicate(), observer, empty_mappings(), .Some(feeds))
+            assert result.is_err() && queue.shutting_down() && stops.load(.Acquire) == 1
+            assert takes.load(.Acquire) == 0 && dones.load(.Acquire) == 0 && logs.len() == 0
+            return
+        }
+        scope {
+            let runner = fork {
+                let _ = try run_pool(bindings, config, policy, policy, policy.predicate(), observer, empty_mappings(), .Some(feeds))
+            }
+            defer std.tasks.Task.cancel(move runner)
+            deliver_change(updates, 0, .SourceSync { finished: false })?
+            let ready = state.all_initial.wait_timeout(2_000_000_000)
+            let waiting = queue.len() == 1 && takes.load(.Acquire) == 0 && started.len() == 0
+            let running = false
+            if elected {
+                std.sync.Channel.close(gate)
+                running = started.recv_timeout(2_000_000_000) == .Ok("seed")
+            }
+            assert ready && waiting && running == elected
+        }
+    }
+    assert queue.shutting_down() && stops.load(.Acquire) == 1
+    if elected {
+        assert dones.load(.Acquire) == 1
+        assert logs.try_recv() is .Ok(begin) && begin.name == "seed" && begin.ns == "dev" && begin.event == "start"
+        assert logs.try_recv() is .Ok(end) && end.name == "seed" && end.ns == "dev" && end.event == "finish"
+    } else { assert takes.load(.Acquire) == 0 && dones.load(.Acquire) == 0 && logs.len() == 0 }
+}
+
+test "primary concurrent queue honors activation with ordinary and timed workers and joins blocked Gets" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        check_primary_activation(false, false, true)?
+        check_primary_activation(false, false, false)?
+        check_primary_activation(true, false, false)?
+        check_primary_activation(true, true, false)?
+    }
+}

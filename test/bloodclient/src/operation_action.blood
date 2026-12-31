@@ -1,0 +1,106 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ActionObservation {
+    calls: Vec<str> = [],
+    allowed: bool = false,
+    accepted: bool = false,
+    code: u64 = 0,
+    delay: u64 = 0,
+    @std.Json(rename: "wireCalls") wire_calls: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct DecisionQuery { spec: DecisionSpec }
+@derive(std.Json)
+priv struct DecisionSpec { verb: str }
+@derive(Copy, std.Json)
+priv struct DecisionResult { status: DecisionStatus }
+@derive(Copy, std.Json)
+priv struct DecisionStatus { allowed: bool }
+@derive(Copy, std.Json)
+priv struct EvictionInput {}
+@derive(std.Json)
+priv struct EvictionAck { status: str }
+
+priv fn provide_action(req: controller_runtime.OperationRequest, calls: std.sync.Mutex<Vec<str>>)
+    -> controller_runtime.OperationDecision from {} {
+    let bad = controller_runtime.OperationDecision.Reject { error: controller_runtime.Error { message: "unexpected action" } }
+    let op = req.op
+    if op.verb != "create" { return bad }
+    if op.kind == "Check" && op.version == "lab.example/v1" && op.ns.is_empty() && op.name.is_empty() &&
+        req.response_kind == "Check" && req.response_version == "lab.example/v1" {
+        let input = std.json.decode<DecisionQuery>(req.body) ?? return bad
+        if input.spec.verb != "observe" { return bad }
+        calls.with { mut rows => rows.push("check:${input.spec.verb}") }
+        return .Reply(controller_runtime.OperationReply { status: 201,
+            body: r#"{"apiVersion":"lab.example/v1","kind":"Check","status":{"allowed":true}}"# })
+    }
+    if op.version != "v1" || op.kind != "Pod" || op.ns != "dev" || !op.dry_run || op.subresource != "eviction" ||
+        req.response_version != "v1" || req.response_kind != "Status" { return bad }
+    let doc = std.json.Cursor.new(req.body)
+    let meta = doc.field("metadata") ?? return bad
+    let name = meta.str_or("name", "") ?? return bad
+    let ns = meta.str_or("namespace", "") ?? return bad
+    let kind = doc.str_or("kind", "") ?? return bad
+    let version = doc.str_or("apiVersion", "") ?? return bad
+    if name != op.name || ns != op.ns || kind != "Eviction" || version != "policy/v1" { return bad }
+    calls.with { mut rows => rows.push("eviction:$name") }
+    if name == "busy" {
+        return .Reply(controller_runtime.OperationReply { status: 429, retry_after_ms: 2000,
+            body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","code":429}"# })
+    }
+    .Reply(controller_runtime.OperationReply { status: 200,
+        body: r#"{"apiVersion":"v1","kind":"Status","status":"Success","code":200}"# })
+}
+
+priv fn observe_actions(mut api: controller_runtime.ApiClient) -> ActionObservation from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = controller_runtime.Resource { version: "lab.example/v1", kind: "Check", ns: "" }
+    let check = target.typed_action<DecisionQuery, DecisionResult>("checks", false)?
+    let req = DecisionQuery { spec: DecisionSpec { verb: "observe" } }
+    let decision = api.submit_typed(check, req, controller_runtime.ActionOptions {})?
+    let pod = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let evict = pod.typed_subresource_action<EvictionInput, EvictionAck>("pods", "eviction", "policy/v1", "Eviction", true)?
+    let ack = api.submit_typed(evict, EvictionInput {}, controller_runtime.ActionOptions { name: "example", dry_run: true })?
+    let trace = ActionObservation { allowed: decision.status.allowed, accepted: ack.status == "Success" }
+    try {
+        let _ = api.submit_typed(evict, EvictionInput {}, controller_runtime.ActionOptions { name: "busy", dry_run: true })?
+    } catch {
+        controller_runtime.Error { code, http_code, retry_after_ms, reason, .. } => {
+            if code != http_code || reason != "TooManyRequests" {
+                fail controller_runtime.Error { message: "unexpected eviction failure" }
+            }
+            trace.code = code
+            trace.delay = retry_after_ms / 1000
+        },
+        err => fail err,
+    }
+    move trace
+}
+
+priv fn operation_actions()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let calls = std.sync.Mutex.new(Vec.new<str>())
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1",
+            reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"checks","kind":"Check","namespaced":false,"verbs":["create"]}]}"# },
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1",
+            reply: r#"{"groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["get"]},{"name":"pods/eviction","kind":"Eviction","group":"policy","version":"v1","namespaced":true,"verbs":["create"]}]}"# },
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    let api = script.client()
+    defer controller_runtime.ApiClient.close(move api)
+    let result = api.with_operation_interceptor<Option<ActionObservation>>({ req => provide_action(req, calls) }) { mut scoped =>
+        let value: Option<ActionObservation> = try observe_actions(mut scoped)
+        move value
+    }?
+    let .Some(trace) = move result else { fail controller_runtime.Error { message: "action interceptor failed" } }
+    trace.calls = calls.with { mut rows => rows.clone() }
+    // Both clients use discovery fixtures. Only delegated operations count.
+    trace.wire_calls = script.verify()?.len() - 2
+    std.sys.Stdio.write_out(std.json.encode(trace)) ?? fail controller_runtime.Error { message: "unable to write actions" }
+}

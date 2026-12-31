@@ -1,0 +1,356 @@
+namespace controller_runtime
+
+priv fn supplied_call_denied(mut api: ApiClient, op: Operation, data: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = api.execute(op, data)?
+        false
+    } catch {
+        Error { code, http_code, message, .. } => code == 0 && http_code == 0 && message == "invalid supplied operation reply",
+        std.sys.IoError { .. } | std.json.Bad { .. } => false,
+    }
+}
+
+test "operation interceptor malformed metadata and Status never authorize a missing object or leak into later requests" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let broken = [
+        OperationReply { status: 200, body: "{" },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace("Greeting", "Other") },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace("example/v1", "example/v2") },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace("dev", "prod") },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""x""#, r#""other""#) },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""u""#, r#""""#) },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""3""#, r#""""#) },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""u""#, r#""u","UID":"other""#) },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""u""#, r#""u","\u0075id":"other""#) },
+        OperationReply { status: 200, body: DEFAULTS_SUBJECT.replace(r#""u""#, r#""u\nprivate""#) },
+        OperationReply { status: 201, body: DEFAULTS_SUBJECT },
+        OperationReply { status: 204 },
+        OperationReply { status: 302 },
+        OperationReply { status: 429, retry_after_ms: std.u64.MAX },
+        OperationReply { status: 404, body: "private diagnostic" },
+        OperationReply { status: 404, body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":404,"reason":"Forbidden"}"# },
+        OperationReply { status: 403, body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":404,"reason":"NotFound"}"# },
+        OperationReply { status: 404, body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":404,"reason":"NotFound","code":404}"# },
+        OperationReply { status: 200, body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":404,"reason":"NotFound"}"# },
+        OperationReply { status: 429, body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":429,"details":{"retryAfterSeconds":2147483648}}"# },
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = defaults_op("get")
+        op.ns = "dev"
+        for reply in move broken {
+            let denied = api.with_operation_interceptor<bool>({ _request => OperationDecision.Reply(reply.clone()) }) { mut scoped =>
+                supplied_call_denied(mut scoped, op, "")
+            }?
+            assert denied && api.interceptors.is_empty()
+        }
+        assert api.execute(op, "")? == DEFAULTS_SUBJECT
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "operation interceptor supplied writes cancel cache reservations and leave only delegated acknowledgements" {
+    let root = reader_item("a", "1", "null")
+    let state = new_lifecycle(1)
+    state.controllers.push(controller_metrics("test"))
+    let feeds = cache_test_feeds(state, root)?
+    defer close_feeds(move feeds)
+    let observer = Observer { lifecycle: state, id: 0, reader: .Some(CacheReader { feeds, id: 0 }) }
+    let raw = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"dev","uid":"a-1","resourceVersion":"14"}}"#
+    let script = ApiScript.new([ApiStep { method: "PATCH", path: "/api/v1/namespaces/dev/pods/a/status", reply: raw.clone() }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.discovered.insert("v1", Discovery { version: "v1", resources: [
+            APIResource { kind: "Pod", name: "pods", namespaced: true },
+            APIResource { kind: "Pod", name: "pods/status", namespaced: true },
+        ] })
+        let patch = root.operation("patch")
+        patch.status = true
+        let ok = api.with_operation_interceptor<bool>({ req =>
+            if req.op.verb == "delete" && req.op.precondition_uid == "a-1" && req.body.contains("DeleteOptions") && req.body.contains("a-1") {
+                return .Reply(OperationReply { status: 204 })
+            }
+            if req.op.status && req.body == "{}" { return .Reply(OperationReply { status: 200, body: raw.clone() }) }
+            if req.body.contains("bad") { return .Reply(OperationReply { status: 200, body: "{}" }) }
+            OperationDecision.Reject { error: Error { message: "pause", code: 429, is_terminal: true, retry_after_ms: 75 } }
+        }) { mut scoped =>
+            let removed = scoped.execute(root.operation("delete"), "") ?? return false
+            let ack = scoped.execute(patch, "{}") ?? return false
+            removed.is_empty() && ack == raw && supplied_call_denied(mut scoped, patch, r#"{"bad":1}"#) &&
+                check_rejection(mut scoped, patch, r#"{"refuse":1}"#)
+        }?
+        assert ok
+        assert feeds.progress[0].with { mut p => p.active.is_empty() && p.pending.is_empty() && p.deletes.is_empty() }
+        assert state.controllers.get_view(0) is .Some(metric) && counter_value(metric.patches) == 0
+        let accepted = api.with_operation_interceptor<bool>(delegate_operation) { mut scoped =>
+            let data = scoped.execute(patch, "{}") ?? return false
+            data == raw
+        }?
+        assert accepted
+        assert feeds.progress[0].with { mut p => p.pending.get_cloned("dev/a") == .Some(14) && p.active.is_empty() }
+        assert state.controllers.get_view(0) is .Some(metric) && counter_value(metric.patches) == 1
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation interceptor respects preflight, transforms, nested ordering and scope restoration" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let subject = DEFAULTS_SUBJECT.replace(r#""metadata""#, r#""spec":{"answer":"first"},"metadata""#)
+        let ok = api.with_operation_interceptor<bool>({ req =>
+            let n = calls.fetch_add(1, .SeqCst)
+            if n == 1 && req.op.name == "x" && req.op.ns == "dev" && req.body.is_empty() {
+                return .Reply(OperationReply { status: 200, body: subject.clone() })
+            }
+            OperationDecision.Reject { error: Error { message: "extra dispatch" } }
+        }) { mut outer =>
+            let op = defaults_op("get")
+            op.ns = "dev"
+            let blocked = try outer.with_interceptor<bool>(reject_call) { mut checked =>
+                check_rejection(mut checked, op, "")
+            }
+            if !(blocked is .Ok(done) && done) || calls.load(.Acquire) != 0 { return false }
+            let result = try outer.with_operation_interceptor<bool>({ req =>
+                let _ = calls.fetch_add(1, .SeqCst)
+                if req.op.name == "x" { return OperationDecision.Delegate }
+                OperationDecision.Reply(OperationReply { status: 404 })
+            }) { mut inner =>
+                let mapped = try inner.with_get_transform<bool>({ _op, raw => Result.Ok(raw.replace("first", "second")) }) { mut scoped =>
+                    let current = defaults_op("get")
+                    current.ns = "dev"
+                    let raw = scoped.execute(current, "") ?? return false
+                    let missing = scoped.get_object(edit_resource(), "absent") ?? return false
+                    raw.contains("second") && missing.is_none()
+                }
+                mapped is .Ok(done) && done
+            }
+            result is .Ok(done) && done
+        }?
+        assert ok && calls.load(.Acquire) == 3 && api.interceptors.is_empty()
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation interceptor receives prepared defaults and discovered GVK and refuses unsupported transient actions" {
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(defaults_policy()) { mut bounded =>
+            let ok = bounded.with_operation_interceptor<bool>({ req =>
+                if req.op.verb == "get" && req.op.subresource == "scale" &&
+                    req.response_version == "autoscaling/v1" && req.response_kind == "Scale" {
+                    return .Reply(OperationReply { status: 200,
+                        body: r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"x","namespace":"dev","uid":"u","resourceVersion":"23"},"spec":{"replicas":3},"status":{"replicas":2}}"# })
+                }
+                if req.op.verb == "create" && req.op.ns == "dev" && req.op.dry_run && req.op.manager == "controller" &&
+                    req.body.contains("dev") && req.body.contains("generateName") {
+                    let raw = DEFAULTS_SUBJECT.replace(r#""x""#, r#""demo-a""#).replace(r#""resourceVersion":"3","#, "")
+                    return .Reply(OperationReply { status: 201, body: raw })
+                }
+                OperationDecision.Reply(OperationReply { status: 200, body: DEFAULTS_SUBJECT })
+            }) { mut scoped =>
+                let result = scoped.get_scale(defaults_resource(), "x") ?? return false
+                let .Some(scale) = result else { return false }
+                if scale.current != 2 || scale.desired != 3 { return false }
+                let create = defaults_op("create")
+                let generated = scoped.execute(create, r#"{"metadata":{"generateName":"demo-"}}"#) ?? return false
+                if !generated.contains("demo-a") ||
+                    !supplied_call_denied(mut scoped, create, r#"{"metadata":{"generateName":"other-"}}"#) { return false }
+                let eviction = defaults_op("patch")
+                eviction.verb = "create"
+                eviction.subresource = "eviction"
+                let action: Option<str> = try scoped.execute(eviction, "{}")
+                let patch = defaults_op("patch")
+                action.is_none() && supplied_call_denied(mut scoped, patch, r#"{"metadata":{"uid":"other"}}"#)
+            }?
+            assert ok
+        }?
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation interceptor synthetic fake writes and projected reads preserve storage and hide private payloads" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let seen = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let ok = api.with_response_interceptor<bool>({ op, reply =>
+            if op.metadata_only {
+                if !reply.body.is_empty() { return reject_call(op, reply.body) }
+                let _ = seen.fetch_add(1, .SeqCst)
+            }
+            ClientDecision.Proceed
+        }) { mut outer =>
+            let result = try outer.with_operation_interceptor<bool>({ req =>
+                if req.op.verb == "create" { return .Reply(OperationReply { status: 201, body: INJECTED_POD }) }
+                if req.response_version == METADATA_VERSION && req.response_kind == METADATA_LIST_KIND {
+                    return .Reply(OperationReply { status: 200,
+                        body: "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1234\"},\"items\":[$INJECTED_POD]}" })
+                }
+                if req.op.name == "forbidden" {
+                    return .Reply(OperationReply { status: 403,
+                        body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":403,"reason":"Forbidden","message":"private"}"# })
+                }
+                OperationDecision.Reply(OperationReply { status: 200, body: INJECTED_POD })
+            }) { mut inner =>
+                let op = Operation { version: "v1", kind: "Pod", ns: "dev", verb: "create" }
+                let raw = inner.execute(op, WATCH_POD) ?? return false
+                let page = inner.list_objects(injected_pods(), ListOptions { metadata_only: true }) ?? return false
+                let get = inner.get_metadata(injected_pods(), "a") ?? return false
+                let .Some(meta) = get else { return false }
+                if raw != INJECTED_POD || meta.raw.contains("spec") || page.items.len() != 1 || page.items[0].raw.contains("spec") {
+                    return false
+                }
+                try {
+                    let _ = inner.get_metadata(injected_pods(), "forbidden")?
+                    false
+                } catch {
+                    Error { code, message, .. } => code == 403 && !message.contains("private"),
+                    std.sys.IoError { .. } | std.json.Bad { .. } => false,
+                }
+            }
+            result is .Ok(done) && done
+        }?
+        assert ok && seen.load(.SeqCst) == 3 && stream.try_next()?.is_none()
+        assert api.get_object(injected_pods(), "a")?.is_none()
+    }
+}
+
+test "operation interceptor paged LIST enforces binding, selectors, scope and cross-page guards" {
+    let script = ApiScript.new([defaults_discovery()])?
+    defer ApiScript.close(move script)
+    let item = set_review_field(DEFAULTS_SUBJECT, "spec", r#"{"answer":42}"#)?
+    let first = "{\"apiVersion\":\"lab.example/v1\",\"kind\":\"Greetings\",\"metadata\":{\"resourceVersion\":\"9\",\"continue\":\"next\"},\"items\":[$item]}"
+    let last = first.replace(r#""x""#, r#""y""#).replace(r#""next""#, r#""""#)
+    let broken = [
+        last.replace("Greetings", "GreetingList"), last.replace("dev", "other"), last.replace(r#""y""#, r#""x""#),
+        last.replace(r#""9""#, r#""10""#), last.replace(r#""continue":"""#, r#""continue":"next""#),
+        last.replace(r#""y""#, r#""y","Name":"x""#), last.replace(r#""items""#, r#""Items":[],"items""#),
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let binding = edit_resource().typed<ScopedView>()?.with_list_kind("Greetings")?
+        let opts = ListOptions { limit: 1, label_selector: "app=local" }
+        for end in move broken {
+            let refused = api.with_operation_interceptor<bool>({ req =>
+                let body = if req.op.continuation.is_empty() { first.clone() } else { end.clone() }
+                OperationDecision.Reply(OperationReply { status: 200, body })
+            }) { mut scoped =>
+                let pages: Option<TypedList<ScopedView>> = try scoped.list_typed(binding, opts)
+                pages.is_none()
+            }?
+            assert refused
+        }
+        let good = api.with_operation_interceptor<bool>({ req =>
+            if req.response_kind != "Greetings" || req.op.limit != 1 || req.op.label_selector != "app=local" {
+                return .Reject { error: Error { message: "lost list intent" } }
+            }
+            let body = if req.op.continuation.is_empty() { first.clone() } else { last.clone() }
+            OperationDecision.Reply(OperationReply { status: 200, body })
+        }) { mut scoped =>
+            let rows = scoped.list_typed(binding, opts) ?? return false
+            rows.items.len() == 2 && rows.resource_version == "9" && rows.items[1].observed.metadata.name == "y" &&
+                rows.items[0].value.spec.answer == 42
+        }?
+        assert good
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation interceptor cancellation joins a blocked provider and the original client can delegate again" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT },
+    ])?
+    defer ApiScript.close(move script)
+    let waiting = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move waiting)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let active = started.recv_timeout(2_000_000_000).is_ok()
+                token.cancel()
+                active
+            }
+            let blocked = try api.with_operation_interceptor<bool>({ _req =>
+                let _ = started.try_send(())
+                let _ = waiting.recv_timeout(2_000_000_000)
+                OperationDecision.Delegate
+            }) { mut scoped =>
+                let reply: Option<Option<Object>> = try scoped.get_object(edit_resource(), "x")
+                reply.is_none()
+            }
+            let active = std.tasks.Task.join_ok(move cancel)
+            active && blocked is .Ok(ok) && ok
+        }
+        assert result && api.interceptors.is_empty()
+        assert api.get_object(edit_resource(), "x")?.is_some()
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "operation interceptor on disconnected ordinary client sees transformed writes and cannot bypass response policies" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let reply = set_review_field(DEFAULTS_SUBJECT, "spec", r#"{"answer":"supplied"}"#)?
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // A live-format client with prepopulated discovery, no credentials,
+        // script, socket or dial target. Only a supplied response can work.
+        let endpoint = Endpoint { authority: "", addresses: [], token: "", config: .None }
+        let api = ApiClient { connection: connectable(endpoint), discovered: Map.new<str, Discovery>() }
+        defer ApiClient.close(move api)
+        api.discovered.insert("lab.example/v1", decode_discovery(DEFAULTS_DISCOVERY, "lab.example/v1")?)
+        let supplied = api.with_operation_interceptor<bool>({ req =>
+            let _ = calls.fetch_add(1, .SeqCst)
+            if req.op.verb != "patch" || req.op.name != "x" || req.body != DEFAULTS_PATCH {
+                return .Reject { error: Error { message: "unexpected prepared operation" } }
+            }
+            OperationDecision.Reply(OperationReply { status: 200, body: reply.clone() })
+        }) { mut outer =>
+            let result = try outer.with_request_transform<bool>({ _op, _raw => Result.Ok(DEFAULTS_PATCH) }) { mut inner =>
+                let fixed = try inner.with_reply_transform<bool>({ _op, response =>
+                    Result.Ok(response.body.replace("supplied", "filtered"))
+                }) { mut checked =>
+                    let patch = defaults_op("patch")
+                    patch.ns = "dev"
+                    let data = checked.execute(patch, "{}") ?? return false
+                    data.contains("filtered") && !data.contains("supplied")
+                }
+                if !(fixed is .Ok(ok) && ok) { return false }
+                let refused = try inner.with_reply_transform<bool>({ _op, response =>
+                    Result.Ok(response.body.replace("dev", "other"))
+                }) { mut checked =>
+                    let patch = defaults_op("patch")
+                    patch.ns = "dev"
+                    let bad: Option<str> = try checked.execute(patch, "{}")
+                    bad.is_none()
+                }
+                refused is .Ok(ok) && ok
+            }
+            result is .Ok(ok) && ok
+        }?
+        assert supplied && calls.load(.Acquire) == 2 && api.interceptors.is_empty()
+    }
+}

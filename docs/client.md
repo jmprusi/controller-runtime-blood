@@ -3,12 +3,14 @@
 [All guides](README.md) · [Compatibility](../COMPATIBILITY.md) · [Project](../README.md)
 
 - [Prefer protobuf for built-in reads](#prefer-protobuf-for-built-in-reads)
+- [Decode a detached Kubernetes document](#decode-a-detached-kubernetes-document)
 - [Send protobuf creates and updates](#send-protobuf-creates-and-updates)
 - [Scale a workload without writing its parent](#scale-a-workload-without-writing-its-parent)
 - [Limit API traffic](#limit-api-traffic)
 - [Retry a read or a failed watch handshake](#retry-a-read-or-a-failed-watch-handshake)
 - [Scope client defaults](#scope-client-defaults)
 - [Inspect a request before sending it](#inspect-a-request-before-sending-it)
+- [Supply a response for an object operation](#supply-a-response-for-an-object-operation)
 - [Intercept a direct watch](#intercept-a-direct-watch)
 - [Read Pod logs](#read-pod-logs)
 - [Resolve a kind without hard-coding the served version](#resolve-a-kind-without-hard-coding-the-served-version)
@@ -108,7 +110,7 @@ request. The client never retries a malformed payload as a different type.
 
 A [full-object read](../test/integration/envtest_protobuf_test.go) uses the
 exact API version and kind in the registered schema. Full custom resources,
-discovery, subresources and writes keep their existing formats. A
+discovery and unsupported subresources keep their existing formats. A
 [metadata projection](../test/integration/envtest_protobuf_metadata_test.go)
 can negotiate `PartialObjectMetadata` even for a custom resource. The
 client checks the projection before exposing it to callers.
@@ -120,6 +122,33 @@ Errors preserve the API status. A direct caller owns reconnection.
 [Managed informers](../test/integration/envtest_protobuf_informer_test.go)
 use the same decoder for ordinary watches and streaming initialization.
 The [codec guide](../pkg/protobuf/) covers schema versions and size limits.
+
+## Decode a detached Kubernetes document
+
+For a single object read from a file, queue or other source, pass its
+uncompressed bytes and a byte limit. The [wire decoder](../pkg/runtime/wire_codec.blood)
+recognizes JSON and Kubernetes protobuf envelopes. Both must include
+`apiVersion` and `kind`. Discovery and cluster credentials are unnecessary.
+
+```blood
+let limit = 8388608u64
+let doc = controller_runtime.Unstructured.from_wire(data, limit)?
+let kind = doc.nested_string(["kind"])?
+let name = doc.nested_string(["metadata", "name"])?
+```
+
+Use `Unstructured.from_wire` for lists, metadata, Status responses,
+unpersisted objects and custom JSON resources. `doc.to_protobuf(limit)?`
+encodes a registered version and kind. It rejects unsupported schemas.
+`controller_runtime.Object.from_wire(data, limit)?` additionally requires a
+stored object's name, UID and resource version. A typed binding can call
+`binding.observe_wire(data, limit)?` to check its scope and keep the original
+document alongside the typed view.
+
+The [tests](../pkg/runtime/wire_codec_test.blood) cover both encodings,
+unregistered JSON, conflicting types, malformed bytes and duplicate fields.
+For a network operation keep the client's expected-type and HTTP status
+checks. Watch streams use a separate framing protocol.
 
 ## Send protobuf creates and updates
 
@@ -146,8 +175,8 @@ prefix of up to 58 bytes. Creates with other naming rules use JSON.
 The server can return a protobuf object, a JSON object or a Status.
 A failed write is never replayed in another format.
 
-Full custom resources, actions, subresources, patches, apply and delete
-keep their existing media types. Interceptors see the logical JSON before
+Full custom resources, actions, unsupported subresources, patches, apply and
+delete keep their existing request formats. Interceptors see logical JSON before
 encoding. The in-memory fake and scripts keep their JSON contract. Unknown
 fields on a registered binary object fail locally. Use JSON for versions
 outside the [codec's supported schema](../pkg/protobuf/README.md#scope-and-limits).
@@ -156,6 +185,23 @@ The [live write tests](../test/integration/envtest_protobuf_write_test.go)
 check both HTTP versions, a body larger than the HTTP/2 flow-control
 window, Unicode and binary fields, stale updates, dry-run generated names
 and a rejected media type.
+
+### Choose the format for status and scale
+
+For a registered parent resource the client checks discovery before using
+protobuf on `/status` or `/scale`. Status must return the parent's type.
+Scale must return `autoscaling/v1` `Scale`. The parent still determines the
+URL. A full custom resource stays on JSON even if its scale kind is known.
+
+| Operation | Setting | Request | Accepted response |
+| --- | --- | --- | --- |
+| GET | `protobuf` | No body | Protobuf or JSON |
+| Merge PATCH | `protobuf` | JSON merge patch | Protobuf or JSON |
+| PUT | `protobuf_writes` | Protobuf | Protobuf or JSON |
+
+The [live Deployment comparison](../test/integration/envtest_protobuf_subresource_test.go)
+checks both subresources, including dry runs, successful writes and a stale
+revision that returns HTTP 409 without a second attempt.
 
 ## Scale a workload without writing its parent
 
@@ -360,6 +406,39 @@ the change and the unmasked field.
 
 Keep transformations that hide fields scoped to reads. A later full
 replacement built from a redacted object can remove the hidden fields.
+
+## Supply a response for an object operation
+
+Use [`with_operation_interceptor`](../pkg/client/interceptor/client_operation.blood)
+for one scope. Its callback sees the prepared JSON body, operation and
+expected response version and kind. It runs after defaults, discovery,
+request transforms and preflight checks. For LIST it runs once per page.
+
+- Return `.Delegate` to try the next enclosing handler, then the client.
+- Return `.Reject { error }` to stop with a local error.
+- Return `.Reply(OperationReply { status, body })` to supply a response.
+  A success needs the expected Kubernetes type and identity. A failure
+  can have an empty body or a matching `v1` Status. Set `retry_after_ms`
+  to expose a retry hint.
+
+Response hooks and ordinary decoding still apply. A supplied reply does
+not advance the cache's write barrier, count as an acknowledged patch or
+change the fake tracker. On a live client discovery can still contact the
+API. For a fully offline test, supply discovery with `ApiScript` as in the
+[executable fixture](../test/bloodclient/src/operation_interceptor.blood).
+
+Create-only actions and POST subresources can supply a typed result with
+an object-valued `status`. Binding and Pod eviction use a successful `v1`
+Status acknowledgement instead. A supplied result must omit persisted UID
+and resource version values. A reply transform can inspect, reject or pass
+through a successful action, and cannot change its decision. The
+[paired action test](../test/integration/operation_action_test.go) checks
+a decision, an eviction and a 429 with a retry delay.
+
+A cache hit, watch stream or Pod log stream bypasses this hook.
+See the [example](../pkg/client/interceptor/README.md#supply-an-object-response),
+[upstream comparison](../test/integration/operation_interceptor_test.go)
+and [native validation cases](../pkg/client/interceptor/client_operation_test.blood).
 
 ## Intercept a direct watch
 

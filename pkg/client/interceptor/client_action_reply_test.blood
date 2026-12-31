@@ -1,0 +1,137 @@
+namespace controller_runtime
+
+test "operation action replies supply a transient decision and a Pod acknowledgement without sending POST" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: ACTION_DISCOVERY },
+        ApiStep { method: "GET", path: "/api/v1", reply: SUB_ACTION_DISCOVERY },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let check = check_action("")?
+        let eviction = eviction_action()?
+        let request = CheckPermission { spec: PermissionQuery { verb: "test" } }
+        let ok = api.with_operation_interceptor<bool>({ req =>
+            if req.response_version == "lab.example/v1" && req.response_kind == "Check" {
+                return .Reply(OperationReply { status: 201, body: ACTION_RESPONSE })
+            }
+            if req.response_version == "v1" && req.response_kind == "Status" &&
+                req.op.name == "job" && req.op.subresource == "eviction" && req.op.dry_run && req.body.contains("policy/v1") {
+                return .Reply(OperationReply { status: 200, body: r#"{"apiVersion":"v1","kind":"Status","status":"Success","code":200}"# })
+            }
+            .Reject { error: Error { message: "unexpected result type" } }
+        }) { mut scoped =>
+            let denied = scoped.submit_typed(check, request, ActionOptions {}) ?? return false
+            let ack = scoped.submit_typed(eviction, request, ActionOptions { name: "job", dry_run: true }) ?? return false
+            !denied.status.allowed && ack.status == "Success"
+        }?
+        assert ok
+    }
+    assert script.verify()?.len() == 2
+}
+
+test "operation action replies reject the wrong target status or identity before consumption" {
+    let script = ApiScript.new([ApiStep { method: "GET", path: "/api/v1", reply: SUB_ACTION_DISCOVERY }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = Operation { verb: "create", ns: "demo", version: "v1", kind: "Pod", name: "job", subresource: "eviction" }
+        let body = r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"job","namespace":"demo"}}"#
+        let malformed = [
+            r#"{"apiVersion":"policy/v1","kind":"Eviction","status":{}}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":403}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success","code":409}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success","metadata":{"name":"another"}}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success","metadata":{"namespace":"qa"}}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success","status":"Failure"}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success","CODE":500}"#,
+        ]
+        for raw in move malformed {
+            let denied = api.with_operation_interceptor<bool>({ _req =>
+                .Reply(OperationReply { status: 200, body: raw.clone() })
+            }) { mut scoped =>
+                supplied_call_denied(mut scoped, op, body)
+            }?
+            assert denied
+        }
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation action replies validate nonpersistent types and body-bound names" {
+    let script = ApiScript.new([ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: ACTION_DISCOVERY }])?
+    defer ApiScript.close(move script)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = Operation { verb: "create", version: "lab.example/v1", kind: "Check", create_only_collection: "checks" }
+        let request = r#"{"apiVersion":"lab.example/v1","kind":"Check","metadata":{"name":"lab"}}"#
+        let malformed = [
+            r#"{"apiVersion":"lab.example/v1","kind":"Check","metadata":{"name":"other"},"status":{}}"#,
+            r#"{"apiVersion":"lab.example/v1","kind":"Check","status":"Success"}"#,
+            r#"{"apiVersion":"lab.example/v1","kind":"Other","status":{}}"#,
+            r#"{"apiVersion":"lab.example/v1","kind":"Check","metadata":{"uid":"persisted"},"status":{}}"#,
+            r#"{"apiVersion":"lab.example/v1","kind":"Check","metadata":{"resourceVersion":"42"},"status":{}}"#,
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"#,
+        ]
+        for raw in move malformed {
+            let denied = api.with_operation_interceptor<bool>({ _req =>
+                .Reply(OperationReply { status: 201, body: raw.clone() })
+            }) { mut scoped =>
+                supplied_call_denied(mut scoped, op, request)
+            }?
+            assert denied
+        }
+    }
+    assert script.verify()?.len() == 1
+}
+
+test "operation action replies compose with identity transforms without rewriting decisions" {
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: "/apis/lab.example/v1", reply: ACTION_DISCOVERY },
+        ApiStep { method: "GET", path: "/api/v1", reply: SUB_ACTION_DISCOVERY },
+        ApiStep { method: "POST", path: "/apis/lab.example/v1/checks", status: 201, reply: ACTION_RESPONSE },
+        ApiStep { method: "POST", path: "/apis/lab.example/v1/checks", status: 201, reply: ACTION_RESPONSE },
+    ])?
+    defer ApiScript.close(move script)
+    let observed = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let check = check_action("")?
+        let request = CheckPermission { spec: PermissionQuery { verb: "test" } }
+        let ok = api.with_operation_interceptor<bool>({ req =>
+            if req.op.kind == "Check" { return .Reply(OperationReply { status: 201, body: ACTION_RESPONSE }) }
+            .Reply(OperationReply { status: 200, body: r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"# })
+        }) { mut outer =>
+            let nested = try outer.with_reply_transform<bool>({ _op, reply =>
+                let _ = observed.fetch_add(1, .SeqCst)
+                Result.Ok(reply.body.clone())
+            }) { mut inner =>
+                let local = check_action("") ?? return false
+                let eviction = eviction_action() ?? return false
+                let payload = CheckPermission { spec: PermissionQuery { verb: "test" } }
+                let denied = inner.submit_typed(local, payload, ActionOptions {}) ?? return false
+                let ack = inner.submit_typed(eviction, payload, ActionOptions { name: "job" }) ?? return false
+                !denied.status.allowed && ack.status == "Success"
+            }
+            nested is .Ok(done) && done
+        }?
+        assert ok && observed.load(.Acquire) == 2
+        let accepted = api.with_reply_transform<bool>({ _op, reply => Result.Ok(reply.body.clone()) }) { mut scoped =>
+            let result = scoped.submit_typed(check, request, ActionOptions {}) ?? return false
+            !result.status.allowed
+        }?
+        assert accepted
+        let blocked = api.with_reply_transform<bool>({ _op, reply =>
+            Result.Ok(reply.body.replace("false", "true"))
+        }) { mut scoped =>
+            let result: Option<PermissionResult> = try scoped.submit_typed(check, request, ActionOptions {})
+            result.is_none()
+        }?
+        assert blocked
+    }
+    assert script.verify()?.len() == 4
+}

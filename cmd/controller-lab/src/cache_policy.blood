@@ -44,12 +44,22 @@ priv fn parse_cache_policy(flag: str, ns: str, annotation: str) -> (CachePolicy,
     if dynamic && !cluster && ns.is_empty() {
         fail controller_runtime.Error { message: "cluster roots require an explicit cluster watch" }
     }
-    if no_paths {
+    let filters = controller_runtime.CacheQuery {}
+    if collection && parts.len() == 4 {
+        let clause = parts[3]
+        if !clause.starts_with("limit=") { fail controller_runtime.Error { message: "expected a collection limit" } }
+        let raw = clause[6..]
+        for i in 0..raw.len() {
+            if raw.byte(i) < '0' || raw.byte(i) > '9' { fail controller_runtime.Error { message: "invalid collection limit" } }
+        }
+        let n = std.num.parse_u64(raw) ?? fail controller_runtime.Error { message: "invalid collection limit" }
+        if n > 9223372036854775807 { fail controller_runtime.Error { message: "collection limit out of range" } }
+        filters.limit = n
+    } else if no_paths {
         if parts.len() != 3 { fail controller_runtime.Error { message: "expected a controller, version and kind" } }
     } else if parts.len() < 5 || (!count && parts.len() != 5) {
         fail controller_runtime.Error { message: "invalid cache policy arguments" }
     }
-    let filters = controller_runtime.CacheQuery {}
     let routes = Vec.new<CountRoute>()
     let named = Map.new<str, bool>()
     for i in 5..parts.len() {

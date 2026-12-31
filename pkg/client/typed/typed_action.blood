@@ -96,15 +96,19 @@ priv fn action_body(op: Operation, name: str, desired: str) -> str from {} fails
     std.text.Builder.finish(move out)
 }
 
-priv fn action_response<R: std.Json>(op: Operation, name: str, raw: str) -> R from {} fails { Error, std.json.Bad } {
-    let doc = document(raw)?
-    unique_patch_keys(doc)?
+priv fn action_returns_status(op: Operation, version: str, kind: str) -> bool {
+    binding_action(op) || (op.subresource == "binding" && version == "v1" && kind == "Binding") ||
+        (op.subresource == "eviction" && version == "policy/v1" && kind == "Eviction")
+}
+
+// The typed decoder and supplied operation replies use the same contract.
+// The input kind can differ from both the URL parent and the returned kind.
+priv fn check_action_response(op: Operation, name: str, doc: std.json.Cursor) fails { Error, std.json.Bad } {
     check_created_keys(doc, ["apiVersion", "kind", "metadata", "status"])?
     let kind = doc.field("kind")?.as_str()?
     let version = doc.field("apiVersion")?.as_str()?
     let status = doc.field("status")?
-    if binding_action(op) || (op.subresource == "binding" && op.version == "v1" && op.kind == "Binding") ||
-        (op.subresource == "eviction" && op.version == "policy/v1" && op.kind == "Eviction") {
+    if action_returns_status(op, op.version, op.kind) {
         // Both Pod actions return v1.Status despite the documented schema.
         if kind != "Status" || version != "v1" || status.as_str()? != "Success" {
             fail Error { message: "expected a successful action status" }
@@ -119,6 +123,12 @@ priv fn action_response<R: std.Json>(op: Operation, name: str, raw: str) -> R fr
         match_identity(meta, "namespace", op.ns)?
         match_identity(meta, "name", name)?
     }
+}
+
+priv fn action_response<R: std.Json>(op: Operation, name: str, raw: str) -> R from {} fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    unique_patch_keys(doc)?
+    check_action_response(op, name, doc)?
     std.json.decode<R>(raw)?
 }
 

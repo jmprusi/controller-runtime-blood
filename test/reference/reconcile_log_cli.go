@@ -25,7 +25,10 @@ func wantsManagerLogs(args []string) bool {
 	return false
 }
 
+type logSamplesKey struct{}
+
 type managerLogOptions struct {
+	constructors                    map[string]string
 	reconciles, watches, admissions bool
 	fields                          map[string]string
 }
@@ -33,7 +36,7 @@ type managerLogOptions struct {
 func logOptions(args []string) ([]string, managerLogOptions, error) {
 	flags := make([]string, 0, len(args))
 	fields := make(map[string]string)
-	opts := managerLogOptions{fields: fields}
+	opts := managerLogOptions{fields: fields, constructors: make(map[string]string)}
 	for _, arg := range args {
 		if arg == "--log-reconciles" && !opts.reconciles {
 			opts.reconciles = true
@@ -45,6 +48,14 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		}
 		if arg == "--log-admission" && !opts.admissions {
 			opts.admissions = true
+			continue
+		}
+		if item, ok := strings.CutPrefix(arg, "--log-constructor="); ok {
+			name, mode, found := strings.Cut(item, ",")
+			if !found || name == "" || (mode != "off" && mode != "resource") || opts.constructors[name] != "" {
+				return nil, managerLogOptions{}, fmt.Errorf("invalid log constructor")
+			}
+			opts.constructors[name] = mode
 			continue
 		}
 		if item, ok := strings.CutPrefix(arg, "--log-field="); ok {
@@ -60,7 +71,7 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 		}
 		flags = append(flags, arg)
 	}
-	if (!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0)) || logTags(fields, nil) == nil ||
+	if (!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0 || len(opts.constructors) != 0)) || logTags(fields, nil) == nil ||
 		(opts.admissions && (len(flags) == 0 || flags[0] == "assignments" || flags[0] == "webhook" && (opts.reconciles || opts.watches))) {
 		return nil, managerLogOptions{}, fmt.Errorf("invalid reconcile log flags")
 	}
@@ -76,6 +87,7 @@ func runLogged(args []string) bool {
 	records := make(chan any, 256)
 	ctx := context.Background()
 	if opts.reconciles {
+		ctx = context.WithValue(ctx, logSamplesKey{}, opts.constructors)
 		ctx = context.WithValue(ctx, cliLoggerKey{}, &reconcileLogger{cli: records, fields: opts.fields})
 	}
 	if opts.watches {

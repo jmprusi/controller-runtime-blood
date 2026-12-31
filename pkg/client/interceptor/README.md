@@ -6,6 +6,47 @@ object hooks need `std.tasks.Tasks` with a concurrent scheduler such as
 scope exit. Keep values captured by policy callbacks shareable. Treat
 request and reply bodies as sensitive.
 
+A cancelled child request closes its hook's input. When the scope exits
+it cancels the hook task before joining, so a cooperative provider can
+leave a blocked wait. The original client can be used again. The
+[cancellation tests](client_interceptor_cancel_test.blood) also check that
+a delayed reply cannot answer the next request for the same key.
+
+## Supply an object response
+
+For a one-off test of a missing ConfigMap, scope the response to its exact
+operation. This example asks the client to return a 404 for a GET of
+`dev/optional`. All other calls proceed normally.
+
+```blood
+let op = controller_runtime.Operation {
+    verb: "get", version: "v1", kind: "ConfigMap", ns: "dev", name: "optional",
+}
+let result = api.with_operation_interceptor<Option<str>>({ request =>
+    let action = request.op
+    if action.verb == "get" && action.version == "v1" && action.kind == "ConfigMap" &&
+        action.ns == "dev" && action.name == "optional" && action.subresource.is_empty() && !action.status {
+        return .Reply(controller_runtime.OperationReply { status: 404 })
+    }
+    .Delegate
+}) { mut scoped =>
+    let body: Option<str> = try scoped.execute(op, "")
+    body
+}?
+```
+
+`try` collapses any failure into `.None`. Use a typed result if the caller
+needs to distinguish NotFound from other failures. Discovery can still run
+before the callback. A supplied reply goes through response policies and
+validation without changing storage. See the [API](client_operation.blood)
+and [native examples](client_operation_test.blood).
+
+For create-only actions and POST subresources, supply the expected type
+with an object-valued `status`. Binding and Pod eviction take a `v1` Status
+acknowledgement. Synthetic actions cannot carry a persisted UID or resource
+version. A reply transform can reject a successful action or return the
+same decision. See the [action tests](client_action_reply_test.blood).
+
 ## Rewrite a JSON Patch before sending it
 
 Inside an operator with a mutable client and a validated `Operation` named

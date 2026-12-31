@@ -103,9 +103,48 @@ callback, `api.reconcile_context()` returns the optional identity and
 The borrowed `logger` exposes those same two methods for that attempt.
 The [context](../pkg/log/reconcile_log.blood) is an owned copy.
 
+### Choose a destination per attempt
+
+Register a bounded channel before starting the manager. After registering
+a controller, give it a fixed [log plan](../pkg/log/log_constructor.blood).
+For a typed worker use the stage name `jobs/typed`. Its projection keeps
+the name `jobs`.
+
+```blood
+let audit = std.sync.Channel.new<controller_runtime.ReconcileLog>(256)
+defer std.sync.Channel.release(move audit)
+manager.add_log_sink("audit", audit)?
+let plan = controller_runtime.ReconcileLogPlan { destination: "audit" }
+plan.fields.insert("component", "scheduler")
+manager.set_log_plan("jobs/typed", move plan)?
+```
+
+Read the channel from another task. The manager borrows up to 32 named
+channels. Keep them open until shutdown. An empty destination selects the
+default sink. Set `disabled: true` to suppress a stage.
+
+A custom `Managed` policy can implement `log_constructor` to choose a plan
+per object or request. It receives the controller name, API version, kind,
+namespace and name. Workers call it concurrently, once per attempt when
+logging is enabled. A fixed plan overrides the callback. Typed stages use
+fixed plans so arbitrary keys stay private. A missing destination or invalid
+field in a dynamic plan drops the attempt's logs. There is no fallback sink.
+Invalid fixed plans fail configuration.
+
+For a child logger, call `api.reconcile_logger()` in an object callback or
+use the typed worker's `logger`. `logger.with_values(fields)` returns an
+optional handle. Its fields apply only to that child and descendants.
+[Native tests](../pkg/log/log_constructor_test.blood) cover routing, overload
+and isolation between siblings.
+
+With `--log-reconciles`, `--log-constructor=NAME,resource` adds the public
+fields `controllerGroup` and `controllerKind`. Core resources use `core`.
+`--log-constructor=NAME,off` disables the named stage. Supply at most one
+choice per registered stage. See the [shared cases](../test/conformance/log_constructor_test.go).
+
 Keep tags free of secrets. Event identifiers and tag names start with an
 ASCII letter and allow letters, digits, dot, underscore and hyphen, up to
-63 bytes. Each record allows 16 distinct tags across both sources, with
+63 bytes. Each record allows 16 distinct tags across all field sources, with
 1–128 printable ASCII bytes per value. Invalid, duplicate or unavailable
 application records return `false`. Logging is best effort. The CLI uses
 a 256-record channel and drops records under pressure so a slow log

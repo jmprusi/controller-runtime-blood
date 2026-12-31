@@ -45,7 +45,7 @@ priv fn invoke_runnable(name: str, binding: Binding, lifecycle: Lifecycle, typed
         manager: handle, connection: binding_client(binding), discovered: Map.new<str, Discovery>(),
         runnable_context: .Some(lifecycle.context_values),
     }
-    if typed_id.is_some() && (lifecycle.measures.is_some() || lifecycle.log_sink.is_some() || !lifecycle.context_values.is_empty()) {
+    if typed_id.is_some() && (lifecycle.measures.is_some() || attempt_logs_enabled(lifecycle) || !lifecycle.context_values.is_empty()) {
         api.typed_observer = .Some(observer)
     }
     defer ApiClient.close(move api)

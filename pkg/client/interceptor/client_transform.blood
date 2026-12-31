@@ -17,7 +17,8 @@ pub fn ApiClient.with_request_transform<T>(mut api: ApiClient,
 
 /// Transform a full object GET or write reply after delegation and cache
 /// acknowledgement. Outermost scopes run first. A successful response must
-/// keep its discovered type and complete metadata. A v1 Status failure
+/// keep its discovered type and complete metadata. Transient actions can
+/// pass through unchanged or be rejected. A v1 Status failure
 /// permits only a new message. Code, details and retry hints are preserved.
 /// Rejecting a reply does not undo the operation. Never retry it blindly.
 /// LIST, DELETE, empty 204, metadata-only responses and streams bypass
@@ -25,7 +26,7 @@ pub fn ApiClient.with_request_transform<T>(mut api: ApiClient,
 pub fn ApiClient.with_reply_transform<T>(mut api: ApiClient,
     transform: (Operation, ClientReply) -> Result<str, Error> from {},
     work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
-    client_hook_scope<T>(mut api, .ReplyTransform, ignore_request, ignore_reply, unused_transform, transform, delegate_fake, work)?
+    client_hook_scope<T>(mut api, .ReplyTransform, ignore_request, ignore_reply, unused_transform, transform, delegate_fake, delegate_operation, work)?
 }
 
 priv fn unused_reply_change(_op: Operation, _reply: ClientReply) -> Result<str, Error> from {} {
@@ -85,6 +86,13 @@ priv fn check_reply_transform(op: Operation, kind: str, version: str, reply: Res
         let left = check_failure_transform(reply.body)?
         let right = check_failure_transform(replacement)?
         if !child_matches(document(left)?, document(right)?, true)? { fail invalid_transform() }
+        return
+    }
+    // A create-only result may be a metadata-free decision or an
+    // acknowledgement with a different GVK. A transparent filter must
+    // not turn it into a persisted object or change an action decision.
+    if transient_action(op) {
+        if !child_matches(a, b, true)? { fail invalid_transform() }
         return
     }
     let expected_kind = if kind.is_empty() { op.kind.clone() } else { kind.clone() }

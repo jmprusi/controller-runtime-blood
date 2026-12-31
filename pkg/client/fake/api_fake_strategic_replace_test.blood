@@ -1,0 +1,73 @@
+namespace controller_runtime
+
+test "fake strategic replace markers drop old rows and complete nested values" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    // The marker is list-wide even in the middle. Reusing an old key must
+    // not bring the previous value along for the ride.
+    let edit = r#"{"spec":{"containers":[{"name":"app","env":[{"name":"NEW","value":"one"},{"\u0024patch":"replace"},{"name":"A"}]}]}}"#
+    let response = strategic_request(fake, FAKE_POD_DEMO, edit)?
+    assert response.code == 200
+    let expected = old.raw.replace(STRATEGIC_ENV, r#""env":[{"name":"NEW","value":"one"},{"name":"A"}]"#)
+    let updated = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    assert updated.raw == response.body && updated.metadata.uid == old.metadata.uid
+    assert updated.metadata.generation == old.metadata.generation + 1
+    assert child_matches(document(updated.raw)?.field("spec")?, document(expected)?.field("spec")?, true)?
+    let clear = r#"{"spec":{"containers":[{"name":"app","env":[{"$patch":"replace"}]}]}}"#
+    assert strategic_request(fake, FAKE_POD_DEMO, clear)?.code == 200
+    let cleared = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    assert cleared.raw.contains(r#""env":[]"#) && !cleared.raw.contains(r#"$patch"#)
+    assert stream.try_next()?.is_none()
+}
+
+test "fake strategic replace nested map discards absent targets and preserves identity" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    let patch = r#"{"metadata":{"labels":{"$patch":"replace","team":"blue"},"annotations":{"$patch":"replace","ignored":"not-created"}}}"#
+    assert strategic_request(fake, "$FAKE_POD_DEMO?dryRun=All", patch)?.code == 204
+    let stale = r#"{"metadata":{"resourceVersion":"0","labels":{"$patch":"replace","team":"blue"}}}"#
+    assert strategic_request(fake, FAKE_POD_DEMO, stale)?.code == 409
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == old.raw && stream.try_next()?.is_none()
+    assert strategic_request(fake, FAKE_POD_DEMO, patch)?.code == 200
+    let changed = expect_fake_event(stream, "MODIFIED", "dev", "demo")?
+    assert changed.metadata.uid == old.metadata.uid && changed.metadata.version != old.metadata.version
+    assert changed.metadata.generation == old.metadata.generation
+    let meta = document(changed.raw)?.field("metadata")?
+    assert meta.get_field("annotations")?.is_none()
+    assert child_matches(meta.field("labels")?, document(r#"{"team":"blue"}"#)?, true)?
+    assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == changed.raw && stream.try_next()?.is_none()
+}
+
+test "fake strategic replace rejects ambiguous markers or invalid final values atomically" {
+    let fake = strategic_store()?
+    defer ApiFake.close(move fake)
+    let old = seed_strategic_pod(fake)?
+    let stream = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move stream)
+    for edit in [
+        r#"{"$patch":"replace"}"#,
+        r#"{"metadata":{"$patch":"replace","name":"demo"}}"#,
+        r#"{"metadata":{"uid":{"$patch":"replace"}}}"#,
+        r#"{"metadata":{"labels":{"$patch":"replace","$retainKeys":["team"],"team":"blue"}}}"#,
+        r#"{"metadata":{"labels":{"$patch":"replace","team":1}}}"#,
+        r#"{"metadata":{"annotations":{"$patch":"replace","nested":{"$patch":"delete"}}}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace","name":"app"}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"$patch":"replace"}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"name":"app","$patch":"delete"}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"image":"no-key"}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"name":"dup"},{"name":"dup"}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"name":3}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"},{"name":"app","args":[{"$patch":"replace"}]}]}}"#,
+        r#"{"spec":{"containers":[{"$patch":"replace"}],"$setElementOrder/containers":[]}}"#,
+        r#"{"metadata":{"labels":{"$patch":"replace"}},"spec":{"containers":[{"name":"app","env":[{"$patch":"delete"}]}]}}"#,
+    ] {
+        assert strategic_request(fake, FAKE_POD_DEMO, edit)?.code == 422
+        assert fake_exchange(fake, "GET", FAKE_POD_DEMO, "")?.body == old.raw && stream.try_next()?.is_none()
+    }
+}

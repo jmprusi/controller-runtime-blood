@@ -10,14 +10,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,281 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 895 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,354 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 931 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 81 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 597 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 89 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 609 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 206 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Local API server suite | 507 | 504 Kubernetes cases including 32 protobuf checks, plus two queue checks and a certificate check |
+| Examples and offline integration | 224 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Local API server suite | 519 | 516 Kubernetes cases including 34 protobuf checks, plus two queue checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -56,9 +56,12 @@ exercise [cross-version owners](../test/integration/envtest_owner_versions_test.
 [typed optimistic edits](../test/integration/envtest_typed_merge_test.go),
 [application keys and concurrent updates](../test/integration/envtest_stream_test.go),
 [manager-owned typed routes](../test/integration/envtest_managed_typed_test.go),
+[shared request queues](../test/integration/envtest_request_map_test.go),
+[protobuf on status and scale](../test/integration/envtest_protobuf_subresource_test.go),
 [per-attempt deadlines](../test/integration/envtest_timeout_test.go),
 [warm standby takeover](../test/integration/envtest_warmup_test.go),
 [cache and live reads](../test/integration/envtest_read_through_test.go),
+[limited cache reads across namespaces](../test/integration/envtest_cache_limit_test.go),
 [Pod logs](../test/integration/envtest_pod_logs_test.go),
 [client identity, reconnection and Lease release](../test/integration/envtest_client_certificate_test.go),
 [credential renewal across live watches](../test/integration/envtest_client_reload_test.go),
@@ -106,9 +109,10 @@ nor client needs curl at runtime.
 | `make test-package` | Compare archive checksums across builds and compile the extracted SDK offline |
 | `make test-go` | Build and test the Go reference |
 | `make test-race` | Check Go and the shared suite for races, including subprocesses expected to fail |
+| `make test-integration-race` | Rebuild the test hosts, then run Go reference, offline and paired integration cases with the race detector |
 | `make test-blood` | Build and test the Blood port |
 | `make test-request-map` | Verify direct secondary-to-key mapping through deletion, retargeting and relist |
-| `make test-requests` | Reconcile by key across deletion, relist, replacement and retry, including event filters and injected keys |
+| `make test-requests` | Reconcile by key across deletion, relist, replacement and retry, including event filters, concurrent queues and injected keys |
 | `make test-checks` | Check named health and readiness endpoints, verbose results and election |
 | `make test-field-paths` | Exercise nested arrays and qualified metadata keys in indexes and mappings |
 | `make test-metadata` | Check partial metadata for clients, keyed roots, mapped, owned and dynamic sources |
@@ -151,7 +155,7 @@ nor client needs curl at runtime.
 | `make test-metrics` | Compare REST calls, controller results, queue metrics and webhook telemetry on both hosts |
 | `make test-webhook-metrics` | Check registered routes, HTTP codes and in-flight requests |
 | `make test-workqueue-metrics` | Check depth by priority, dispatch delays, work duration and retry totals |
-| `make test-logs` | Check Pod logs and follow streams, structured reconcile logs and watch recovery records |
+| `make test-logs` | Check Pod logs, follow streams, per-controller logging plans and watch recovery records |
 | `make test-auth` | Exercise explicit kubeconfig selection, certificates, in-cluster credentials and projected token rotation |
 | `make test-client-cert` | Verify TLS client authentication, key and certificate errors, renewal and identity selection |
 | `make test-webhook-client-auth` | Require client certificates on standalone and cohosted webhooks |
@@ -187,7 +191,7 @@ nor client needs curl at runtime.
 | `make test-streaming` | Verify collection versions, initial events, cache startup, stream continuation and fallback |
 | `make bench-live` | Compare upstream Go and the Blood operator on a disposable Kubernetes API server, then write [measurements and a graph](../benchmarks/LIVE.md) |
 | `make bench-report` | Regenerate the Go and Blood tables and chart from a fresh run |
-| `make test-queue` | Check worker limits, deduplication and retry timing in both binaries |
+| `make test-queue` | Check worker limits, deduplication and retry timing with built-in and concurrent queues |
 | `make test-cache` | Check cached reads, event filtering and conflict recovery in both binaries |
 
 The suite starts loopback HTTP and HTTPS fixtures on ephemeral ports with
@@ -203,7 +207,7 @@ From the project root, run each command separately.
 go test -C test -count=1 -race -tags=typedcreate,typedmerge,typedqueue ./reference
 go test -C test -count=1 -race -exec "env CONTROLLER=$PWD/.build/reference" ./conformance
 go test -C test -count=1 -race -exec "env CONTROLLER=$PWD/.build/controller-lab" ./conformance
-go test -C test -count=1 -race -tags=parity,podnode,greeting,webhookcert,offline,stream ./integration
+go test -C test -count=1 -race -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 make test-unit test-crdgen test-package
 ```
 

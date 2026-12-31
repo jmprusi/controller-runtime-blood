@@ -3,7 +3,10 @@
 A pure Blood codec for the Kubernetes protobuf wire format. The runtime
 uses it for GET, paginated LIST and WATCH when `ctrl.Config.protobuf` is
 enabled. Set `ctrl.Config.protobuf_writes` separately for CREATE and UPDATE.
-JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
+When the parent and discovered subresource types match, GET and merge PATCH
+can receive protobuf on `/status` and `/scale`. PUT can send protobuf on
+those endpoints. A merge patch body always stays JSON. The scale payload
+uses `autoscaling/v1` `Scale`. JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
 shows both options. The SDK needs no Go or schema compiler.
 
 ## Decode an envelope
@@ -22,6 +25,11 @@ the `runtime.Unknown` wrapper and the expected group, version and kind.
 Kubernetes may send a v1 Status instead of a resource. The client validates
 the response identity and status after decoding and keeps the HTTP status
 and retry information. The error type contains no response bytes.
+
+For an independent envelope without an expected type, call
+`decode_any(bytes, limit)?`. It resolves the version and kind from the
+envelope and rejects types outside the registry. The [runtime decoder](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#decode-a-detached-kubernetes-document)
+also accepts JSON and supports typed bindings.
 
 [Message decoding](message.blood) preserves field numbers, embedded fields,
 maps, list order and the distinction between an absent field and an

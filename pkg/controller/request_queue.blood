@@ -1,0 +1,161 @@
+namespace controller_runtime
+
+impl controller_runtime.workqueue.ConcurrentKey for RequestKey {
+    fn owned_key(key: RequestKey) -> RequestKey { key.clone() }
+}
+
+// Keep the generic driver in its application-owned policy. No callback,
+// mutable cache state or client crosses the queue boundary.
+priv enum RequestQueueAction {
+    Probe, Stop, Get, Add { key: RequestKey }, Done { key: RequestKey },
+    Retry { key: RequestKey }, Forget { key: RequestKey }, After { key: RequestKey, delay: u64 },
+}
+
+/// An opaque operation received by Managed.request_queue. Delegate every
+/// call on one registration to the same queue with call.use_queue(queue).
+pub struct RequestQueueCall { priv action: RequestQueueAction }
+
+pub struct RequestQueueReply {
+    priv enabled: bool = true,
+    priv ok: bool = true,
+    priv item: Option<RequestKey> = .None,
+}
+
+/// Select the ordinary dispatcher on a policy without a concurrent queue.
+pub fn RequestQueueReply.disabled() -> RequestQueueReply { RequestQueueReply { enabled: false } }
+
+/// Borrow a fresh queue for one registration and one run. The controller
+/// stops it before joining blocked workers. Release storage after the run.
+/// Add must accept initial and warm-standby offers before any Get. Only Get
+/// may block. The driver owns dirty keys, timers, rate history and telemetry.
+/// As in client-go, AddRateLimited accepts no server-provided retry floor.
+pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<RequestKey>>(
+    call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
+    match call.action {
+        .Probe => return RequestQueueReply { ok: !queue.queue_shutting_down() && queue.queue_len() == 0 },
+        .Stop => { if !queue.queue_shutting_down() { queue.queue_shut_down() } },
+        .Add { key } => {
+            if queue.queue_shutting_down() { return RequestQueueReply { ok: false } }
+            queue.queue_add(key)
+            return RequestQueueReply { ok: !queue.queue_shutting_down() }
+        },
+        .Get => {
+            let item = Option.None<RequestKey>
+            concurrent_get(queue, mut item)
+            let live = !queue.queue_shutting_down()
+            return RequestQueueReply { item, ok: live }
+        },
+        .Done { key } => return RequestQueueReply { ok: queue.queue_done(key) },
+        .Retry { key } => { if !queue.queue_shutting_down() { queue.queue_add_rate_limited(key) } },
+        .Forget { key } => queue.queue_forget(key),
+        .After { key, delay } => {
+            if !queue.queue_shutting_down() { queue.queue_forget(key); queue.queue_add_after(key, delay) }
+        },
+    }
+    RequestQueueReply {}
+}
+
+priv fn check_request_queue<M: Managed>(managed: M, config: Registration, policy: Predicate) -> bool fails { Error } {
+    let probe = managed.request_queue(RequestQueueCall { action: .Probe })
+    if !probe.enabled { return false }
+    if !probe.ok { fail Error { message: "expected an empty, running concurrent request queue" } }
+    if !config.keyed || !config.cached || !config.watching || config.legacy {
+        fail Error { message: "concurrent queues require watched cached requests" }
+    }
+    let retry = config.retry
+    let defaults = controller_runtime.workqueue.RetryPolicy {}
+    if retry.attempts != 0 || retry.base_ms != defaults.base_ms || retry.max_ms != defaults.max_ms ||
+        retry.fast_attempts != 0 || retry.qps != 0 || retry.burst != 0 || config.sync_period_ms != 0 ||
+        config.reconcile_qps != 0 || !config.priority_annotation.is_empty() || policy.priority.is_some() ||
+        policy.retry_delay.is_some() || policy.rate_limiter.is_some() || policy.ready_queue.is_some() ||
+        policy.delay_queue.is_some() || policy.queue_driver.is_some() {
+        fail Error { message: "concurrent queues own scheduling, retries and priority and do not support resync" }
+    }
+    true
+}
+
+priv fn stop_request_queues<R: Managed>(manager: Manager<R>) {
+    for entry in manager.entries {
+        if entry.config.concurrent_requests { let _ = entry.reconciler.request_queue(RequestQueueCall { action: .Stop }) }
+    }
+}
+
+// One batch of offers per informer update, with no scheduler or UID
+// retention in the dispatcher. Flush before accepting another update.
+priv fn flush_requests<M: Managed>(managed: M, mut src: Source, resource: Resource) fails { Error } {
+    if !src.concurrent { return }
+    for name in src.offers {
+        if std.tasks.scope_cancelled() { fail Error { message: "request queue cancelled" } }
+        let key = resource.request_key(name)?
+        let reply = managed.request_queue(RequestQueueCall { action: .Add { key } })
+        if !reply.enabled || !reply.ok { fail Error { message: "concurrent request queue rejected key" } }
+    }
+    src.offers.clear()
+}
+
+priv fn reject_request(pool: Pool) {
+    // Only the first error matters. Never wait for a dispatcher that is
+    // already leaving after a watch error or cooperative cancellation.
+    let _ = pool.results.try_send(Completion {
+        name: "", uid: "", outcome: .Failed { error: Error.terminal("invalid concurrent request queue result") },
+    })
+}
+
+priv fn next_job<M: Managed>(pool: Pool, managed: M) -> Option<Job> from {} {
+    let .Some(active) = pool.receipts else {
+        let .Ok(job) = try pool.jobs.recv() else { return .None }
+        return .Some(move job)
+    }
+    // The dispatcher closes the channel only after source sync, warmup
+    // and all pending relists. No ordinary jobs are sent in this mode.
+    if !pool.jobs.is_closed() { let _ = try pool.jobs.recv() }
+    if std.tasks.scope_cancelled() { return .None }
+    let reply = managed.request_queue(RequestQueueCall { action: .Get })
+    let .Some(key) = move reply.item else { reject_request(pool); return .None }
+    let scope = pool.config.resource.ns
+    if reply.ok && !std.tasks.scope_cancelled() && scope_accepts(scope, key.ns) && object_name(key.name) {
+        let name = scope_key(scope, key.ns, key.name)
+        let fresh = active.with { mut running =>
+            if running.contains(name) { false }
+            else { running.insert(name.clone(), true); true }
+        }
+        if fresh { return .Some(Job { name, snapshot: .None }) }
+    }
+    let _ = managed.request_queue(RequestQueueCall { action: .Done { key } })
+    reject_request(pool)
+    .None
+}
+
+priv fn release_request<M: Managed>(managed: M, key: RequestKey) -> bool {
+    let reply = managed.request_queue(RequestQueueCall { action: .Done { key: key.clone() } })
+    reply.enabled && reply.ok
+}
+
+// Called after the worker group has joined. A cancelled worker may have
+// accepted a key but never entered the application callback.
+priv fn release_interrupted<M: Managed>(managed: M, resource: Resource, move active: std.sync.Mutex<Map<str, bool>>) {
+    let running = std.sync.Mutex.into_inner(move active)
+    for name in running.keys_view() {
+        if (try resource.request_key(name)) is .Ok(key) { let _ = release_request(managed, key) }
+    }
+}
+
+priv fn complete_request<M: Managed>(pool: Pool, managed: M, name: str, outcome: Outcome) {
+    let .Some(active) = pool.receipts else { return }
+    let .Ok(key) = try pool.config.resource.request_key(name) else { reject_request(pool); return }
+    if !std.tasks.scope_cancelled() {
+        match outcome {
+            .Retry { .. } | .Poll { .. } => {
+                let _ = managed.request_queue(RequestQueueCall { action: .Retry { key: key.clone() } })
+                if outcome is .Retry { .. } { retry_scheduled(pool.observer.lifecycle, pool.observer.id) }
+            },
+            .Requeue { delay, .. } => {
+                let _ = managed.request_queue(RequestQueueCall { action: .After { key: key.clone(), delay } })
+            },
+            .Done => { let _ = managed.request_queue(RequestQueueCall { action: .Forget { key: key.clone() } }) },
+            .Failed { .. } => (),
+        }
+    }
+    active.with { mut running => let _ = running.remove(name) }
+    if !release_request(managed, key) { reject_request(pool) }
+}

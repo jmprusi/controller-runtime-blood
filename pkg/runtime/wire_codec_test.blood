@@ -1,0 +1,78 @@
+namespace controller_runtime
+
+@derive(std.Json)
+priv struct WireConfigMap { data: Map<str, str> }
+
+priv fn wire_text(value: str) -> std.bytes.Bytes from {} {
+    let out = std.bytes.Bytes.new()
+    out.push_str(value)
+    move out
+}
+
+test "protobuf and JSON objects share typed identity and unstructured fields" {
+    let raw = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings","namespace":"dev","uid":"u1","resourceVersion":"55"},"data":{"tag":"blue","a.b":"one"}}"#
+    let text = wire_text(raw)
+    let obj = Unstructured.from_wire(text.view_of(), 1024)?
+    assert obj.raw() == raw
+    let encoded = obj.to_protobuf(1024)?
+    let binding = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }.typed<WireConfigMap>()?
+    let other = Resource { version: "v1", kind: "ConfigMap", ns: "prod" }.typed<WireConfigMap>()?
+    let secrets = Resource { version: "v1", kind: "Secret", ns: "dev" }.typed<WireConfigMap>()?
+    for binary in [true, false] {
+        let data = if binary { encoded.view_of() } else { text.view_of() }
+        let item = Unstructured.from_wire(data, 1024)?
+        assert item.nested_string(["data", "a.b"])? == .Some("one")
+        let observation = Object.from_wire(data, 1024)?
+        assert observation.metadata.uid == "u1" && observation.metadata.version == "55"
+        let typed = binding.observe_wire(data, 1024)?
+        assert typed.observed.metadata.name == "settings" && typed.value.data.get_cloned("tag") == .Some("blue")
+        let mismatch: Option<TypedObject<WireConfigMap>> = try other.observe_wire(data, 1024)
+        assert mismatch.is_none()
+        let wrong: Option<TypedObject<WireConfigMap>> = try secrets.observe_wire(data, 1024)
+        assert wrong.is_none()
+        let short: Option<Unstructured> = try Unstructured.from_wire(data, data.len() - 1)
+        assert short.is_none()
+    }
+}
+
+test "protobuf dynamic decode distinguishes lists, metadata, status and custom JSON" {
+    for raw in [
+        r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"7"},"items":[]}"#,
+        r#"{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":{"name":"sample","uid":"u","resourceVersion":"8"}}"#,
+        r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":409}"#,
+    ] {
+        let obj = Unstructured.new(raw)?
+        let encoded = obj.to_protobuf(512)?
+        let decoded = Unstructured.from_wire(encoded.view_of(), 512)?
+        assert decoded.nested_string(["apiVersion"])? == obj.nested_string(["apiVersion"])?
+        assert decoded.nested_string(["kind"])? == obj.nested_string(["kind"])?
+    }
+    let raw = r#"{"apiVersion":"lab.example/v1","kind":"Greeting","spec":{"amount":9223372036854775807}}"#
+    let text = wire_text(raw)
+    let item = Unstructured.from_wire(text.view_of(), text.len())?
+    assert item.nested_i64(["spec", "amount"])? == .Some(9223372036854775807)
+    let unsupported: Option<std.bytes.Bytes> = try item.to_protobuf(1024)
+    assert unsupported.is_none()
+    let no_revision: Option<Object> = try Object.from_wire(text.view_of(), 512)
+    assert no_revision.is_none()
+}
+
+test "protobuf dynamic decode rejects malformed envelopes and ambiguous JSON" {
+    for bad in [
+        "", "{}", "[]", "false", "k8s", "k8s-no-prefix",
+        r#"{"kind":"Secret"}"#,
+        r#"{"apiVersion":"v1","kind":1}"#,
+        r#"{"apiVersion":"v1","kind":"Pod","kind":"Secret"}"#,
+        r#"{"apiVersion":"v1","kind":"Pod","spec":{"x":1,"x":2}}"#,
+        r#"{"apiVersion":"../v1","kind":"Secret"}"#,
+        r#"{"apiVersion":"v1","kind":"Secret"} {}"#,
+    ] {
+        let data = wire_text(bad)
+        let item: Option<Unstructured> = try Unstructured.from_wire(data.view_of(), 1024)
+        assert item.is_none()
+    }
+    let broken: Option<Unstructured> = try Unstructured.from_wire([107, 56, 115, 0, 0], 1024)
+    assert broken.is_none()
+    let bad_text: Option<Unstructured> = try Unstructured.from_wire([123, 255, 125], 1024)
+    assert bad_text.is_none()
+}

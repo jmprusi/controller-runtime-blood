@@ -1,0 +1,40 @@
+namespace controller_runtime
+
+// Discovery must agree with the wire type. Do not infer the payload GVK
+// from a URL suffix or extend parent write eligibility to arbitrary actions.
+priv fn protobuf_subresource(op: Operation, target: ResourceTarget, reads: bool, writes: bool) -> bool {
+    if !op.status && op.subresource.is_empty() { return false }
+    if op.verb == "update" {
+        if !writes { return false }
+    } else if !reads || (op.verb != "get" &&
+        !(op.verb == "patch" && (op.patch_type.is_empty() || op.patch_type == "merge"))) {
+        return false
+    }
+    if op.name.is_empty() || !op.create_only_collection.is_empty() || op.metadata_only { return false }
+    if op.status || op.subresource == "status" {
+        if !target.parent_status { return false }
+    } else if op.subresource != "scale" || target.kind != "Scale" || target.version != "autoscaling/v1" {
+        return false
+    }
+    controller_runtime.protobuf.supports(op.version, op.kind) &&
+        controller_runtime.protobuf.supports(op.version, "${op.kind}List")
+}
+
+// Only the wire representation changes. The path, parent key, validation,
+// interceptor arguments and consistency ticket belong to the original op.
+priv fn send_protobuf_subresource(mut api: ApiClient, op: Operation, target: ResourceTarget, body: str)
+    -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let payload = op.clone()
+    if op.subresource == "scale" {
+        payload.version = target.version.clone()
+        payload.kind = target.kind.clone()
+    }
+    if op.verb == "update" { return write_protobuf_object(mut api, payload, target.path, body)? }
+    if op.verb == "get" { return read_object_request(mut api, payload, target.path, "")? }
+    let read = protobuf_write_target(payload, body)?
+    api_request(mut api, WireRequest {
+        method: "PATCH", path: target.path, media: "application/merge-patch+json", body,
+        accept: PROTOBUF_ACCEPT, protobuf: .Some(read),
+    })?
+}

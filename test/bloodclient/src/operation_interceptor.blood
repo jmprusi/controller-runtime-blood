@@ -1,0 +1,142 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct OperationTrace {
+    calls: Vec<str> = [],
+    values: Vec<str> = [],
+    codes: Vec<u64> = [],
+    @std.Json(rename: "retryAfterSeconds") retry_after_seconds: u64 = 0,
+    @std.Json(rename: "wireCalls") wire_calls: u64 = 0,
+    denied: bool = false,
+}
+
+priv fn operation_row(name: str, value: str) -> str from {} {
+    "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"$name\",\"namespace\":\"dev\",\"uid\":\"uid-$name\",\"resourceVersion\":\"23\"},\"data\":{\"value\":\"$value\"}}"
+}
+
+priv fn supply_operation(request: controller_runtime.OperationRequest, calls: std.sync.Mutex<Vec<str>>)
+    -> controller_runtime.OperationDecision from {} {
+    let bad = controller_runtime.OperationDecision.Reject { error: controller_runtime.Error { message: "unexpected object call" } }
+    let op = request.op
+    if op.ns != "dev" { return bad }
+    if op.status {
+        if op.kind != "Greeting" || op.version != "lab.example/v1" || op.verb != "patch" || op.name != "sample" ||
+            request.body != r#"{"status":{"state":"desired"}}"# { return bad }
+        calls.with { mut rows => rows.push("patch:status") }
+        return .Reply(controller_runtime.OperationReply { status: 200,
+            body: r#"{"apiVersion":"lab.example/v1","kind":"Greeting","metadata":{"name":"sample","namespace":"dev","uid":"uid-sample","resourceVersion":"24"},"status":{"state":"ready"}}"# })
+    }
+    if op.kind != "ConfigMap" || op.version != "v1" { return bad }
+    if op.verb == "list" {
+        if op.limit != 1 || request.response_kind != "ConfigMapList" { return bad }
+        calls.with { mut rows => rows.push("list:${op.continuation}") }
+        let name = if op.continuation == "next" { "second" } else { "first" }
+        let next = if name == "first" { "next" } else { "" }
+        let body = "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMapList\",\"metadata\":{\"resourceVersion\":\"23\",\"continue\":\"$next\"},\"items\":[${operation_row(name, name)}]}"
+        return .Reply(controller_runtime.OperationReply { status: 200, body })
+    }
+    if op.verb == "create" {
+        let draft = std.json.decode<CreateConfigMap>(request.body) ?? return bad
+        let .Some(meta) = draft.metadata else { return bad }
+        if meta.name != "new" || meta.ns != "dev" || draft.data.lookup("value") != .Some("desired") { return bad }
+        calls.with { mut rows => rows.push("create:${meta.name}") }
+        return .Reply(controller_runtime.OperationReply { status: 201, body: operation_row(meta.name, "created") })
+    }
+    calls.with { mut rows => rows.push("${op.verb}:${op.name}") }
+    if op.verb == "patch" && op.name == "edit" && request.body == r#"{"data":{"value":"desired"}}"# {
+        return .Reply(controller_runtime.OperationReply { status: 200, body: operation_row(op.name, "patched") })
+    }
+    if op.verb != "get" { return bad }
+    match op.name {
+        "read" => .Reply(controller_runtime.OperationReply { status: 200, body: operation_row("read", "external") }),
+        "missing" => .Reply(controller_runtime.OperationReply { status: 404,
+            body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}"# }),
+        "busy" => .Reply(controller_runtime.OperationReply { status: 429,
+            body: r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","code":429,"details":{"retryAfterSeconds":3}}"# }),
+        "pass" => .Delegate,
+        "denied" => .Reject { error: controller_runtime.Error { message: "operation rejected" } },
+        _ => bad,
+    }
+}
+
+priv fn operation_value(mut trace: OperationTrace, name: str, row: CreateConfigMap) fails { controller_runtime.Error } {
+    let error = controller_runtime.Error { message: "unexpected object reply" }
+    let .Some(meta) = row.metadata else { fail error }
+    if meta.ns != "dev" || meta.name != name || meta.revision != "23" || meta.uid != "uid-$name" { fail error }
+    trace.values.push(row.data.get_cloned("value") ?? fail error)
+}
+
+priv fn exercise_operations(mut api: controller_runtime.ApiClient) -> OperationTrace from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let trace = OperationTrace {}
+    let bad = controller_runtime.Error { message: "unexpected operation response" }
+    let resource = controller_runtime.Resource { kind: "ConfigMap", version: "v1", ns: "dev" }
+    let binding = resource.typed<CreateConfigMap>()?
+    let .Some(read) = api.get_typed(binding, "read")? else { fail bad }
+    operation_value(mut trace, "read", read.value)?
+    let pages = api.list_typed(binding, controller_runtime.ListOptions { limit: 1 })?
+    if pages.items.len() != 2 || !pages.continuation.is_empty() || pages.resource_version != "23" { fail bad }
+    operation_value(mut trace, "first", pages.items[0].value)?
+    operation_value(mut trace, "second", pages.items[1].value)?
+    let draft = CreateConfigMap {}
+    draft.data.insert("value", "desired")
+    let created = api.create_typed(binding, "new", draft, controller_runtime.CreateOptions {})?
+    operation_value(mut trace, "new", created.value)?
+    let patch = controller_runtime.Operation { verb: "patch", kind: "ConfigMap", version: "v1", ns: "dev", name: "edit" }
+    let edited = api.execute(patch, r#"{"data":{"value":"desired"}}"#)?
+    operation_value(mut trace, "edit", std.json.decode<CreateConfigMap>(edited)?)?
+    let status = controller_runtime.Operation { verb: "patch", status: true, kind: "Greeting", version: "lab.example/v1", ns: "dev", name: "sample" }
+    let ack = api.execute(status, r#"{"status":{"state":"desired"}}"#)?
+    let doc = std.json.Cursor.new(ack)
+    if doc.field("metadata")?.field("resourceVersion")?.as_str()? != "24" { fail bad }
+    trace.values.push(doc.field("status")?.field("state")?.as_str()?)
+    for name in ["missing", "busy", "denied"] {
+        let get = controller_runtime.Operation { verb: "get", kind: "ConfigMap", version: "v1", ns: "dev", name: name.clone() }
+        try {
+            let _ = api.execute(get, "")?
+            fail bad.clone()
+        } catch {
+            controller_runtime.Error { code, http_code, reason, retry_after_ms, message, .. } => {
+                if name == "denied" { trace.denied = message == "operation rejected" }
+                else {
+                    if code != http_code || reason != (if name == "busy" { "TooManyRequests" } else { "NotFound" }) { fail bad }
+                    trace.codes.push(code)
+                    if name == "busy" { trace.retry_after_seconds = retry_after_ms / 1000 }
+                }
+            },
+            err => fail err,
+        }
+        if name == "busy" {
+            let .Some(delegated) = api.get_typed(binding, "pass")? else { fail bad }
+            operation_value(mut trace, "pass", delegated.value)?
+        }
+    }
+    move trace
+}
+
+priv fn operation_interceptor()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error } {
+    let calls = std.sync.Mutex.new(Vec.new<str>())
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    let script = controller_runtime.ApiScript.new([
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1",
+            reply: r#"{"groupVersion":"v1","resources":[{"name":"configmaps","kind":"ConfigMap","namespaced":true}]}"# },
+        controller_runtime.ApiStep { method: "GET", path: "/apis/lab.example/v1",
+            reply: r#"{"groupVersion":"lab.example/v1","resources":[{"name":"greetings","kind":"Greeting","namespaced":true},{"name":"greetings/status","kind":"Greeting","namespaced":true,"verbs":["patch"]}]}"# },
+        controller_runtime.ApiStep { method: "GET", path: "/api/v1/namespaces/dev/configmaps/pass", reply: operation_row("pass", "delegated") },
+    ])?
+    defer controller_runtime.ApiScript.close(move script)
+    let api = script.client()
+    defer controller_runtime.ApiClient.close(move api)
+    let trace = api.with_operation_interceptor<Option<OperationTrace>>({ request => supply_operation(request, calls) }) { mut scoped =>
+        let outcome: Option<OperationTrace> = try exercise_operations(mut scoped)
+        move outcome
+    }?
+    let .Some(output) = move trace else { fail controller_runtime.Error { message: "operation interception failed" } }
+    output.calls = calls.with { mut rows => rows.clone() }
+    // The pinned Go fixture uses a static RESTMapper. Exclude our two discovery fixtures.
+    output.wire_calls = script.verify()?.len() - 2
+    std.sys.Stdio.write_out(std.json.encode(output)) ?? fail controller_runtime.Error { message: "unable to write trace" }
+}

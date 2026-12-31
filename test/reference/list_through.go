@@ -7,13 +7,16 @@ import (
 	"slices"
 )
 
-// ListThrough selects a complete, lexically ordered collection for one concrete
+// ListThrough filters the complete collection in lexical order for one concrete
 // scope. Static feeds keep their existing index requirements. An otherwise
 // unwatched kind starts a dynamic collection watch, unless explicitly bypassed
 // for this registration. The query filters rows locally, never notifications.
 // A false ready flag indicates initial sync or a stale worker. Reusing the
 // same slot replaces any previous ListThrough or ReadThrough dependency.
 func (r *CacheReader) ListThrough(ctx context.Context, api *OperatorClient, resource Resource, slot string, query CacheQuery, root *Object) ([]*Object, bool, error) {
+	if err := query.validateLimit(); err != nil {
+		return nil, false, err
+	}
 	route, err := r.throughRoute(api, resource, slot, root)
 	if err != nil {
 		return nil, false, err
@@ -70,5 +73,5 @@ func (store *readerStore) liveCollection(ctx context.Context, api *OperatorClien
 	if err := store.replace(result.Items); err != nil {
 		return nil, err
 	}
-	return store.view.selectObjects(resource.Namespace, query)
+	return store.view.selectObjects(resource.Namespace, query, 0)
 }

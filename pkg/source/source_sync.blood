@@ -4,7 +4,7 @@ namespace controller_runtime
 // waiting on a flag could strand the source behind a full dispatcher channel.
 // Route each event normally but don't pump jobs, arm periodic resync, or mark
 // ready yet. A concurrent expiry also needs a replacement before activation.
-priv fn await_source_sync(mut src: Source, mut routes: InformerRoutes, observer: Observer,
+priv fn await_source_sync<M: Managed>(managed: M, resource: Resource, mut src: Source, mut routes: InformerRoutes, observer: Observer,
     updates: std.sync.Channel<InformerUpdate>, shared: Option<view SharedFeeds>) fails { Error } {
     let stale = Map.new<u64, bool>()
     let synced = false
@@ -16,6 +16,7 @@ priv fn await_source_sync(mut src: Source, mut routes: InformerRoutes, observer:
             synced = true
         } else {
             accept_update(mut src, mut routes, observer, updates, shared, mut stale, move update, false)?
+            flush_requests(managed, mut src, resource)?
         }
     }
     if std.tasks.scope_cancelled() { fail Error { message: "source sync cancelled" } }

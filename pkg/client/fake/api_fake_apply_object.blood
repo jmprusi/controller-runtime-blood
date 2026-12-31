@@ -83,7 +83,7 @@ priv fn fake_apply(mut store: FakeStore, target: FakeTarget, body: str, move pla
     apply_fake_fields(mut plan, mut fields, mut metadata, move desired, supplied, target.status, resource.status)?
     if !creating && !plan.changed { return api_response(200, move previous, 0) }
     let original = if target.status { Option.None<str> } else { default_fake_spec(resource, mut fields, plan.default_budget)? }
-    if !creating && !target.status {
+    if !creating && !target.status && !resource.preserve_generation {
         let new_spec = fields.get_view("spec") ?? ""
         if old_spec.is_empty() != new_spec.is_empty() ||
            (!old_spec.is_empty() && !child_matches(document(old_spec)?, document(new_spec)?, true)?) {

@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,281 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,354 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -41,7 +41,8 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Replace a watched primary object queue, including deduplication, delayed and in-flight keys, and shutdown. A custom queue uses non-priority scheduling. [Upstream](test/integration/primary_queue_driver_test.go) · [Shared](test/conformance/manager_queue_driver_test.go) · [Native](pkg/workqueue/queue_driver_test.blood)
 - [x] Share a typed workqueue across tasks with blocking Get, Done, delayed offers, explicit Forget, per-key rate history, and interruptible shutdown with drain. [Upstream](test/integration/concurrent_workqueue_test.go) · [Native](pkg/workqueue/concurrent_queue_test.blood)
 - [x] Run a concurrent queue supplied by the application with standalone or managed typed workers. Cancel active HTTP reads, release every borrowed key and wake blocked workers on shutdown. [Blood](pkg/controller/typed_concurrent_queue.blood) · [Upstream](test/integration/concurrent_driver_test.go) · [Live](test/integration/envtest_concurrent_driver_test.go)
-- [ ] Supply a concurrent queue directly to the primary object dispatcher. Its custom storage callbacks still run serially. The typed concurrent interface leaves capacity and retries to the queue and ignores priorities and server retry hints.
+- [x] Share a concurrent queue directly between sources and workers for watched, cached request controllers. Dispatch starts after sync and leader activation. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/concurrent_queue_test.go) · [Live](test/integration/envtest_request_map_test.go)
+- [ ] Share a concurrent queue with controllers that reconcile object snapshots. These still use one dispatcher. Concurrent request queues own scheduling and retry history and do not support periodic resync, priority or server retry floors.
 - [x] Build a controller with a primary registration, ownership edges, secondary handlers, filters, projections and indexes. [Upstream](test/integration/controller_builder_test.go) · [Live](test/integration/envtest_cache_listener_test.go) · [Native](pkg/builder/builder_test.blood)
 - [x] Register a typed controller through the builder. Feed it zero or more keys per cached snapshot plus independently filtered raw channel events. [Upstream](test/integration/typed_controller_builder_test.go) · [Live](test/integration/envtest_typed_builder_test.go) · [Native](pkg/builder/builder_typed_test.blood)
 - [x] Register a typed external informer and handler or a late-source registry directly with the builder, including typed worker routes. [Upstream](test/integration/informer_builder_test.go) · [Blood](pkg/builder/builder_sources.blood) · [Tests](pkg/builder/builder_sources_test.blood)
@@ -79,6 +80,7 @@ Go exposes [cache options and informer handles](https://pkg.go.dev/sigs.k8s.io/c
 - [x] Enable or disable ordinary watch bookmarks at manager, kind and namespace scope. Blood always requests the end marker for explicit streaming initialization. [Upstream](test/integration/envtest_namespace_transforms_test.go) · [Shared](test/conformance/watch_bookmarks_test.go)
 - [x] Watch metadata only, remove managed fields or status, or apply a custom cache transform. [Upstream](test/integration/envtest_upstream_rollout_test.go) · [Native](pkg/cache/cache_transform_callback_test.blood)
 - [x] Read cached objects and query registered indexes without issuing a live GET. [Shared](test/conformance/cache_reader_test.go)
+- [x] Limit matching cache results across selected namespaces after label and field filtering. [Cache guide](docs/cache.md#read-the-shared-cache-from-a-reconciler) · [Shared](test/conformance/cache_limit_test.go) · [Live](test/integration/envtest_cache_limit_test.go)
 - [x] Choose live reads or explicit read-through and cache bypass for object and collection dependencies. [Upstream](test/integration/envtest_read_through_test.go)
 - [x] Page snapshots, restart expired lists, resume watches from resource versions and recover from HTTP 410. [Shared](test/conformance/list_recovery_test.go) · [Shared](test/conformance/watch_recovery_test.go)
 - [x] Stream an initial collection with bookmarks and fall back to LIST when unsupported. [Live](test/integration/envtest_manager_stream_test.go)
@@ -131,14 +133,17 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [x] Rewrite or reject merge, strategic merge and server-side apply bodies on the parent or `/status` while preserving revisions. [Upstream](test/integration/client_patch_transform_test.go) · [Live](test/integration/envtest_patch_transform_test.go) · [Native](pkg/client/interceptor/client_interceptor_patch_test.blood)
 - [x] Transform JSON Patch arrays and discovered JSON subresource bodies. Rewrite GET and write replies and mask structured failure messages while preserving identity and retry information. [Shared](test/conformance/client_intercepts_test.go) · [Native](pkg/client/interceptor/client_transform_test.blood)
 - [x] Observe watch bookmarks, mask watch failures and keep, drop, replace or reject individual Pod log chunks. [API](pkg/client/interceptor/) · [Shared](test/conformance/client_intercepts_test.go)
-- [ ] Substitute arbitrary independent transports or streams and change response identity, metadata or status codes through the interceptor interface.
+- [x] Delegate, reject or supply a validated object reply for a client call or LIST page. Synthetic writes leave the tracker, patch counters and cache acknowledgements untouched. [API](pkg/client/interceptor/client_operation.blood) · [Upstream](test/integration/operation_interceptor_test.go) · [Native](pkg/client/interceptor/client_operation_test.blood)
+- [x] Supply transient replies without a stored revision for typed create-only requests and discovered POST subresources, including Pod eviction acknowledgements. [Upstream](test/integration/operation_action_test.go) · [Native](pkg/client/interceptor/client_action_reply_test.blood)
+- [ ] Replace streams or complete transports, or change identity and status after a server write.
 - [x] Generate typed apply configurations for CRDs with optional fields, status guards and a matching fake registration. [Generator](cmd/crdgen/src/configuration.blood) · [Blood](test/bloodclient/src/generated_apply.blood) · [Live](test/integration/envtest_generated_apply_test.go)
 - [x] Fetch bounded OpenAPI v3 documents by group and version with the native API client. [Shared](test/conformance/client_openapi_test.go) · [Live](test/integration/envtest_openapi_client_test.go)
 - [x] Generate typed reads and sparse apply for listable built-in resources from OpenAPI v3. Type-checked 65 on Kubernetes 1.37.0 and compared ConfigMap and Deployment writes with Go. [Inventory and live test](test/integration/envtest_generated_builtins_test.go) · [Consumer](cmd/crdgen/testdata/workload_program.blood.in)
 - [x] Generate separate typed inputs and replies for all seven create-only resources in the tested Kubernetes 1.37.0 API. Verify eight POSTs and the Pod binding side effect. [Upstream](test/integration/envtest_generated_actions_test.go) · [Blood](cmd/crdgen/testdata/action_program.blood.in) · [Native](pkg/client/typed/typed_action_test.blood)
 - [x] Generate typed create-only subresources for Pod binding, Pod eviction and ServiceAccount token requests. Validate discovery, honor dry run and decode the server's actual result type. [Generator](cmd/crdgen/src/openapi_subaction.blood) · [Live](test/integration/envtest_generated_subactions_test.go)
 - [x] Generate revision-aware typed operations for 39 JSON subresources in the test server, including scale and status. Deployment scale and status have live GET, PUT, merge and apply comparisons. [Inventory](test/integration/envtest_generated_builtins_test.go) · [Live](test/integration/envtest_generated_subobjects_test.go) · [Native](pkg/client/typed/typed_subresource_test.blood)
-- [ ] Provide the full Kubernetes type scheme with automatic codecs for typed, unstructured and metadata clients. Streaming and proxy endpoints need separate transports.
+- [x] Decode standalone JSON and registered protobuf envelopes by their own version and kind. Read unstructured objects, lists, metadata and Status, or validate stored objects against a typed binding. [Guide](docs/client.md#decode-a-detached-kubernetes-document) · [Native](pkg/runtime/wire_codec_test.blood) · [Comparison](test/wirecontract/roundtrip_test.go)
+- [ ] Provide the complete Kubernetes scheme, including automatic conversion and defaulting for all served versions and custom binary codecs.
 
 ## Operator helpers
 
@@ -222,7 +227,8 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 - [x] Serve additional literal GET handlers on the metrics listener with TLS and per-path Kubernetes authorization. [Upstream](test/integration/envtest_metrics_filter_test.go) · [Shared](test/conformance/metrics_extra_test.go) · [Native](pkg/metrics/metrics_handlers_test.blood)
 - [ ] Support arbitrary authentication filters, unrestricted HTTP handlers and profiling endpoints.
 - [x] Correlate object and managed typed callback logs with distinct attempt IDs, application fields and outcomes, using a bounded structured sink. [Upstream](test/integration/envtest_reconcile_logs_test.go) · [Shared](test/conformance/reconcile_logs_test.go) · [Shared](test/conformance/typed_reconcile_logs_test.go)
-- [ ] Accept an arbitrary logger constructor and attach the same context to every runtime component.
+- [x] Choose log destinations and fields per request or stage. Derive child loggers with the same attempt ID. [Guide](docs/observability.md#choose-a-destination-per-attempt) · [Native](pkg/log/log_constructor_test.blood) · [Shared](test/conformance/log_constructor_test.go)
+- [ ] Accept arbitrary logger implementations across all runtime components. Typed stages currently use fixed log plans.
 
 ## Tests and development tools
 
@@ -241,6 +247,7 @@ Compare the [fake client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/
 - [x] Merge nested fake apply lists by one declared key, including conflicts, omission, shared ownership and FieldsV1 selectors. [Upstream](test/integration/fake_apply_lists_test.go) · [Live](test/integration/envtest_apply_lists_test.go) · [Native](pkg/client/fake/api_fake_apply_lists_test.blood)
 - [x] Own composite list rows and scalar set members independently, with generated CRD rules and matching field selectors. [Upstream](test/integration/fake_apply_collection_test.go) · [Live](test/integration/envtest_generated_collections_test.go) · [Native](pkg/client/fake/api_fake_apply_collection_test.blood)
 - [x] Apply structural spec defaults in handwritten or generated fakes, including nullable fields and nested arrays. Compare value and ownership changes with Kubernetes. [Native](pkg/client/fake/api_fake_defaults_test.blood) · [Live](test/integration/envtest_generated_defaults_test.go)
+- [x] Replace or clear a keyed list and replace a nested map with raw `$patch` directives. Optionally keep the seeded generation fixed when spec changes. [Upstream](test/integration/fake_strategic_replace_test.go) · [Native](pkg/client/fake/api_fake_generation_test.blood)
 - [ ] Model all admission defaults, system field ownership and every strategic directive in the fake.
 - [x] Share a tracker across independent fake-client sessions and tasks, including revisions, watches and isolated client wrappers. [Upstream](test/integration/fake_tracker_test.go) · [Native](pkg/client/fake/api_fake_tracker_test.blood)
 - [x] Inject scoped fake responses for typed objects, writes, status, subresources and paginated lists without changing the tracker. [Upstream](test/integration/fake_interceptor_test.go) · [Native](pkg/client/fake/api_fake_interceptor_test.blood)
@@ -275,7 +282,8 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Negotiate protobuf metadata GET and LIST for built-ins and custom resources. Validate the projected type and support JSON fallback. [Live](test/integration/envtest_protobuf_metadata_test.go)
 - [x] Stream framed protobuf watch events, including metadata, bookmarks and Status errors. Validate split frames and handle expired revisions in managed informers. [Wire](test/wirecontract/watch_test.go) · [Direct](test/integration/envtest_protobuf_watch_test.go) · [Managed](test/integration/envtest_protobuf_informer_test.go)
 - [x] Opt into protobuf CREATE and UPDATE for registered parent resources. Validate the returned identity, preserve dry-run semantics and return conflicts without replay. [Encoder](pkg/protobuf/encode.blood) · [Wire](test/wirecontract/encode_test.go) · [Live](test/integration/envtest_protobuf_write_test.go)
-- [ ] Load custom binary schemas and negotiate binary payloads for all subresources and actions.
+- [x] Negotiate protobuf for GET, PUT and merge PATCH responses on discovered same-kind status and `autoscaling/v1` scale for registered parents. Merge PATCH requests stay JSON. [Client guide](docs/client.md#choose-the-format-for-status-and-scale) · [Live](test/integration/envtest_protobuf_subresource_test.go) · [Native](pkg/client/protobuf_subresource_test.blood)
+- [ ] Load custom binary schemas and negotiate protobuf for additional subresources, patch formats and actions.
 - [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 

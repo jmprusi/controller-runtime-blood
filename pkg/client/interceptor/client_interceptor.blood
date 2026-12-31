@@ -14,9 +14,12 @@ pub struct ClientReply {
 }
 
 @derive(Copy, std.Eq)
-priv enum HookPhase { Request, Response, Transform, ListTransform, WriteTransform, PatchTransform, RequestTransform, ReplyTransform, Fake }
-priv struct ClientCheck { op: Operation, payload: ClientReply }
-priv enum HookResult { Proceed, Reject { error: Error }, Replace { body: str }, Reply { reply: FakeReply } }
+priv enum HookPhase { Request, Response, Transform, ListTransform, WriteTransform, PatchTransform, RequestTransform, ReplyTransform, Operation, Fake }
+priv struct ClientCheck {
+    op: Operation, payload: ClientReply,
+    response_version: str = "", response_kind: str = "",
+}
+priv enum HookResult { Proceed, Reject { error: Error }, Replace { body: str }, Reply { reply: OperationReply } }
 priv linear struct ClientInterceptor {
     phase: HookPhase,
     requests: std.sync.Sink<ClientCheck>,
@@ -60,7 +63,7 @@ pub fn ApiClient.with_interceptor<T>(mut api: ApiClient,
     interceptor_scope<T>(mut api, .Request, check, ignore_reply, unused_transform, delegate_fake, work)?
 }
 
-/// Inspect each delegated object response before the caller decodes it,
+/// Inspect each delegated or supplied response before the caller decodes it,
 /// including HTTP errors. Outermost scopes see the response first. A
 /// rejection stops the remaining chain. No response is fabricated for
 /// preflight failures, discovery, transport errors or streaming requests.
@@ -94,7 +97,7 @@ priv fn interceptor_scope<T>(mut api: ApiClient, phase: HookPhase,
     transform: (Operation, str) -> Result<str, Error> from {},
     fake: (Operation, str) -> FakeDecision from {},
     work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
-    client_hook_scope<T>(mut api, phase, check, after, transform, unused_reply_change, fake, work)?
+    client_hook_scope<T>(mut api, phase, check, after, transform, unused_reply_change, fake, delegate_operation, work)?
 }
 
 priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
@@ -103,6 +106,7 @@ priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
     transform: (Operation, str) -> Result<str, Error> from {},
     reply_change: (Operation, ClientReply) -> Result<str, Error> from {},
     fake: (Operation, str) -> FakeDecision from {},
+    operation: OperationRequest -> OperationDecision from {},
     work: (mut ApiClient) -> T from {}) -> T from {} needs { std.tasks.Tasks } fails { Error } {
     let ready = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move ready)
@@ -128,6 +132,10 @@ priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
                         .Request => hook_result(check(req.op, req.payload.body)),
                         .Response => hook_result(after(req.op, req.payload)),
                         .Fake => fake_result(fake(req.op, req.payload.body)),
+                        .Operation => {
+                            let ClientCheck { op, payload, response_kind, response_version } = move req
+                            operation_result(operation(OperationRequest { op, body: move payload.body, response_kind, response_version }))
+                        },
                         .ReplyTransform => match move reply_change(req.op, req.payload) {
                             .Ok(body) => HookResult.Replace { body },
                             .Err(error) => HookResult.Reject { error },
@@ -143,6 +151,10 @@ priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
         }
         defer {
             std.sync.Channel.close(requests)
+            // A cancelled child request closes the input gate, but a hook
+            // already serving it may still be waiting on application I/O
+            // under this outer scope. Interrupt that wait before joining.
+            token.cancel()
             std.tasks.Task.join_ok(move worker)
         }
         let _ = ready.try_send(())
@@ -156,7 +168,10 @@ priv fn client_hook_scope<T>(mut api: ApiClient, phase: HookPhase,
 
 priv fn hook_exchange(gate: ClientInterceptor, op: Operation, move payload: ClientReply) -> HookResult from {}
     fails { Error } {
-    let req = ClientCheck { op: op.clone(), payload }
+    exchange_hook_request(gate, ClientCheck { op: op.clone(), payload })?
+}
+
+priv fn exchange_hook_request(gate: ClientInterceptor, move req: ClientCheck) -> HookResult from {} fails { Error } {
     if gate.requests.try_send(move req).is_err() { fail Error { message: "client interceptor stopped" } }
     let reply = try { gate.decisions.recv()? } catch {
         std.sync.ChannelClosed { .. } => {
@@ -171,7 +186,7 @@ priv fn hook_exchange(gate: ClientInterceptor, op: Operation, move payload: Clie
 priv fn run_interceptor(gate: ClientInterceptor, op: Operation, move payload: ClientReply) -> Option<str> from {}
     fails { Error } {
     match move hook_exchange(gate, op, move payload)? {
-        .Reply { .. } => fail Error { message: "unexpected fake reply" },
+        .Reply { .. } => fail Error { message: "unexpected operation reply" },
         .Proceed => .None,
         .Reject { error } => fail error,
         .Replace { body } => .Some(move body),

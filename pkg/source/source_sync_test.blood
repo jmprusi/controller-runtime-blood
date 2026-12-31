@@ -72,7 +72,7 @@ test "source sync clean exit requires a marker and failures propagate without di
         run_request_source(mode, source)
         let src = source_fixture()
         let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
-        let result = try await_source_sync(mut src, mut routes, observer, updates, .None)
+        let result = try await_source_sync(Standalone {}, Resource { version: "v1", kind: "Pod", ns: "dev" }, mut src, mut routes, observer, updates, .None)
         assert !is_ready(state) && src.queue.pending() == 1 && src.queue.running() == 0
         if mode is .Early {
             assert result is .Err(err) && err.message == "source exited before marking synced"
@@ -175,7 +175,7 @@ test "source sync startup timeout cancels a held prefix without opening the gate
             let waiter = fork {
                 let src = source_fixture()
                 let routes = InformerRoutes { stores: [], parents: [], maps: empty_mappings() }
-                let result = try await_source_sync(mut src, mut routes, observer, updates, .None)
+                let result = try await_source_sync(Standalone {}, Resource { version: "v1", kind: "Pod", ns: "dev" }, mut src, mut routes, observer, updates, .None)
                 result.is_err() && src.queue.running() == 0
             }
             assert (try emitter.emit("dev", "pending", 1)).is_ok()

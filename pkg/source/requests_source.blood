@@ -67,6 +67,7 @@ pub fn RequestEmitter.wait_ms(emitter: RequestEmitter, delay: u64) fails { Error
     }
 }
 
+@derive(Eq, Hash)
 pub struct RequestKey { pub ns: str, pub name: str }
 
 /// Parse an unqualified key, or ns/name for a multi-namespace resource. Validate

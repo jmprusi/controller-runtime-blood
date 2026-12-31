@@ -1,0 +1,154 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv struct ScopedLogPolicy { calls: view std.sync.Atomic<u64> }
+
+priv fn count_log_construction(calls: std.sync.Atomic<u64>) { let _ = calls.fetch_add(1, .SeqCst) }
+
+impl Reconciler for ScopedLogPolicy {}
+impl Managed for ScopedLogPolicy {
+    fn predicate(r: ScopedLogPolicy) -> Predicate { Predicate.operator(|_obj| true) }
+    fn log_constructor(r: ScopedLogPolicy, req: LogRequest) -> ReconcileLogPlan {
+        count_log_construction(r.calls)
+        let plan = ReconcileLogPlan { destination: req.ns.clone(), disabled: req.name == "quiet" }
+        plan.fields.insert("scope", req.ns.clone())
+        plan.fields.insert("resource", req.kind.clone())
+        if req.name == "duplicate" { plan.fields.insert("component", "invalid") }
+        plan
+    }
+}
+
+test "log constructors select an attempt sink and child loggers inherit fields without mutating siblings" {
+    let sink = std.sync.Channel.new<ReconcileLog>(5)
+    defer std.sync.Channel.release(move sink)
+    let other = std.sync.Channel.new<ReconcileLog>(1)
+    defer std.sync.Channel.release(move other)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let m = Manager.new<ScopedLogPolicy>()
+    m.add_log_sink("dev", sink)?
+    m.add_log_sink("prod", other)?
+    assert (try m.add_log_sink("dev", sink)).is_err()
+    m.log_fields.insert("component", "public")
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "*" }
+    m.register("jobs", Registration.requests("8001", resource, ""), ScopedLogPolicy { calls })?
+    let state = managed_lifecycle(m)
+    configure_attempt_logs(m, mut state)?
+    let observer = Observer { lifecycle: state, id: 0 }
+    let pool = Pool {
+        observer, config: m.entries[0].config, limit: 1,
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(0),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    let managed = ScopedLogPolicy { calls }
+    let .Some(info) = start_log(pool, "dev/test", 12, managed) else { assert false; return }
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.observer = .Some(observer)
+        api.log_context = .Some(info.clone())
+        let root = api.reconcile_logger()
+        let tags = Map.new<str, str>()
+        tags.insert("step", "read")
+        let .Some(left) = move root.with_values(tags) else { assert false; return }
+        tags.insert("step", "write")
+        let .Some(right) = move root.with_values(tags) else { assert false; return }
+        assert left.with_values(tags).is_none()
+        assert !left.log_reconcile("bad", tags)
+        assert left.log_reconcile("left", Map.new<str, str>())
+        assert right.log_reconcile("right", Map.new<str, str>())
+        assert api.log_reconcile("root", Map.new<str, str>())
+        tags.insert("scope", "override")
+        assert root.with_values(tags).is_none()
+    }
+    finish_log(state, info, .Done, 30, false)
+    assert calls.load(.SeqCst) == 1
+    for event in ["start", "left", "right", "root", "finish"] {
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        assert record.reconcile_id == info.reconcile_id
+        assert record.fields.lookup("component") == .Some("public")
+        assert record.fields.lookup("scope") == .Some("dev")
+        assert record.fields.lookup("resource") == .Some("ConfigMap")
+        if event == "left" || event == "right" {
+            assert record.message == event
+            assert record.fields.lookup("step") == .Some(if event == "left" { "read" } else { "write" })
+        } else {
+            assert !record.fields.contains("step")
+            assert record.event == event || (event == "root" && record.message == "root")
+        }
+    }
+    for key in ["prod/quiet", "dev/duplicate", "absent/test"] {
+        assert start_log(pool, key, 13, managed).is_none()
+    }
+    assert other.try_recv().is_err()
+    let .Some(next) = start_log(pool, "prod/test", 14, managed) else { assert false; return }
+    assert next.reconcile_id != info.reconcile_id
+    finish_log(state, next, .Done, 7, false)
+    std.sync.Channel.close(other)
+    finish_log(state, next, .Done, 8, false)
+    let .Ok(only) = other.try_recv() else { assert false; return }
+    assert only.event == "start" && only.fields.lookup("scope") == .Some("prod")
+    assert sink.try_recv().is_err()
+    assert calls.load(.SeqCst) == 5
+}
+
+test "log plans on Manager requests independently route and suppress opaque typed stages" {
+    let sink = std.sync.Channel.new<ReconcileLog>(2)
+    defer std.sync.Channel.release(move sink)
+    let m = Manager.requests()
+    m.share_informers = true
+    let _ = m.register_typed<str>("partition", route_source("8001"), TypedController {})?
+    m.set_log_plan("partition", ReconcileLogPlan { disabled: true })?
+    let plan = ReconcileLogPlan { destination: "typed" }
+    plan.fields.insert("route", "privateKeys")
+    m.set_log_plan("partition/typed", move plan)?
+    assert (try m.set_log_plan("partition/typed", ReconcileLogPlan {})).is_err()
+    assert (try m.set_log_plan("missing", ReconcileLogPlan {})).is_err()
+    let invalid = managed_lifecycle(m)
+    assert (try configure_attempt_logs(m, mut invalid)).is_err()
+    m.add_log_sink("typed", sink)?
+    let state = managed_lifecycle(m)
+    configure_attempt_logs(m, mut state)?
+    state.controllers.push(controller_metrics("partition/typed"))
+    state.typed_stages = 1
+    assert start_attempt_log(Observer { lifecycle: state, id: 0 }, "dev", "secret", 0).is_none()
+    let observer = Observer { lifecycle: state, id: 1, name: "partition" }
+    let .Some(info) = start_attempt_log(observer, "", "", 0) else { assert false; return }
+    finish_log(state, info, .Failed { error: Error.terminal("secret") }, 33, true)
+    for event in ["start", "finish"] {
+        let .Ok(record) = sink.try_recv() else { assert false; return }
+        assert record.event == event && record.controller == "partition/typed"
+        assert record.name == "" && record.ns == "" && record.fields.lookup("route") == .Some("privateKeys")
+        assert !std.json.encode(record).contains("secret")
+        if event == "finish" { assert record.timed_out == .Some(true) }
+    }
+    m.log_fields.insert("route", "duplicate")
+    let conflict = managed_lifecycle(m)
+    assert (try configure_attempt_logs(m, mut conflict)).is_err()
+}
+
+test "log plan on request controller overrides default destination without fallback on closed sink" {
+    let sink = std.sync.Channel.new<ReconcileLog>(1)
+    defer std.sync.Channel.release(move sink)
+    let other = std.sync.Channel.new<ReconcileLog>(1)
+    defer std.sync.Channel.release(move other)
+    let m = Manager.requests()
+    m.log_sink = .Some(other)
+    m.add_log_sink("custom", sink)?
+    let resource = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    m.register_request("jobs", Registration.requests("8001", resource, ""))?
+    m.set_log_plan("jobs", ReconcileLogPlan { destination: "custom" })?
+    let state = managed_lifecycle(m)
+    configure_attempt_logs(m, mut state)?
+    let observer = Observer { lifecycle: state, id: 0 }
+    let entry = m.entries[0]
+    let .Some(info) = start_object_log(observer, entry.config.resource, "dev", "test", 11, RequestController {})
+        else { assert false; return }
+    let .Ok(first) = sink.try_recv() else { assert false; return }
+    assert first.event == "start" && first.reconcile_id == info.reconcile_id
+    std.sync.Channel.close(sink)
+    finish_log(state, info, .Done, 30, false)
+    assert other.try_recv().is_err()
+}

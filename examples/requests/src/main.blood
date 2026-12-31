@@ -53,10 +53,16 @@ priv fn read_key(req: controller_runtime.Request, mut api: controller_runtime.Ap
 
 // A source runs once after cache sync. A channel supplied by the
 // application can drive the same callback instead of a scheduled batch.
-priv struct Schedule { keys: Vec<controller_runtime.RequestKey>, after_ms: u64 }
+priv struct Schedule {
+    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
+    keys: Vec<controller_runtime.RequestKey>, after_ms: u64 }
 
 impl controller_runtime.Reconciler for Schedule {}
 impl controller_runtime.Managed for Schedule {
+    fn request_queue(r: Schedule, call: controller_runtime.RequestQueueCall) -> controller_runtime.RequestQueueReply {
+        if r.queue is .Some(q) { return call.use_queue(q) }
+        controller_runtime.RequestQueueReply.disabled()
+    }
     fn predicate(r: Schedule) -> controller_runtime.Predicate { controller_runtime.Predicate.operator(|_obj| true) }
     fn source(r: Schedule, emitter: controller_runtime.RequestEmitter) fails { controller_runtime.Error } {
         emitter.wait_ms(r.after_ms)?
@@ -65,6 +71,22 @@ impl controller_runtime.Managed for Schedule {
 }
 
 pub fn run(args: Vec<str>, start: u64)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    if args.len() >= start + 4 {
+        for i in start + 4..args.len() {
+            if args[i] == "--concurrent-queue=requests" {
+                let queue = controller_runtime.workqueue.ConcurrentQueue.new<controller_runtime.RequestKey>()
+                defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+                return run_with_queue(args, start, .Some(queue))?
+            }
+        }
+    }
+    run_with_queue(args, start, .None)?
+}
+
+priv fn run_with_queue(args: Vec<str>, start: u64,
+    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 4 || args[start + 3].is_empty() {
@@ -85,7 +107,8 @@ pub fn run(args: Vec<str>, start: u64)
     let watch_filters = Vec.new<str>()
     let static_bypass = false
     let bypass: Option<controller_runtime.Resource> = .None
-    let schedule = Schedule { keys: Vec.new<controller_runtime.RequestKey>(), after_ms: 0 }
+    let concurrent = false
+    let schedule = Schedule { queue, keys: Vec.new<controller_runtime.RequestKey>(), after_ms: 0 }
     let seen = Map.new<str, bool>()
     let filters = controller_runtime.EventFilters {}
     let flags = Vec.new<str>()
@@ -115,7 +138,14 @@ pub fn run(args: Vec<str>, start: u64)
             continue
         }
         let opt = std.text.split_once(arg, "=") ?? fail controller_runtime.Error { message: "invalid requests flag" }
+        if queue.is_some() && (opt.before.starts_with("--retry-") || opt.before == "--max-attempts") {
+            fail controller_runtime.Error { message: "concurrent queues own retries" }
+        }
         match opt.before {
+            "--concurrent-queue" => {
+                if concurrent || opt.after != "requests" { fail controller_runtime.Error { message: "expected a single --concurrent-queue=requests" } }
+                concurrent = true
+            },
             "--bypass-cache" | "--bypass-static-cache" => {
                 static_bypass = opt.before == "--bypass-static-cache"
                 let parts = opt.after.split(",")

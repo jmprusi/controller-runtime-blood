@@ -15,7 +15,7 @@ test "reconcile log channels correlate typed application messages with scoped at
     }
     defer std.sync.Channel.release(move pool.results)
     defer std.sync.Channel.release(move pool.jobs)
-    let .Some(info) = start_log(pool, "prod/test", 12) else { assert false; return }
+    let .Some(info) = start_log(pool, "prod/test", 12, Standalone {}) else { assert false; return }
     assert info.ns == "prod" && info.name == "test" && info.controller == "test"
     let script = ApiScript.new([])?
     defer ApiScript.close(move script)
@@ -35,7 +35,7 @@ test "reconcile log channels correlate typed application messages with scoped at
         assert !api.log_reconcile("notify", tags)
     }
     finish_log(lifecycle, info, .Failed { error: Error.terminal("sensitive") }, 33, false)
-    let .Some(next) = start_log(pool, "prod/test", 12) else { assert false; return }
+    let .Some(next) = start_log(pool, "prod/test", 12, Standalone {}) else { assert false; return }
     assert next.reconcile_id != info.reconcile_id
     // Neither a full nor a closed channel stalls the worker.
     finish_log(lifecycle, next, .Done, 7, false)

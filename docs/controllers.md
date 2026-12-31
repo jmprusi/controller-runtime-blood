@@ -494,6 +494,37 @@ with the last completion. The [upstream queue test](../test/integration/primary_
 and [shared host tests](../test/conformance/manager_queue_driver_test.go) cover
 these paths.
 
+### Concurrent request queues
+
+A controller that reconciles namespace and name can let its source and
+workers share one [concurrent queue](../pkg/workqueue/README.md#concurrent-queue-drivers).
+The [requests example](../examples/requests/src/main.blood) uses this path with
+`--watch --concurrent-queue=requests --workers=2`.
+
+Add `controller_runtime.workqueue` to the application's package dependencies.
+Store a view of one `ConcurrentQueue<controller_runtime.RequestKey>` in the
+policy, then forward each call from its `Managed` implementation.
+
+```blood
+fn request_queue(r: Policy, call: controller_runtime.RequestQueueCall) -> controller_runtime.RequestQueueReply {
+    call.use_queue(r.queue)
+}
+```
+
+Create a fresh, empty queue for each registration and run. The controller
+can add initial and standby keys before workers start. Workers wait for
+source sync and leader activation. Shutdown wakes blocked workers. Close
+the queue after the manager returns. A custom queue must accept offers
+before the first worker starts and service every call on the same instance.
+
+This path requires a watched, cached request controller. The queue owns
+capacity, duplicate suppression, delayed work and retry history. It receives
+no priority or server retry floor. Leave controller retry, queue, priority,
+reconcile-rate and periodic resync settings at their defaults. Attempt
+deadlines and reconcile metrics still work. Supply queue metrics in the
+driver if needed. The [shared tests](../test/conformance/concurrent_queue_test.go)
+cover cancellation, duplicate offers, retries and startup validation.
+
 ### Reusing the queue
 
 For producers and workers in separate tasks, use
@@ -502,7 +533,7 @@ It exposes the worker operations of client-go's `TypedRateLimitingInterface`.
 Workers may schedule future offers while a key is in flight. They must call
 `done` once per successful `get`. See the [client-go comparison](../test/integration/concurrent_workqueue_test.go).
 Managed typed workers can [call a shared queue directly](operators.md#concurrent-typed-queues).
-Primary object storage callbacks still run on one dispatcher.
+Controllers that reconcile object snapshots still run their storage callbacks on one dispatcher.
 
 [`controller_runtime.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
 has no Kubernetes or HTTP dependencies. One dispatcher owns its state.

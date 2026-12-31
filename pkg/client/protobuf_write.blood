@@ -1,9 +1,9 @@
 namespace controller_runtime
 
-/// Send supported parent CREATE and UPDATE objects in Kubernetes Protobuf.
-/// This is separate from the read preference. Patches, actions, subresources,
-/// deletes and unknown kinds retain their existing formats. A failed write is
-/// never retried as JSON.
+/// Send supported parent CREATE and UPDATE objects and discovered status
+/// and autoscaling/v1 Scale updates in Kubernetes Protobuf. This is separate
+/// from the read preference. Patches, actions, deletes and unknown kinds retain
+/// their request formats. A failed write is never retried as JSON.
 pub fn ApiClient.use_protobuf_writes(mut api: ApiClient, enabled: bool) {
     api.connection.endpoint.protobuf_writes = enabled
 }

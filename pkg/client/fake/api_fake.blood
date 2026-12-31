@@ -6,6 +6,11 @@ pub struct FakeResource {
     pub descriptor: SchemeType,
     pub plural: str,
     pub status: bool = false,
+    /// Keep a seeded generation stable across spec changes, as in the
+    /// controller-runtime fake. The value supplied at creation (including
+    /// absence) is fixed. Even an explicit later edit cannot change it.
+    /// By default, a spec starts at 1 and changes advance generation.
+    pub preserve_generation: bool = false,
     /// Optional built-in endpoints. Register "scale" on a scalable
     /// workload, "eviction" on a Pod or "token" on a ServiceAccount.
     pub subresources: Vec<str> = [],

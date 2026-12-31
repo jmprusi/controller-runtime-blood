@@ -6,6 +6,8 @@ pub struct ReconcileContext {
     pub ns: str,
     pub name: str,
     pub reconcile_id: str,
+    priv destination: str = "",
+    priv fields: Map<str, str> = Map.new<str, str>(),
 }
 
 /// An owned, structured record. Only finish records carry result, elapsed
@@ -71,24 +73,48 @@ priv fn next_log_id(sequence: std.sync.Atomic<u64>, start: u64) -> str from {} {
     "r-$start-$n"
 }
 
-priv fn start_log(pool: Pool, key: str, start: u64) -> Option<ReconcileContext> from {} {
-    if pool.observer.lifecycle.log_sink.is_none() { return .None }
-    let scope_ns = pool.config.resource.ns
-    if multi_scope(scope_ns) {
+priv fn start_log<M: Managed>(pool: Pool, key: str, start: u64, managed: M) -> Option<ReconcileContext> from {} {
+    if !attempt_logs_enabled(pool.observer.lifecycle) { return .None }
+    let resource = pool.config.resource
+    if multi_scope(resource.ns) {
         let pair = std.text.split_once(key, "/") ?? return .None
-        return start_attempt_log(pool.observer, pair.before, pair.after, start)
+        return start_object_log(pool.observer, resource, pair.before, pair.after, start, managed)
     }
-    start_attempt_log(pool.observer, scope_ns, key, start)
+    start_object_log(pool.observer, resource, resource.ns, key, start, managed)
 }
 
+priv fn start_object_log<M: Managed>(observer: Observer, resource: Resource, ns: str, name: str, start: u64, managed: M)
+    -> Option<ReconcileContext> from {} {
+    let state = observer.lifecycle
+    let controller = state.controllers[observer.id].name
+    if state.log_plans.contains(controller) { return start_attempt_log(observer, ns, name, start) }
+    let plan = managed.log_constructor(LogRequest {
+        controller: controller.clone(), version: resource.version.clone(), kind: resource.kind.clone(),
+        ns: ns.clone(), name: name.clone(),
+    })
+    begin_attempt_log(observer, ns, name, start, plan)
+}
+
+// Typed application keys are opaque. Resolve a fixed plan by stage only.
 priv fn start_attempt_log(observer: Observer, ns: str, name: str, start: u64) -> Option<ReconcileContext> from {} {
     let state = observer.lifecycle
-    let .Some(sink) = state.log_sink else { return .None }
+    if !attempt_logs_enabled(state) { return .None }
+    let controller = state.controllers[observer.id].name
+    if state.log_plans.get_view(controller) is .Some(plan) { return begin_attempt_log(observer, ns, name, start, plan) }
+    begin_attempt_log(observer, ns, name, start, ReconcileLogPlan {})
+}
+
+priv fn begin_attempt_log(observer: Observer, ns: str, name: str, start: u64, plan: ReconcileLogPlan)
+    -> Option<ReconcileContext> from {} {
+    if plan.disabled { return .None }
+    let state = observer.lifecycle
+    let .Some(sink) = attempt_sink(state, plan.destination) else { return .None }
+    let .Some(fields) = move join_log_fields(state.log_fields, plan.fields) else { return .None }
     let info = ReconcileContext {
         controller: state.controllers[observer.id].name.clone(), ns: ns.clone(), name: name.clone(),
-        reconcile_id: next_log_id(state.log_sequence, start),
+        reconcile_id: next_log_id(state.log_sequence, start), destination: plan.destination.clone(), fields,
     }
-    let _ = emit_attempt(sink, attempt_record(info, "start", state.log_fields.clone()))
+    let _ = emit_attempt(sink, attempt_record(info, "start", info.fields.clone()))
     .Some(info)
 }
 
@@ -97,8 +123,8 @@ priv fn finish_log(state: Lifecycle, info: ReconcileContext, outcome: Outcome, e
 }
 
 priv fn finish_attempt_log(state: Lifecycle, info: ReconcileContext, result: AttemptResult, elapsed: u64, expired: bool) {
-    let .Some(sink) = state.log_sink else { return }
-    let record = attempt_record(info, "finish", state.log_fields.clone())
+    let .Some(sink) = attempt_sink(state, info.destination) else { return }
+    let record = attempt_record(info, "finish", info.fields.clone())
     record.elapsed_nanos = .Some(elapsed)
     record.timed_out = .Some(expired)
     record.terminal = .Some(result is .Failure { terminal } && terminal)
@@ -119,8 +145,12 @@ pub fn ApiClient.reconcile_context(api: ApiClient) -> Option<ReconcileContext> f
 /// Submit an application event identifier and public, bounded tags. Never
 /// pass raw payloads, errors or credentials. A full or closed sink returns false.
 pub fn ApiClient.log_reconcile(api: ApiClient, message: str, fields: Map<str, str>) -> bool {
-    let logger = ReconcileLogger { observer: api.observer, info: api.log_context }
-    logger.log_reconcile(message, fields)
+    api.reconcile_logger().log_reconcile(message, fields)
+}
+
+/// Borrow this attempt's application logger, with its routing and inherited fields.
+pub fn ApiClient.reconcile_logger(api: ApiClient) -> ReconcileLogger from { api } {
+    ReconcileLogger { observer: api.observer, info: api.log_context }
 }
 
 /// A borrowed handle scoped to one callback. A typed worker never serializes
@@ -128,24 +158,34 @@ pub fn ApiClient.log_reconcile(api: ApiClient, message: str, fields: Map<str, st
 pub struct ReconcileLogger {
     priv observer: Option<view Observer>,
     priv info: view Option<ReconcileContext>,
+    priv values: Option<Map<str, str>> = .None,
 }
 
 pub fn ReconcileLogger.reconcile_context(logger: ReconcileLogger) -> Option<ReconcileContext> from {} {
     logger.info.to_owned()
 }
 
+/// Derive a child with additional public fields. Shadowing any inherited
+/// field or exceeding the total field budget returns None. The parent and
+/// siblings keep their original tags.
+pub fn ReconcileLogger.with_values(logger: ReconcileLogger, fields: Map<str, str>)
+    -> Option<ReconcileLogger> from { logger } {
+    let .Some(info) = logger.info else { return .None }
+    let merged = if logger.values is .Some(tags) { join_log_fields(tags, fields) }
+        else { join_log_fields(info.fields, fields) }
+    let .Some(values) = move merged else { return .None }
+    .Some(ReconcileLogger { observer: logger.observer, info: logger.info, values: .Some(move values) })
+}
+
 /// Submit a public event and tags. Returns false when disabled or unavailable.
 pub fn ReconcileLogger.log_reconcile(logger: ReconcileLogger, message: str, fields: Map<str, str>) -> bool {
     let .Some(info) = logger.info else { return false }
     let .Some(observer) = logger.observer else { return false }
-    let .Some(sink) = observer.lifecycle.log_sink else { return false }
-    if !log_identifier(message) || !valid_log_fields(fields) { return false }
-    let tags = observer.lifecycle.log_fields.clone()
-    if tags.len() + fields.len() > 16 { return false }
-    for key in fields.keys() {
-        if tags.contains(key) { return false }
-        tags.insert(key.clone(), fields.get_cloned(key) ?? return false)
-    }
+    let .Some(sink) = attempt_sink(observer.lifecycle, info.destination) else { return false }
+    if !log_identifier(message) { return false }
+    let merged = if logger.values is .Some(tags) { join_log_fields(tags, fields) }
+        else { join_log_fields(info.fields, fields) }
+    let .Some(tags) = move merged else { return false }
     let record = attempt_record(info, "application", move tags)
     record.message = message.clone()
     emit_attempt(sink, move record)

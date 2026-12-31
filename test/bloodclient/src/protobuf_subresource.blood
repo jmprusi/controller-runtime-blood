@@ -1,0 +1,49 @@
+namespace bloodclient
+
+priv fn protobuf_subresources(flag: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let kube = controller_runtime.Kubeconfig { path: flag[13..].clone(), server_options: true }
+    let api = controller_runtime.ApiClient.from_kubeconfig_http2(kube)?
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf(true)
+    api.use_protobuf_writes(true)
+    let scale = controller_runtime.Operation {
+        verb: "get", version: "apps/v1", kind: "Deployment", ns: ns.clone(), name: "demo", subresource: "scale",
+        subresource_contract: .Some(controller_runtime.SubresourceContract {
+            collection: "deployments", version: "autoscaling/v1", kind: "Scale",
+        }),
+    }
+    let initial = api.execute(scale, "")?
+    let edit = controller_runtime.Unstructured.new(initial)?
+    scale.verb = "update"
+    scale.dry_run = true
+    edit.set_nested_json(["spec", "replicas"], "4")?
+    let preview = api.execute(scale, edit.raw())?
+    scale.dry_run = false
+    edit.set_nested_json(["spec", "replicas"], "0")?
+    let scaled = api.execute(scale, edit.raw())?
+    edit.set_nested_json(["spec", "replicas"], "9")?
+    let (conflict, reason) = try {
+        let _ = api.execute(scale, edit.raw())?
+        (0u64, "")
+    } catch {
+        controller_runtime.Error { code, reason, .. } => (code, reason.clone()),
+        err => fail err,
+    }
+
+    let status = controller_runtime.Operation {
+        verb: "get", version: "apps/v1", kind: "Deployment", ns: ns.clone(), name: "demo", status: true,
+    }
+    let current = api.execute(status, "")?
+    let next = controller_runtime.Unstructured.new(current)?
+    next.set_nested_json(["status", "readyReplicas"], "1")?
+    status.verb = "update"
+    let updated = api.execute(status, next.raw())?
+    let revision = std.json.Cursor.new(updated).field("metadata")?.field("resourceVersion")?.as_str()?
+    status.verb = "patch"
+    let body = r#"{"metadata":{"resourceVersion":REV},"status":{"readyReplicas":2}}"#
+    let patched = api.execute(status, body.replace("REV", std.json.encode(revision)))?
+    let quoted = std.json.encode(reason)
+    std.sys.Stdio.write_out("{\"initial\":$initial,\"preview\":$preview,\"scaled\":$scaled,\"current\":$current,\"updated\":$updated,\"patched\":$patched,\"conflict\":$conflict,\"reason\":$quoted}")?
+}

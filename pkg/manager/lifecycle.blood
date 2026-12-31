@@ -5,6 +5,8 @@ priv struct Lifecycle {
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
     context_values: Map<str, str> = Map.new<str, str>(),
     log_sink: Option<ReconcileSink> = .None,
+    log_sinks: Vec<LogDestination> = [],
+    log_plans: Map<str, ReconcileLogPlan> = Map.new<str, ReconcileLogPlan>(),
     log_fields: Map<str, str> = Map.new<str, str>(),
     log_sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     webhooks: Option<view WebhookMetrics> = .None,
@@ -233,21 +235,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     let lifecycle = managed_lifecycle(m)
     if !rest.is_empty() { lifecycle.rest = .Some(rest[0]) }
     if !waits.rows.is_empty() { lifecycle.consistency = .Some(waits) }
-    if !valid_log_fields(m.log_fields) || (m.log_sink.is_none() && !m.log_fields.is_empty()) {
-        fail Error { message: "expected bounded public log fields and a reconcile log sink" }
-    }
-    if m.cli_logs is .Some(logs) {
-        if m.log_sink.is_some() || m.watch_errors.is_some() || !m.log_fields.is_empty() {
-            fail Error { message: "expected one destination for manager logs" }
-        }
-        if logs.reconciles {
-            lifecycle.log_sink = .Some(.Combined { sink: logs.sink })
-            lifecycle.log_fields = logs.fields.clone()
-        }
-    } else if m.log_sink is .Some(sink) {
-        lifecycle.log_sink = .Some(.Direct { sink })
-        lifecycle.log_fields = m.log_fields.clone()
-    }
+    configure_attempt_logs(m, mut lifecycle)?
     lifecycle.activation = activation
     lifecycle.webhooks = webhooks
     lifecycle.drain = drain
@@ -257,7 +245,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
             measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: entry.config.workers }))
         }
     }
-    if metrics != 0 || lifecycle.log_sink.is_some() {
+    if metrics != 0 || attempt_logs_enabled(lifecycle) {
         for task in m.runnables {
             if task.typed_workers == 0 { continue }
             lifecycle.controllers.push(controller_metrics("${task.name}/typed"))

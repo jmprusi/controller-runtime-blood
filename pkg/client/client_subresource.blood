@@ -6,6 +6,9 @@ priv struct ResourceTarget {
     path: str,
     kind: str = "",
     version: str = "",
+    // A status URL alone cannot establish that the registered parent
+    // schema is also the schema of the discovered representation.
+    parent_status: bool = false,
 }
 
 priv fn validate_subresource(op: Operation) fails { Error } {
@@ -69,6 +72,8 @@ priv fn subresource_target(discovery: Discovery, plural: str, scoped: bool, path
         }
         if sub == "status" {
             if entry.kind != op.kind { fail Error { message: "unexpected status kind" } }
+            let served: Option<str> = try subresource_version(op.version, entry)
+            target.parent_status = served is .Some(version) && version == op.version
             continue
         }
         target.version = subresource_version(op.version, entry)?

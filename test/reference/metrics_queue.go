@@ -159,12 +159,16 @@ func (m *queueMetrics) snapshot() queueSnapshot {
 }
 
 func (l *lifecycle) workqueueMetrics(w io.Writer, family func(string, string, string)) {
-	rows := make([]queueSnapshot, len(l.controllers))
-	labels := make([]string, len(rows))
-	for i := range rows {
+	rows := make([]queueSnapshot, 0, len(l.controllers))
+	labels := make([]string, 0, len(l.controllers))
+	for i := range l.controllers {
 		c := &l.controllers[i]
-		rows[i] = c.queue.snapshot()
-		labels[i] = fmt.Sprintf("controller=%q,name=%q", c.name, c.name)
+		// Externally scheduled queues own their own instrumentation.
+		if c.queue == nil {
+			continue
+		}
+		rows = append(rows, c.queue.snapshot())
+		labels = append(labels, fmt.Sprintf("controller=%q,name=%q", c.name, c.name))
 	}
 	family("workqueue_depth", "gauge", "Current depth of workqueue by workqueue and priority")
 	for i := range rows {
