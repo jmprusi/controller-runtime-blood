@@ -58,7 +58,7 @@ func runRequests(ctx context.Context, args []string) error {
 	var selector, fieldSelector string
 	var flags []string
 	var mappings []requestRoute
-	var watchFilters []string
+	var watchFilters, watchPeriods []string
 	m := Manager{Endpoint: args[0]}
 	var bounded, metadataOnly, watchList, readYourWrites, concurrent, priorityQueue, retryBounds bool
 	var metrics string
@@ -164,6 +164,9 @@ func runRequests(ctx context.Context, args []string) error {
 				return fmt.Errorf("invalid or duplicate --metadata-only")
 			}
 			metadataOnly = true
+			continue
+		case "--watch-sync-period-ms":
+			watchPeriods = append(watchPeriods, value)
 			continue
 		case "--watch-filter":
 			watchFilters = append(watchFilters, value)
@@ -306,6 +309,9 @@ func runRequests(ctx context.Context, args []string) error {
 		} else if err := m.MapRequestField("requests", target, route.field); err != nil {
 			return err
 		}
+	}
+	if err := m.selectWatchPeriods(watchPeriods); err != nil {
+		return err
 	}
 	if err := m.selectWatchFilters(watchFilters); err != nil {
 		return err

@@ -1,0 +1,99 @@
+namespace controller_runtime
+
+test "secondary resync clocks start after activation and coalesce independently of the primary" {
+    let maps = empty_mappings()
+    assert !has_watch_clock(maps)
+    assert resync_plan(maps, 0, 100).timers.is_empty()
+    maps.predicates.push(SecondaryPredicate { sync_period_ms: 10 })
+    maps.predicates.push(SecondaryPredicate {})
+    maps.predicates.push(SecondaryPredicate { sync_period_ms: 15 })
+    assert has_watch_clock(maps)
+    let plan = resync_plan(maps, 40, 100)
+    assert plan.next == 10_000_100 && plan.timers.len() == 3
+    assert plan.timers[0].level == 1 && plan.timers[1].level == 3 && plan.timers[2].level == 0
+    advance_resync(mut plan, plan.next, 13_000_100)
+    assert plan.next == 15_000_100 && plan.timers[0].next == 20_000_100
+    advance_resync(mut plan, 33_000_100, 34_000_100)
+    assert plan.next == 40_000_100 && plan.timers[1].next == 45_000_100
+}
+
+test "secondary resync builder validates scoped static sources and combines filters in either order" {
+    let manager = Manager.new<BuilderPolicy>()
+    manager.share_informers = true
+    let pod = builder_resource("Pod")
+    let account = builder_resource("ServiceAccount")
+    let bad = request_plan()
+    bad.owns(pod)
+    bad.watch_sync_period(pod, 20)
+    bad.watch_sync_period(pod, 20)
+    assert (try bad.complete(mut manager, BuilderPolicy {})).is_err()
+    assert manager.entries.is_empty()
+    let plan = request_plan()
+    plan.watch_sync_period(pod, 40)
+    plan.watch_filter(pod, "update")
+    plan.watch_filter(account, "labels")
+    plan.watch_sync_period(account, 80)
+    plan.owns(pod)
+    plan.watches(account, .Requests)
+    plan.complete(mut manager, BuilderPolicy {})?
+    assert manager.entries[0].watch_filters.len() == 2
+    assert manager.entries[0].watch_filters[0].sync_period_ms == 40 && manager.entries[0].watch_filters[0].filters.update
+    assert manager.entries[0].watch_filters[1].sync_period_ms == 80 && manager.entries[0].watch_filters[1].filters.fields.labels
+    assert (try manager.watch_sync_period("configmap", "v1", "ConfigMap", 10)).is_err()
+    assert (try manager.watch_sync_period("configmap", "v1", "Secret", 10)).is_err()
+}
+
+test "secondary resync delivers one equal revision handler event and leaves active or scheduled keys alone" {
+    provide { std.tasks.PoolTasks } {
+        let root = Resource { version: "v1", kind: "Pod", ns: "dev+prod" }
+        let child = Resource { version: "v1", kind: "ConfigMap", ns: root.ns.clone() }
+        let maps = MappingState {
+            pairs: [], routes: [.Handler { handler: .Callback { handle: secondary_event_keys } }],
+            predicates: [SecondaryPredicate { filters: SecondaryFilters { update: true }, custom: .Some(synthetic_root) }],
+        }
+        let routes = InformerRoutes { maps, parents: [], stores: [IndexedStore.new(child)] }
+        let src = Source {
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev+prod", false), cached: true, keyed: true, watching: true,
+            policy: Predicate.operator(|_obj| true),
+        }
+        replace_level(mut src, mut routes, .None, 1, [dynamic_item("secondary", "1")])?
+        assert src.queue.pending() == 0
+        scope {
+            let token = std.tasks.scope_token()
+            let key = "dev/update-1-1"
+            resync_watch(EventRouting {}, root, mut src, routes, 1, token)?
+            assert src.queue.pending() == 1 && src.queue.priority(key) == .Some(-100)
+            assert src.queue.take(0) == .Some(key.clone())
+            resync_watch(EventRouting {}, root, mut src, routes, 1, token)?
+            assert src.queue.finish_after(key, 0, 1000)
+            resync_watch(EventRouting {}, root, mut src, routes, 1, token)?
+            assert src.queue.next_deadline() == .Some(1_000_000_000) && src.queue.waiting_requeue(key)
+            assert !src.sync_tick && routes.stores[0].get_view("dev/secondary").is_some()
+        }
+    }
+}
+
+test "secondary resync performs a read only field join with live verification and UID retention" {
+    let src = Source {
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+        store: ObjectStore.new("dev", false), cached: true, watching: true, sync_tick: true,
+        policy: Predicate.operator(|_obj| true),
+    }
+    let cm = Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let pair = MappingPair { events: FieldIndex.new(group_keys), roots: FieldIndex.new(object_name_key) }
+    let maps = MappingState { pairs: [move pair], routes: [.Join { pair_level: 1 }] }
+    let routes = InformerRoutes { maps, parents: [], stores: [IndexedStore.new(cm)] }
+    let pod = reader_item("red", "1", "null")
+    let _ = routes.maps.pairs[0].roots.put(pod)
+    let _ = src.store.update(pod.clone())?
+    let child = dynamic_item("side", "1")
+    child.raw = r#"{"spec":{"groups":"red"}}"#
+    let _ = routes.maps.pairs[0].events.put(child)
+    // A changed extractor result cannot replace the association on a tick.
+    child.raw = r#"{"spec":{"groups":"blue"}}"#
+    resync_secondary(mut src, routes, 1, child)
+    assert src.live.get_cloned("red") == .Some(pod.metadata.uid.clone())
+    assert routes.maps.pairs[0].events.lookup("red") == ["side"]
+    assert src.queue.take(0) == .Some("red") && src.queue.finish("red")
+}

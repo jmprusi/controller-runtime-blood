@@ -56,16 +56,20 @@ priv fn collect_requests(mapper: RequestMapping, scope: str, obj: Object, mut ke
     }
 }
 
+priv fn map_request_pair(mut src: Source, mapper: RequestMapping, old: Option<view Object>, current: Option<view Object>) {
+    let keys = Map.new<str, bool>()
+    if old is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
+    if current is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
+    enqueue_request_keys(mut src, keys)
+}
+
 // One old/new union per event, including newer revisions whose targets are
 // unchanged. Existing joins still resolve eligible, UID-pinned observations.
 priv fn route_secondary(mut src: Source, mut state: MappingState, level: u64,
     old: Option<view Object>, current: Option<view Object>) fails { Error } {
     if level == 0 || level > state.routes.len() { fail Error { message: "unknown mapping level" } }
     if state.routes[level - 1] is .Requests { mapper } {
-        let keys = Map.new<str, bool>()
-        if old is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
-        if current is .Some(obj) { collect_requests(mapper, src.store.ns, obj, mut keys) }
-        enqueue_request_keys(mut src, keys)
+        map_request_pair(mut src, mapper, old, current)
         return
     }
     let .Join { pair_level } = state.routes[level - 1] else { fail Error { message: "missing join" } }

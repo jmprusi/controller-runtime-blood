@@ -33,12 +33,12 @@ for individual features and tests.
 | Go package | Blood entry point | What changes in a port |
 | --- | --- | --- |
 | `client/config` | [`ctrl.Config`](../pkg/ctrl/config.blood) | Select the kubeconfig, in-cluster identity or endpoint explicitly. Exec plugins are unsupported. |
-| `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes. |
+| `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes and [subscribe to API warnings](client.md#read-kubernetes-api-warnings) if needed. |
 | `client/apiutil` | [Discovery and REST mapping](../pkg/client/apiutil/) | Resolve the group, version, resource and scope before selecting endpoints. |
 | `client/interceptor` | [Operation interceptors](../pkg/client/interceptor/) | Scope an interceptor to a callback or configure it when the manager makes each worker client. |
 | `scheme` | [`Scheme`](../pkg/client/apiutil/scheme.blood) | Register the versions, defaults and codecs the application needs. |
 | `conversion` | [`Scheme.convert`](../pkg/client/apiutil/scheme.blood) | Supply conversions between versions. For the HTTP review endpoint see `webhook/conversion` below. |
-| `cache` | [`CacheReader`](cache.md) | Configure selectors and indexes, wait for sync and read the selected projection. |
+| `cache` | [`CacheReader`](cache.md) | Configure selectors, indexes and [resync](manager.md#revisit-a-quiet-secondary-watch). Wait for sync and read the selected projection. |
 | `cache/cacheapi` | [`CacheInformer`](../pkg/cache/cache_informer.blood), [`CacheListener`](../pkg/cache/cache_listener.blood) | Hold a resource handle while reading it. Stop listeners and release the handle when done. |
 | `event` | [`ObjectEvent`](../pkg/predicate/event_predicates.blood), [`InformerEvent<T>`](../pkg/source/informer_source.blood) | Distinguish initial delivery, ordinary changes and lost objects. For Kubernetes Event writes use `recorder`. |
 | `source` | [Typed sources and informer providers](../pkg/source/) | Attach a producer, a channel or an informer and provide the startup and stop behavior. |

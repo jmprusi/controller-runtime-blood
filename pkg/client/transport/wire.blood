@@ -3,6 +3,7 @@ namespace controller_runtime
 priv const HEADER_LIMIT: u64 = 64 * 1024
 
 priv struct Headers {
+    warnings: WarningBatch = WarningBatch {},
     code: u64 = 0,
     close: bool = false,
     chunked: bool = false,
@@ -58,6 +59,7 @@ priv fn Headers.parse(mut h: Headers, line: str) fails { Error } {
             h.media = value.clone()
         },
         "retry-after" => read_retry_hint(mut h, value),
+        "warning" => collect_warnings(mut h.warnings, value),
         _ => {},
     }
 }
@@ -144,7 +146,7 @@ priv fn read_response_headers(mut client: Client, fd: std.os.Fd, req: WireReques
     // Only follow relaxes this read deadline. Connection and write stay bounded.
     let header_deadline = if follow { std.u64.MAX } else { deadline }
     let buf = std.bytes.Bytes.new()
-    let h = Headers {}
+    let h = response_headers(client)
     let start: u64 = 0
     loop {
         let .Some(end) = line_end(buf.view_of(), start)? else {
@@ -160,7 +162,7 @@ priv fn read_response_headers(mut client: Client, fd: std.os.Fd, req: WireReques
         } else if h.code == 0 {
             fail Error { message: "missing HTTP status" }
         } else if h.code < 200 {
-            h = Headers {}
+            h = response_headers(client)
         } else {
             buf.consume(start)
             return new_transfer(move h, move buf)?

@@ -9,6 +9,8 @@ pub struct ApiStep {
     pub reply: str = "",
     pub retry_after_ms: u64 = 0,
     pub interrupted: bool = false,
+    /// Values of individual Warning headers, without the field name.
+    pub warning_headers: Vec<str> = Vec.new<str>(),
 }
 
 /// The request after discovery and serialization, without credentials.
@@ -83,25 +85,44 @@ pub fn ApiScript.verify(script: ApiScript) -> Vec<RecordedRequest> from {} fails
 }
 
 priv fn scripted_reply(script: ApiScript, req: WireRequest) -> Response from {} fails { Error } {
-    script_state(script).with { mut state =>
-        if !state.fake.resources.is_empty() { return fake_reply(mut state.fake, req) }
-        let index = state.calls.len()
-        if state.failed || index >= state.steps.len() {
-            state.failed = true
-            fail Error { message: "unexpected request after API script ended" }
-        }
-        let step = state.steps[index]
-        if req.method != step.method || req.path != step.path {
-            state.failed = true
-            fail Error { message: "API request ${index+1} did not match the scripted method and path" }
-        }
-        state.calls.push(RecordedRequest {
-            method: req.method.to_owned(), path: req.path.to_owned(), media: req.media.to_owned(),
-            accept: req.accept.to_owned(), body: req.body.to_owned(),
-        })
-        if step.interrupted { fail interrupted_exchange("scripted connection interrupted") }
-        api_response(step.status, step.reply.clone(), step.retry_after_ms)
+    scripted_response(script, req, .None)?
+}
+
+priv fn scripted_response(script: ApiScript, req: WireRequest, client: Option<view Client>) -> Response from {} fails { Error } {
+    let observe = client is .Some(connection) && connection.warning_sink.is_some()
+    let (reply, batch) = script_state(script).with { mut state =>
+        scripted_locked(mut state, req, observe)?
     }
+    if client is .Some(connection) { emit_warnings(connection, reply.http_code, mut batch) }
+    move reply
+}
+
+priv fn scripted_locked(mut state: ScriptState, req: WireRequest, observe: bool)
+    -> (Response, WarningBatch) from {} fails { Error } {
+    if !state.fake.resources.is_empty() { return (fake_reply(mut state.fake, req), WarningBatch {}) }
+    let index = state.calls.len()
+    if state.failed || index >= state.steps.len() {
+        state.failed = true
+        fail Error { message: "unexpected request after API script ended" }
+    }
+    let step = state.steps[index]
+    if req.method != step.method || req.path != step.path {
+        state.failed = true
+        fail Error { message: "API request ${index+1} did not match the scripted method and path" }
+    }
+    state.calls.push(RecordedRequest {
+        method: req.method.to_owned(), path: req.path.to_owned(), media: req.media.to_owned(),
+        accept: req.accept.to_owned(), body: req.body.to_owned(),
+    })
+    if step.interrupted { fail interrupted_exchange("scripted connection interrupted") }
+    let batch = warning_batch(observe)
+    if observe {
+        for value in step.warning_headers {
+            collect_warnings(mut batch, value)
+            if batch.budget == 0 || batch.entries.len() >= 16 { break }
+        }
+    }
+    (api_response(step.status, step.reply.clone(), step.retry_after_ms), move batch)
 }
 
 /// Decode one observed object for a direct reconciler call. As for a live

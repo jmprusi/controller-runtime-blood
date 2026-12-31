@@ -360,7 +360,7 @@ func runManager(ctx context.Context, args []string) error {
 		return err
 	}
 	var ownership, mappings, ownerVersions, everyOwners [][]string
-	var readers, metadata, watchSelectors, transforms, eventFilters, watchFilters []string
+	var readers, metadata, watchSelectors, transforms, eventFilters, watchFilters, watchPeriods []string
 	selectors := cacheSelectors{}
 	remaining := flags[:0]
 	var monitors []monitorSpec
@@ -431,6 +431,8 @@ func runManager(ctx context.Context, args []string) error {
 		} else if strings.HasPrefix(flag, "--strip-managed-fields=") || strings.HasPrefix(flag, "--strip-status=") ||
 			strings.HasPrefix(flag, "--retain-managed-fields=") || strings.HasPrefix(flag, "--namespace-transform=") {
 			transforms = append(transforms, flag)
+		} else if spec, ok := strings.CutPrefix(flag, "--watch-sync-period-ms="); ok {
+			watchPeriods = append(watchPeriods, spec)
 		} else if spec, ok := strings.CutPrefix(flag, "--watch-filter="); ok {
 			watchFilters = append(watchFilters, spec)
 		} else if spec, ok := strings.CutPrefix(flag, "--event-filter="); ok {
@@ -569,6 +571,9 @@ func runManager(ctx context.Context, args []string) error {
 	}
 	if len(selectors) != 0 {
 		return fmt.Errorf("--cache-selector requires a registered cache or watch count policy")
+	}
+	if err := m.selectWatchPeriods(watchPeriods); err != nil {
+		return err
 	}
 	if err := m.selectWatchFilters(watchFilters); err != nil {
 		return err

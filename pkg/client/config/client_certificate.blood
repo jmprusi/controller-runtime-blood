@@ -124,6 +124,10 @@ priv fn fresh_connection(client: Client) -> Client from {} {
     let rest = if client.rest is .Some(m) { Option.Some(RestCounters { shared: m.shared.share(), options: m.options }) }
         else { Option.None<RestCounters> }
     let fresh = connect_measured(client.endpoint.clone(), retained_identity(client.identity), move rest)
+    if client.warning_sink is .Some(sink) {
+        let old = std.mem.replace(mut fresh.warning_sink, .Some(sink.share()))
+        drop_warning_sink(move old)
+    }
     fresh.max_retries = client.max_retries
     fresh.watch_retries = client.watch_retries
     if client.rate is .Some(rate) { install_api_rate(mut fresh, rate.share()) }

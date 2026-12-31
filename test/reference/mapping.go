@@ -261,11 +261,13 @@ func (c *ownerChain) mapChange(q *workQueue, level int, old *Object, event Objec
 		}
 		collect(keys)
 	}
-	if current != nil {
+	if current == nil {
+		m.events.Delete(m.events.objectKey(old))
+	} else if current != old {
+		// A resync's old/current alias the same cached object. Its
+		// indexed association was already collected above.
 		m.events.Put(current)
 		collect(m.events.byName[m.events.objectKey(current)])
-	} else {
-		m.events.Delete(m.events.objectKey(old))
 	}
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if root := c.stores[0].Get(name); root != nil && root.UID != "" {

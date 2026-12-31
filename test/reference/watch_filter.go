@@ -3,13 +3,15 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Static watches may share a feed but never a predicate. Built-ins are
 // alternatives, followed by the registration's optional custom predicate.
 type watchFilter struct {
-	custom   EventPredicate
-	builtins map[string]EventPredicate
+	syncPeriod time.Duration
+	custom     EventPredicate
+	builtins   map[string]EventPredicate
 }
 
 func (filter watchFilter) accepts(event ObjectEvent) bool {

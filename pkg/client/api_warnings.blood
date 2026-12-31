@@ -1,0 +1,74 @@
+namespace controller_runtime
+
+/// One detached Warning response value. Agent and text are untrusted server
+/// data and may contain sensitive information. Never log them automatically.
+/// All three-digit codes and duplicates are delivered in wire order.
+pub struct ApiWarning {
+    pub code: u64,
+    pub agent: str,
+    pub text: str,
+}
+
+/// Best-effort inbox. Producers never block or change a request's result.
+/// When full, retain the earlier messages and drop new ones.
+pub linear struct ApiWarnings {
+    priv stream: std.sync.Channel<ApiWarning>,
+    // Releasing the last producer closes a Channel. Retain one until
+    // inbox close so consecutive scoped users can share the same inbox.
+    priv producer: std.sync.Sink<ApiWarning>,
+}
+
+pub fn ApiWarnings.new(capacity: u64) -> ApiWarnings from {} fails { Error } {
+    if capacity == 0 || capacity > 1024 {
+        fail Error { message: "expected 1 to 1024 API warning slots" }
+    }
+    let stream = std.sync.Channel.new<ApiWarning>(capacity)
+    let producer = stream.sink()
+    ApiWarnings { stream, producer }
+}
+
+pub fn ApiWarnings.try_recv(inbox: ApiWarnings) -> Option<ApiWarning> from {} {
+    match inbox.stream.try_recv() {
+        .Ok(value) => .Some(move value),
+        .Err(_) => .None,
+    }
+}
+
+/// Borrow the inbox for a scoped consumer task.
+pub fn ApiWarnings.events(inbox: ApiWarnings) -> view std.sync.Channel<ApiWarning> from { inbox } {
+    inbox.stream
+}
+
+pub fn ApiWarnings.close(move inbox: ApiWarnings) {
+    let ApiWarnings { stream, producer } = move inbox
+    std.sync.Channel.close(stream)
+    std.sync.Sink.release(move producer)
+    std.sync.Channel.release(move stream)
+}
+
+priv fn drop_warning_sink(move old: Option<std.sync.Sink<ApiWarning>>) {
+    if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+}
+
+/// Observe final direct API responses (including discovery, pages and Status
+/// errors) while borrowing a client. Replaces the enclosing sink until work
+/// returns or fails. Cache hits and synthetic interceptor replies have no
+/// response headers. This does not subscribe to the manager's own traffic.
+pub fn ApiClient.with_warnings<T>(mut api: ApiClient, inbox: ApiWarnings,
+    work: (mut ApiClient) -> T from {} fails E) -> T from {} fails { Error, E } {
+    let old = std.mem.replace(mut api.connection.warning_sink, .Some(inbox.producer.share()))
+    defer {
+        let scoped = std.mem.replace(mut api.connection.warning_sink, move old)
+        drop_warning_sink(move scoped)
+    }
+    work(mut api)?
+}
+
+/// Attach a producer before handing ownership to a consuming API such as
+/// ApiClient.watch. Only the final handshake emits, never individual frames.
+/// The inbox may close first. Replacing the producer releases its old handle.
+pub fn ApiClient.with_warning_sink(move api: ApiClient, inbox: ApiWarnings) -> ApiClient from { api } {
+    let old = std.mem.replace(mut api.connection.warning_sink, .Some(inbox.producer.share()))
+    drop_warning_sink(move old)
+    move api
+}

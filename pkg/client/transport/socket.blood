@@ -25,6 +25,7 @@ priv struct Endpoint {
 
 // Only a completely framed response can return a connection to its owner.
 priv linear struct Client {
+    warning_sink: Option<std.sync.Sink<ApiWarning>> = .None,
     max_retries: u64 = 0,
     watch_retries: u64 = 0,
     rate: Option<std.sync.Shared<std.sync.Channel<APITokens>>> = .None,
@@ -63,7 +64,8 @@ priv fn connect_measured(move endpoint: Endpoint, move identity: Option<tls.Clie
 }
 
 priv fn close_client(move client: Client) needs { std.sys.Net, std.sys.Poll } {
-    let Client { idle, slot, session, identity, rest, rate, tunnel, .. } = move client
+    let Client { idle, slot, session, identity, rest, rate, tunnel, warning_sink, .. } = move client
+    drop_warning_sink(move warning_sink)
     drop_tunnel(move tunnel)
     drop_api_rate(move rate)
     close_rest_counters(move rest)

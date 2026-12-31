@@ -155,8 +155,10 @@ func (q *workQueue) runConcurrentRequests(parent context.Context, s source, work
 			case <-ctx.Done():
 				return
 			case <-tick:
-				q.resync.enqueue(ctx, q)
-				q.resync.advance(time.Now(), q.options.SyncPeriod)
+				if err := q.resync.tick(ctx, q, time.Now()); err != nil {
+					cancel(err)
+					return
+				}
 				timer.Reset(time.Until(q.resync.next))
 			case event, open := <-updates:
 				if !open {

@@ -125,6 +125,7 @@ priv fn bounded_attempt(mut client: Client, req: WireRequest, policy: ResponsePo
     let payload = if req.protobuf is .Some(read) {
         negotiated_payload(move bytes, read, binary, t.headers.code, limit)?
     } else { std.bytes.Bytes.into_str(move bytes) ?? fail Error { message: "invalid UTF-8 response" } }
+    if policy is .API { emit_response_warnings(client, mut t) }
     if t.headers.close || (client.endpoint.http2 && (!client.rx.is_empty() || !client.tunnel.rx.is_empty())) {
         std.sys.Net.close_quiet(move fd)
     } else {

@@ -24,7 +24,7 @@ type workQueue struct {
 	concurrent         workqueue.TypedRateLimitingInterface[client.ObjectKey]
 	concurrentPriority priorityqueue.PriorityQueue[client.ObjectKey]
 	defaultPriority    int32 // low only during initial or synthetic notifications
-	resync             *cacheResync
+	resync             *resyncPlan
 	metrics            *controllerMetrics
 	options            RunOptions
 	ready              readyHeap
@@ -66,7 +66,9 @@ func (d *deadlines) Pop() any {
 }
 
 func (q *workQueue) add(key client.ObjectKey) {
-	q.addPriority(key, q.defaultPriority)
+	if !q.coveredTick(key, q.defaultPriority) {
+		q.addPriority(key, q.defaultPriority)
+	}
 }
 
 func (q *workQueue) addPriority(key client.ObjectKey, priority int32) {
@@ -416,8 +418,9 @@ func runQueue[T any](ctx context.Context, q *workQueue, prepare func(client.Obje
 		now := time.Now()
 		q.promote(now)
 		if q.resync != nil && events != nil && !now.Before(q.resync.next) {
-			q.resync.enqueue(ctx, q)
-			q.resync.advance(time.Now(), q.options.SyncPeriod)
+			if err := q.resync.tick(ctx, q, now); err != nil {
+				return err
+			}
 		}
 		if err := q.driverError(); err != nil {
 			return err

@@ -58,7 +58,11 @@ func (c *ownerChain) route(q *workQueue, level int, obj *Object) {
 	for _, root := range frontier {
 		if c.accepts(root) {
 			key := client.ObjectKeyFromObject(root)
-			q.offerObject(root, c.priority(q, root), true)
+			priority := c.priority(q, root)
+			if q.coveredTick(key, priority) {
+				continue
+			}
+			q.offerObject(root, priority, true)
 			if pending := q.keys[key]; pending != nil {
 				pending.liveUID = root.UID
 			}
@@ -384,6 +388,7 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 	}
 	c.initial = false
 	q.defaultPriority = 0
+	q.resync = c.resyncPlan()
 	r.health.initialSync(r.id)
 	activation := r.health.activationFor(r.id)
 	warming := activation != nil
@@ -393,7 +398,7 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 	if feed == nil {
 		// With periodic work, a stalled initial worker must not block
 		// either watch updates or the first resync of unrelated keys.
-		if !warming && r.options.SyncPeriod == 0 {
+		if !warming && q.resync == nil {
 			if err := runQueue[struct{}](ctx, &q, c.prepare, workers, nil, nil); err != nil {
 				return err
 			}
@@ -457,8 +462,8 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 			warming = false
 			r.health.setReady(r.id, true)
 		}
-		if r.options.SyncPeriod > 0 {
-			q.resync = &cacheResync{next: time.Now().Add(r.options.SyncPeriod), enqueue: c.resync}
+		if q.resync != nil {
+			q.resync.start(time.Now())
 		}
 		if q.concurrent != nil {
 			return q.runConcurrentRequests(ctx, c.source, workers, feed.updates, process, stopConcurrent)

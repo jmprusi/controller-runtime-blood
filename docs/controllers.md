@@ -653,6 +653,8 @@ A discovered watch with a cache can set `--sync-period-ms=N` or
 `Registration.sync_period_ms`. The default is off. Choose 1 through
 86,400,000 milliseconds. For example, `--sync-period-ms=60000` revisits
 the current eligible roots once a minute, even on a quiet stream.
+Use a [secondary watch period](manager.md#revisit-a-quiet-secondary-watch)
+to run ownership and mapping handlers independently of this root timer.
 
 A tick uses the local snapshot. It issues no LIST and leaves the watch
 cursor unchanged. Each synthetic update passes the same object as old

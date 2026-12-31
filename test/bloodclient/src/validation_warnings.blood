@@ -1,0 +1,67 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ValidationWarnings {
+    warnings: Vec<str>,
+    strict_rejected: bool,
+    other_warnings: u64,
+}
+
+priv fn patch_with_unknown_field(mut api: controller_runtime.ApiClient, ns: str, mode: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let patch = controller_runtime.Operation {
+        verb: "patch", version: "v1", kind: "ConfigMap", name: "demo", ns: ns.clone(),
+        field_validation: mode.clone(),
+    }
+    let raw = api.execute(patch, r#"{"data":{"state":"preview"},"unexpectedField":"fixture"}"#)?
+    let obj = controller_runtime.Unstructured.new(raw)?
+    if obj.nested_string(["data", "state"])? != .Some("preview") {
+        fail controller_runtime.Error { message: "missing validation preview" }
+    }
+}
+
+// Return only a known fixture message, never arbitrary server text.
+priv fn validation_notice(notices: controller_runtime.ApiWarnings) -> str from {}
+    fails { controller_runtime.Error } {
+    let expected = r#"unknown field "unexpectedField""#
+    let .Some(warning) = notices.try_recv() else {
+        fail controller_runtime.Error { message: "missing validation warning" }
+    }
+    if warning.code != 299 || warning.text != expected {
+        fail controller_runtime.Error { message: "unexpected validation warning" }
+    }
+    move expected
+}
+
+priv fn check_validation_warnings(endpoint: str, ns: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    if !endpoint.starts_with("--kubeconfig=") || endpoint.len() <= 13 {
+        fail controller_runtime.Error { message: "expected a fixture kubeconfig" }
+    }
+    let notices = controller_runtime.ApiWarnings.new(8)?
+    defer controller_runtime.ApiWarnings.close(move notices)
+    let defaults = controller_runtime.ClientDefaults { dry_run: true, field_validation: "Warn" }
+    let base = controller_runtime.ApiClient.from_kubeconfig_http2(controller_runtime.Kubeconfig {
+        path: endpoint[13..].clone(), server_options: true,
+    })?
+    let api = controller_runtime.ApiClient.with_warning_sink(move base, notices)
+    defer controller_runtime.ApiClient.close(move api)
+    let result = api.with_defaults<ValidationWarnings>(defaults) { mut scoped =>
+        patch_with_unknown_field(mut scoped, ns, "")?
+        let first = validation_notice(notices)?
+        let rejected = try { patch_with_unknown_field(mut scoped, ns, "Strict")?; false } catch {
+            controller_runtime.Error { http_code, code, reason, .. } => http_code == 422 && code == 422 && reason == "Invalid",
+            err => fail err,
+        }
+        patch_with_unknown_field(mut scoped, ns, "Ignore")?
+        let extra: u64 = 0
+        while notices.try_recv().is_some() { extra += 1 }
+        patch_with_unknown_field(mut scoped, ns, "")?
+        let last = validation_notice(notices)?
+        while notices.try_recv().is_some() { extra += 1 }
+        ValidationWarnings { warnings: [move first, move last], strict_rejected: rejected, other_warnings: extra }
+    }?
+    std.sys.Stdio.write_out(std.json.encode(result))?
+}

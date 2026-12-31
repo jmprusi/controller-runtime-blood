@@ -9,6 +9,7 @@
 - [Limit API traffic](#limit-api-traffic)
 - [Retry a read or a failed watch handshake](#retry-a-read-or-a-failed-watch-handshake)
 - [Scope client defaults](#scope-client-defaults)
+- [Read Kubernetes API warnings](#read-kubernetes-api-warnings)
 - [Inspect a request before sending it](#inspect-a-request-before-sending-it)
 - [Supply a response for an object operation](#supply-a-response-for-an-object-operation)
 - [Intercept a direct watch](#intercept-a-direct-watch)
@@ -452,6 +453,55 @@ wrappers handle this case differently for named and collection requests.
 A scoped client cannot be moved into a watch or pool. Scope each borrowed
 pool session separately. See the [Go comparison](../test/integration/client_defaults_test.go)
 and [native examples](../pkg/client/client_defaults_test.blood).
+
+## Read Kubernetes API warnings
+
+A successful API response can carry warnings about a deprecated endpoint
+or a field the server ignored. Subscribe on a direct client when the
+application needs these notices. By default the client records nothing.
+
+```blood
+let notices = controller_runtime.ApiWarnings.new(32)?
+defer controller_runtime.ApiWarnings.close(move notices)
+let obj = api.with_warnings<Option<controller_runtime.Object>>(notices) { mut scoped =>
+    scoped.get_object(resource, "demo")?
+}?
+```
+
+Read queued records with `notices.try_recv()` until it returns `.None`.
+Each `ApiWarning` contains `code`, `agent` and `text`. Check for code
+299 and nonempty text if you want the Kubernetes warning logger's usual
+filter. The inbox preserves repeated values and order. The server controls
+the text, so avoid copying it to logs or metric labels without review.
+
+For a consuming watch, first wrap the client with
+`controller_runtime.ApiClient.with_warning_sink(move api, notices)`.
+The watch can report warnings before the first event arrives. A pod log
+stream reports handshake warnings too. A client with a sink attached
+cannot enter a connection pool. Call `with_warnings` inside each checkout
+to isolate consumers. Scoped subscriptions restore the previous sink even
+when the operation fails. Cache hits and synthetic interceptor replies
+have no response headers. This subscription only covers the calling
+client, so it leaves the manager’s own traffic alone.
+
+Discovery
+and each list page can also produce warnings. A final error response can
+produce a warning even when the operation fails. Intermediate attempts
+handled by the read retry loop, informational responses and trailers
+do not deliver records.
+
+Choose a capacity of 1 through 1,024 records. A full inbox drops additional
+records without blocking the request. Per response, the client limits
+warning headers to 8 KiB and 16 records, with at most 256 bytes of agent
+and 2 KiB of text per record. Malformed or oversized warnings leave the
+operation result intact. The parser accepts quoted UTF-8 and escapes.
+Legacy RFC 2047 encoded words are unsupported.
+
+See the [wire comparison](../test/reference/api_warnings_contract_test.go)
+for HTTP/1.1 and HTTP/2. The [live case](../test/integration/envtest_api_warnings_test.go)
+sets `Warn` on the client and overrides it with `Strict` and `Ignore` on
+individual dry-run patches. It checks the warnings and HTTP 422 response
+and confirms the stored object was unchanged.
 
 ## Inspect a request before sending it
 

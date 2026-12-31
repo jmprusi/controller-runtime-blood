@@ -1,0 +1,100 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ExpectedWarning { code: u64, agent: str, text: str }
+
+@derive(std.Json)
+priv struct WarningFixture { ca: str, token: str, denied: bool, want: Vec<ExpectedWarning> }
+
+priv fn warning_trace_error() -> controller_runtime.Error from {} {
+    controller_runtime.Error { message: "unexpected API warning trace" }
+}
+
+priv fn verify_api_notices(inbox: controller_runtime.ApiWarnings, expected: Vec<ExpectedWarning>)
+    fails { controller_runtime.Error } {
+    let index = 0u64
+    for entry in expected {
+        let .Some(actual) = inbox.try_recv() else {
+            fail controller_runtime.Error { message: "warning index $index missing" }
+        }
+        if actual.code != entry.code || actual.agent != entry.agent || actual.text != entry.text {
+            fail controller_runtime.Error { message: "warning index $index different" }
+        }
+        index += 1
+    }
+    if inbox.try_recv().is_some() { fail controller_runtime.Error { message: "warning index $index extra" } }
+}
+
+priv fn watch_api_notices(move api: controller_runtime.ApiClient, inbox: controller_runtime.ApiWarnings, input: WarningFixture)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let op = controller_runtime.Operation { verb: "watch", version: "v1", kind: "ConfigMap", ns: "dev" }
+    let stream = try { controller_runtime.ApiClient.watch(move api, op)? } catch {
+        controller_runtime.Error { code, .. } => {
+            if !input.denied || code != 403 { fail warning_trace_error() }
+            verify_api_notices(inbox, input.want)?
+            return
+        },
+        err => fail err,
+    }
+    defer controller_runtime.ApiWatch.close(move stream)
+    verify_api_notices(inbox, input.want)?
+    if input.denied || stream.next()?.is_none() || inbox.try_recv().is_some() { fail warning_trace_error() }
+}
+
+priv fn warning_operations(mut api: controller_runtime.ApiClient)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let op = controller_runtime.Operation { verb: "get", version: "v1", kind: "ConfigMap", ns: "dev", name: "demo" }
+    let obj = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","namespace":"dev","resourceVersion":"4"}}"#
+    let _ = api.execute(op, "")?
+    op.verb = "create"
+    op.name = ""
+    let _ = api.execute(op, obj)?
+    op.name = "demo"
+    op.verb = "update"
+    let _ = api.execute(op, obj)?
+    op.verb = "patch"
+    let _ = api.execute(op, "{}")?
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let page = api.list_objects(target, controller_runtime.ListOptions { limit: 1 })?
+    if page.items.len() != 2 { fail warning_trace_error() }
+    op.verb = "delete"
+    let _ = api.execute(op, "")?
+    op.verb = "get"
+    for expected in [403u64, 429u64] {
+        let actual = try { let _ = api.execute(op, "")?; 0u64 } catch {
+            controller_runtime.Error { code, .. } => code,
+            err => fail err,
+        }
+        if actual != expected { fail warning_trace_error() }
+    }
+}
+
+priv fn prepare_api_notices(move api: controller_runtime.ApiClient, inbox: controller_runtime.ApiWarnings)
+    -> controller_runtime.ApiClient from { api }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    errdefer controller_runtime.ApiClient.close(move api)
+    api.set_api_max_retries(1)?
+    api.set_api_watch_retries(1)?
+    api.with_warnings<()>(inbox) { mut scoped => warning_operations(mut scoped)? }?
+    controller_runtime.ApiClient.with_warning_sink(move api, inbox)
+}
+
+priv fn check_api_warnings(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<WarningFixture>(body)?
+    let inbox = controller_runtime.ApiWarnings.new(32)?
+    defer controller_runtime.ApiWarnings.close(move inbox)
+    let api = if endpoint.starts_with("https://127.0.0.1:") {
+        controller_runtime.ApiClient.open_http2(endpoint, input.ca, input.token)?
+    } else {
+        if (std.num.parse_u16(endpoint) ?? 0) == 0 { fail warning_trace_error() }
+        controller_runtime.ApiClient.open(endpoint, "", "")?
+    }
+    let watched = prepare_api_notices(move api, inbox)?
+    watch_api_notices(move watched, inbox, input)?
+    std.sys.Stdio.write_out("ok")?
+}

@@ -16,6 +16,7 @@ priv linear struct OwnedClient {
 priv fn park_client(move api: ApiClient) -> OwnedClient from {} {
     let ApiClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age, interceptors, .. } = move api
     close_interceptors(move interceptors)
+    drop_warning_sink(move connection.warning_sink.take())
     OwnedClient { connection, defaults, discovered, mapper_indexes, groups, owner_versions, refresh_on_miss, discovery_age }
 }
 
@@ -51,7 +52,8 @@ pub fn ApiClientPool.borrow(pool: ApiClientPool) -> PooledClients from { pool } 
 /// first use. File credential settings and the verified endpoint are retained.
 /// Scripted clients and manager-owned callbacks cannot escape their scopes.
 pub fn ApiClient.pool(api: ApiClient, capacity: u64) -> ApiClientPool from {} fails { Error } {
-    if api.observer.is_some() || api.script.is_some() || scoped_defaults(api.defaults) || !api.interceptors.is_empty() {
+    if api.observer.is_some() || api.script.is_some() || api.connection.warning_sink.is_some() ||
+        scoped_defaults(api.defaults) || !api.interceptors.is_empty() {
         fail Error { message: "expected a standalone live client" }
     }
     if capacity == 0 || capacity > 32 { fail Error { message: "expected 1 to 32 client sessions" } }

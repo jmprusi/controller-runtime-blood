@@ -37,7 +37,7 @@ priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Optio
     }
     if api.script is .Some(script) {
         let accept = watch_accept(op.metadata_only, binary)
-        let reply = scripted_reply(script, WireRequest { method: "GET", path, accept })?
+        let reply = scripted_response(script, WireRequest { method: "GET", path, accept }, .Some(api.connection))?
         if reply.http_code < 200 || reply.http_code >= 300 {
             let err = response_error(reply.http_code, reply.body, reply.retry_after_ms)
             if op.metadata_only { fail metadata_error(err) }
@@ -61,10 +61,12 @@ priv fn open_api_watch(move api: ApiClient, op: Operation, expected_scope: Optio
             if pending.len() > MAX_FRAME { fail Error { message: "oversized API error" } }
         }
         watch_status_body(transfer, mut pending)?
+        emit_response_warnings(api.connection, mut transfer)
         let err = response_error(transfer.headers.code, pending, transfer.headers.retry_after_ms)
         if op.metadata_only { fail metadata_error(err) }
         fail err
     }
+    emit_response_warnings(api.connection, mut transfer)
     let binary_scope: Option<Resource> = if transfer.protobuf_watch {
         .Some(Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() })
     } else { .None }

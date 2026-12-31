@@ -2,7 +2,7 @@ namespace controller_runtime
 
 // Store declarations on the registration. Resolve callbacks only in the
 // dispatcher so shared producers and other registrations stay independent.
-priv struct WatchRule { resource: Resource, filters: SecondaryFilters }
+priv struct WatchRule { resource: Resource, filters: SecondaryFilters = SecondaryFilters {}, sync_period_ms: u64 = 0 }
 
 @derive(Copy)
 priv struct SecondaryFilters {
@@ -15,6 +15,7 @@ priv struct SecondaryFilters {
 
 @derive(Copy)
 priv struct SecondaryPredicate {
+    sync_period_ms: u64 = 0,
     filters: SecondaryFilters = SecondaryFilters {},
     custom: Option<fn(ObjectEvent) -> bool> = .None,
 }
@@ -64,10 +65,15 @@ priv fn secondary_predicates<R: Reconciler + Managed + std.Shareable>(entry: Ent
     let checks = Vec.new<SecondaryPredicate>()
     for i in 1..bindings.len() {
         let resource = bindings[i].resource
-        let filters = for rule in entry.watch_filters {
-            if same_kind(rule.resource, resource) { break rule.filters }
-        } else { SecondaryFilters {} }
-        checks.push(SecondaryPredicate { filters, custom: entry.reconciler.watch_predicate(resource) })
+        let check = SecondaryPredicate { custom: entry.reconciler.watch_predicate(resource) }
+        for rule in entry.watch_filters {
+            if same_kind(rule.resource, resource) {
+                check.filters = rule.filters
+                check.sync_period_ms = rule.sync_period_ms
+                break
+            }
+        }
+        checks.push(check)
     }
     checks
 }

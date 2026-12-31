@@ -133,6 +133,43 @@ must also accept the event. Inspect `ObjectEvent.delete_state_unknown`
 still update the cache and indexes, so a later accepted event routes from
 the most recent state. See the [live routing test](../test/integration/envtest_request_map_test.go).
 
+## Revisit a quiet secondary watch
+
+A mapped object can refer to a key the primary cache does not contain.
+To check that target periodically, resync the mapping source. In this example
+the controller reads the ConfigMap named in each ServiceAccount's annotation
+once per minute even when no watch events arrive.
+
+```sh
+.build/requests 8001 v1 ConfigMap dev --watch --selector=watched=yes \
+  '--map-request=v1,ServiceAccount,metadata.annotations["lab.example/request"]' \
+  --watch-filter=requests,v1,ServiceAccount,update \
+  --watch-sync-period-ms=requests,v1,ServiceAccount,60000
+```
+
+After registering the controller and its watch, call
+`manager.watch_sync_period("requests", "v1", "ServiceAccount", 60_000)?`.
+The [builder](builder.md) offers `builder.watch_sync_period(resource, 60_000)`.
+Set the period once per controller, version and secondary kind. Choose
+1 to 86,400,000 whole milliseconds. Omit the option to disable it.
+It requires a cached static watch. For the primary resource, use
+[`sync_period_ms`](controllers.md#periodic-reconciliation) independently.
+
+Each tick presents the same cached image as the old and new object.
+An `update` filter accepts this event. A `resource-version` filter alone
+rejects it. The controller uses the usual request, owner or index mapping
+without rewriting the cache. Missed ticks during cache recovery coalesce.
+An active or delayed key keeps its deadline on the default dispatcher.
+Concurrent queues receive an Add and may schedule one follow-up.
+
+All selected namespaces on this registration share its period. Another
+controller using the same informer can choose a different period or none.
+Upstream also supports per-namespace overrides, inherited periods and
+jitter. The [live comparison](../test/integration/envtest_secondary_resync_test.go)
+checks repeated reads of a missing key, a single primary read and one LIST
+and WATCH per kind. See [shared cases](../test/conformance/watch_sync_period_test.go)
+for interrupted streams, busy keys and independent clocks.
+
 ## Configure a controller's worker clients
 
 Call [`configure_client`](../pkg/manager/client_factory.blood) after

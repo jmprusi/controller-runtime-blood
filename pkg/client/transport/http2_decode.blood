@@ -1,7 +1,7 @@
 namespace controller_runtime
 
-priv fn h2_response_fields(fields: Vec<http.H2Field>) -> Headers from {} fails { Error } {
-    let h = Headers {}
+priv fn h2_response_fields(fields: Vec<http.H2Field>, observe: bool) -> Headers from {} fails { Error } {
+    let h = Headers { warnings: warning_batch(observe) }
     for field in fields {
         let name = std.bytes.to_str(field.name) ?? fail Error { message: "invalid HTTP/2 field name" }
         let value = std.bytes.to_str(field.value) ?? fail Error { message: "invalid HTTP/2 field value" }
@@ -34,7 +34,8 @@ priv fn h2_step(mut state: H2State, mut t: Transfer, mut tx: std.bytes.Bytes) fa
         .Informational { .. } => {},
         .Headers { stream, headers, end_stream } => {
             if stream != state.stream || t.headers.code != 0 { fail Error { message: "unexpected HTTP/2 headers" } }
-            t.headers = h2_response_fields(headers)?
+            let observe = t.headers.warnings.budget != 0
+            t.headers = h2_response_fields(headers, observe)?
             t.headers.close = state.conn.draining()
             state.ended = end_stream
         },

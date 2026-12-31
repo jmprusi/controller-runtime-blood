@@ -98,7 +98,7 @@ priv fn h2_start(mut client: Client, fd: std.os.Fd, req: WireRequest, deadline: 
     client.h2[0].ended = false
     // The shared content decoder treats only a confirmed END_STREAM as EOF.
     // H2Conn validates Content-Length and trailers independently.
-    let t = Transfer { headers: Headers {}, phase: .UntilClose, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
+    let t = Transfer { headers: response_headers(client), phase: .UntilClose, buf: std.bytes.Bytes.new(), decoder: new_decoder() }
     let offset = 0u64
     loop {
         if offset < payload.len() { h2_upload(mut client.h2[0], payload, mut offset, mut tx)? }

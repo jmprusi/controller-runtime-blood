@@ -234,6 +234,7 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
     let event_filters = Map.new<str, controller_runtime.EventFilters>()
     let queue_drivers = Map.new<str, u64>()
     let watch_filters = Vec.new<str>()
+    let watch_periods = Vec.new<str>()
     let controller_elections = Vec.new<str>()
     let selectors = Map.new<str, controller_runtime.LabelSelector>()
     let remaining = Vec.new<str>()
@@ -294,6 +295,7 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
         else if arg.starts_with("--owner-version=") { owner_versions.push(arg[16..].clone()) }
         else if arg.starts_with("--owns=") || arg.starts_with("--owns-from=") { ownership.push(arg.clone()) }
         else if arg.starts_with("--map=") || arg.starts_with("--map-from=") { mappings.push(arg.clone()) }
+        else if arg.starts_with("--watch-sync-period-ms=") { watch_periods.push(arg[23..].clone()) }
         else if arg.starts_with("--watch-filter=") { watch_filters.push(arg[15..].clone()) }
         else if arg.starts_with("--queue-driver=") {
             let parts = arg[15..].clone().split(",")
@@ -479,6 +481,13 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
             else if pair.after == "warm" { controller_runtime.ControllerElection.Warm }
             else { fail bad }
         manager.set_controller_election(pair.before, mode)?
+    }
+    for spec in watch_periods {
+        let fields = spec.split(",")
+        if fields.len() != 4 || fields[3].starts_with("+") {
+            fail controller_runtime.Error { message: "expected --watch-sync-period-ms=CONTROLLER,API_VERSION,KIND,MS" }
+        }
+        manager.watch_sync_period(fields[0], fields[1], fields[2], std.num.parse_u64(fields[3]) ?? 0)?
     }
     for spec in watch_filters {
         let parts = spec.split(",")

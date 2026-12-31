@@ -48,6 +48,7 @@ priv struct Source {
     keyed: bool = false,
     watching: bool = false,
     initial: bool = false,
+    sync_tick: bool = false,
     event_filters: EventFilters = EventFilters {},
     store: ObjectStore,
     policy: Predicate,
@@ -65,8 +66,9 @@ priv fn relevant(src: Source, old: Option<Object>, cm: Object) -> bool fails { E
 }
 
 priv fn enqueue(mut src: Source, name: str) {
-    let priority = if src.initial { initial_priority(src) } else { 0 }
-    enqueue_at(mut src, name, priority)
+    let priority = if src.initial || src.sync_tick { initial_priority(src) } else { 0 }
+    if covered_tick(src, name) { src.queue.raise_priority(name, priority) }
+    else { enqueue_at(mut src, name, priority) }
 }
 
 priv fn enqueue_at(mut src: Source, name: str, priority: i32) {

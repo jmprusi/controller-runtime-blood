@@ -130,7 +130,7 @@ pub fn ApiClient.stream_pod_logs(mut api: ApiClient, namespace_arg: str, pod: st
     let connection = std.mem.replace(mut api.connection, move fresh)
     errdefer close_client(move connection)
     if api.script is .Some(script) {
-        let reply = scripted_reply(script, request)?
+        let reply = scripted_response(script, request, .Some(connection))?
         if reply.http_code < 200 || reply.http_code >= 300 {
             fail pod_log_error(reply.http_code, reply.body, reply.retry_after_ms)
         }
@@ -154,8 +154,10 @@ pub fn ApiClient.stream_pod_logs(mut api: ApiClient, namespace_arg: str, pod: st
             if transfer.phase is .Done || body.len() > 1024 * 1024 { break }
             eof = receive_transfer(mut connection, fd, mut transfer, error_deadline)? == 0
         }
+        emit_response_warnings(connection, mut transfer)
         fail pod_log_error(code, body, transfer.headers.retry_after_ms)
     }
+    emit_response_warnings(connection, mut transfer)
     PodLogStream { connection, fd: .Some(move fd), transfer,
         deadline: if options.follow { std.u64.MAX } else { deadline } }
 }

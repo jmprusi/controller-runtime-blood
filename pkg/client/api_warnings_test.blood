@@ -1,0 +1,151 @@
+namespace controller_runtime
+
+priv fn warning_chars(n: u64) -> str from {} {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..n { buf.push_byte('a') }
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}
+
+test "API warnings isolate malformed fields and parse dates, quoted commas and escapes" {
+    let h = Headers { code: 200, warnings: warning_batch(true) }
+    parse_response_field(mut h, r#"WaRning: 299 local "a, \"quote\" \\" "Wed, 01 Jan 2003 00:00:00 GMT", 199 - "é""#)?
+    parse_response_field(mut h, r#"warning: 299 - "valid", bad, 299 - "ignored""#)?
+    parse_response_field(mut h, r#"warning: 299 - "valid""#)?
+    assert h.warnings.entries.len() == 4
+    assert h.warnings.entries[0].text == "a, \"quote\" \\"
+    assert h.warnings.entries[1].code == 199 && h.warnings.entries[1].text == "é"
+    assert h.warnings.entries[2].text == "valid" && h.warnings.entries[3].text == "valid"
+    for line in ["299", "29x - \"x\"", "299  \"empty\"", "299 - \"tail\\", "299 - \"bad\ttext\"",
+        "299 - \"x\r\nsecret\"", "299 a\tb \"x\"", "299 - \"x\" garbage", "299 - \"x\" \"date",
+        "299 - \"=?utf-8?Q?legacy=2C_text?=\"", "299 - \"=?utf-8?B?invalid?=\""] {
+        collect_warnings(mut h.warnings, line)
+    }
+    assert h.warnings.entries.len() == 4
+    let off = Headers { code: 200 }
+    parse_response_field(mut off, "Warning: 299 - \"ignored\"")?
+    assert off.warnings.entries.is_empty()
+}
+
+test "API warnings bound raw field bytes independently from agent unescaped text and count" {
+    let batch = warning_batch(true)
+    let agent = warning_chars(256)
+    let text = warning_chars(2048)
+    collect_warnings(mut batch, "299 $agent \"$text\"")
+    collect_warnings(mut batch, "299 x$agent \"drop\"")
+    collect_warnings(mut batch, "299 - \"x$text\"")
+    assert batch.entries.len() == 1
+    assert batch.entries[0].agent == agent && batch.entries[0].text == text
+    let tiny = "299 - \"\""
+    let raw = warning_batch(true)
+    collect_warnings(mut raw, warning_chars(8192 - tiny.len()))
+    collect_warnings(mut raw, tiny)
+    collect_warnings(mut raw, tiny)
+    assert raw.entries.len() == 1 && raw.budget == 0
+    let many = warning_batch(true)
+    for _ in 0..20 { collect_warnings(mut many, tiny) }
+    assert many.entries.len() == 16
+}
+
+priv fn warning_step(label: str) -> ApiStep from {} {
+    ApiStep { method: "GET", path: "$DEFAULTS_PATH/x", reply: DEFAULTS_SUBJECT, warning_headers: ["299 - \"$label\""] }
+}
+
+priv fn nested_warning_request(mut api: ApiClient, inbox: ApiWarnings)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let failed: Option<str> = try api.with_warnings<str>(inbox) { mut nested =>
+        let op = defaults_op("get")
+        op.ns = "dev"
+        nested.execute(op, "")?
+    }
+    assert failed.is_none()
+}
+
+priv fn check_warning_scope(mut api: ApiClient, inner: ApiWarnings)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    nested_warning_request(mut api, inner)
+    let op = defaults_op("get")
+    op.ns = "dev"
+    let redirected: Option<str> = try api.execute(op, "")
+    let stopped: Option<str> = try api.execute(op, "")
+    assert redirected.is_none() && stopped.is_none()
+    assert api.execute(op, "")? == DEFAULTS_SUBJECT
+}
+
+test "API warnings scopes restore on errors and remain silent for redirects or interrupted requests" {
+    let discovery = defaults_discovery()
+    discovery.warning_headers = ["299 - \"discovery\""]
+    let failure = warning_step("forbidden")
+    failure.status = 403
+    failure.reply = r#"{"kind":"Status","status":"Failure","code":403,"reason":"Forbidden"}"#
+    let redirect = warning_step("redirect")
+    redirect.status = 302
+    let interrupted = warning_step("interrupted")
+    interrupted.interrupted = true
+    let script = ApiScript.new([discovery, failure, redirect, interrupted, warning_step("outer"), warning_step("outside")])?
+    defer ApiScript.close(move script)
+    let outer = ApiWarnings.new(8)?
+    defer ApiWarnings.close(move outer)
+    let inner = ApiWarnings.new(8)?
+    defer ApiWarnings.close(move inner)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        let op = defaults_op("get")
+        op.ns = "dev"
+        api.with_warnings<()>(outer) { mut scoped => check_warning_scope(mut scoped, inner)? }?
+        assert api.execute(op, "")? == DEFAULTS_SUBJECT
+    }
+    assert script.verify()?.len() == 6
+    assert inner.try_recv() is .Some(entry) && entry.text == "discovery"
+    assert inner.try_recv() is .Some(entry) && entry.text == "forbidden"
+    assert inner.try_recv().is_none()
+    assert outer.try_recv() is .Some(entry) && entry.text == "outer"
+    assert outer.try_recv().is_none()
+}
+
+test "API warnings are best effort when a bounded sink is full or closed" {
+    for capacity in [0u64, 1025u64] {
+        try {
+            let unexpected = ApiWarnings.new(capacity)?
+            ApiWarnings.close(move unexpected)
+            assert false
+        } catch { Error { message, .. } => { assert message.contains("1 to 1024") } }
+    }
+    let script = ApiScript.new([defaults_discovery(), warning_step("first"), warning_step("second"), warning_step("closed")])?
+    defer ApiScript.close(move script)
+    let inbox = ApiWarnings.new(1)?
+    defer ApiWarnings.close(move inbox)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = ApiClient.with_warning_sink(script.client(), inbox)
+        defer ApiClient.close(move api)
+        let op = defaults_op("get")
+        op.ns = "dev"
+        assert api.execute(op, "")? == DEFAULTS_SUBJECT
+        assert api.execute(op, "")? == DEFAULTS_SUBJECT
+        assert inbox.try_recv() is .Some(entry) && entry.text == "first"
+        assert inbox.try_recv().is_none()
+        std.sync.Channel.close(inbox.events())
+        assert api.execute(op, "")? == DEFAULTS_SUBJECT
+    }
+    assert script.verify()?.len() == 4
+}
+
+test "API warnings are delivered once before reading the first watch event" {
+    let script = ApiScript.new([defaults_discovery(),
+        ApiStep { method: "GET", path: "$DEFAULTS_PATH?watch=true", warning_headers: ["299 - \"watch\""],
+            reply: r#"{"type":"ADDED","object":{}}"# }])?
+    defer ApiScript.close(move script)
+    let inbox = ApiWarnings.new(4)?
+    defer ApiWarnings.close(move inbox)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = ApiClient.with_warning_sink(script.client(), inbox)
+        let op = Operation { version: "lab.example/v1", kind: "Greeting", verb: "watch", ns: "dev" }
+        let watch = ApiClient.watch(move api, op)?
+        defer ApiWatch.close(move watch)
+        assert inbox.try_recv() is .Some(entry) && entry.text == "watch"
+        assert watch.next()?.is_some()
+        assert watch.next()?.is_none() && inbox.try_recv().is_none()
+    }
+    assert script.verify()?.len() == 2
+}

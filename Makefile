@@ -64,11 +64,11 @@ verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
-test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation
+test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation test-api-warnings
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
@@ -106,7 +106,10 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^TestMetrics(TLS|AuthFilter|ExtraHandlers)$$'
 test-metrics-tls: test-go test-unit test-blood
-.PHONY: test-admission-target test-field-validation
+.PHONY: test-admission-target test-field-validation test-api-warnings
+
+test-api-warnings: bloodclient
+	go test -C test -tags=apiwarnings -count=1 -v -run '^TestAPIWarnings' ./reference
 
 test-admission-target: bloodclient
 	go test -C test -tags=admissiontarget -count=1 -v -run '^TestAdmissionTarget' ./reference
@@ -174,7 +177,7 @@ test-metadata: TEST_FLAGS := -run '^Test(ClientMetadataOnly|ManagerMetadata)'
 test-list: TEST_FLAGS := -run '^Test(ListRecovery|ClientAllPages|ClientCollectionOptions|ManagerWatchList)'
 test-streaming: TEST_FLAGS := -run '^Test(ClientCollectionOptions|ManagerWatchList)'
 test-checks: TEST_FLAGS := -run '^Test(ManagerChecks|ProbeCompat|ProbeEndpointNames)'
-test-resync: TEST_FLAGS := -run '^Test(ControllerResync|ConcurrentQueue|SnapshotQueue)$$'
+test-resync: TEST_FLAGS := -run '^Test(ControllerResync|WatchSyncPeriod|ConcurrentQueue|SnapshotQueue)$$'
 test-transform: TEST_FLAGS := -run '^TestManagerStrip(ManagedFields|Status)'
 test-mixed: TEST_FLAGS := -run '^TestManagerMixed'
 test-rollout: TEST_FLAGS := -run '^TestRollout'
@@ -321,7 +324,7 @@ test-race:
 # Refresh every host exercised by the combined integration tags. Running
 # go test alone can otherwise pick up binaries from an earlier checkout.
 test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
-	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation ./reference
+	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings ./reference
 	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference

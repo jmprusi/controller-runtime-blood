@@ -203,3 +203,15 @@ priv fn mapped_names(mut state: MappingState, level: u64, old: Option<view Objec
     out.sort()
     out
 }
+
+// A synthetic update observes the existing join. Don't call an extractor
+// or modify either side of the index while walking a quiet secondary.
+priv fn resync_join(pair: MappingPair, item: Object) -> Vec<str> from {} {
+    let name = field_object_key(pair.events, item)
+    let .Some(keys) = pair.events.by_name.get_view(name) else { return [] }
+    let names = Map.new<str, bool>()
+    collect_matches(pair.roots, keys, mut names)
+    let out = names.keys()
+    out.sort()
+    out
+}

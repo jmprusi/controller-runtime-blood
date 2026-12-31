@@ -583,7 +583,8 @@ priv fn api_request(mut api: ApiClient, req: WireRequest) -> Response from {}
 priv fn bounded_api_request(mut api: ApiClient, req: WireRequest, policy: ResponsePolicy) -> Response from {}
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     if api.script is .Some(script) {
-        let reply = scripted_reply(script, req)?
+        let reply = if policy is .API { scripted_response(script, req, .Some(api.connection))? }
+            else { scripted_reply(script, req)? }
         if (!(policy is .API) || req.protobuf.is_some()) && reply.body.len() > response_limit(policy) {
             fail Error { message: "oversized API response" }
         }

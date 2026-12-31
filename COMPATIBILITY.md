@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,601 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,646 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -34,6 +34,8 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Configure exponential or fast/slow retry delays, a token bucket and a custom rate limiter. [Shared](test/conformance/retry_bucket_test.go) · [Native](pkg/workqueue/queue_rate_limiter_test.blood)
 - [x] Apply cooperative per-attempt timeouts to ordinary manager reconcilers. [Upstream](test/integration/envtest_timeout_test.go)
 - [x] Periodically reconcile cached keys without a new LIST. [Shared](test/conformance/controller_resync_test.go)
+- [x] Resync static owned and mapped secondary resources independently of the primary and other consumers of the feed. [Guide](docs/manager.md#revisit-a-quiet-secondary-watch) · [Upstream](test/integration/envtest_secondary_resync_test.go) · [Shared](test/conformance/watch_sync_period_test.go)
+- [ ] Inherit informer periods at namespace, kind and cache scope, with upstream jitter. Blood uses one explicit period per registered watch across its selected namespaces.
 - [x] Apply an independent deadline to each typed attempt, retain initial event priority and report worker and queue metrics separately from projection. [Upstream](test/integration/envtest_typed_timeout_test.go) · [Shared](test/conformance/assignments_metrics_test.go)
 - [ ] Recover a failed callback after a native panic or assertion trap. Blood handles returned errors, but a native trap can terminate the process.
 - [x] Set an initial cache-sync deadline for each controller, including shared and streaming sources. [Upstream](test/integration/envtest_cache_sync_test.go) · [Shared](test/conformance/cache_sync_timeout_test.go)
@@ -133,6 +135,8 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [x] Generate and apply primitive list patches for unique integers and booleans, including OpenAPI v3 lookup and fake writes. [Upstream](test/integration/strategic_primitive_test.go) · [Native](pkg/client/patch/strategic_primitive_test.blood)
 - [x] Generate and apply strategic patches to homogeneous number lists, including decimal and exponent aliases that round-trip without loss. [Upstream](test/integration/strategic_numbers_test.go) · [Native](pkg/client/patch/strategic_numbers_test.blood)
 - [ ] Match every strategic directive and ordering edge case. Mixed numeric classes and values that would silently lose precision are rejected.
+- [x] Receive bounded HTTP warning records on direct client operations, each list page and watch connection setup. Keep duplicates and report warnings on a final error. [Guide](docs/client.md#read-kubernetes-api-warnings) · [Upstream](test/reference/api_warnings_test.go) · [Paired](test/reference/api_warnings_contract_test.go) · [Live](test/integration/envtest_api_warnings_test.go)
+- [ ] Decode legacy RFC 2047 warning text and match the full range of upstream warning sizes and callback routing.
 - [x] Default field validation on creates, updates and patches. Preserve per-call overrides and the separate Apply behavior. [Guide](docs/client.md#scope-client-defaults) · [Upstream](test/reference/client_field_validation_test.go) · [Paired](test/reference/client_field_validation_contract_test.go)
 - [x] Scope a client to a namespace, field owner and dry-run policy. [Upstream](test/integration/client_defaults_test.go) · [Native](pkg/client/client_defaults_test.blood)
 - [x] Apply nested client preflight checks to validated object operations, subresources and paginated reads. [Upstream](test/integration/client_interceptor_test.go) · [Native](pkg/client/interceptor/client_interceptor_test.blood)

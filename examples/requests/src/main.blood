@@ -124,6 +124,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     let requeue_priority: Option<i32> = .None
     let mappings = Vec.new<EventRoute>()
     let watch_filters = Vec.new<str>()
+    let watch_periods = Vec.new<str>()
     let static_bypass = false
     let bypass: Option<controller_runtime.Resource> = .None
     let concurrent = false
@@ -212,6 +213,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
                 metrics = opt.after.clone()
             },
             "--map-request" | "--handle-request" => add_route(mut mappings, resource.ns, opt.before, opt.after)?,
+            "--watch-sync-period-ms" => watch_periods.push(opt.after.clone()),
             "--watch-filter" => watch_filters.push(opt.after.clone()),
             "--enqueue-key" => {
                 let key = resource.request_key(opt.after)?
@@ -281,6 +283,13 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
         }
         if mapping.field is .Some(path) { manager.map_request_field("requests", target, path)? }
         else { manager.handle_request_fields("requests", target, mapping.phases)? }
+    }
+    for spec in watch_periods {
+        let fields = spec.split(",")
+        if fields.len() != 4 || fields[3].starts_with("+") {
+            fail controller_runtime.Error { message: "expected --watch-sync-period-ms=CONTROLLER,API_VERSION,KIND,MS" }
+        }
+        manager.watch_sync_period(fields[0], fields[1], fields[2], std.num.parse_u64(fields[3]) ?? 0)?
     }
     for spec in watch_filters {
         let parts = spec.split(",")

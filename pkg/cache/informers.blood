@@ -91,7 +91,9 @@ priv fn route_matches(mut src: Source, move names: Vec<str>) {
     for name in move names {
         let .Some(item) = src.store.get_view(name) else { continue }
         if item.metadata.uid.is_empty() || !eligible(item) { continue }
-        let priority = source_priority(src, item)
+        let low = if src.sync_tick { initial_priority(src) } else { 0 }
+        let priority = if low != 0 { low } else { source_priority(src, item) }
+        if covered_tick(src, name) { src.queue.raise_priority(name, priority); continue }
         if src.concurrent {
             if src.snapshots.is_some() { src.live.insert(name.clone(), item.metadata.uid.clone()) }
             src.offers.push(RequestOffer { name, priority })
@@ -302,19 +304,26 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
         warmup(managed, pool.config.resource, mut src, mut routes, observer, updates, shared, mut stale, mut slot, input, start)?
     }
     if src.concurrent { std.sync.Channel.close(pool.jobs) }
-    let period = pool.config.sync_period_ms * 1_000_000
-    let next = if period > 0 { std.sys.Clock.now().saturating_add(period) } else { 0 }
+    let clocks = resync_plan(routes.maps, pool.config.sync_period_ms, std.sys.Clock.now())
     loop {
-        if period > 0 {
+        if clocks.next != 0 {
             let now = std.sys.Clock.now()
-            if now >= next {
+            if now >= clocks.next {
                 if stale.is_empty() {
                     // Due retries precede new equal-priority synthetic events.
                     src.queue.promote(now)
-                    scope { resync_roots(mut src, std.tasks.scope_token())? }
-                    flush_requests(managed, mut src, pool.config.resource)?
+                    scope {
+                        let token = std.tasks.scope_token()
+                        for clock in clocks.timers {
+                            if now < clock.next { continue }
+                            if clock.level == 0 { resync_roots(mut src, token)? }
+                            else { resync_watch(managed, pool.config.resource, mut src, routes, clock.level, token)? }
+                            flush_requests(managed, mut src, pool.config.resource)?
+                        }
+                    }
+                    check_workqueue(src.queue)?
                 }
-                next = next_resync(next, period, std.sys.Clock.now())
+                advance_resync(mut clocks, now, std.sys.Clock.now())
             }
         }
         if !src.concurrent { pump(mut src, pool)? }
@@ -324,7 +333,7 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
         if src.queue.has_driver() && src.queue.next_deadline() is .Some(due) {
             deadline = .Some(std.num.min(due, deadline ?? due))
         }
-        if period > 0 { deadline = .Some(std.num.min(next, deadline ?? next)) }
+        if clocks.next != 0 { deadline = .Some(std.num.min(clocks.next, deadline ?? clocks.next)) }
         let ready = try { std.sync.wait_any(mut slot, [results.source(), input.source()], deadline)? } catch {
             std.tasks.Cancelled {} => fail Error { message: "informer cancelled" },
             err => fail err,
@@ -400,7 +409,7 @@ priv fn dispatch_sources<M: Managed + std.Shareable>(managed: M, bindings: Vec<B
         return
     }
     // A held initial worker must not block periodic work on other keys.
-    if !warming && pool.config.sync_period_ms == 0 { drain(mut src, pool, true)? }
+    if !warming && pool.config.sync_period_ms == 0 && !has_watch_clock(routes.maps) { drain(mut src, pool, true)? }
     let updates = std.sync.Channel.new<InformerUpdate>(128)
     defer std.sync.Channel.release(move updates)
     let result = scope {

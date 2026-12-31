@@ -25,6 +25,7 @@ priv enum BuilderOption {
     Select { selectors: WatchSelectors },
     SelectNamespace { ns: str, selectors: WatchSelectors },
     Filter { filter: str },
+    SyncPeriod { ms: u64 },
     Index { field: str, callback: bool },
 }
 
@@ -95,6 +96,12 @@ pub fn ControllerBuilder.select_namespace_watch(mut b: ControllerBuilder, resour
     setting(mut b, resource, .SelectNamespace { ns: ns.clone(), selectors })
 }
 
+/// Revisit one registered secondary using a local clock after activation.
+/// The resource must match the declared scope, including selected namespaces.
+pub fn ControllerBuilder.watch_sync_period(mut b: ControllerBuilder, resource: Resource, ms: u64) {
+    setting(mut b, resource, .SyncPeriod { ms })
+}
+
 /// Filter a secondary with the same names as Manager.watch_filter.
 /// For the primary, use config.event_filters.add(...).
 pub fn ControllerBuilder.watch_filter(mut b: ControllerBuilder, resource: Resource, filter: str) {
@@ -141,6 +148,7 @@ priv fn install_setting<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
         .Select { selectors } => m.select_watch(name, r.version, r.kind, selectors.clone())?,
         .SelectNamespace { ns, selectors } => m.select_namespace_watch(name, r.version, r.kind, ns, selectors.clone())?,
         .Filter { filter } => m.watch_filter(name, r.version, r.kind, filter)?,
+        .SyncPeriod { ms } => m.watch_sync_period(name, r.version, r.kind, ms)?,
         .Index { field, callback } => register_index(mut m, name, r, field, callback)?,
     }
 }

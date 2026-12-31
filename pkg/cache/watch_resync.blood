@@ -1,0 +1,94 @@
+namespace controller_runtime
+
+/// Notify one cached static secondary at the given interval, independently
+/// of the primary and other consumers of the same physical feed. All watched
+/// namespaces of this secondary share one clock. Zero is not a period.
+pub fn Manager.watch_sync_period<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, name: str,
+    version: str, kind: str, ms: u64) fails { Error } {
+    if ms == 0 || ms > 86_400_000 { fail Error { message: "expected 1..86400000 milliseconds" } }
+    let resource = Resource { version: version.clone(), kind: kind.clone() }
+    for i in 0..m.entries.len() {
+        if m.entries[i].name != name { continue }
+        if !m.entries[i].config.cached || !m.entries[i].config.watching ||
+            same_kind(m.entries[i].config.resource, resource) || !watches_kind(m.entries[i], resource) {
+            fail Error { message: "watch sync period requires a watched, cached static secondary" }
+        }
+        for rule in mut m.entries[i].watch_filters {
+            if !same_kind(rule.resource, resource) { continue }
+            if rule.sync_period_ms != 0 { fail Error { message: "duplicate watch sync period" } }
+            rule.sync_period_ms = ms
+            return
+        }
+        m.entries[i].watch_filters.push(WatchRule { resource, sync_period_ms: ms })
+        return
+    }
+    fail Error { message: "unknown watch sync controller" }
+}
+
+priv struct ResyncClock { level: u64, period: u64, next: u64 }
+priv struct ResyncPlan { timers: Vec<ResyncClock> = [], next: u64 = 0 }
+
+priv fn has_watch_clock(maps: MappingState) -> bool {
+    for rule in maps.predicates { if rule.sync_period_ms > 0 { return true } }
+    false
+}
+
+priv fn ResyncPlan.add(mut plan: ResyncPlan, level: u64, ms: u64, start: u64) {
+    if ms == 0 { return }
+    let period = ms * 1_000_000
+    let next = start.saturating_add(period)
+    plan.timers.push(ResyncClock { level, period, next })
+    if plan.next == 0 || next < plan.next { plan.next = next }
+}
+
+// Start clocks only after the registration's cache and leader barriers.
+// At a shared deadline route secondaries first to retain the UID check.
+priv fn resync_plan(maps: MappingState, root_ms: u64, start: u64) -> ResyncPlan from {} {
+    let plan = ResyncPlan {}
+    for i in 0..maps.predicates.len() { plan.add(i + 1, maps.predicates[i].sync_period_ms, start) }
+    plan.add(0, root_ms, start)
+    move plan
+}
+
+priv fn advance_resync(mut plan: ResyncPlan, due: u64, finished: u64) {
+    plan.next = 0
+    for clock in mut plan.timers {
+        if due >= clock.next { clock.next = next_resync(clock.next, clock.period, finished) }
+        if plan.next == 0 || clock.next < plan.next { plan.next = clock.next }
+    }
+}
+
+// Active, delayed and already-ready work covers an ordinary queue's tick.
+// A concurrent queue controls its own deduplication and receives an Add.
+priv fn covered_tick(src: Source, name: str) -> bool {
+    src.sync_tick && !src.concurrent && src.queue.priority(name).is_some()
+}
+
+priv fn resync_secondary(mut src: Source, routes: InformerRoutes, level: u64, item: Object) {
+    let event = ObjectEvent { kind: .Updated, old: .Some(item), current: .Some(item) }
+    if !standard_secondary(mut src, routes, level, event) { return }
+    if level <= routes.parents.len() {
+        route(mut src, routes, level, item)
+        return
+    }
+    match routes.maps.routes[level - routes.parents.len() - 1] {
+        .Requests { mapper } => map_request_pair(mut src, mapper, .Some(item), .Some(item)),
+        .Join { pair_level } => route_matches(mut src, resync_join(routes.maps.pairs[pair_level - 1], item)),
+        .Handler { .. } => (), // already handled by standard_secondary
+    }
+}
+
+priv fn resync_watch<M: Managed>(managed: M, root: Resource, mut src: Source, routes: InformerRoutes,
+    level: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { Error } {
+    let store = routes.stores[level - 1].objects
+    src.sync_tick = true
+    for i in 0..store.entries.len() {
+        if token.is_cancelled() { fail Error { message: "resync cancelled" } }
+        let name = store.entries.keys_view()[i]
+        let .Some(item) = store.get_view(name) else { continue }
+        resync_secondary(mut src, routes, level, item)
+        // Do not accumulate the combined fan-out of an entire snapshot.
+        flush_requests(managed, mut src, root)?
+    }
+    src.sync_tick = false
+}
