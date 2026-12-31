@@ -94,10 +94,20 @@ read after each successful GET that found an object.
 The source and workers use one queue of namespace and name pairs. Events
 for an in-flight key coalesce into one follow-up. This mode requires
 `--watch` and uses the queue's own retry policy. Add `--sync-period-ms=60000`
-to offer each eligible cached key once a minute without a new LIST. Leave
-priority, controller rate limits, retry and other queue options unset. See the
-[queue contract](../../docs/controllers.md#concurrent-request-queues) to
-provide your own driver.
+to offer each eligible cached key once a minute without a new LIST.
+Leave controller rate limits, retry and other queue options unset.
+
+To choose which waiting key runs next, use the priority queue. An
+annotation of `10` runs ahead of `0`. A promotion leaves an active
+worker in place and changes the priority of the pending follow-up.
+
+```sh
+.build/requests 8001 v1 Pod dev --watch --workers=2 \
+  --concurrent-priority-queue=requests --priority-annotation=ops.example/priority
+```
+
+See the [queue contract](../../docs/controllers.md#concurrent-request-queues)
+to provide your own driver.
 
 ### Poll until a label matches
 

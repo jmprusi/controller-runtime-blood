@@ -13,12 +13,16 @@ priv enum RequestQueueAction {
 
 /// An opaque operation received by Managed.request_queue. Delegate every
 /// call on one registration to the same queue with call.use_queue(queue).
-pub struct RequestQueueCall { priv action: RequestQueueAction }
+pub struct RequestQueueCall { priv action: RequestQueueAction, priv priority: i32 = 0, priv promote: bool = false }
+
+priv struct RequestOffer { name: str, priority: i32, promote: bool = false }
 
 pub struct RequestQueueReply {
     priv enabled: bool = true,
     priv ok: bool = true,
     priv item: Option<RequestKey> = .None,
+    priv priority: i32 = 0,
+    priv ranked: bool = false,
 }
 
 /// Select the ordinary dispatcher on a policy without a concurrent queue.
@@ -39,6 +43,7 @@ pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runti
         .Probe => return RequestQueueReply { ok: !queue.queue_shutting_down() && queue.queue_len() == 0 },
         .Stop => { if !queue.queue_shutting_down() { queue.queue_shut_down() } },
         .Add { key } => {
+            if call.promote { return RequestQueueReply {} }
             if queue.queue_shutting_down() { return RequestQueueReply { ok: false } }
             queue.queue_add(key)
             return RequestQueueReply { ok: !queue.queue_shutting_down() }
@@ -59,6 +64,48 @@ pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runti
     RequestQueueReply {}
 }
 
+// Keep cancellation shielded only while the driver owns a blocked Get,
+// just like the unranked concurrent_get. Stop wakes every waiter.
+priv fn priority_get<Q: ?Discard + controller_runtime.workqueue.ConcurrentPriorityDriver<RequestKey>>(
+    queue: Q, mut item: Option<controller_runtime.workqueue.PriorityItem<RequestKey>>) {
+    defer { item = queue.queue_get_with_priority() }
+}
+
+/// Use a priority-aware concurrent driver for one watched cached
+/// registration. The highest pending priority and earliest timer win.
+/// A fresh event may consume a timer. Requeues inherit the receipt's
+/// priority unless the application returns a successful override.
+pub fn RequestQueueCall.use_priority_queue<Q: ?Discard + std.Shareable +
+    controller_runtime.workqueue.ConcurrentDriver<RequestKey> +
+    controller_runtime.workqueue.ConcurrentPriorityDriver<RequestKey>>(
+    call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
+    let opts = controller_runtime.workqueue.AddOpts { priority: call.priority }
+    match call.action {
+        .Probe => return RequestQueueReply { ranked: true, ok: !queue.queue_shutting_down() && queue.queue_len() == 0 },
+        .Get => {
+            let item = Option.None<controller_runtime.workqueue.PriorityItem<RequestKey>>
+            priority_get(queue, mut item)
+            let .Some(receipt) = move item else { return RequestQueueReply { ok: false } }
+            return RequestQueueReply { item: .Some(move receipt.key), priority: receipt.priority, ok: !queue.queue_shutting_down() }
+        },
+        .Add { key } => {
+            if queue.queue_shutting_down() { return RequestQueueReply { ok: false } }
+            queue.queue_add_with_opts(key, opts)
+            return RequestQueueReply { ok: !queue.queue_shutting_down() }
+        },
+        .Retry { key } => {
+            opts.rate_limited = true
+            if !queue.queue_shutting_down() { queue.queue_add_with_opts(key, opts) }
+        },
+        .After { key, delay } => {
+            opts.after_ms = delay
+            if !queue.queue_shutting_down() { queue.queue_forget(key); queue.queue_add_with_opts(key, opts) }
+        },
+        _ => return call.use_queue(queue),
+    }
+    RequestQueueReply {}
+}
+
 priv fn check_request_queue<M: Managed>(managed: M, config: Registration, policy: Predicate) -> bool fails { Error } {
     let probe = managed.request_queue(RequestQueueCall { action: .Probe })
     if !probe.enabled { return false }
@@ -71,7 +118,7 @@ priv fn check_request_queue<M: Managed>(managed: M, config: Registration, policy
     let attempts = if config.keyed { 0u64 } else { defaults.attempts }
     if retry.attempts != attempts || retry.base_ms != defaults.base_ms || retry.max_ms != defaults.max_ms ||
         retry.fast_attempts != 0 || retry.qps != 0 || retry.burst != 0 ||
-        config.reconcile_qps != 0 || !config.priority_annotation.is_empty() || policy.priority.is_some() ||
+        config.reconcile_qps != 0 || (!probe.ranked && (!config.priority_annotation.is_empty() || policy.priority.is_some())) ||
         policy.retry_delay.is_some() || policy.rate_limiter.is_some() || policy.ready_queue.is_some() ||
         policy.delay_queue.is_some() || policy.queue_driver.is_some() {
         fail Error { message: "concurrent queues own scheduling, retries and priority" }
@@ -89,17 +136,27 @@ priv fn stop_request_queues<R: Managed>(manager: Manager<R>) {
 // retention in the dispatcher. Flush before accepting another update.
 priv fn flush_requests<M: Managed>(managed: M, mut src: Source, resource: Resource) fails { Error } {
     if !src.concurrent { return }
-    for name in src.offers {
+    for offer in src.offers {
+        let name = offer.name
         if std.tasks.scope_cancelled() { fail Error { message: "request queue cancelled" } }
         let key = resource.request_key(name)?
         if src.snapshots is .Some(snapshots) {
             let .Some(item) = src.store.get_view(name) else { continue }
-            let live = src.live.contains(name)
-            snapshots.pending.with { mut permits =>
-                permits.insert(name.clone(), SnapshotPermit { uid: item.metadata.uid.clone(), live })
+            if offer.promote {
+                // A notification with no new drift may raise only an
+                // already pending cache-only snapshot of this incarnation.
+                let pending = snapshots.pending.with { mut permits =>
+                    permits.get_view(name) is .Some(p) && !p.live && p.uid == item.metadata.uid
+                }
+                if !pending { continue }
+            } else {
+                let live = src.live.contains(name)
+                snapshots.pending.with { mut permits =>
+                    permits.insert(name.clone(), SnapshotPermit { uid: item.metadata.uid.clone(), live })
+                }
             }
         }
-        let reply = managed.request_queue(RequestQueueCall { action: .Add { key } })
+        let reply = managed.request_queue(RequestQueueCall { action: .Add { key }, priority: offer.priority, promote: offer.promote })
         if !reply.enabled || !reply.ok { fail Error { message: "concurrent request queue rejected key" } }
     }
     src.offers.clear()
@@ -118,7 +175,7 @@ priv fn next_job<M: Managed>(pool: Pool, managed: M) -> Option<Job> from {} {
     loop {
         let .Some(job) = take_job(pool, managed) else { return .None }
         let .Some(snapshots) = pool.snapshots else { return .Some(move job) }
-        if snapshot_job(snapshots, pool, managed, job.name) is .Some(current) { return .Some(move current) }
+        if snapshot_job(snapshots, pool, managed, job.name, job.priority) is .Some(current) { return .Some(move current) }
         // The driver may still wake a retired timer. Balance its Get
         // without reporting an attempt or stopping this worker.
         let .Some(active) = pool.receipts else { reject_request(pool); return .None }
@@ -146,7 +203,7 @@ priv fn take_job<M: Managed>(pool: Pool, managed: M) -> Option<Job> from {} {
             if running.contains(name) { false }
             else { running.insert(name.clone(), true); true }
         }
-        if fresh { return .Some(Job { name, snapshot: .None }) }
+        if fresh { return .Some(Job { name, snapshot: .None, priority: reply.priority }) }
     }
     let _ = managed.request_queue(RequestQueueCall { action: .Done { key } })
     reject_request(pool)
@@ -167,17 +224,21 @@ priv fn release_interrupted<M: Managed>(managed: M, resource: Resource, move act
     }
 }
 
-priv fn complete_request<M: Managed>(pool: Pool, managed: M, name: str, outcome: Outcome) {
+priv fn complete_request<M: Managed>(pool: Pool, managed: M, name: str, inherited: i32, outcome: Outcome) {
     let .Some(active) = pool.receipts else { return }
     let .Ok(key) = try pool.config.resource.request_key(name) else { reject_request(pool); return }
     if !std.tasks.scope_cancelled() {
+        let priority = match outcome {
+            .Requeue { priority: next, .. } | .Poll { priority: next, .. } => next ?? inherited,
+            _ => inherited,
+        }
         match outcome {
             .Retry { .. } | .Poll { .. } => {
-                let _ = managed.request_queue(RequestQueueCall { action: .Retry { key: key.clone() } })
+                let _ = managed.request_queue(RequestQueueCall { action: .Retry { key: key.clone() }, priority })
                 if outcome is .Retry { .. } { retry_scheduled(pool.observer.lifecycle, pool.observer.id) }
             },
             .Requeue { delay, .. } => {
-                let _ = managed.request_queue(RequestQueueCall { action: .After { key: key.clone(), delay } })
+                let _ = managed.request_queue(RequestQueueCall { action: .After { key: key.clone(), delay }, priority })
             },
             .Done => { let _ = managed.request_queue(RequestQueueCall { action: .Forget { key: key.clone() } }) },
             .Failed { .. } => (),

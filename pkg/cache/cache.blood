@@ -37,7 +37,7 @@ pub fn ObjectStore.evict(mut store: ObjectStore, name: str) {
 priv struct Source {
     concurrent: bool = false,
     snapshots: Option<SnapshotQueue> = .None,
-    offers: Vec<str> = [],
+    offers: Vec<RequestOffer> = [],
     queue: controller_runtime.workqueue.Queue,
     live: Map<str, str>,
     isolate: bool = false,
@@ -72,7 +72,7 @@ priv fn enqueue(mut src: Source, name: str) {
 priv fn enqueue_at(mut src: Source, name: str, priority: i32) {
     if src.concurrent {
         if src.snapshots.is_some() { let _ = src.live.remove(name) }
-        src.offers.push(name.clone())
+        src.offers.push(RequestOffer { name: name.clone(), priority })
         return
     }
     if src.queue.waiting_requeue(name) { let _ = src.live.remove(name) }
@@ -159,6 +159,9 @@ priv fn observe_event(mut src: Source, move cm: Object) -> bool fails { Error } 
     if changed {
         let priority = source_priority(src, latest)
         enqueue_at(mut src, name, priority)
+    } else if src.snapshots.is_some() && !src.initial && old.is_some() && eligible(latest) {
+        let priority = source_priority(src, latest)
+        src.offers.push(RequestOffer { name: name.clone(), priority, promote: true })
     } else if src.queue.priority(name).is_some() && eligible(latest) {
         let priority = source_priority(src, latest)
         src.queue.raise_priority(name, priority)

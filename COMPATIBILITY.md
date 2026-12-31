@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,472 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,514 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -44,7 +44,8 @@ Go exposes [controllers](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/c
 - [x] Share a concurrent queue directly between sources and workers for watched, cached request controllers. Dispatch starts after sync and leader activation. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/concurrent_queue_test.go) · [Live](test/integration/envtest_request_map_test.go)
 - [x] Reconcile snapshots on a concurrent request queue. Read the latest eligible image, guard delayed work by UID and coalesce edits during a write. [Usage](docs/controllers.md#concurrent-request-queues) · [Shared](test/conformance/snapshot_queue_test.go) · [Live](test/integration/envtest_snapshot_queue_test.go)
 - [x] Deliver periodic cached updates to concurrent request and snapshot queues. Coalesce busy keys and pause on a stale cache. [Guide](docs/controllers.md#periodic-reconciliation) · [Local API](test/integration/envtest_concurrent_resync_test.go) · [Native](pkg/cache/resync_test.blood)
-- [ ] Apply controller priority and server retry floors to concurrent queues. The queue owns scheduling and retry history.
+- [x] Run a concurrent priority queue for request and snapshot callbacks. Promote pending work, merge timers and retain or override priority on requeue. [Usage](docs/controllers.md#prioritize-concurrent-work) · [Upstream](test/integration/concurrent_priority_test.go) · [Shared](test/conformance/concurrent_priority_test.go) · [Live](test/integration/envtest_concurrent_priority_test.go)
+- [ ] Honor server retry floors on concurrent queues. The queue owns scheduling and retry history.
 - [x] Build a controller with a primary registration, ownership edges, secondary handlers, filters, projections and indexes. [Upstream](test/integration/controller_builder_test.go) · [Live](test/integration/envtest_cache_listener_test.go) · [Native](pkg/builder/builder_test.blood)
 - [x] Register a typed controller through the builder. Feed it zero or more keys per cached snapshot plus independently filtered raw channel events. [Upstream](test/integration/typed_controller_builder_test.go) · [Live](test/integration/envtest_typed_builder_test.go) · [Native](pkg/builder/builder_typed_test.blood)
 - [x] Register a typed external informer and handler or a late-source registry directly with the builder, including typed worker routes. [Upstream](test/integration/informer_builder_test.go) · [Blood](pkg/builder/builder_sources.blood) · [Tests](pkg/builder/builder_sources_test.blood)
@@ -247,6 +248,7 @@ Compare [metrics](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics)
 Compare the [fake client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/client/fake) and [envtest](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/envtest).
 
 - [x] Test offline CRUD, status isolation, indexes, label and field selection, finalizers, merge and JSON patches, collection deletion and dry runs. [Upstream](test/integration/offline_fake_test.go)
+- [x] Generate names on fake creates, retry collisions and publish the stored name to readers and watchers. [Guide](docs/fake.md#create-objects-with-generated-names) · [Upstream](test/integration/fake_generated_test.go)
 - [x] Script API failures and precise call sequences in Blood. [Native](pkg/client/fake/api_script_test.blood)
 - [x] Run both implementations against a real local API server and etcd using a Go envtest harness. [Live](test/integration/envtest_test.go)
 - [x] Generate typed Blood projections from supported CRD schemas and build a standalone operator. [Generator](cmd/crdgen/) · [Build test](scripts/test-standalone.sh)

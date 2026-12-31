@@ -118,5 +118,5 @@ priv fn request_outcome(req: Request, mut api: ApiClient, reader: Option<CacheRe
         std.sys.IoError { .. } | std.json.Bad { .. } => return .Retry { code: 0, floor_ms: 0, expected: "" },
     }
     if !result.changes.is_empty() { fail Error.terminal("request callbacks cannot return annotation changes") }
-    scheduled_result("", result.requeue_after_ms, result.requeue)
+    scheduled_result("", result.requeue_after_ms, result.requeue, result.priority)
 }

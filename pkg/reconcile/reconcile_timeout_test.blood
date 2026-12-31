@@ -17,7 +17,7 @@ test "deadline remembers handled cancellation and counts its result separately" 
                     let _ = gate.recv_timeout(1_000_000_000)
                     let outcome = if i == 0 { Outcome.Done }
                         else if i == 1 { Outcome.Failed { error: Error.terminal("handled") } }
-                        else { Outcome.Requeue { delay: 500, expected: "old" } }
+                        else { Outcome.Requeue { delay: 500, expected: "old", priority: .None } }
                     saved.with { mut item => item = .Some(move outcome) }
                 }
                 false

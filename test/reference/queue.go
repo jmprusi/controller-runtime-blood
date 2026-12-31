@@ -13,26 +13,28 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // A single dispatcher owns all state, including one removable timer per key.
 type workQueue struct {
-	driver          *checkedObjectQueue
-	snapshots       *snapshotPermits
-	concurrent      workqueue.TypedRateLimitingInterface[client.ObjectKey]
-	defaultPriority int32 // low only during initial or synthetic notifications
-	resync          *cacheResync
-	metrics         *controllerMetrics
-	options         RunOptions
-	ready           readyHeap
-	ranked          bool
-	sequence        uint64
-	nextStart       time.Time
-	retries         retryBucket
-	keys            map[client.ObjectKey]*keyState
-	delayed         deadlines
-	scheduled       int // successful requeues waiting for their deadline
+	driver             *checkedObjectQueue
+	snapshots          *snapshotPermits
+	concurrent         workqueue.TypedRateLimitingInterface[client.ObjectKey]
+	concurrentPriority priorityqueue.PriorityQueue[client.ObjectKey]
+	defaultPriority    int32 // low only during initial or synthetic notifications
+	resync             *cacheResync
+	metrics            *controllerMetrics
+	options            RunOptions
+	ready              readyHeap
+	ranked             bool
+	sequence           uint64
+	nextStart          time.Time
+	retries            retryBucket
+	keys               map[client.ObjectKey]*keyState
+	delayed            deadlines
+	scheduled          int // successful requeues waiting for their deadline
 }
 
 type keyState struct {
@@ -69,7 +71,7 @@ func (q *workQueue) add(key client.ObjectKey) {
 
 func (q *workQueue) addPriority(key client.ObjectKey, priority int32) {
 	if q.concurrent != nil {
-		q.concurrent.Add(key)
+		q.concurrentOffer(key, int(priority), 0, false)
 		return
 	}
 	if d := q.driver; d != nil {

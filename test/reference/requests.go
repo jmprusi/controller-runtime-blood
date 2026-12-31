@@ -26,6 +26,8 @@ type Request struct {
 	// entry, or empty for missing keys and one-shot requests. It is only
 	// a hint. It does not change delivery or retry identity.
 	ObservedUID types.UID
+	// Priority belongs to this attempt and is not part of the key.
+	Priority int32
 }
 
 type pollLabel struct{ key, value string }
@@ -58,7 +60,7 @@ func runRequests(ctx context.Context, args []string) error {
 	var mappings []requestRoute
 	var watchFilters []string
 	m := Manager{Endpoint: args[0]}
-	var bounded, metadataOnly, watchList, readYourWrites, concurrent, retryBounds bool
+	var bounded, metadataOnly, watchList, readYourWrites, concurrent, priorityQueue, retryBounds bool
 	var metrics string
 	var until *pollLabel
 	var filters []EventPredicate
@@ -208,12 +210,14 @@ func runRequests(ctx context.Context, args []string) error {
 			}
 			selector = value
 			continue
-		case "--concurrent-queue":
+		case "--concurrent-queue", "--concurrent-priority-queue":
 			if concurrent || value != "requests" {
-				return fmt.Errorf("expected a single --concurrent-queue=requests")
+				return fmt.Errorf("expected a single concurrent queue for requests")
 			}
 			concurrent = true
+			priorityQueue = flag == "--concurrent-priority-queue"
 			continue
+		case "--priority-annotation":
 		case "--retry-base-ms", "--retry-max-ms":
 			retryBounds = true
 		case "--max-attempts":
@@ -228,6 +232,9 @@ func runRequests(ctx context.Context, args []string) error {
 	opts, err := controllerFlags(flags, true, nil, nil)
 	if err != nil {
 		return err
+	}
+	if opts.PriorityAnnotation != "" && !priorityQueue {
+		return fmt.Errorf("requests priority annotation requires a concurrent priority queue")
 	}
 	if opts.VerifyAfter != 0 && !opts.Watch {
 		return fmt.Errorf("--verify-after-ms requires --watch")
@@ -247,7 +254,7 @@ func runRequests(ctx context.Context, args []string) error {
 	m.MetricsBindAddress, m.Options, m.ShareInformers, m.WatchList, m.ReadYourWrites = metrics, opts, opts.Watch, watchList, readYourWrites
 	policy := Controller{Name: "requests", Selector: selector}
 	if concurrent {
-		policy.NewConcurrentQueue = concurrentRequestFIFO
+		policy.useConcurrentQueue(priorityQueue)
 	}
 	if delay != 0 && len(keys) == 0 {
 		return fmt.Errorf("--enqueue-after-ms requires --enqueue-key")

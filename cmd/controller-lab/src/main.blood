@@ -20,6 +20,7 @@ priv fn desired(c: controller_runtime.Controller, obj: controller_runtime.Object
 }
 
 priv struct Mirror {
+    priority_queue: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>> = .None,
     queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>> = .None,
     queue_capacity: u64 = 0,
     with_client: bool = false,
@@ -29,6 +30,7 @@ priv struct Mirror {
 }
 impl controller_runtime.Managed for Mirror {
     fn request_queue(r: Mirror, call: controller_runtime.RequestQueueCall) -> controller_runtime.RequestQueueReply {
+        if r.priority_queue is .Some(q) { return call.use_priority_queue(q) }
         if r.queue is .Some(q) { return call.use_queue(q) }
         controller_runtime.RequestQueueReply.disabled()
     }
@@ -195,20 +197,29 @@ priv fn manage(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     let name = ""
+    let ranked = false
     for arg in args {
-        if arg.starts_with("--concurrent-queue=") {
-            if !name.is_empty() || arg.len() == 19 { fail controller_runtime.Error { message: "expected a single --concurrent-queue=NAME" } }
-            name = arg[19..].clone()
+        if arg.starts_with("--concurrent-queue=") || arg.starts_with("--concurrent-priority-queue=") {
+            let pair = std.text.split_once(arg, "=") ?? fail controller_runtime.Error { message: "expected a queue name" }
+            if !name.is_empty() || pair.after.is_empty() { fail controller_runtime.Error { message: "expected a single concurrent queue name" } }
+            name = pair.after.clone()
+            ranked = pair.before == "--concurrent-priority-queue"
         }
     }
-    if name.is_empty() { return manage_with_queue(args, logs, "", .None)? }
+    if name.is_empty() { return manage_with_queue(args, logs, "", .None, .None)? }
+    if ranked {
+        let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<controller_runtime.RequestKey>()
+        defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+        return manage_with_queue(args, logs, name, .None, .Some(queue))?
+    }
     let queue = controller_runtime.workqueue.ConcurrentQueue.new<controller_runtime.RequestKey>()
     defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
-    manage_with_queue(args, logs, name, .Some(queue))?
+    manage_with_queue(args, logs, name, .Some(queue), .None)?
 }
 
 priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.ManagerLogs>, concurrent: str,
-    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>)
+    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
+    ranked: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     let usage = "usage: controller-lab manager ENDPOINT --controller=NAME,API_VERSION,KIND,NAMESPACE,POLICY ..."
@@ -232,8 +243,8 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
     manager.cli_logs = logs
     for i in 2..args.len() {
         let arg = args[i]
-        if arg.starts_with("--concurrent-queue=") { continue }
-        if queue.is_some() && (arg.starts_with("--max-attempts=") || arg.starts_with("--retry-")) {
+        if arg.starts_with("--concurrent-queue=") || arg.starts_with("--concurrent-priority-queue=") { continue }
+        if !concurrent.is_empty() && (arg.starts_with("--max-attempts=") || arg.starts_with("--retry-")) {
             fail controller_runtime.Error { message: "concurrent queues own retries" }
         }
         if arg.starts_with("--controller=") { specs.push(arg[13..].clone()) }
@@ -341,10 +352,12 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
             ns: if parts[3] == "-" { "" } else { parts[3].clone() },
         }
         let queue_capacity = queue_drivers.remove(parts[0]) ?? 0
-        let selected: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>> = if parts[0] == concurrent && queue.is_some() {
-            found_queue = true
-            queue
-        } else { Option.None }
+        let uses_queue = !concurrent.is_empty() && parts[0] == concurrent
+        if uses_queue { found_queue = true }
+        let selected: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>> =
+            if uses_queue { queue } else { .None }
+        let priority_queue: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>> =
+            if uses_queue { ranked } else { .None }
         let keyed = parts[4] == "requests"
         let writer = parts[4] == "greeting"
         let selector = if keyed || writer { "" } else { "$ENABLED=true" }
@@ -379,7 +392,7 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
                 }
                 greetings.push(resource.ns.clone())
             }
-            manager.register(parts[0], move config, Mirror { registry, with_client: true, queue_capacity, queue: selected })?
+            manager.register(parts[0], move config, Mirror { registry, with_client: true, queue_capacity, queue: selected, priority_queue })?
             continue
         }
         register(mut registry, parts[4])?
@@ -390,9 +403,9 @@ priv fn manage_with_queue(args: Vec<str>, logs: Option<view controller_runtime.M
             registered.push(move watch)
             Option.Some(move policy)
         } else { Option.None }
-        manager.register(parts[0], move config, Mirror { registry, verify_after_ms, cache_policy, queue_capacity, queue: selected })?
+        manager.register(parts[0], move config, Mirror { registry, verify_after_ms, cache_policy, queue_capacity, queue: selected, priority_queue })?
     }
-    if queue.is_some() && !found_queue { fail controller_runtime.Error { message: "unknown controller for concurrent queue" } }
+    if !concurrent.is_empty() && !found_queue { fail controller_runtime.Error { message: "unknown controller for concurrent queue" } }
     if !queue_drivers.is_empty() { fail controller_runtime.Error { message: "unknown controller for workqueue" } }
     if !event_filters.is_empty() { fail controller_runtime.Error { message: "unknown event filter controller" } }
     if !readers.is_empty() { fail controller_runtime.Error { message: "unknown cache policy controller" } }

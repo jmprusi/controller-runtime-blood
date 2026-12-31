@@ -94,7 +94,7 @@ priv fn route_matches(mut src: Source, move names: Vec<str>) {
         let priority = source_priority(src, item)
         if src.concurrent {
             if src.snapshots.is_some() { src.live.insert(name.clone(), item.metadata.uid.clone()) }
-            src.offers.push(move name)
+            src.offers.push(RequestOffer { name, priority })
             continue
         }
         let uid = item.metadata.uid.clone()

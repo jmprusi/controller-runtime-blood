@@ -54,12 +54,14 @@ priv fn read_key(req: controller_runtime.Request, mut api: controller_runtime.Ap
 // A source runs once after cache sync. A channel supplied by the
 // application can drive the same callback instead of a scheduled batch.
 priv struct Schedule {
+    priority_queue: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>>,
     queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
     keys: Vec<controller_runtime.RequestKey>, after_ms: u64 }
 
 impl controller_runtime.Reconciler for Schedule {}
 impl controller_runtime.Managed for Schedule {
     fn request_queue(r: Schedule, call: controller_runtime.RequestQueueCall) -> controller_runtime.RequestQueueReply {
+        if r.priority_queue is .Some(q) { return call.use_priority_queue(q) }
         if r.queue is .Some(q) { return call.use_queue(q) }
         controller_runtime.RequestQueueReply.disabled()
     }
@@ -78,15 +80,21 @@ pub fn run(args: Vec<str>, start: u64)
             if args[i] == "--concurrent-queue=requests" {
                 let queue = controller_runtime.workqueue.ConcurrentQueue.new<controller_runtime.RequestKey>()
                 defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
-                return run_with_queue(args, start, .Some(queue))?
+                return run_with_queue(args, start, .Some(queue), .None)?
+            }
+            if args[i] == "--concurrent-priority-queue=requests" {
+                let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<controller_runtime.RequestKey>()
+                defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+                return run_with_queue(args, start, .None, .Some(queue))?
             }
         }
     }
-    run_with_queue(args, start, .None)?
+    run_with_queue(args, start, .None, .None)?
 }
 
 priv fn run_with_queue(args: Vec<str>, start: u64,
-    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>)
+    queue: Option<view controller_runtime.workqueue.ConcurrentQueue<controller_runtime.RequestKey>>,
+    priority_queue: Option<view controller_runtime.workqueue.ConcurrentPriorityQueue<controller_runtime.RequestKey>>)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
     fails { controller_runtime.Error, std.sys.IoError } {
     if args.len() < start + 4 || args[start + 3].is_empty() {
@@ -108,7 +116,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     let static_bypass = false
     let bypass: Option<controller_runtime.Resource> = .None
     let concurrent = false
-    let schedule = Schedule { queue, keys: Vec.new<controller_runtime.RequestKey>(), after_ms: 0 }
+    let schedule = Schedule { queue, priority_queue, keys: Vec.new<controller_runtime.RequestKey>(), after_ms: 0 }
     let seen = Map.new<str, bool>()
     let filters = controller_runtime.EventFilters {}
     let flags = Vec.new<str>()
@@ -138,13 +146,17 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
             continue
         }
         let opt = std.text.split_once(arg, "=") ?? fail controller_runtime.Error { message: "invalid requests flag" }
-        if queue.is_some() && (opt.before.starts_with("--retry-") || opt.before == "--max-attempts") {
+        if (queue.is_some() || priority_queue.is_some()) && (opt.before.starts_with("--retry-") || opt.before == "--max-attempts") {
             fail controller_runtime.Error { message: "concurrent queues own retries" }
         }
         match opt.before {
-            "--concurrent-queue" => {
-                if concurrent || opt.after != "requests" { fail controller_runtime.Error { message: "expected a single --concurrent-queue=requests" } }
+            "--concurrent-queue" | "--concurrent-priority-queue" => {
+                if concurrent || opt.after != "requests" { fail controller_runtime.Error { message: "expected a single concurrent queue for requests" } }
                 concurrent = true
+            },
+            "--priority-annotation" => {
+                if priority_queue.is_none() { fail controller_runtime.Error { message: "requests priority annotation requires a concurrent priority queue" } }
+                flags.push(arg.clone())
             },
             "--bypass-cache" | "--bypass-static-cache" => {
                 static_bypass = opt.before == "--bypass-static-cache"

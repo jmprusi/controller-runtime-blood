@@ -27,6 +27,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--provided-watch" { return provided_watch()? }
     if args.len() == 1 && args[0] == "--operation-actions" { return operation_actions()? }
     if args.len() == 1 && args[0] == "--operation-interceptor" { return operation_interceptor()? }
+    if args.len() == 1 && args[0] == "--fake-generated" { return fake_generated(body)? }
     if args.len() == 1 && args[0] == "--fake-strategic-replace" { return fake_strategic_replace()? }
     if args.len() == 1 && args[0] == "--concurrent-driver" { return concurrent_driver()? }
     if args.len() == 1 && args[0] == "--encode-protobuf" { return encode_protobuf(body)? }

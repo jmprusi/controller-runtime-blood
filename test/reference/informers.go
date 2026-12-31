@@ -336,9 +336,9 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 	}
 	q := workQueue{metrics: r.metrics, options: r.options}
 	var stopConcurrent func()
-	if entry != nil && entry.policy.NewConcurrentQueue != nil {
+	if entry != nil && entry.policy.hasConcurrentQueue() {
 		var err error
-		stopConcurrent, err = q.installConcurrent(ctx, entry.name, entry.policy.NewConcurrentQueue)
+		stopConcurrent, err = q.installConcurrent(ctx, entry.name, q.concurrentFactory(entry.policy))
 		if err != nil {
 			return err
 		}

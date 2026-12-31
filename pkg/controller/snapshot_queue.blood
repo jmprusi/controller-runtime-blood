@@ -35,7 +35,7 @@ priv fn current_snapshot(snapshots: SnapshotQueue, pool: Pool, key: RequestKey) 
     snapshots.feeds.stores[slot].with { mut store => store.objects.get_cloned(name) }
 }
 
-priv fn snapshot_job<M: Managed>(snapshots: SnapshotQueue, pool: Pool, managed: M, name: str) -> Option<Job> from {} {
+priv fn snapshot_job<M: Managed>(snapshots: SnapshotQueue, pool: Pool, managed: M, name: str, priority: i32) -> Option<Job> from {} {
     let .Some(permit) = snapshots.pending.with { mut permits => permits.remove(name) } else { return .None }
     let .Ok(key) = try pool.config.resource.request_key(name) else { reject_request(pool); return .None }
     let policy = managed.predicate()
@@ -47,12 +47,12 @@ priv fn snapshot_job<M: Managed>(snapshots: SnapshotQueue, pool: Pool, managed: 
             // The queue's earliest timer may precede the current verification.
             if schedule_snapshot(snapshots, name, move permit) {
                 let delay = left.saturating_add(999_999) / 1_000_000
-                let _ = managed.request_queue(RequestQueueCall { action: .After { key, delay } })
+                let _ = managed.request_queue(RequestQueueCall { action: .After { key, delay }, priority })
             }
             return .None
         }
-        if permit.live { return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: .None }) }
-        return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: move current })
+        if permit.live { return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: .None, priority }) }
+        return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: move current, priority })
     }
     let _ = managed.request_queue(RequestQueueCall { action: .Forget { key } })
     .None
@@ -75,12 +75,12 @@ priv fn complete_snapshot<M: Managed>(snapshots: SnapshotQueue, pool: Pool, mana
                     std.sync.wait_clock_ns().saturating_add(delay.saturating_mul(1_000_000))
                 } else { 0u64 }
                 if schedule_snapshot(snapshots, job.name, SnapshotPermit { uid: job.uid.clone(), live: true, due }) {
-                    complete_request(pool, managed, job.name, outcome)
+                    complete_request(pool, managed, job.name, job.priority, outcome)
                     return
                 }
             }
         }
     }
     // Success, a superseded retry, and an isolated failure end this attempt.
-    complete_request(pool, managed, job.name, .Done)
+    complete_request(pool, managed, job.name, job.priority, .Done)
 }

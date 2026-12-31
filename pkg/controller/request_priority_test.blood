@@ -1,0 +1,64 @@
+namespace controller_runtime
+
+@derive(Copy)
+priv struct RankedRequests {
+    queue: view controller_runtime.workqueue.ConcurrentPriorityQueue<RequestKey>,
+}
+
+impl Managed for RankedRequests {
+    fn predicate(r: RankedRequests) -> Predicate {
+        let p = Predicate.operator(|_obj| true)
+        p.priority = .Some(|_obj| 73)
+        p
+    }
+    fn request_queue(r: RankedRequests, call: RequestQueueCall) -> RequestQueueReply {
+        call.use_priority_queue(r.queue)
+    }
+}
+impl Reconciler for RankedRequests {}
+
+test "concurrent priority dispatch preserves receipts and honors successful requeue overrides" {
+    let queue = controller_runtime.workqueue.ConcurrentPriorityQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move queue)
+    let policy = RankedRequests { queue }
+    let config = sync_registration()
+    config.priority_annotation = "rank"
+    config.concurrent_requests = check_request_queue(policy, config, policy.predicate())?
+    let lifecycle = new_lifecycle(1)
+    let active = std.sync.Mutex.new(Map.new<str, bool>())
+    defer release_interrupted(policy, config.resource, move active)
+    let pool = Pool {
+        observer: Observer { lifecycle, id: 0 }, config, limit: 1, receipts: .Some(active),
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(1),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    std.sync.Channel.close(pool.jobs)
+    let src = Source {
+        concurrent: true, priority_annotation: "rank", initial: true, keyed: true,
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+        cached: true, watching: true, store: ObjectStore.new("dev", false), policy: policy.predicate(),
+    }
+    defer discard_dispatcher(move src)
+    observe(mut src, reader_item("row", "1", "null"))?
+    flush_requests(policy, mut src, config.resource)?
+    let key = RequestKey { ns: "dev", name: "row" }
+    for i in 0..5 {
+        let .Some(job) = next_job(pool, policy) else { assert false; break }
+        assert job.name == "row"
+        if i < 2 { assert job.priority == 73 }
+        else if i == 2 { assert job.priority == -4 }
+        else { assert job.priority == 0 }
+        let outcome = match i {
+            0 => Outcome.Retry { code: 409, floor_ms: 60_000, expected: "" },
+            1 => scheduled_result("", 0, true, .Some(-4)),
+            2 => scheduled_result("", 1, false, .Some(0)),
+            3 => scheduled_result("", 1, false, .None),
+            _ => Outcome.Done,
+        }
+        complete_request(pool, policy, job.name, job.priority, outcome)
+        if i < 2 { assert queue.num_requeues(key) == i + 1 }
+        else { assert queue.num_requeues(key) == 0 }
+    }
+    assert queue.len() == 0 && !queue.done(key)
+}

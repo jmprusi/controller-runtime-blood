@@ -10,14 +10,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,472 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 981 | Native tests with the verdict cache disabled |
-| [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 138 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 622 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Shared contract](../test/conformance/) | 4,514 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 991 | Native tests with the verdict cache disabled |
+| [Isolated queue package](../pkg/workqueue/) | 56 | Queue tests rerun with no client or transport packages present |
+| [Extracted SDK](../scripts/test-package.sh) | 142 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 624 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 278 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Last full local API server run | 532 | 529 Kubernetes cases including 40 protobuf checks, plus two queue checks and a certificate check |
+| Examples and offline integration | 306 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Last full local API server run | 545 | 542 Kubernetes cases including 40 protobuf checks, plus two queue checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -123,7 +123,7 @@ nor client needs curl at runtime.
 | `make test-runnables` | Check background tasks, standby behavior, failure and cancellation |
 | `make test-timeout` | Interrupt stalled reconciles and verify other keys, watches, retries and metrics |
 | `make test-queue` | Compare manager queue behavior, including concurrent request and snapshot workers, coalescing and UID checks |
-| `make test-typed-queue` | Compare object queues, typed factories, concurrent worker shutdown, retries and source backpressure |
+| `make test-typed-queue` | Compare object queues, typed factories, concurrent priority, worker shutdown, retries and source backpressure |
 | `make test-provided-watch` | Supply typed and direct watch events over a channel and check cancellation and terminal errors |
 | `make test-provided-logs` | Supply binary Pod logs, check bounded output, filtering and cancellation |
 | `make test-application-metrics` | Compare application counters, gauges and histograms with the Go Prometheus client |
@@ -197,7 +197,7 @@ nor client needs curl at runtime.
 | `make test-streaming` | Verify collection versions, initial events, cache startup, stream continuation and fallback |
 | `make bench-live` | Compare upstream Go and the Blood operator on a disposable Kubernetes API server, then write [measurements and a graph](../benchmarks/LIVE.md) |
 | `make bench-report` | Regenerate the Go and Blood tables and chart from a fresh run |
-| `make test-queue` | Check worker limits, deduplication and retry timing with built-in and concurrent queues |
+| `make test-queue` | Check worker limits, deduplication, priority and retry timing with built-in and concurrent queues |
 | `make test-cache` | Check cached reads, event filtering and conflict recovery in both binaries |
 
 The suite starts loopback HTTP and HTTPS fixtures on ephemeral ports with

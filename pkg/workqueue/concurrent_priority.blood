@@ -1,0 +1,204 @@
+namespace controller_runtime.workqueue
+
+/// One offer. If both delay and rate limiting are specified the shorter
+/// positive delay wins. Priority is signed and larger values run first.
+@derive(Copy)
+pub struct AddOpts {
+    pub priority: i32 = 0,
+    pub after_ms: u64 = 0,
+    pub rate_limited: bool = false,
+}
+
+/// A receipt's priority belongs to this attempt, never to its key identity.
+pub struct PriorityItem<K> { pub key: K, pub priority: i32 }
+
+/// Concurrent producers, interruptible workers, and one pending offer per
+/// key. A fresh event may preempt a delay. A successful get must be balanced
+/// with done, even if shutdown races the worker.
+pub struct ConcurrentPriorityQueue<K> {
+    priv state: std.sync.Mutex<PriorityState<K>>,
+}
+
+priv linear struct PriorityState<K> {
+    ready: PriorityHeap<K>,
+    waiting: PriorityHeap<K>,
+    active: Map<K, bool>,
+    dirty: Map<K, Rank>,
+    sequence: u64 = 0,
+    counts: Map<K, u64>,
+    bucket: RetryBucket = RetryBucket {},
+    policy: RetryPolicy,
+    stopped: bool = false,
+    changed: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+/// Match controller-runtime's priorityqueue.New per-key exponential
+/// limiter, starting at 5 ms, with a ceiling of 1000 seconds.
+pub fn ConcurrentPriorityQueue.new<K: Eq + std.Hash + ConcurrentKey + std.Portable>() -> ConcurrentPriorityQueue<K> {
+    ConcurrentPriorityQueue.with_policy<K>(RetryPolicy { base_ms: 5, max_ms: 1_000_000, attempts: 0 })
+}
+
+/// Optional application backoff and retry bucket. Like ConcurrentQueue,
+/// scheduling does not enforce an attempt limit.
+pub fn ConcurrentPriorityQueue.with_policy<K: Eq + std.Hash + ConcurrentKey + std.Portable>(policy: RetryPolicy)
+    -> ConcurrentPriorityQueue<K> {
+    let state = PriorityState {
+        ready: priority_heap<K>(), waiting: priority_heap<K>(),
+        active: Map.new<K, bool>(), dirty: Map.new<K, Rank>(), counts: Map.new<K, u64>(),
+        changed: std.sync.Shared.new(std.sync.WaitFlag.new()), policy,
+    }
+    ConcurrentPriorityQueue { state: std.sync.Mutex.new(move state) }
+}
+
+/// Release storage after all producers and workers have joined.
+pub fn ConcurrentPriorityQueue.close<K: std.Portable>(move q: ConcurrentPriorityQueue<K>) {
+    let ConcurrentPriorityQueue { state } = move q
+    let PriorityState { changed, .. } = std.sync.Mutex.into_inner(move state)
+    release_change(move changed)
+}
+
+priv fn notify_priority<K>(mut s: PriorityState<K>) {
+    if s.changed.strong_count() <= 1 { return }
+    let old = std.mem.replace(mut s.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    old.with { f => f.notify_all() }
+    release_change(move old)
+}
+
+// A locked key keeps its exact FIFO position, but cannot obstruct a lower
+// priority peer. Move its rank into the dispatchable heap only on Done.
+priv fn ready_priority<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>, key: K, rank: Rank) {
+    if s.active.contains(key) {
+        s.dirty.insert(key.owned_key(), rank)
+    } else {
+        rank_push(mut s.ready, key, rank)
+        notify_priority(mut s)
+    }
+}
+
+// Mature lazily at every observable transition. A waiter parks until the
+// earliest deadline or a queue notification. No per-key tasks or timers.
+priv fn mature_priority<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>, now: u64) {
+    while !s.waiting.rows.is_empty() && s.waiting.rows[0].rank.due <= now {
+        let .Some(item) = rank_remove(mut s.waiting, 0) else { break }
+        s.sequence += 1
+        let rank = Rank { due: 0, priority: item.rank.priority, sequence: s.sequence }
+        ready_priority(mut s, item.key, rank)
+    }
+}
+
+priv fn priority_offer<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>, key: K, opts: AddOpts, now: u64) {
+    if s.stopped { return }
+    mature_priority(mut s, now)
+    let delay = opts.after_ms.saturating_mul(1_000_000)
+    if opts.rate_limited {
+        let n = s.counts.lookup(key) ?? 0
+        s.counts.insert(key.owned_key(), n.saturating_add(1))
+        let backoff = retry_backoff_ms(s.policy, n).saturating_mul(1_000_000)
+        let limit = std.num.max(backoff, reserve_retry(mut s.bucket, now, s.policy))
+        if delay == 0 || limit < delay { delay = limit }
+    }
+    let due = if delay == 0 { 0u64 } else { now.saturating_add(delay) }
+    // A promotion joins the end of the higher class. Lower offers never
+    // change the existing priority or its age, even when removing a delay.
+    if s.ready.positions.lookup(key) is .Some(i) {
+        if opts.priority > s.ready.rows[i].rank.priority {
+            s.sequence += 1
+            s.ready.rows[i].rank = Rank { due: 0, priority: opts.priority, sequence: s.sequence }
+            rank_up(mut s.ready, i)
+        }
+        return
+    }
+    if s.dirty.lookup(key) is .Some(old) {
+        if opts.priority > old.priority {
+            s.sequence += 1
+            s.dirty.insert(key.owned_key(), Rank { due: 0, priority: opts.priority, sequence: s.sequence })
+        }
+        return
+    }
+    let rank = Rank { due, priority: opts.priority, sequence: 0 }
+    if s.waiting.positions.lookup(key) is .Some(i) {
+        let old = s.waiting.rows[i].rank
+        if opts.priority <= old.priority && due >= old.due { return }
+        rank.due = std.num.min(due, old.due)
+        if opts.priority <= old.priority {
+            rank.priority = old.priority
+            rank.sequence = old.sequence
+        }
+        let _ = rank_remove(mut s.waiting, i)
+    }
+    if rank.sequence == 0 {
+        s.sequence += 1
+        rank.sequence = s.sequence
+    }
+    if rank.due == 0 {
+        ready_priority(mut s, key, rank)
+    } else {
+        rank_push(mut s.waiting, key, rank)
+        if rank.due == s.waiting.rows[0].rank.due { notify_priority(mut s) }
+    }
+}
+
+/// Merge by maximum priority and earliest ready time.
+pub fn ConcurrentPriorityQueue.add_with_opts<K: Eq + std.Hash + ConcurrentKey + std.Portable>(
+    q: ConcurrentPriorityQueue<K>, key: K, opts: AddOpts) {
+    q.state.with { mut s => priority_offer(mut s, key, opts, std.sync.wait_clock_ns()) }
+}
+
+/// Number ready, including a dirty offer waiting for its key's Done.
+pub fn ConcurrentPriorityQueue.len<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentPriorityQueue<K>) -> u64 {
+    q.state.with { mut s =>
+        if !s.stopped { mature_priority(mut s, std.sync.wait_clock_ns()) }
+        s.ready.rows.len() + s.dirty.len()
+    }
+}
+
+priv fn priority_next<K: Eq + std.Hash + ConcurrentKey>(mut s: PriorityState<K>) -> NextKey<PriorityItem<K>> from {} {
+    if s.stopped { return NextKey {} }
+    mature_priority(mut s, std.sync.wait_clock_ns())
+    if rank_remove(mut s.ready, 0) is .Some(item) {
+        s.active.insert(item.key.owned_key(), true)
+        return NextKey { key: .Some(PriorityItem { key: item.key.owned_key(), priority: item.rank.priority }) }
+    }
+    let deadline: Option<u64> = if s.waiting.rows.is_empty() { .None } else { .Some(s.waiting.rows[0].rank.due) }
+    NextKey { signal: .Some(s.changed.share()), deadline }
+}
+
+/// Block until ready, cancelled or shut down. Shutdown interrupts all
+/// waiting workers and prevents dispatch of outstanding items.
+pub fn ConcurrentPriorityQueue.get_with_priority<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentPriorityQueue<K>)
+    -> Option<PriorityItem<K>> from {} fails { std.tasks.Cancelled } {
+    loop {
+        let NextKey { key, signal, deadline } = q.state.with { mut s => priority_next(mut s) }
+        let .Some(change) = move signal else { return move key }
+        park_queue(move change, deadline)?
+    }
+}
+
+pub fn ConcurrentPriorityQueue.done<K: Eq + std.Hash + ConcurrentKey + std.Portable>(q: ConcurrentPriorityQueue<K>, key: K) -> bool {
+    q.state.with { mut s =>
+        if !s.active.contains(key) { return false }
+        if !s.stopped { mature_priority(mut s, std.sync.wait_clock_ns()) }
+        let _ = s.active.remove(key)
+        if s.dirty.remove(key) is .Some(rank) && !s.stopped { ready_priority(mut s, key, rank) }
+        true
+    }
+}
+
+pub fn ConcurrentPriorityQueue.num_requeues<K: Eq + std.Hash + std.Portable>(q: ConcurrentPriorityQueue<K>, key: K) -> u64 {
+    q.state.with { mut s => s.counts.lookup(key) ?? 0 }
+}
+
+pub fn ConcurrentPriorityQueue.forget<K: Eq + std.Hash + std.Portable>(q: ConcurrentPriorityQueue<K>, key: K) {
+    q.state.with { mut s => let _ = s.counts.remove(key) }
+}
+
+pub fn ConcurrentPriorityQueue.shutting_down<K: std.Portable>(q: ConcurrentPriorityQueue<K>) -> bool {
+    q.state.with { mut s => s.stopped }
+}
+
+pub fn ConcurrentPriorityQueue.shut_down<K: std.Portable>(q: ConcurrentPriorityQueue<K>) {
+    q.state.with { mut s =>
+        s.stopped = true
+        notify_priority(mut s)
+    }
+}

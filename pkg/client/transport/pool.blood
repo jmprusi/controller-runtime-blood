@@ -2,7 +2,13 @@ namespace controller_runtime
 
 // Workers exchange owned messages with a single queue owner. Only that owner
 // mutates key states, dispatches jobs, or advances retry deadlines.
-priv enum Outcome { Done, Poll { expected: str }, Requeue { delay: u64, expected: str }, Retry { code: u64, floor_ms: u64, expected: str }, Failed { error: Error } }
+priv enum Outcome {
+    Done,
+    Poll { expected: str, priority: Option<i32> },
+    Requeue { delay: u64, expected: str, priority: Option<i32> },
+    Retry { code: u64, floor_ms: u64, expected: str },
+    Failed { error: Error },
+}
 priv struct Completion { name: str, uid: str, outcome: Outcome }
 priv struct Pool {
     receipts: Option<view std.sync.Mutex<Map<str, bool>>> = .None,
@@ -131,7 +137,7 @@ priv fn report_attempt<M: Managed>(pool: Pool, managed: M, move job: Job, move o
     if pool.config.concurrent_requests {
         if pool.snapshots is .Some(snapshots) {
             complete_snapshot(snapshots, pool, managed, job, outcome)
-        } else { complete_request(pool, managed, job.name, outcome) }
+        } else { complete_request(pool, managed, job.name, job.priority, outcome) }
         return
     }
     let _ = pool.results.send(Completion { name: job.name, uid: job.uid, outcome })
@@ -196,11 +202,11 @@ priv fn complete(mut src: Source, move result: Completion, observer: Observer) n
     let Completion { name, uid, outcome } = move result
     match outcome {
         .Done => { if !src.queue.finish(name) { fail Error { message: "unexpected worker result for $name" } } },
-        .Requeue { delay, expected } => {
+        .Requeue { delay, expected, .. } => {
             if !src.queue.finish_after(name, std.sys.Clock.now(), delay) { fail Error { message: "unexpected worker result for $name" } }
             if !expected.is_empty() && src.queue.is_requeue(name) { src.live.insert(name, expected) }
         },
-        .Poll { expected } => {
+        .Poll { expected, .. } => {
             if !src.watching {
                 let _ = src.queue.finish(name)
                 fail Error { message: "rate-limited Requeue requires a watch" }

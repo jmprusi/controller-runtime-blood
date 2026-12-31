@@ -1,0 +1,94 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct GeneratedInput {
+    name: str, prefix: str, typed: bool, dry: bool, rejects: u64, reason: str,
+}
+
+@derive(std.Json)
+priv struct GeneratedTrace {
+    calls: Vec<str> = [],
+    reason: str = "",
+    created: Option<CreateConfigMap> = .None,
+    loaded: Option<CreateConfigMap> = .None,
+    event: Option<CreateConfigMap> = .None,
+    @std.Json(rename: "type") event_type: str = "",
+    items: Vec<CreateConfigMap> = [],
+}
+
+priv fn generated_create(mut api: controller_runtime.ApiClient, target: controller_runtime.Resource, input: GeneratedInput)
+    -> str from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let desired = CreateConfigMap {}
+    desired.data.insert("value", "kept")
+    if input.typed {
+        let options = controller_runtime.CreateOptions { generate_name: input.prefix.clone() }
+        let created = api.create_typed(target.typed<CreateConfigMap>()?, input.name, desired, options)?
+        return std.json.encode(created.value)
+    }
+    desired.metadata = .Some(CreateMapMetadata { name: input.name.clone(), prefix: input.prefix.clone(), ns: "dev" })
+    let op = controller_runtime.Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "create", dry_run: input.dry }
+    api.execute(op, std.json.encode(desired))?
+}
+
+priv fn generated_trace(fake: controller_runtime.ApiFake, input: GeneratedInput)
+    -> GeneratedTrace from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let watch = fake.watch(target)?
+    defer controller_runtime.FakeWatch.close(move watch)
+    let writer = fake.client()
+    defer controller_runtime.ApiClient.close(move writer)
+    let reader = fake.client()
+    defer controller_runtime.ApiClient.close(move reader)
+    let trace = GeneratedTrace {}
+    let created = try {
+        generated_create(mut writer, target, input)?
+    } catch {
+        controller_runtime.Error { reason, .. } => { trace.reason = reason.clone(); "" },
+        e => fail e,
+    }
+    if !created.is_empty() {
+        let value = std.json.decode<CreateConfigMap>(created)?
+        let .Some(meta) = value.metadata else { fail controller_runtime.Error { message: "missing generated metadata" } }
+        let get = controller_runtime.Operation { version: "v1", kind: "ConfigMap", ns: "dev", verb: "get", name: meta.name.clone() }
+        trace.loaded = .Some(std.json.decode<CreateConfigMap>(reader.execute(get, "")?)?)
+        trace.created = .Some(move value)
+    }
+    let list = reader.list_objects(target, controller_runtime.ListOptions {})?
+    for row in list.items { trace.items.push(std.json.decode<CreateConfigMap>(row.raw)?) }
+    if watch.try_next()? is .Some(notice) {
+        trace.event_type = notice.event_type.clone()
+        trace.event = .Some(std.json.decode<CreateConfigMap>(notice.object.raw)?)
+    }
+    if watch.try_next()?.is_some() { fail controller_runtime.Error { message: "extra create event" } }
+    move trace
+}
+
+priv fn fake_generated(body: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<GeneratedInput>(body)?
+    let descriptor = controller_runtime.SchemeType { version: "v1", kind: "ConfigMap", namespaced: true }
+    let item = controller_runtime.FakeResource { descriptor, plural: "configmaps" }
+    let calls = std.sync.Mutex.new(Vec.new<str>())
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    let outcome = controller_runtime.ApiFake.with_object_tracker<Option<GeneratedTrace>>([move item],
+        controller_runtime.FakeRows {}, { mut storage, req =>
+            if req.verb is .Create {
+                let count = calls.with { mut seq => seq.push(req.key.name.clone()); seq.len() }
+                if count <= input.rejects {
+                    let reason = if input.reason.is_empty() { "AlreadyExists" } else { input.reason.clone() }
+                    let code = if reason == "Forbidden" { 403u64 } else { 409u64 }
+                    return .Err(controller_runtime.Error { message: "injected rejection", code, reason })
+                }
+            }
+            storage.delegate(req)
+        }) { fake =>
+            let result: Option<GeneratedTrace> = try generated_trace(fake, input)
+            move result
+        }?
+    let .Some(trace) = move outcome else { fail controller_runtime.Error { message: "generated create fixture failed" } }
+    trace.calls = calls.with { mut seq => seq.clone() }
+    std.sys.Stdio.write_out(std.json.encode(trace))?
+}

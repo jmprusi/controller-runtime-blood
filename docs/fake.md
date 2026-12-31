@@ -70,6 +70,28 @@ stale updates and independent concurrent writers. The
 of the same revision. The tracker performs the revision check and mutation
 under one lock so only one update can succeed.
 
+### Create objects with generated names
+
+For a raw create, omit `metadata.name` and set `metadata.generateName` to
+a DNS-style prefix such as `"worker-"`. For `api.create_typed`, pass an
+empty name and `CreateOptions { generate_name: "worker-" }`. Use the
+returned name for later reads. Typed prefixes can be up to 58 bytes.
+A raw create keeps the original prefix in metadata and uses its first
+58 bytes for the generated name.
+
+The fake adds a deterministic five-character suffix from a counter shared
+by all clients using that store. An explicit name takes precedence on
+a raw create. A generated create tries up to seven candidates on
+`AlreadyExists`. Other errors return immediately. Collisions consume no
+resource versions and publish no watch events.
+
+The upstream fake treats dry-run creation as a no-op. The Blood fake
+also stores nothing and returns no object. A typed create needs an object
+with a UID, so it returns an error on this empty response. Use a raw
+operation to test a fake dry run or [envtest](envtest.md) to check
+a server-generated preview. See the [paired comparison](../test/integration/fake_generated_test.go)
+and [native tests](../pkg/client/fake/api_fake_generated_test.blood).
+
 ### Choose generation behavior
 
 The fake normally sets `metadata.generation` to 1 for a new object with a

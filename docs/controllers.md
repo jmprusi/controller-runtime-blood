@@ -538,12 +538,42 @@ deadlines, deletions, replacement and retries. The [local API test](../test/inte
 holds a PATCH while an independent key finishes and two edits coalesce.
 
 The queue owns capacity, duplicate suppression, delayed work and retry
-history. It receives no priority or server retry floor. Leave controller
-retry, queue, priority and reconcile-rate settings at their defaults.
+history. Leave controller retry, storage and reconcile-rate settings at
+their defaults. The FIFO path rejects priority flags. Neither concurrent
+driver applies a server retry floor.
 [Periodic resync](#periodic-reconciliation), attempt deadlines and
 reconcile metrics still work. Supply queue metrics in the
 driver if needed. The [shared tests](../test/conformance/concurrent_queue_test.go)
 cover cancellation, duplicate offers, retries and startup validation.
+
+### Prioritize concurrent work
+
+Use `--concurrent-priority-queue=NAME` on a watched request or snapshot
+controller. For example, give urgent resources an integer annotation and
+run the [request example](../examples/requests/README.md).
+
+```sh
+.build/requests 8001 v1 Pod dev --watch --workers=2 \
+  --concurrent-priority-queue=requests --priority-annotation=ops.example/priority
+```
+
+Larger priorities run first. A promotion joins the end of the new class.
+A second offer keeps the higher priority and the earlier ready time, so
+a new event can wake a delayed key. An in-flight key still has one owner.
+Its next attempt waits for that owner to finish. Running workers are never
+preempted.
+
+Use a `ConcurrentPriorityQueue<controller_runtime.RequestKey>` for the
+policy's queue and forward each request with `call.use_priority_queue(r.queue)`.
+The controller passes the dispatched priority to the callback. Errors
+keep that priority for retry. A successful requeue can override it with
+`ReconcileResult.priority`, including an explicit `.Some(0)`. An absent
+override keeps the priority. This override only affects the concurrent
+priority driver.
+
+See the [workqueue API](../pkg/workqueue/README.md#concurrent-priority-queue),
+[upstream timing comparison](../test/integration/concurrent_priority_test.go)
+and [shared host tests](../test/conformance/concurrent_priority_test.go).
 
 ### Reusing the queue
 

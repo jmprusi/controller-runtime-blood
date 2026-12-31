@@ -103,7 +103,7 @@ test "primary concurrent queue rejects out of scope keys and releases every reje
     for ns in ["dev", "qa"] { queue.add(RequestKey { ns: ns.clone(), name: "same" }) }
     assert next_job(pool, policy) is .Some(job) && job.name == "dev/same"
     assert next_job(pool, policy) is .Some(job) && job.name == "qa/same"
-    complete_request(pool, policy, "dev/same", .Done)
+    complete_request(pool, policy, "dev/same", 0, .Done)
     release_interrupted(policy, config.resource, move active)
     assert takes.load(.Acquire) == 4 && dones.load(.Acquire) == 4
 }

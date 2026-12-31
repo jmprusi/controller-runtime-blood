@@ -159,7 +159,7 @@ priv fn drain_dynamic(mut src: Source, reader: CacheReader, updates: std.sync.Ch
             let priority = source_priority(src, item)
             if src.concurrent {
                 if src.snapshots.is_some() { src.live.insert(name.clone(), move uid) }
-                src.offers.push(move name)
+                src.offers.push(RequestOffer { name, priority })
             }
             else {
                 src.queue.add_priority(name, priority)

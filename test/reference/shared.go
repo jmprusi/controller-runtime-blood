@@ -159,7 +159,7 @@ func (m Manager) startFeeds(ctx context.Context, bindings [][]*Binding, health *
 					sources = append(sources, source)
 				}
 				source := sources[i]
-				if entry.policy.readsCache() || (m.ReadYourWrites || entry.policy.NewConcurrentQueue != nil) && level == 0 {
+				if entry.policy.readsCache() || (m.ReadYourWrites || entry.policy.hasConcurrentQueue()) && level == 0 {
 					source.readable = true
 				}
 				for _, path := range entry.indexes[logical.resource] {
@@ -272,7 +272,7 @@ func (m Manager) startFeeds(ctx context.Context, bindings [][]*Binding, health *
 			// A plain annotation controller may write to a feed also
 			// consumed by another registration's cache reader. Concurrent
 			// workers also need synchronized access to the primary snapshot.
-			if m.ReadYourWrites || m.controllers[id].policy.NewConcurrentQueue != nil {
+			if m.ReadYourWrites || m.controllers[id].policy.hasConcurrentQueue() {
 				var stores []*readerStore
 				for _, source := range registered {
 					if source.level == 0 && source.store != nil {

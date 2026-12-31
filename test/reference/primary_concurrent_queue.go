@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"sync"
 	"time"
 
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -26,6 +28,71 @@ import (
 // logs, per-attempt timeouts and the worker limit still apply.
 type ConcurrentQueueFactory func(name string) workqueue.TypedRateLimitingInterface[client.ObjectKey]
 
+// ConcurrentPriorityQueueFactory has the same lifetime and concurrency
+// contract, but offers and receipts carry signed 32-bit priorities.
+type ConcurrentPriorityQueueFactory func(name string) priorityqueue.PriorityQueue[client.ObjectKey]
+
+func (c Controller) hasConcurrentQueue() bool {
+	return c.NewConcurrentQueue != nil || c.NewConcurrentPriorityQueue != nil
+}
+
+func (c *Controller) useConcurrentQueue(priority bool) {
+	if priority {
+		c.NewConcurrentPriorityQueue = func(string) priorityqueue.PriorityQueue[client.ObjectKey] {
+			// A borrowed queue owns its own instrumentation. Do not register
+			// global workqueue metrics on behalf of this manager.
+			return priorityqueue.New[client.ObjectKey]("")
+		}
+	} else {
+		c.NewConcurrentQueue = concurrentRequestFIFO
+	}
+}
+
+func (q *workQueue) concurrentFactory(c Controller) ConcurrentQueueFactory {
+	if factory := c.NewConcurrentPriorityQueue; factory != nil {
+		return func(name string) workqueue.TypedRateLimitingInterface[client.ObjectKey] {
+			q.concurrentPriority = factory(name)
+			return q.concurrentPriority
+		}
+	}
+	return c.NewConcurrentQueue
+}
+
+func (q *workQueue) concurrentOffer(key client.ObjectKey, priority int, delay time.Duration, retry bool) {
+	switch {
+	case q.concurrentPriority != nil:
+		q.concurrentPriority.AddWithOpts(priorityqueue.AddOpts{Priority: &priority, After: delay, RateLimited: retry}, key)
+	case retry:
+		q.concurrent.AddRateLimited(key)
+	case delay > 0:
+		q.concurrent.AddAfter(key, delay)
+	default:
+		q.concurrent.Add(key)
+	}
+}
+
+func (q *workQueue) concurrentGet() (client.ObjectKey, int, bool) {
+	if q.concurrentPriority != nil {
+		return q.concurrentPriority.GetWithPriority()
+	}
+	key, stopped := q.concurrent.Get()
+	return key, 0, stopped
+}
+
+// A successful requeue can replace this receipt's priority. On failures
+// the native API returns an error alone, so retain the receipt's priority.
+func (q *workQueue) requeuePriority(call *completion) (int, error) {
+	if q.concurrentPriority != nil && call.err == nil && call.result.Priority != nil &&
+		(call.result.Requeue || call.result.RequeueAfter > 0) {
+		p := *call.result.Priority
+		if p < math.MinInt32 || p > math.MaxInt32 {
+			return 0, errors.New("concurrent requeue priority out of range")
+		}
+		return p, nil
+	}
+	return int(call.priority), nil
+}
+
 func concurrentRequestFIFO(_ string) workqueue.TypedRateLimitingInterface[client.ObjectKey] {
 	return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey]())
 }
@@ -37,7 +104,7 @@ func validateConcurrentQueue(policy Controller, raw RunOptions, shared bool) err
 	if !shared || !raw.Cache || !raw.Watch {
 		return errors.New("concurrent queues require shared watched caches")
 	}
-	if raw.PriorityAnnotation != "" || raw.ReconcileQPS != 0 ||
+	if raw.PriorityAnnotation != "" && policy.NewConcurrentPriorityQueue == nil || raw.ReconcileQPS != 0 ||
 		raw.MaxAttempts != 0 || raw.RetryBase != 0 || raw.RetryMax != 0 || raw.RetryFastAttempts != 0 || raw.RetryQPS != 0 {
 		return errors.New("concurrent queues cannot use priority, dispatch rate, attempt or retry options")
 	}
@@ -112,12 +179,12 @@ func (q *workQueue) runConcurrentRequests(parent context.Context, s source, work
 	for range workers {
 		group.Go(func() {
 			for ctx.Err() == nil {
-				key, stopped := q.concurrent.Get()
+				key, priority, stopped := q.concurrentGet()
 				if stopped {
 					cancel(errConcurrentQueueStopped)
 					return
 				}
-				if err := q.concurrentAttempt(ctx, s, key, &running); err != nil {
+				if err := q.concurrentAttempt(ctx, s, key, priority, &running); err != nil {
 					cancel(err)
 					return
 				}
@@ -130,7 +197,7 @@ func (q *workQueue) runConcurrentRequests(parent context.Context, s source, work
 	return context.Cause(ctx)
 }
 
-func (q *workQueue) concurrentAttempt(ctx context.Context, s source, key client.ObjectKey, running *sync.Map) error {
+func (q *workQueue) concurrentAttempt(ctx context.Context, s source, key client.ObjectKey, priority int, running *sync.Map) error {
 	driver := q.concurrent
 	defer driver.Done(key) // including every successful Get racing cancellation
 	if ctx.Err() != nil {
@@ -138,6 +205,9 @@ func (q *workQueue) concurrentAttempt(ctx context.Context, s source, key client.
 	}
 	if driver.ShuttingDown() {
 		return errConcurrentQueueStopped
+	}
+	if priority < math.MinInt32 || priority > math.MaxInt32 {
+		return errors.New("concurrent queue returned invalid priority")
 	}
 	if !s.binding.resource.acceptsNamespace(key.Namespace) || !validObjectName(key.Name) {
 		return errors.New("concurrent queue returned invalid request key")
@@ -147,26 +217,30 @@ func (q *workQueue) concurrentAttempt(ctx context.Context, s source, key client.
 	}
 	defer running.Delete(key)
 	if q.snapshots != nil {
-		return q.snapshotAttempt(ctx, s, key)
+		return q.snapshotAttempt(ctx, s, key, int32(priority))
 	}
-	call := completion{key: key}
+	call := completion{key: key, priority: int32(priority)}
 	call.execute(ctx, s.prepare(key, false, ""), q.options.ReconciliationTimeout, q.metrics)
 	if ctx.Err() != nil || driver.ShuttingDown() {
 		return nil
+	}
+	priority, err := q.requeuePriority(&call)
+	if err != nil {
+		return err
 	}
 	switch {
 	case errors.Is(call.err, reconcile.TerminalError(nil)):
 		// controller-runtime leaves prior rate history intact on terminal errors.
 	case call.err != nil:
-		driver.AddRateLimited(key)
+		q.concurrentOffer(key, priority, 0, true)
 		if q.metrics != nil {
 			q.metrics.retries.Add(1)
 		}
 	case call.result.RequeueAfter > 0:
 		driver.Forget(key)
-		driver.AddAfter(key, call.result.RequeueAfter)
+		q.concurrentOffer(key, priority, call.result.RequeueAfter, false)
 	case call.result.Requeue:
-		driver.AddRateLimited(key)
+		q.concurrentOffer(key, priority, 0, true)
 	default:
 		driver.Forget(key)
 	}

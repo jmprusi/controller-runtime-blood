@@ -99,22 +99,67 @@ priv fn fake_store(mut store: FakeStore, key: FakeKey, move fields: Map<str, str
     api_response(if creating { 201 } else { 200 }, move raw, 0)
 }
 
+// Match the upstream fake's five-character suffix and 63-byte total name
+// bound without introducing an entropy requirement into detached test fakes.
+// The sequence advances on collisions independently of committed revisions.
+priv fn generated_fake_name(mut store: FakeStore, prefix: str) -> str from {} {
+    let alphabet = "bcdfghjklmnpqrstvwxz2456789"
+    let n = store.generated
+    let out = std.text.Builder.new()
+    out.push_str(prefix[..std.num.min(prefix.len(), 58)])
+    let space = 1u64
+    for _i in 0..5 {
+        let digit = n % alphabet.len()
+        out.push_str(alphabet[digit..digit+1])
+        n = n / alphabet.len()
+        space *= alphabet.len()
+    }
+    store.generated = (store.generated + 1) % space
+    std.text.Builder.finish(move out)
+}
+
 priv fn fake_create(mut store: FakeStore, target: FakeTarget, body: str) -> Response from {}
     fails { Error, std.json.Bad } {
     let key = target.key.clone()
-    let desc = store.resources[key.id]
-    if desc.descriptor.namespaced && key.ns.is_empty() { return fake_failure(405, "MethodNotAllowed") }
+    if store.resources[key.id].descriptor.namespaced && key.ns.is_empty() { return fake_failure(405, "MethodNotAllowed") }
     let meta = document(body)?.field("metadata")?
-    key.name = meta.field("name")?.as_str()?
-    if !object_name(key.name) || !meta.str_or("resourceVersion", "")?.is_empty() ||
-       meta.opt_field("deletionTimestamp")?.is_some() { return fake_failure(422, "Invalid") }
-    if load_tracker_rows(mut store, key) is .Some(err) { return move err }
-    if store.rows.contains(key) { return fake_failure(409, "AlreadyExists") }
+    if !meta.str_or("resourceVersion", "")?.is_empty() || meta.opt_field("deletionTimestamp")?.is_some() {
+        return fake_failure(422, "Invalid")
+    }
+    let prefix = ""
+    if meta.get_field("name")? is .Some(name) {
+        key.name = name.as_str()?
+        if !object_name(key.name) { return fake_failure(422, "Invalid") }
+    } else {
+        check_created_keys(meta, ["name", "namespace", "generateName", "uid", "resourceVersion"])?
+        prefix = meta.field("generateName")?.as_str()?
+        // Validate the entire prefix before truncating a known ASCII string.
+        if prefix.is_empty() || prefix.len() > 253 || prefix.ends_with(".") ||
+            (!valid_name(prefix, true) && !valid_name("${prefix}x", true)) {
+            return fake_failure(422, "Invalid")
+        }
+    }
+    let attempts = if prefix.is_empty() { 1u64 } else { 7u64 }
+    for _i in 0..attempts {
+        if !prefix.is_empty() { key.name = generated_fake_name(mut store, prefix) }
+        if load_tracker_rows(mut store, key) is .Some(err) { return move err }
+        if store.rows.contains(key) { continue }
+        let reply = fake_create_candidate(mut store, key, body, target.manager)?
+        if reply.http_code == 409 && !prefix.is_empty() &&
+            api_status(reply.body) is .Some(status) && status.reason == "AlreadyExists" { continue }
+        return move reply
+    }
+    fake_failure(409, "AlreadyExists")
+}
+
+priv fn fake_create_candidate(mut store: FakeStore, key: FakeKey, body: str, manager: str) -> Response from {}
+    fails { Error, std.json.Bad } {
+    let desc = store.resources[key.id]
     let fields = fake_fields(body)?
     if desc.status { let _ = fields.remove("status") }
     let metadata = fake_fields(fields.remove("metadata") ?? "{}")?
     let original = default_fake_spec(desc, mut fields, FAKE_DEFAULT_BUDGET)?
-    fake_store(mut store, key, move fields, move metadata, true, .None, target.manager, original)?
+    fake_store(mut store, key, move fields, move metadata, true, .None, manager, original)?
 }
 
 priv fn fake_conflict(check: std.json.Cursor, current: Metadata) -> bool fails { std.json.Bad } {

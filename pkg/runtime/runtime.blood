@@ -171,6 +171,10 @@ priv fn check_key(meta: Metadata, ns: str, legacy: bool) fails { Error } {
 /// Apply changes optimistically. A positive delay requests a new live read
 /// after success, including when there are no changes to apply.
 pub struct ReconcileResult {
+    /// With a concurrent priority queue, override the priority of a
+    /// successful poll or delayed requeue. None inherits this attempt's
+    /// priority. Failures inherit it too. Other queues ignore this field.
+    pub priority: Option<i32> = .None,
     pub changes: Vec<Annotation> = Vec.new<Annotation>(),
     pub requeue_after_ms: u64 = 0,
     /// Watch-only polling through the retry limiter. An explicit positive
@@ -252,19 +256,19 @@ priv fn operate(mut api: ApiClient, obj: Object, observer: Observer, policy: Pre
         err => fail err,
     }
     if !result.changes.is_empty() { fail Error { message: "operators cannot return annotation changes" } }
-    success_result(obj, result.requeue_after_ms, result.requeue)
+    scheduled_result(obj.metadata.uid, result.requeue_after_ms, result.requeue, result.priority)
 }
 
 priv fn apply<R: Reconciler>(mut api: ApiClient, binding: Binding, obj: Object, r: R, observer: Observer,
     operator: Option<Predicate>) -> Outcome
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Operator } fails { Error, std.sys.IoError, std.json.Bad } {
     if operator is .Some(policy) { return operate(mut api, obj, observer, policy)? }
-    let ReconcileResult { changes, requeue_after_ms, requeue } = if observer.reader is .Some(reader) {
+    let ReconcileResult { changes, requeue_after_ms, requeue, priority } = if observer.reader is .Some(reader) {
         let bound = CacheReader { root: .Some(obj), ..reader }
         defer unpin_dynamic(bound)
         r.reconcile_cached(obj, bound)?
     } else { r.reconcile(obj)? }
-    if changes.is_empty() { return success_result(obj, requeue_after_ms, requeue) }
+    if changes.is_empty() { return scheduled_result(obj.metadata.uid, requeue_after_ms, requeue, priority) }
     let body = merge_patch(obj.metadata, move changes)?
     let key = scope_key(binding.resource.ns, obj.metadata.ns, obj.metadata.name)
     let result = if observer.reader is .Some(cache) && !cache.feeds.progress.is_empty() && !binding.legacy {
@@ -277,16 +281,16 @@ priv fn apply<R: Reconciler>(mut api: ApiClient, binding: Binding, obj: Object, 
     if binding.legacy { let _ = decode_map(success(move result, obj.metadata.name)?)? }
     else { let _ = checked_body(move result)? }
     record_patch(observer, obj)
-    success_result(obj, requeue_after_ms, requeue)
+    scheduled_result(obj.metadata.uid, requeue_after_ms, requeue, priority)
 }
 
 priv fn success_result(obj: Object, delay: u64, requeue: bool) -> Outcome from {} {
-    scheduled_result(obj.metadata.uid, delay, requeue)
+    scheduled_result(obj.metadata.uid, delay, requeue, .None)
 }
 
-priv fn scheduled_result(uid: str, delay: u64, requeue: bool) -> Outcome from {} {
-    if delay > 0 { return .Requeue { delay, expected: uid.clone() } }
-    if requeue { return .Poll { expected: uid.clone() } }
+priv fn scheduled_result(uid: str, delay: u64, requeue: bool, priority: Option<i32>) -> Outcome from {} {
+    if delay > 0 { return .Requeue { delay, expected: uid.clone(), priority } }
+    if requeue { return .Poll { expected: uid.clone(), priority } }
     .Done
 }
 

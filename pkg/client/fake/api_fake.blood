@@ -41,6 +41,7 @@ priv linear struct FakeStore {
     rows: Map<FakeKey, str> = Map.new<FakeKey, str>(),
     owners: Map<FakeKey, Map<str, Vec<FakeFieldOwner>>> = Map.new<FakeKey, Map<str, Vec<FakeFieldOwner>>>(),
     revision: u64 = 0,
+    generated: u64 = 0,
     watchers: Vec<FakeSubscriber> = Vec.new_linear<FakeSubscriber>(),
     backend: Vec<FakeBackend> = Vec.new_linear<FakeBackend>(),
 }
@@ -48,7 +49,8 @@ priv linear struct FakeStore {
 /// Test-only object store shared by its clients. Each operation runs under
 /// one lock. No network, admission, GC or conversion. Spec defaults opt in.
 /// Supports GET, CREATE, UPDATE, merge PATCH, JSON Patch, optional strategic
-/// merge PATCH and DELETE.
+/// merge PATCH and DELETE. Anonymous POSTs use a deterministic name sequence
+/// shared by every session, with up to seven attempts on AlreadyExists.
 /// LIST and collection DELETE share label and indexed field requirements.
 /// Only opt-in apply produces a dry-run preview or tracks field ownership.
 /// Ordinary writes claim changed values independently from apply managers.

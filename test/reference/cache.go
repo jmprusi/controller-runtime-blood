@@ -146,6 +146,8 @@ func (s source) observeEvent(q *workQueue, event ObjectEvent) (bool, error) {
 			// It must never start work on an otherwise idle object.
 			if q.keys[key] != nil && s.accepts(cm) {
 				q.raise(key, s.priority(q, cm))
+			} else if q.concurrentPriority != nil && q.snapshots != nil && s.accepts(cm) {
+				q.raiseSnapshot(key, cm.UID, s.priority(q, cm))
 			}
 			return true, nil
 		}
@@ -169,6 +171,9 @@ func (s source) prepare(key client.ObjectKey, retry bool, uid types.UID) attempt
 		req := Request{Controller: name, Resource: resource, Name: key.Name, MetadataOnly: s.binding.metadataOnly}
 		return func(ctx context.Context) (reconcile.Result, error) {
 			current, reader := s.reader.attempt(ctx).forRequest(req)
+			if state, ok := ctx.Value(completionKey{}).(*completion); ok {
+				current.Priority = state.priority
+			}
 			if reader != nil && reader.dynamic != nil {
 				defer reader.releaseRequest()
 			}

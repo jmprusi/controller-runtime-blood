@@ -37,6 +37,17 @@ func (q *workQueue) offerObject(obj *Object, priority int32, live bool) {
 	q.addPriority(key, priority)
 }
 
+// A metadata-only change may promote a pending cached snapshot. It must
+// never create work for an idle key or accelerate a live retry.
+func (q *workQueue) raiseSnapshot(key client.ObjectKey, uid types.UID, priority int32) {
+	p := q.snapshots
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if next, ok := p.pending[key]; ok && next.uid == uid && !next.live {
+		q.addPriority(key, priority)
+	}
+}
+
 func (p *snapshotPermits) take(key client.ObjectKey) (snapshotPermit, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -75,7 +86,7 @@ func (s source) currentSnapshot(key client.ObjectKey) (*Object, error) {
 	return obj, nil
 }
 
-func (q *workQueue) snapshotAttempt(ctx context.Context, s source, key client.ObjectKey) error {
+func (q *workQueue) snapshotAttempt(ctx context.Context, s source, key client.ObjectKey, priority int32) error {
 	d := q.concurrent
 	permit, ok := q.snapshots.take(key)
 	if !ok {
@@ -93,7 +104,7 @@ func (q *workQueue) snapshotAttempt(ctx context.Context, s source, key client.Ob
 	// rule. Re-arm any later verification without issuing an early GET.
 	if left := time.Until(permit.due); left > 0 {
 		if q.snapshots.schedule(key, permit) {
-			d.AddAfter(key, left)
+			q.concurrentOffer(key, int(priority), left, false)
 		}
 		return nil
 	}
@@ -103,7 +114,7 @@ func (q *workQueue) snapshotAttempt(ctx context.Context, s source, key client.Ob
 		}
 		return s.apply(ctx, obj)
 	}
-	call := completion{key: key}
+	call := completion{key: key, priority: priority}
 	call.execute(ctx, run, q.options.ReconciliationTimeout, q.metrics)
 	if ctx.Err() != nil || d.ShuttingDown() {
 		return nil
@@ -127,15 +138,19 @@ func (q *workQueue) snapshotAttempt(ctx context.Context, s source, key client.Ob
 		d.Forget(key)
 		return nil
 	}
+	nextPriority, err := q.requeuePriority(&call)
+	if err != nil {
+		return err
+	}
 	retry := snapshotPermit{uid: permit.uid, live: true}
 	if call.err == nil && call.result.RequeueAfter > 0 {
 		d.Forget(key)
 		retry.due = time.Now().Add(call.result.RequeueAfter)
 		if q.snapshots.schedule(key, retry) {
-			d.AddAfter(key, call.result.RequeueAfter)
+			q.concurrentOffer(key, nextPriority, call.result.RequeueAfter, false)
 		}
 	} else if q.snapshots.schedule(key, retry) {
-		d.AddRateLimited(key)
+		q.concurrentOffer(key, nextPriority, 0, true)
 		if call.err != nil && q.metrics != nil {
 			q.metrics.retries.Add(1)
 		}

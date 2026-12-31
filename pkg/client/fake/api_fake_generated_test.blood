@@ -1,0 +1,93 @@
+namespace controller_runtime
+
+test "fake generated names skip occupied keys without consuming revisions or notifying twice" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let session = fake.tracker().session()
+    defer ApiFake.close(move session)
+    let first = fake_exchange(fake, "POST", POD_PATH, r#"{"metadata":{"name":"job-bbbbb"}}"#)?
+    assert first.code == 201
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    let body = r#"{"metadata":{"generateName":"job-"},"status":{"phase":"ignored"}}"#
+    let added = fake_exchange(session, "POST", POD_PATH, body)?
+    assert added.code == 201 && !added.body.contains("ignored")
+    let obj = expect_fake_event(watch, "ADDED", "dev", "job-cbbbb")?
+    assert obj.raw == added.body && obj.metadata.version == "2"
+    assert fake_exchange(session, "GET", "$POD_PATH/job-bbbbb", "")?.body == first.body
+    assert fake_exchange(fake, "POST", POD_PATH, body)?.code == 201
+    let another = expect_fake_event(watch, "ADDED", "dev", "job-dbbbb")?
+    assert another.metadata.uid != obj.metadata.uid && another.metadata.version == "3"
+    assert fake_exchange(session, "GET", "$POD_PATH/job-dbbbb", "")?.body == another.raw
+    assert watch.try_next()?.is_none()
+}
+
+test "fake generated names bound collision attempts and protect cluster objects" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let nodes = "/api/v1/nodes"
+    for suffix in ["bbbbb","cbbbb","dbbbb","fbbbb","gbbbb","hbbbb","jbbbb"] {
+        let body = "{\"metadata\":{\"name\":\"node-$suffix\"}}"
+        assert fake_exchange(fake, "POST", nodes, body)?.code == 201
+    }
+    let watch = fake.watch(Resource { version: "v1", kind: "Node" })?
+    defer FakeWatch.close(move watch)
+    let before = fake_exchange(fake, "GET", nodes, "")?
+    let body = r#"{"metadata":{"generateName":"node-"}}"#
+    let collision = fake_exchange(fake, "POST", nodes, body)?
+    assert collision.code == 409 && collision.body.contains("AlreadyExists")
+    assert watch.try_next()?.is_none() && fake_exchange(fake, "GET", nodes, "")?.body == before.body
+    assert fake_exchange(fake, "POST", nodes, body)?.code == 201
+    let added = expect_fake_event(watch, "ADDED", "", "node-kbbbb")?
+    assert added.metadata.version == "8" && watch.try_next()?.is_none()
+}
+
+test "fake generated names reject malformed prefixes and reserved create state before writes" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    for meta in [
+        r#"{}"#, r#"{"generateName":""}"#, r#"{"generateName":null}"#, r#"{"generateName":1}"#,
+        r#"{"generateName":"job/"}"#, r#"{"generateName":"Job-"}"#, r#"{"generateName":"bad."}"#,
+        r#"{"generateName":"ok-","Name":"hidden"}"#, r#"{"generateName":"ok-","name":"../escape"}"#,
+        r#"{"generateName":"ok-","resourceVersion":"9"}"#, r#"{"generateName":"ok-","deletionTimestamp":"now"}"#,
+        r#"{"generateName":"ok-","\u0067enerateName":"another-"}"#,
+        r#"{"generateName":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop/invalid"}"#,
+    ] {
+        assert fake_exchange(fake, "POST", POD_PATH, "{\"metadata\":$meta}")?.code == 422
+    }
+    assert fake_exchange(fake, "GET", POD_PATH, "")?.body.contains(r#""items":[]"#)
+    assert watch.try_next()?.is_none()
+}
+
+test "fake generated typed creates use scoped defaults and reject the fake's empty dry-run result" {
+    let fake = watch_store()?
+    defer ApiFake.close(move fake)
+    let watch = pod_stream(fake, "dev")?
+    defer FakeWatch.close(move watch)
+    let target = Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let binding = target.typed<CreationView>()?
+    let desired = CreationView { spec: CreationSpec { count: 9007199254740993 } }
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = fake.client()
+        defer ApiClient.close(move api)
+        let options = CreateOptions { generate_name: "run-" }
+        let refused = api.with_defaults<bool>(ClientDefaults { dry_run: true }) { mut scoped =>
+            let dry: Option<TypedObject<CreationView>> = try scoped.create_typed(binding, "", desired, options)
+            dry.is_none()
+        }?
+        assert refused && watch.try_next()?.is_none() && api.list_objects(target, ListOptions {})?.items.is_empty()
+        let created = api.with_defaults<TypedObject<CreationView>>(ClientDefaults { ns: "dev", field_owner: "fixture" }) { mut scoped =>
+            scoped.create_typed(binding, "", desired, options)?
+        }?
+        let row = expect_fake_event(watch, "ADDED", "dev", "run-bbbbb")?
+        assert created.observed.raw == row.raw && created.value.spec.count == desired.spec.count
+        assert row.metadata.version == "1" && !row.metadata.uid.is_empty()
+        let .Some(read) = api.get_typed(binding, row.metadata.name)? else { assert false; return }
+        assert read.observed.raw == row.raw && read.value.spec.count == desired.spec.count
+        api.delete_observed(row)?
+        let _ = expect_fake_event(watch, "DELETED", "dev", "run-bbbbb")?
+        assert watch.try_next()?.is_none()
+    }
+}

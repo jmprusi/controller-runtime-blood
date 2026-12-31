@@ -111,7 +111,7 @@ func TestConcurrentSnapshotsTimerAndAdmission(t *testing.T) {
 			if stop || item != key {
 				t.Fatal("unexpected key")
 			}
-			if err := q.snapshotAttempt(t.Context(), s, item); err != nil {
+			if err := q.snapshotAttempt(t.Context(), s, item, 0); err != nil {
 				t.Fatal(err)
 			}
 			driver.Done(item)

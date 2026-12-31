@@ -145,7 +145,7 @@ test-cluster-links: bloodclient setup-envtest
 
 test-http2: TEST_FLAGS := -run '^TestHTTP2'
 test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
-test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel|ConcurrentQueue)'
+test-requests: TEST_FLAGS := -run '^Test(Request|RequeueUntilLabel|ConcurrentQueue|ConcurrentPriorityQueue)'
 test-requeue: TEST_FLAGS := -run '^TestRequeue'
 test-timeout: TEST_FLAGS := -run '^TestReconcileTimeout'
 test-requeue test-timeout: test-go test-unit test-blood
@@ -243,7 +243,7 @@ test-watch: test-go test-blood
 	go test -C test -tags=offline -count=1 -v -run '^TestWatchInterceptor$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "watch interceptor"
 
-test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue|TestSnapshotQueue'
+test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue|TestConcurrentPriorityQueue|TestSnapshotQueue'
 test-queue: test-go test-unit test-blood
 
 test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|WatchBookmarks)'
@@ -263,11 +263,11 @@ test-provided-watch: bloodclient
 
 test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
-	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue"
-	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync"
+	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue" -k "concurrent priority"
+	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver|ConcurrentPriorityOracle)$$' ./integration
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync" -k "concurrent priority"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*|ConcurrentQueueResync)$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*|ConcurrentQueueResync|ConcurrentPriority.*)$$' ./reference
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration

@@ -1,0 +1,33 @@
+namespace controller_runtime.workqueue
+
+/// Implement alongside ConcurrentDriver<K> to receive priority-aware
+/// controller offers. Equal keys must never overlap. Shutdown must always
+/// release blocked getters. The returned receipt owns its key.
+pub trait ConcurrentPriorityDriver<K> {
+    fn queue_add_with_opts(q: Self, key: K, opts: AddOpts);
+    fn queue_get_with_priority(q: Self) -> Option<PriorityItem<K>> from {};
+}
+
+impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentPriorityDriver<K> for ConcurrentPriorityQueue<K> {
+    fn queue_add_with_opts(q: ConcurrentPriorityQueue<K>, key: K, opts: AddOpts) { q.add_with_opts(key, opts) }
+    fn queue_get_with_priority(q: ConcurrentPriorityQueue<K>) -> Option<PriorityItem<K>> {
+        q.get_with_priority() ?? .None
+    }
+}
+
+impl<K: Eq + std.Hash + ConcurrentKey + std.Portable> ConcurrentDriver<K> for ConcurrentPriorityQueue<K> {
+    fn queue_len(q: ConcurrentPriorityQueue<K>) -> u64 { q.len() }
+    fn queue_add(q: ConcurrentPriorityQueue<K>, key: K) { q.add_with_opts(key, AddOpts {}) }
+    fn queue_get(q: ConcurrentPriorityQueue<K>) -> Option<K> {
+        let .Some(item) = move q.queue_get_with_priority() else { return .None }
+        .Some(move item.key)
+    }
+    fn queue_done(q: ConcurrentPriorityQueue<K>, key: K) -> bool { q.done(key) }
+    fn queue_forget(q: ConcurrentPriorityQueue<K>, key: K) { q.forget(key) }
+    fn queue_add_after(q: ConcurrentPriorityQueue<K>, key: K, delay_ms: u64) {
+        q.add_with_opts(key, AddOpts { after_ms: delay_ms })
+    }
+    fn queue_add_rate_limited(q: ConcurrentPriorityQueue<K>, key: K) { q.add_with_opts(key, AddOpts { rate_limited: true }) }
+    fn queue_shutting_down(q: ConcurrentPriorityQueue<K>) -> bool { q.shutting_down() }
+    fn queue_shut_down(q: ConcurrentPriorityQueue<K>) { q.shut_down() }
+}

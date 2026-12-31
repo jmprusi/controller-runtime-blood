@@ -19,11 +19,11 @@ priv fn resync_roots(mut src: Source, token: std.tasks.CancelToken)
         if token.is_cancelled() { fail Error { message: "resync cancelled" } }
         let .Some(obj) = src.store.get_view(name) else { continue }
         if !eligible(obj) || !permit_event(src, ObjectEvent { kind: .Updated, old: .Some(obj), current: .Some(obj) }) { continue }
+        let priority = if low != 0 { low } else { source_priority(src, obj) }
         if src.concurrent {
-            src.offers.push(name.clone())
+            src.offers.push(RequestOffer { name: name.clone(), priority })
             continue
         }
-        let priority = if low != 0 { low } else { source_priority(src, obj) }
         if src.queue.priority(name).is_some() { src.queue.raise_priority(name, priority) }
         else { src.queue.add_priority(name, priority) }
     }

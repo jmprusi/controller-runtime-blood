@@ -459,7 +459,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		return fmt.Errorf("manager runnables require --watch")
 	}
 	for _, entry := range m.controllers {
-		if entry.policy.NewConcurrentQueue != nil {
+		if entry.policy.hasConcurrentQueue() {
 			if err := validateConcurrentQueue(entry.policy, m.Options, m.ShareInformers); err != nil {
 				return err
 			}
@@ -551,7 +551,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		health.controllers[i].name = entry.name
 		health.controllers[i].logger = logger
 		if enabled {
-			if entry.policy.NewConcurrentQueue == nil {
+			if !entry.policy.hasConcurrentQueue() {
 				health.controllers[i].queue = &queueMetrics{}
 			}
 			health.controllers[i].runtime = &reconcileMetrics{workers: opts.Workers}

@@ -366,13 +366,15 @@ func runManager(ctx context.Context, args []string) error {
 	var monitors []monitorSpec
 	var stopAfter time.Duration
 	var concurrent string
+	var priorityQueue bool
 	var controllerElections, queueDrivers, bookmarkFlags []string
 	for _, flag := range flags {
-		if value, ok := strings.CutPrefix(flag, "--concurrent-queue="); ok {
+		if key, value, _ := strings.Cut(flag, "="); key == "--concurrent-queue" || key == "--concurrent-priority-queue" {
 			if concurrent != "" || value == "" {
-				return fmt.Errorf("expected a single --concurrent-queue=NAME")
+				return fmt.Errorf("expected a single concurrent queue name")
 			}
 			concurrent = value
+			priorityQueue = key == "--concurrent-priority-queue"
 			continue
 		}
 		if value, ok := strings.CutPrefix(flag, "--queue-driver="); ok {
@@ -594,7 +596,7 @@ func runManager(ctx context.Context, args []string) error {
 		found := false
 		for i := range m.controllers {
 			if m.controllers[i].name == concurrent {
-				m.controllers[i].policy.NewConcurrentQueue = concurrentRequestFIFO
+				m.controllers[i].policy.useConcurrentQueue(priorityQueue)
 				found = true
 				break
 			}

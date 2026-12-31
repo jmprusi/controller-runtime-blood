@@ -45,6 +45,31 @@ implements `Eq`, `std.Hash` and `ConcurrentKey.owned_key`. See the
 [concurrency tests](concurrent_queue_test.blood) for task scopes, colliding
 keys, cancellation and a 10,000-key example.
 
+## Concurrent priority queue
+
+Use [ConcurrentPriorityQueue](concurrent_priority.blood) to keep delayed and
+rate-limited offers in the same queue as immediate work.
+
+```blood
+let q = controller_runtime.workqueue.ConcurrentPriorityQueue.new<str>()
+defer controller_runtime.workqueue.ConcurrentPriorityQueue.close(move q)
+q.add_with_opts("dev/widget", controller_runtime.workqueue.AddOpts { priority: 10 })
+if q.get_with_priority()? is .Some(item) {
+    defer { let _ = q.done(item.key) }
+    q.forget(item.key)
+}
+q.shut_down()
+```
+
+Larger signed priorities run first. Equal priorities keep arrival order.
+Overlapping offers combine the highest priority and earliest deadline.
+`AddOpts.after_ms` delays an offer and `rate_limited: true` advances the
+key's retry history. If both specify a delay, the shorter delay wins.
+`forget` resets the retry count without cancelling an outstanding offer.
+`len` counts ready offers, including a ready follow-up that still needs
+the current worker to call `done`. Shut down the queue to wake waiters
+and join workers before closing it. See the [timing tests](concurrent_priority_test.blood).
+
 ## Concurrent queue drivers
 
 `ConcurrentQueue<K>` implements [ConcurrentDriver](concurrent_driver.blood).

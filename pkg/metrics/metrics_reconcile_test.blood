@@ -11,7 +11,7 @@ test "reconcile metrics include exact boundaries and explicit terminal failures"
     assert initial.contains("controller_runtime_max_concurrent_reconciles{controller=\"test\"} 4\n")
     assert initial.contains("controller_runtime_reconcile_time_seconds_count{controller=\"test\"} 0\n")
     observe_attempt(meters[0], .Done, 5_000_000, false)
-    observe_attempt(meters[0], .Requeue { delay: 500, expected: "" }, 5_000_001, false)
+    observe_attempt(meters[0], .Requeue { delay: 500, expected: "", priority: .None }, 5_000_001, false)
     observe_attempt(meters[0], .Retry { code: 429, floor_ms: 0, expected: "" }, 10_000_000, false)
     observe_attempt(meters[0], .Failed { error: Error { message: "ordinary" } }, 60_000_000_000, false)
     observe_attempt(meters[0], .Failed { error: Error.terminal("private") }, 60_000_000_001, false)

@@ -1,0 +1,115 @@
+namespace controller_runtime.workqueue
+
+priv fn verify_priority(q: ConcurrentPriorityQueue<str>, key: str, priority: i32) fails { std.tasks.Cancelled } {
+    assert q.len() > 0
+    let .Some(item) = q.get_with_priority()? else { assert false; return }
+    assert item.key == key && item.priority == priority
+}
+
+test "concurrent priority raises to class tail and dirty age starts while processing" {
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.add_with_opts("a", AddOpts { priority: -100 })
+    q.add_with_opts("b", AddOpts { priority: 12 })
+    q.add_with_opts("a", AddOpts { priority: 12 })
+    q.add_with_opts("c", AddOpts { priority: 12 })
+    q.add_with_opts("a", AddOpts { priority: -9 })
+    verify_priority(q, "b", 12)?
+    q.add_with_opts("b", AddOpts { priority: 13 })
+    q.add_with_opts("d", AddOpts { priority: 13 })
+    assert q.len() == 4 && !q.done("d")
+    verify_priority(q, "d", 13)?
+    assert q.done("d")
+    q.add_with_opts("e", AddOpts { priority: 13 })
+    assert q.done("b")
+    for key in ["b", "e", "a", "c"] {
+        verify_priority(q, key, if key == "a" || key == "c" { 12 } else { 13 })?
+        assert q.done(key) && !q.done(key)
+    }
+    assert q.len() == 0
+}
+
+test "concurrent priority consumes delays and natural expiry resets class age" {
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.add_with_opts("early", AddOpts { priority: 7, after_ms: 60_000 })
+    q.add_with_opts("late", AddOpts { priority: 10, after_ms: 90_000 })
+    q.add_with_opts("early", AddOpts { priority: 9, after_ms: 80_000 })
+    q.add_with_opts("peer", AddOpts { priority: 9 })
+    q.add_with_opts("late", AddOpts { priority: 0 })
+    verify_priority(q, "late", 10)?
+    assert q.done("late")
+    q.state.with { mut s =>
+        assert s.waiting.rows.len() == 1 && s.waiting.positions.len() == 1
+        assert s.waiting.rows[0].rank.due <= std.sync.wait_clock_ns() + 60_000_000_000
+        mature_priority(mut s, std.u64.MAX)
+    }
+    verify_priority(q, "peer", 9)?
+    verify_priority(q, "early", 9)?
+    assert q.done("peer") && q.done("early") && q.len() == 0
+}
+
+test "concurrent priority retry meter and minimum delay are independent of forget" {
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.state.with { mut s =>
+        let now = 1u64
+        priority_offer(mut s, "x", AddOpts { rate_limited: true, priority: 3 }, now)
+        assert s.waiting.rows[0].rank.due == now + 5_000_000
+        priority_offer(mut s, "x", AddOpts { rate_limited: true, after_ms: 2, priority: 2 }, now)
+        assert s.waiting.rows[0].rank.due == now + 2_000_000
+    }
+    assert q.num_requeues("x") == 2
+    q.forget("x")
+    assert q.num_requeues("x") == 0
+    q.state.with { mut s => mature_priority(mut s, 2_000_001) }
+    verify_priority(q, "x", 3)?
+    assert q.done("x")
+}
+
+test "concurrent priority shutdown interrupts delayed waiters and prevents delivery" {
+    let q = ConcurrentPriorityQueue.new<str>()
+    defer ConcurrentPriorityQueue.close(move q)
+    q.add_with_opts("future", AddOpts { after_ms: 300_000 })
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let waiter = fork { (try q.get_with_priority()) is .Ok(.None) }
+            q.shut_down()
+            assert std.tasks.Task.join_ok(move waiter)
+        }
+    }
+    q.shut_down()
+    q.add_with_opts("ignored", AddOpts {})
+    assert q.shutting_down() && q.get_with_priority()?.is_none()
+}
+
+test "concurrent priority indexed heaps keep one entry and preserve FIFO under mixed promotions" {
+    let q = ConcurrentPriorityQueue.new<u64>()
+    defer ConcurrentPriorityQueue.close(move q)
+    for i in 0..512 {
+        q.add_with_opts(i, AddOpts { priority: -100, after_ms: 60_000 + i % 13 })
+        q.add_with_opts(i, AddOpts { priority: -10, after_ms: 120_000 })
+    }
+    q.state.with { mut s =>
+        assert s.waiting.rows.len() == 512 && s.waiting.positions.len() == 512
+    }
+    for i in 0..512 {
+        let key = (i * 13) % 512
+        q.add_with_opts(key, AddOpts { priority: 1 })
+        q.add_with_opts(key, AddOpts { priority: -20, after_ms: 30_000 })
+    }
+    for i in 0..256 {
+        let key = (i * 26) % 512
+        q.add_with_opts(key, AddOpts { priority: 2 })
+    }
+    assert q.len() == 512
+    for i in 0..512 {
+        let expected = if i < 256 { (i * 26) % 512 } else { (i * 26 + 13) % 512 }
+        let .Some(item) = q.get_with_priority()? else { assert false; return }
+        assert item.key == expected && q.done(item.key)
+    }
+    q.state.with { mut s =>
+        assert s.ready.positions.is_empty() && s.waiting.positions.is_empty()
+        assert s.ready.rows.is_empty() && s.waiting.rows.is_empty() && s.active.is_empty()
+    }
+}

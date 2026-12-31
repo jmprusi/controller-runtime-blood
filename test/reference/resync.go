@@ -35,7 +35,7 @@ func (c *ownerChain) resync(ctx context.Context, q *workQueue) {
 		if q.concurrent != nil {
 			// A client-go queue accepts an Add for every admitted event.
 			// A snapshot offer supersedes an old verification permission.
-			q.offerObject(obj, 0, false)
+			q.offerObject(obj, c.priority(q, obj), false)
 			continue
 		}
 		priority := c.priority(q, obj)
