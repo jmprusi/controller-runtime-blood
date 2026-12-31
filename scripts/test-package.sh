@@ -69,7 +69,7 @@ cd "$sdk/app"
     -k "concurrent priority" -k "requeue priority" -k "request queue registration" -k "controller builder queue rollback" \
     -k "release on timeout" -k "concurrent FIFO metrics" -k "concurrent priority metrics" \
     -k "secondary resync" -k "cache sync policy" -k "API warnings" -k "certwatcher" \
-    -k "admission target" -k "client field validation" \
+    -k "admission target" -k "client field validation" -k "kubeconfig impersonation" \
     -k "admission constructor" -k "admission logs" -k "token review"
 "$compiler" build --db "$work/isolated.db" -o "$work/minimal"
 code=0

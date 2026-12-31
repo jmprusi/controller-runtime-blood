@@ -143,7 +143,8 @@ func (g *certificateGeneration) release() {
 var errWatchRotation = errors.New("client certificate changed")
 
 func (c *apiClient) watchAttempt(parent context.Context, path, accept string, consume func(io.Reader) error) error {
-	pool, ok := c.http.Transport.(*certificatePool)
+	inner, subject := splitSubjectTransport(c.http.Transport)
+	pool, ok := inner.(*certificatePool)
 	if !ok {
 		_, err := c.callWithAccept(parent, http.MethodGet, path, "", accept, nil, consume)
 		return err
@@ -152,7 +153,7 @@ func (c *apiClient) watchAttempt(parent context.Context, path, accept string, co
 	// Rotating the certificate cannot cut short the server's Retry-After.
 	monitor := &watchTransport{pool: pool}
 	client := *c.http
-	client.Transport = monitor
+	client.Transport = withSubject(monitor, subject)
 	watcher := *c
 	watcher.http = &client
 	_, err := watcher.callWithAccept(parent, http.MethodGet, path, "", accept, nil, consume)

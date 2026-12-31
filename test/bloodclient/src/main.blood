@@ -51,6 +51,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
     if args.len() == 2 {
         if args[0] == "--validation-warnings" { return check_validation_warnings(args[1], body)? }
+        if args[0] == "--protobuf-binding" { return protobuf_binding(args[1], body)? }
         if args[0] == "--api-warnings" { return check_api_warnings(args[1], body)? }
         if args[0] == "--field-validation" { return check_field_validation(args[1])? }
         if args[0] == "--managed-client" { return check_managed_client(args[1], body)? }

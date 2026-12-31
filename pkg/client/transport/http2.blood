@@ -35,6 +35,11 @@ priv fn h2_fields(req: WireRequest, endpoint: Endpoint, token: str) -> Vec<http.
         auth.never_index = true
         fields.push(move auth)
     }
+    for h in endpoint.subject.headers {
+        let field = http.H2Field.new(std.text.lower(h.name), h.value)
+        field.never_index = true
+        fields.push(move field)
+    }
     let payload = request_bytes(req)
     if !payload.is_empty() {
         fields.push(http.H2Field.new("content-type", req.media))

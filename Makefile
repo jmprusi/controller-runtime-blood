@@ -64,7 +64,7 @@ verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,attachedclient,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,attachedclient,protobufbinding,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
@@ -196,6 +196,7 @@ setup-envtest:
 test-protobuf: bloodclient
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "protobuf"
 	go test -C test -count=1 -tags=protobuf -v ./wirecontract
+	go test -C test -count=1 -tags=protobufbinding -v -run '^TestProtobufBinding' ./reference
 
 test-envtest-race: LIVE_RACE := -race
 test-envtest test-envtest-race: setup-envtest reference controller-lab greeting rollout requests podnode bloodclient webhookcert stream crdgen
@@ -327,7 +328,7 @@ test-race:
 # Refresh every host exercised by the combined integration tags. Running
 # go test alone can otherwise pick up binaries from an earlier checkout.
 test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
-	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings,attachedclient ./reference
+	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings,attachedclient,protobufbinding ./reference
 	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference

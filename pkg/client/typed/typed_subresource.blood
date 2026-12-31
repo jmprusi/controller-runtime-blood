@@ -1,11 +1,16 @@
 namespace controller_runtime
 
 /// OpenAPI and Kubernetes discovery may disagree during an API migration.
-/// Pin the parent collection as well as the actual JSON payload type.
+/// Pin the parent collection as well as the actual payload type.
 pub struct SubresourceContract {
     pub collection: str,
     pub version: str,
     pub kind: str,
+    /// Assert a registered storage payload for this discovered endpoint,
+    /// or autoscaling/v1 Scale on /scale. The contract is validated even
+    /// with wire preferences disabled. use_protobuf controls GET and PATCH
+    /// replies, use_protobuf_writes controls PUT. Neither changes patch bodies.
+    pub protobuf: bool = false,
 }
 
 pub struct SubresourceVerbs {

@@ -1,0 +1,132 @@
+namespace controller_runtime
+
+priv const FLEET_PATH: str = "/apis/scaling.example/v1"
+priv const FLEET_DISCOVERY: str = r#"{"groupVersion":"scaling.example/v1","resources":[{"name":"fleets","kind":"Fleet","namespaced":true},{"name":"fleets/scale","group":"autoscaling","version":"v1","kind":"Scale","namespaced":true,"verbs":["get","update","patch"]},{"name":"fleets/preview","group":"coordination.k8s.io","version":"v1","kind":"Lease","namespaced":true,"verbs":["get","update","patch"]}]}"#
+
+priv fn fleet_op() -> Operation {
+    Operation { version: "scaling.example/v1", kind: "Fleet", ns: "dev", name: "demo", verb: "get", subresource: "scale" }
+}
+
+test "protobuf binding requires both an explicit contract and the operation wire preference" {
+    let op = fleet_op()
+    let list = decode_discovery(FLEET_DISCOVERY, op.version)?
+    let scale = SubresourceContract { collection: "fleets", version: "autoscaling/v1", kind: "Scale" }
+    for verb in ["get", "update", "patch", "apply"] {
+        op.verb = verb.clone()
+        op.subresource_contract = .None
+        assert !protobuf_subresource(op, resolve_resource(list, FLEET_PATH, op)?, true, true)
+        op.subresource_contract = .Some(scale.clone())
+        assert !protobuf_subresource(op, resolve_resource(list, FLEET_PATH, op)?, true, true)
+        op.subresource_contract = .Some(SubresourceContract { protobuf: true, ..scale.clone() })
+        let target = resolve_resource(list, FLEET_PATH, op)?
+        assert target.path == "$FLEET_PATH/namespaces/dev/fleets/demo/scale"
+        assert !protobuf_subresource(op, target, false, false)
+        assert protobuf_subresource(op, target, true, false) == (verb != "update")
+        assert protobuf_subresource(op, target, false, true) == (verb == "update")
+        assert !protobuf_writable(op) && !registered_storage_type(op)
+    }
+    op.verb = "update"
+    op.subresource = "preview"
+    op.subresource_contract = .Some(SubresourceContract {
+        collection: "fleets", version: "coordination.k8s.io/v1", kind: "Lease", protobuf: true,
+    })
+    let target = resolve_resource(list, FLEET_PATH, op)?
+    assert target.kind == "Lease" && target.version == "coordination.k8s.io/v1"
+    assert protobuf_subresource(op, target, false, true)
+    assert !protobuf_subresource(op, ResourceTarget { path: target.path.clone() }, true, true)
+    op.subresource = ""
+    op.subresource_contract = .None
+    assert !protobuf_writable(op) && !protobuf_parent_patch(op)
+}
+
+test "protobuf binding rejects unsupported and ambiguous endpoints before object traffic" {
+    let op = fleet_op()
+    let list = decode_discovery(FLEET_DISCOVERY, op.version)?
+    op.subresource_contract = .Some(SubresourceContract {
+        collection: "fleets", version: "autoscaling/v1", kind: "Scale", protobuf: true,
+    })
+    for i in 0..6 {
+        let changed = list.clone()
+        match i {
+            0 => changed.resources[0].group = "other.example",
+            1 => changed.resources[0].version = "v2",
+            2 => changed.resources[1].namespaced = false,
+            3 => changed.resources[1].verbs = .None,
+            4 => changed.resources[1].verbs = .Some(["create"]),
+            _ => changed.resources.push(APIResource { name: "fleets", kind: "Other", namespaced: true }),
+        }
+        assert (try resolve_resource(changed, FLEET_PATH, op)).is_err()
+    }
+    op.verb = "create"
+    list.resources[1].verbs = .Some(["create"])
+    assert (try resolve_resource(list, FLEET_PATH, op)).is_err()
+    op.verb = "get"
+    let contract = SubresourceContract {
+        collection: "fleets", version: "coordination.k8s.io/v1", kind: "Lease", protobuf: true,
+    }
+    op.subresource_contract = .Some(contract.clone())
+    for sub in ["token", "binding", "eviction", "resize", "ephemeralcontainers", "approval", "finalize", "scale", "log"] {
+        op.subresource = sub.clone()
+        list.resources[2].name = "fleets/$sub"
+        assert (try resolve_resource(list, FLEET_PATH, op)).is_err()
+    }
+    op.subresource = "preview"
+    list.resources[2].name = "fleets/preview"
+    for kind in ["Unregistered", "LeaseList"] {
+        list.resources[2].kind = kind.clone()
+        op.subresource_contract = .Some(SubresourceContract { kind: kind.clone(), ..contract.clone() })
+        assert (try resolve_resource(list, FLEET_PATH, op)).is_err()
+    }
+    list.resources[2].kind = "Scale"
+    list.resources[2].group = "autoscaling"
+    op.subresource_contract = .Some(SubresourceContract {
+        collection: "fleets", version: "autoscaling/v1", kind: "Scale", protobuf: true,
+    })
+    assert (try resolve_resource(list, FLEET_PATH, op)).is_err()
+}
+
+@derive(Copy, std.Json)
+priv struct BindingReplicas { replicas: i64 }
+@derive(Copy, std.Json)
+priv struct BindingScale { spec: BindingReplicas }
+
+test "protobuf typed binding carries the parent route and observed Scale revision through reads and edits" {
+    let fleet = Resource { version: "scaling.example/v1", kind: "Fleet", ns: "dev" }
+    let scale = fleet.typed_subresource<BindingScale>("scale", SubresourceContract {
+        collection: "fleets", version: "autoscaling/v1", kind: "Scale", protobuf: true,
+    }, true, SubresourceVerbs { get: true, update: true, patch: true })?
+    let discovery = decode_discovery(FLEET_DISCOVERY, fleet.version)?
+    let path = "$FLEET_PATH/namespaces/dev/fleets/demo/scale"
+    for verb in ["get", "update", "patch"] {
+        let op = named_operation(scale, "demo", verb)?
+        let target = resolve_resource(discovery, FLEET_PATH, op)?
+        assert target.path == path && protobuf_subresource(op, target, true, true)
+    }
+    let saved = NEGOTIATED_SCALE.replace("42", "43").replace(r#""replicas":3"#, r#""replicas":5"#)
+    let script = ApiScript.new([
+        ApiStep { method: "GET", path: FLEET_PATH, reply: FLEET_DISCOVERY },
+        ApiStep { method: "GET", path: path.clone(), reply: NEGOTIATED_SCALE },
+        ApiStep { method: "PUT", path: path.clone(), reply: saved.clone() },
+        ApiStep { method: "PATCH", path: path.clone(), reply: saved.replace("43", "44").replace(r#""replicas":5"#, r#""replicas":6"#) },
+    ])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.use_protobuf(true)
+        api.use_protobuf_writes(true)
+        let item = api.get_subresource_typed(scale, "demo")? ?? fail Error { message: "no scale" }
+        let desired = item.value
+        desired.spec.replicas = 5
+        let updated = api.update_subresource_typed(item, desired, UpdateOptions {})? ?? fail Error { message: "no edit" }
+        assert updated.value.spec.replicas == 5 && updated.observed.metadata.version == "43"
+        desired.spec.replicas = 6
+        let merged = api.merge_subresource_typed(updated, desired, UpdateOptions {})? ?? fail Error { message: "no merge" }
+        assert merged.value.spec.replicas == 6 && merged.observed.metadata.version == "44"
+    }
+    let calls = script.verify()?
+    assert calls[2].body.contains(r#""resourceVersion":"42""#) && calls[2].body.contains(r#""selector":"app=demo""#)
+    assert calls[3].body == r#"{"metadata":{"resourceVersion":"43"},"spec":{"replicas":6}}"#
+    // Protocol negotiation must not leak into scripted or fake requests.
+    for call in calls { assert call.accept == "application/json" }
+}

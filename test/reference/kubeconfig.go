@@ -22,6 +22,9 @@ type Kubeconfig struct {
 	// ServerOptions permits a canonical HTTPS path and tls-server-name
 	// in the selected trusted cluster record.
 	ServerOptions bool
+	// Impersonation requires an explicit "as" on the selected user, in
+	// addition to its own bearer token or mutual TLS credentials.
+	Impersonation bool
 	// Proxy requires an explicit HTTP(S) CONNECT or SOCKS5 proxy-url on the selected
 	// cluster. No ambient proxy settings or credentials are consulted.
 	Proxy bool
@@ -35,6 +38,7 @@ type Kubeconfig struct {
 
 type connectionConfig struct {
 	identity                                 *clientIdentity
+	subject                                  *kubeSubject
 	http2                                    bool
 	endpoint, caFile, tokenFile              string
 	basePath, serverName, proxy              string
@@ -47,7 +51,7 @@ var errKubeconfig = errors.New("invalid or unsupported kubeconfig")
 
 func connectionFor(endpoint, caFile, tokenFile string, selector Kubeconfig) (connectionConfig, error) {
 	if endpoint != "kubeconfig" {
-		if selector.Path != "" || len(selector.Paths) != 0 || selector.Context != "" || selector.ServerOptions || selector.Proxy || selector.ProxyAuth || selector.ProxyCAFile != "" || selector.ProxyServerName != "" {
+		if selector.Path != "" || len(selector.Paths) != 0 || selector.Context != "" || selector.ServerOptions || selector.Impersonation || selector.Proxy || selector.ProxyAuth || selector.ProxyCAFile != "" || selector.ProxyServerName != "" {
 			return connectionConfig{}, errors.New("kubeconfig options require the kubeconfig endpoint")
 		}
 		return connectionConfig{endpoint: endpoint, caFile: caFile, tokenFile: tokenFile}, nil
@@ -299,6 +303,12 @@ func (m *kubeSources) selectContext(k Kubeconfig) (connectionConfig, error) {
 				return connectionConfig{}, errKubeconfig
 			}
 		default:
+			return connectionConfig{}, errKubeconfig
+		}
+	}
+	if k.Impersonation {
+		user, config.subject, err = splitKubeSubject(user)
+		if err != nil {
 			return connectionConfig{}, errKubeconfig
 		}
 	}

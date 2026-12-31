@@ -1,0 +1,52 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct BindingProbe {
+    version: str,
+    kind: str,
+    collection: str,
+    ns: str,
+    name: str,
+    subresource: str,
+    @std.Json(rename: "payloadVersion") payload_version: str,
+    @std.Json(rename: "payloadKind") payload_kind: str,
+    verb: str,
+    body: str,
+    reads: bool,
+    writes: bool,
+    protobuf: bool,
+    dry: bool,
+}
+
+priv fn protobuf_binding(endpoint: str, raw: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let q = std.json.decode<BindingProbe>(raw)?
+    let api = if endpoint.starts_with("--kubeconfig=") {
+        let config = controller_runtime.Kubeconfig { path: endpoint[13..].clone(), server_options: true }
+        controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+    } else {
+        if (std.num.parse_u16(endpoint) ?? 0) == 0 { fail controller_runtime.Error.terminal("expected a loopback port") }
+        controller_runtime.ApiClient.open(endpoint, "", "")?
+    }
+    defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf(q.reads)
+    api.use_protobuf_writes(q.writes)
+    let contract = controller_runtime.SubresourceContract {
+        collection: q.collection.clone(), kind: q.payload_kind.clone(), version: q.payload_version.clone(), protobuf: q.protobuf,
+    }
+    let op = controller_runtime.Operation {
+        verb: q.verb.clone(), version: q.version.clone(), kind: q.kind.clone(), ns: q.ns.clone(), name: q.name.clone(),
+        subresource: q.subresource.clone(), subresource_contract: .Some(move contract), dry_run: q.dry,
+    }
+    if q.verb == "apply" { op.manager = "fixture" }
+    let (status, why, body) = try {
+        let value = api.execute(op, q.body)?
+        (200u64, "", move value)
+    } catch {
+        controller_runtime.Error { code, reason, .. } => (code, reason.clone(), "{}"),
+        err => fail err,
+    }
+    let reason = std.json.encode(why)
+    std.sys.Stdio.write_out("{\"code\":$status,\"reason\":$reason,\"body\":$body}")?
+}

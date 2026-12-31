@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,799 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,882 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -314,6 +314,7 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Authenticate to a selected HTTP CONNECT proxy with explicit Basic credentials and retain verified API TLS across reconnects. [Upstream](test/integration/envtest_kubeconfig_proxy_test.go) · [Shared](test/conformance/kubeconfig_proxy_test.go)
 - [x] Tunnel verified API TLS through anonymous or authenticated SOCKS5 with proxy DNS and watch recovery. [Shared](test/conformance/kubeconfig_socks_test.go) · [Live](test/integration/envtest_kubeconfig_socks_test.go)
 - [x] Tunnel API TLS through an HTTPS CONNECT proxy with independent proxy roots and DNS or IP identity. Keep API client certificates inside the tunnel. [Shared](test/conformance/kubeconfig_https_proxy_test.go) · [Live](test/integration/envtest_kubeconfig_https_proxy_test.go)
+- [x] Opt in to a kubeconfig user, UID, groups and extra values for Kubernetes impersonation. Require explicit selection and preserve API authorization failures. [Guide](docs/client.md#use-a-restricted-identity-from-kubeconfig) · [Shared](test/conformance/kubeconfig_impersonation_test.go) · [Live](test/integration/envtest_kubeconfig_impersonation_test.go)
 - [ ] Support credential plugins and the remaining kubeconfig transport surface. Runtime subprocesses are intentionally excluded from Blood.
 - [x] Opt into native protobuf for full GET and paginated LIST of registered types, with JSON fallback and Kubernetes Status decoding. Compare 648 encodings across 324 registered versions and kinds. [Decoder](pkg/protobuf/) · [Wire cases](test/wirecontract/roundtrip_test.go) · [Live](test/integration/envtest_protobuf_test.go)
 - [x] Read v1 CustomResourceDefinition and APIService resources and their lists with protobuf, including CRD schema defaults and alternatives. Full custom instances use JSON. [Guide](docs/client.md#read-api-registrations) · [Wire cases](test/wirecontract/extensions_test.go) · [Live](test/integration/envtest_protobuf_registration_test.go)
@@ -324,7 +325,8 @@ These are related to [client-go REST configuration](https://pkg.go.dev/k8s.io/cl
 - [x] Request protobuf replies to JSON Patch, merge patch, strategic merge patch and server-side apply. Preserve the request format and dry-run options. [Live](test/integration/envtest_protobuf_patch_test.go) · [Native](pkg/client/protobuf_patch_test.blood)
 - [x] Send protobuf for all seven tested create-only collections, Pod binding and eviction and ServiceAccount token requests. Check response types and accept transient results. [Guide](docs/client.md#send-create-only-requests) · [Live](test/integration/envtest_protobuf_action_test.go) · [Native](pkg/client/protobuf_action_test.blood)
 - [x] Send protobuf updates for Namespace finalization, CSR approval, Pod resize and Pod ephemeral containers. Negotiate GET and PATCH replies on the latter three. [Guide](docs/client.md#use-the-parent-type-on-a-named-subresource) · [Native](pkg/client/protobuf_parent_test.blood) · [Live](test/integration/envtest_protobuf_parent_test.go)
-- [ ] Load custom binary schemas or select new protobuf subresource mappings at runtime.
+- [x] Bind a named subresource to a registered protobuf payload at runtime. Select the payload explicitly and check it against discovery. [Guide](docs/client.md#bind-a-protobuf-subresource-at-runtime) · [Paired](test/reference/protobuf_binding_contract_test.go) · [Live](test/integration/envtest_protobuf_binding_test.go)
+- [ ] Load custom binary schemas at runtime. Subresource contracts select from the built-in codec registry.
 - [ ] Multiplex concurrent HTTP/2 exchanges on one connection.
 - [ ] Provide interactive remote exec, attach and port-forward transports.
 

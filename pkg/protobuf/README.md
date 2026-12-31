@@ -11,6 +11,11 @@ formats. The scale payload
 uses `autoscaling/v1` `Scale`. JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
 shows both options. The SDK needs no Go or schema compiler.
 
+When a custom endpoint serves a registered payload, a
+[SubresourceContract](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#bind-a-protobuf-subresource-at-runtime)
+can opt in to protobuf for just that binding. A Kubernetes Scale on a
+custom resource can use the built-in Scale codec. The parent stays on JSON.
+
 Registered subresources that accept the parent type also support binary PUT
 for Namespace finalization, CertificateSigningRequest approval, Pod resize and
 Pod ephemeral containers. The latter three accept protobuf GET and PATCH

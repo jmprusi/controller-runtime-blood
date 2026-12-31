@@ -32,7 +32,7 @@ for individual features and tests.
 
 | Go package | Blood entry point | What changes in a port |
 | --- | --- | --- |
-| `client/config` | [`ctrl.Config`](../pkg/ctrl/config.blood) | Select the kubeconfig, in-cluster identity or endpoint explicitly. Exec plugins are unsupported. |
+| `client/config` | [`ctrl.Config`](../pkg/ctrl/config.blood) | Select the kubeconfig, in-cluster identity or endpoint explicitly. [Impersonation](client.md#use-a-restricted-identity-from-kubeconfig) is opt-in. Exec plugins are unsupported. |
 | `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes and [receive warnings](client.md#read-kubernetes-api-warnings) on one client or the [whole manager](client.md#receive-manager-warnings). |
 | `client/apiutil` | [Discovery and REST mapping](../pkg/client/apiutil/) | Resolve the group, version, resource and scope before selecting endpoints. |
 | `client/interceptor` | [Operation interceptors](../pkg/client/interceptor/) | Scope an interceptor to a callback or configure it when the manager makes each worker client. |

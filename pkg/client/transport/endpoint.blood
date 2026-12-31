@@ -54,6 +54,9 @@ priv fn endpoint_with_metrics(settings: ConnectionConfig, rest: Option<view std.
     if (!settings.proxy_basic.is_empty() && settings.proxy.is_empty()) || secure_proxy == settings.proxy_ca_file.is_empty() ||
        (!settings.proxy_server_name.is_empty() && !secure_proxy) { fail invalid_config() }
     let endpoint = settings.endpoint
+    if !settings.subject.headers.is_empty() && (!endpoint.starts_with("https://") ||
+        (settings.token.is_empty() && settings.token_file.is_empty() &&
+         settings.cert_file.is_empty() && settings.cert_data.is_empty())) { fail invalid_config() }
     if !endpoint.starts_with("https://") {
         if settings.http2 { fail Error { message: "HTTP/2 requires verified HTTPS" } }
         let port = std.num.parse_u16(endpoint) ?? 0
@@ -103,7 +106,7 @@ priv fn endpoint_with_metrics(settings: ConnectionConfig, rest: Option<view std.
     if addresses.is_empty() { fail Error { message: "host has no addresses" } }
     let alpn: Vec<str> = if settings.http2 { ["h2"] } else { ["http/1.1"] }
     let config = tls.ClientConfig { server_name: name, roots, alpn }
-    Endpoint { authority, addresses, token, proxy: settings.proxy.clone(),
+    Endpoint { authority, addresses, token, subject: settings.subject.clone(), proxy: settings.proxy.clone(),
         proxy_basic: settings.proxy_basic.clone(), proxy_identity: proxy_key, proxy_config,
         http2: settings.http2, base_path: settings.base_path.clone(), server_name: peer, token_file: settings.token_file.clone(),
         ca_file: settings.ca_file.clone(), ca_identity, config: .Some(config) }

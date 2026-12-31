@@ -10,15 +10,15 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,799 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 1,083 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,882 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 1,092 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 71 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 239 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
-| [Go reference](../test/reference/) | 772 | Reference behavior, typed operations and queues, admission targets, field validation, API warnings and attached clients |
+| [Extracted SDK](../scripts/test-package.sh) | 248 | Offline application, manager configuration, field validation, admission targets, typed workers, test fixture and protobuf checks |
+| [Go reference](../test/reference/) | 819 | Reference behavior, typed operations and queues, admission targets, field validation, API warnings and attached clients |
 | [Standalone queues](../scripts/test-contract.py) | 304 per side | Subset of the shared contract run through the Go reference and the Blood example entry points |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
 | Examples and offline integration | 378 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Full local API server run | 593 | 588 Kubernetes cases including 48 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
+| Full local API server run | 598 | 593 Kubernetes cases including 50 protobuf checks, plus two queue checks, two admission log checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 648 in each direction | Encode and decode empty and populated examples of each of 324 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -59,6 +59,7 @@ exercise [cross-version owners](../test/integration/envtest_owner_versions_test.
 [manager-owned typed routes](../test/integration/envtest_managed_typed_test.go),
 [shared request queues](../test/integration/envtest_request_map_test.go),
 [protobuf on status and scale](../test/integration/envtest_protobuf_subresource_test.go),
+[a runtime mapping for a CRD's Scale](../test/integration/envtest_protobuf_binding_test.go),
 [finalization, approval and Pod subresources](../test/integration/envtest_protobuf_parent_test.go),
 [admission of Scale changes on Deployments](../test/integration/envtest_admission_target_test.go),
 [CRD and APIService discovery and reads](../test/integration/envtest_protobuf_registration_test.go),
@@ -133,7 +134,7 @@ nor client needs curl at runtime.
 | `make test-provided-logs` | Supply binary Pod logs, check bounded output, filtering and cancellation |
 | `make test-application-metrics` | Compare application counters, gauges and histograms with the Go Prometheus client |
 | `make test-stream` | Exercise the standalone channel controller, validation and HTTP/2 session reuse |
-| `make test-protobuf` | Check the registry, encoder, decoder and framed watch events against the Kubernetes serializers |
+| `make test-protobuf` | Compare the registry, encoder, decoder, framed watch events and explicit subresource bindings against the Kubernetes serializers |
 | `make test-typed-create` | Check creation, generated names and typed response handling in Go and Blood |
 | `make test-typed-merge` | Compare the Go and Blood typed client helpers on the same Deployment edits |
 | `make test-requeue` | Check rate-limited polling, label readiness, deletion and cancellation |

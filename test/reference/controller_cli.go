@@ -113,6 +113,8 @@ func controllerFlags(args []string, allowTLS bool, namespace *string, register f
 			opts.Kubeconfig.ProxyAuth = true
 		case arg == "--kubeconfig-proxy" && allowTLS && !opts.Kubeconfig.Proxy:
 			opts.Kubeconfig.Proxy = true
+		case arg == "--kubeconfig-impersonation" && allowTLS && !opts.Kubeconfig.Impersonation:
+			opts.Kubeconfig.Impersonation = true
 		case arg == "--kubeconfig-server-options" && allowTLS && !opts.Kubeconfig.ServerOptions:
 			opts.Kubeconfig.ServerOptions = true
 		case flag == "--context" && allowTLS && opts.Kubeconfig.Context == "" && value != "":

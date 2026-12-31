@@ -13,6 +13,7 @@ import (
 // Source identity includes the credentials used for discovery and transport.
 // A filtered root never shares a watch with an unfiltered secondary.
 type sourceKey struct {
+	subjectIdentity                                       [32]byte
 	proxyIdentity                                         [32]byte
 	clientIdentity                                        [32]byte
 	clientSource                                          identitySource
@@ -28,11 +29,12 @@ type sourceKey struct {
 
 func (m Manager) keyFor(b *Binding, level int) sourceKey {
 	return sourceKey{
-		clientIdentity: b.api.clientIdentity,
-		proxyIdentity:  b.api.proxyIdentity,
-		clientSource:   b.api.clientSource,
-		http2:          b.api.http2,
-		metadataOnly:   b.metadataOnly, stripManagedFields: b.stripManagedFields, noBookmarks: b.noBookmarks,
+		subjectIdentity: b.api.subjectIdentity,
+		clientIdentity:  b.api.clientIdentity,
+		proxyIdentity:   b.api.proxyIdentity,
+		clientSource:    b.api.clientSource,
+		http2:           b.api.http2,
+		metadataOnly:    b.metadataOnly, stripManagedFields: b.stripManagedFields, noBookmarks: b.noBookmarks,
 		transform: b.transform,
 		endpoint:  b.api.base, serverName: b.api.serverName, proxy: b.api.proxy, caFile: b.api.caFile, tokenFile: b.api.tokenFile, caIdentity: b.api.caIdentity,
 		token: b.api.token, resource: b.resource, collection: b.path, excluded: b.excluded,

@@ -11,6 +11,8 @@ priv struct ResourceTarget {
     parent_status: bool = false,
     // Recognized parent route from discovery, never inferred from the URL.
     parent_endpoint: str = "",
+    // Set only after matching an explicit contract and checking its wire type.
+    protobuf_binding: bool = false,
 }
 
 priv fn validate_subresource(op: Operation) fails { Error } {
@@ -85,5 +87,9 @@ priv fn subresource_target(discovery: Discovery, plural: str, scoped: bool, path
         target.kind = entry.kind.clone()
     }
     if !found { fail DiscoveryMiss { message: "undiscovered subresource $full" } }
+    if op.subresource_contract is .Some(expected) && expected.protobuf {
+        check_protobuf_binding(discovery, op, target, expected)?
+        target.protobuf_binding = true
+    }
     target
 }

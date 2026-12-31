@@ -125,7 +125,7 @@ func (r *CacheReader) throughRoute(api *OperatorClient, resource Resource, slot 
 	// when the caller uses its WithDiscoveryRefresh view.
 	key := d.keys[r.id]
 	if api == nil || api.api == nil || api.api.discovered == nil || api.api.discovered != d.workers[r.id] ||
-		api.api.base != key.endpoint || api.api.proxy != key.proxy || api.api.proxyIdentity != key.proxyIdentity ||
+		api.api.subjectIdentity != key.subjectIdentity || api.api.base != key.endpoint || api.api.proxy != key.proxy || api.api.proxyIdentity != key.proxyIdentity ||
 		api.api.serverName != key.serverName || api.api.http2 != key.http2 || api.api.clientIdentity != key.clientIdentity || api.api.clientSource != key.clientSource {
 		return 0, fmt.Errorf("cache bypass requires this registration's worker client")
 	}

@@ -49,7 +49,7 @@ priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerC
         let flag = pair.before
         let value = pair.after
         let boolean = arg == "--intercept-request" || arg == "--intercept-response" ||
-            arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || arg == "--status-json" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" || arg == "--force" || arg == "--dry-run" || arg == "--all-pages" || arg == "--metadata-only" ||
+            arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || arg == "--status-json" || arg == "--kubeconfig-impersonation" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" || arg == "--force" || arg == "--dry-run" || arg == "--all-pages" || arg == "--metadata-only" ||
             arg == "--allow-watch-bookmarks" || arg == "--send-initial-events" || arg == "--controller" ||
             (op.verb == "logs" && (arg == "--previous" || arg == "--timestamps" || arg == "--follow"))
         if seen.contains(flag) || (value.is_empty() && !boolean) {
@@ -72,6 +72,7 @@ priv fn parse_operation(args: Vec<str>) -> (Operation, ClientCredentials, OwnerC
         if flag == "--kubeconfig-proxy-server-name" { auth.selector.proxy_server_name = value.clone(); continue }
         if arg == "--kubeconfig-proxy" { auth.selector.proxy = true; continue }
         if arg == "--kubeconfig-proxy-auth" { auth.selector.proxy_auth = true; continue }
+        if arg == "--kubeconfig-impersonation" { auth.selector.impersonation = true; continue }
         if arg == "--kubeconfig-server-options" { auth.selector.server_options = true; continue }
         if schema || ownership || op.verb == "logs" || op.verb == "resolve" || op.verb == "create-or-patch" || op.verb == "create-or-update" {
             if op.verb == "resolve" && flag == "--api-version" { op.version = value.clone(); continue }

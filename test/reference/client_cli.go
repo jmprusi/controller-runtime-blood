@@ -60,7 +60,7 @@ func parseOperation(args []string) (operation, error) {
 	seen := map[string]bool{}
 	for _, arg := range flags {
 		flag, value, hasValue := strings.Cut(arg, "=")
-		boolean := arg == "--intercept-request" || arg == "--intercept-response" || arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || flag == "--kubeconfig-server-options" || flag == "--kubeconfig-proxy" || flag == "--kubeconfig-proxy-auth" || flag == "--status-json" || flag == "--force" || flag == "--dry-run" || flag == "--all-pages" || flag == "--metadata-only" ||
+		boolean := arg == "--intercept-request" || arg == "--intercept-response" || arg == "--with-status" || arg == "--reload-client-certificate" || arg == "--http2" || flag == "--kubeconfig-impersonation" || flag == "--kubeconfig-server-options" || flag == "--kubeconfig-proxy" || flag == "--kubeconfig-proxy-auth" || flag == "--status-json" || flag == "--force" || flag == "--dry-run" || flag == "--all-pages" || flag == "--metadata-only" ||
 			flag == "--allow-watch-bookmarks" || flag == "--send-initial-events" || arg == "--controller" ||
 			(op.logs != nil && (arg == "--timestamps" || arg == "--previous" || arg == "--follow"))
 		if seen[flag] || (!boolean && (!hasValue || value == "")) {
@@ -102,6 +102,8 @@ func parseOperation(args []string) (operation, error) {
 			op.kubeconfig.ProxyAuth = true
 		case arg == "--kubeconfig-proxy":
 			op.kubeconfig.Proxy = true
+		case arg == "--kubeconfig-impersonation":
+			op.kubeconfig.Impersonation = true
 		case arg == "--kubeconfig-server-options":
 			op.kubeconfig.ServerOptions = true
 		case flag == "--client-cert-file":

@@ -134,7 +134,7 @@ priv fn run_with_queue(args: Vec<str>, start: u64,
     let flags = Vec.new<str>()
     for i in start + 4..args.len() {
         let arg = args[i]
-        if arg == "--watch" || arg == "--http2" || arg == "--reload-client-certificate" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" { flags.push(arg.clone()); continue }
+        if arg == "--watch" || arg == "--http2" || arg == "--reload-client-certificate" || arg == "--kubeconfig-impersonation" || arg == "--kubeconfig-server-options" || arg == "--kubeconfig-proxy" || arg == "--kubeconfig-proxy-auth" { flags.push(arg.clone()); continue }
         if arg == "--read-your-writes" {
             if read_your_writes { fail controller_runtime.Error { message: "duplicate --read-your-writes" } }
             read_your_writes = true

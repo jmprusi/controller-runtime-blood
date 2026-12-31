@@ -18,6 +18,7 @@ import (
 
 type apiClient struct {
 	warnings          *apiWarningSink
+	subjectIdentity   [sha256.Size]byte
 	watchRetries      int
 	maxRetries        int
 	rate              *apiRate
@@ -131,7 +132,7 @@ func newConfiguredClient(config connectionConfig) (*apiClient, error) {
 		if config.http2 {
 			return nil, fmt.Errorf("HTTP/2 requires verified HTTPS")
 		}
-		if caFile != "" || tokenFile != "" || config.token != "" || len(config.caData) > 0 || config.basePath != "" || config.serverName != "" || config.proxy != "" {
+		if config.subject != nil || caFile != "" || tokenFile != "" || config.token != "" || len(config.caData) > 0 || config.basePath != "" || config.serverName != "" || config.proxy != "" {
 			return nil, fmt.Errorf("credentials require HTTPS")
 		}
 		c.base = fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -244,6 +245,13 @@ func newConfiguredClient(config connectionConfig) (*apiClient, error) {
 	}
 	if c.token != "" {
 		c.http.Transport = authenticated{Transport: transport, tokenFile: tokenFile, token: config.token}
+	}
+	if config.subject != nil {
+		if c.token == "" && config.identity == nil {
+			return nil, errKubeconfig
+		}
+		c.subjectIdentity = config.subject.digest
+		c.http.Transport = withSubject(c.http.Transport, config.subject)
 	}
 	return c, nil
 }

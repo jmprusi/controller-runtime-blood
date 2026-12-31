@@ -154,7 +154,8 @@ func podLogHTTPClient(client *http.Client, follow bool) *http.Client {
 		return stream
 	}
 	stream := *client
-	switch t := client.Transport.(type) {
+	inner, subject := splitSubjectTransport(client.Transport)
+	switch t := inner.(type) {
 	case *http.Transport:
 		stream.Transport = clone(t)
 	case *certificatePool:
@@ -162,7 +163,10 @@ func podLogHTTPClient(client *http.Client, follow bool) *http.Client {
 	case authenticated:
 		t.Transport = clone(t.Transport)
 		stream.Transport = t
+	default:
+		return client
 	}
+	stream.Transport = withSubject(stream.Transport, subject)
 	return &stream
 }
 

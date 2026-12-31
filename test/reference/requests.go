@@ -239,7 +239,7 @@ func runRequests(ctx context.Context, args []string) error {
 		case "--max-attempts":
 			bounded = true
 		case "--watch", "--list-page-size", "--sync-period-ms", "--reconcile-timeout-ms", "--verify-after-ms", "--workers", "--retry-fast-attempts",
-			"--retry-qps", "--retry-burst", "--ca-file", "--token-file", "--client-cert-file", "--client-key-file", "--kubeconfig", "--kubeconfig-list", "--kubeconfig-server-options", "--kubeconfig-proxy", "--kubeconfig-proxy-auth", "--kubeconfig-proxy-ca-file", "--kubeconfig-proxy-server-name", "--http2", "--reload-client-certificate", "--client-certificate-refresh-ms", "--context":
+			"--retry-qps", "--retry-burst", "--ca-file", "--token-file", "--client-cert-file", "--client-key-file", "--kubeconfig", "--kubeconfig-list", "--kubeconfig-impersonation", "--kubeconfig-server-options", "--kubeconfig-proxy", "--kubeconfig-proxy-auth", "--kubeconfig-proxy-ca-file", "--kubeconfig-proxy-server-name", "--http2", "--reload-client-certificate", "--client-certificate-refresh-ms", "--context":
 		default:
 			return fmt.Errorf("unsupported requests flag %s", flag)
 		}

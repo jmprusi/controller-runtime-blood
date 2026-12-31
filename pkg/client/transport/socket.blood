@@ -2,6 +2,7 @@ namespace controller_runtime
 
 // Share endpoint settings across workers, never a socket or live TLS session.
 priv struct Endpoint {
+    subject: KubeSubject = KubeSubject {},
     protobuf: bool = false,
     protobuf_writes: bool = false,
     http2: bool = false,
@@ -209,6 +210,10 @@ priv fn send_request(mut client: Client, fd: std.os.Fd, req: WireRequest, deadli
         wire.push_str("Authorization: Bearer $token\r\n")
     } else if !client.endpoint.token.is_empty() {
         wire.push_str("Authorization: Bearer ${client.endpoint.token}\r\n")
+    }
+    if !client.endpoint.subject.headers.is_empty() {
+        if client.session.is_none() { fail Error { message: "TLS connection required" } }
+        append_subject(mut wire, client.endpoint.subject)
     }
     let payload = request_bytes(req)
     if !payload.is_empty() {

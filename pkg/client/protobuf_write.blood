@@ -19,8 +19,12 @@ priv fn protobuf_writable(op: Operation) -> bool {
 }
 
 priv fn registered_storage_type(op: Operation) -> bool {
-    op.create_only_collection.is_empty() && controller_runtime.protobuf.supports(op.version, op.kind) &&
-        controller_runtime.protobuf.supports(op.version, "${op.kind}List")
+    op.create_only_collection.is_empty() && registered_storage_gvk(op.version, op.kind)
+}
+
+priv fn registered_storage_gvk(version: str, kind: str) -> bool {
+    controller_runtime.protobuf.supports(version, kind) &&
+        controller_runtime.protobuf.supports(version, "${kind}List")
 }
 
 priv struct ProtobufWrite {

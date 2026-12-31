@@ -285,7 +285,8 @@ dry run and a conflict.
 For a registered parent resource the client checks discovery before using
 protobuf on `/status` or `/scale`. Status must return the parent's type.
 Scale must return `autoscaling/v1` `Scale`. The parent still determines the
-URL. A full custom resource stays on JSON even if its scale kind is known.
+URL. By default a custom resource and its subresources stay on JSON.
+You can [select a registered payload for one endpoint](#bind-a-protobuf-subresource-at-runtime).
 
 | Operation | Setting | Request | Accepted response |
 | --- | --- | --- | --- |
@@ -330,6 +331,43 @@ checks ten requests using scoped permissions. The three GETs and three
 dry-run merge patches leave the stored revisions unchanged. The four PUTs
 update exactly the intended objects. The [native tests](../pkg/client/protobuf_parent_test.blood)
 exercise mismatched discovery and independent read and write settings.
+
+### Bind a protobuf subresource at runtime
+
+A custom API can serve a built-in type on a named subresource. Pin the
+parent collection and the payload version and kind in a
+`SubresourceContract` and set `protobuf` on the contract. For example, a
+Fleet stores the desired number of workers in its own schema but accepts
+a Kubernetes Scale through `/scale`.
+
+```blood
+api.use_protobuf(true)
+let scale = controller_runtime.SubresourceContract {
+    collection: "fleets", version: "autoscaling/v1", kind: "Scale", protobuf: true,
+}
+let reply = api.execute(controller_runtime.Operation {
+    version: "scaling.example/v1", kind: "Fleet", ns: "dev", name: "blue",
+    verb: "get", subresource: "scale", subresource_contract: .Some(move scale),
+}, "")?
+```
+
+The same contract works with `Resource.typed_subresource`. Discovery must
+confirm the collection, scope, subresource, advertised verb and payload
+type. The mapping is local to the operation or typed binding. Other
+operations keep their default formats. The payload must use an existing
+[codec](../pkg/protobuf/). The example needs no schema for Fleet itself.
+
+Read negotiation and binary writes have separate switches. Set
+`api.use_protobuf_writes(true)` for a binary PUT only when the endpoint
+accepts one. A PATCH keeps its own media type. A failed PUT is never
+retried as JSON.
+
+The [wire cases](../test/reference/protobuf_binding_test.go) cover Scale
+and a custom endpoint returning a Lease. In the [local Kubernetes comparison](../test/integration/envtest_protobuf_binding_test.go),
+the CRD accepted a protobuf Scale update and returned the successful
+object as JSON. Its stale update returned a protobuf Status with HTTP 409.
+The test checks the content type in both directions and verifies that the
+parent retains unrelated fields.
 
 ## Scale a workload without writing its parent
 
@@ -1289,6 +1327,58 @@ Use ASCII letters, digits, dot, underscore, hyphen or tilde in each path
 segment. Empty segments, `.`, `..`, escapes, query strings and fragments are
 rejected. Only the root path may end with a slash. A TLS name must be a DNS
 name or bare IP without a port, wildcard, trailing dot or zone.
+
+### Use a restricted identity from kubeconfig
+
+A controller that acts for a tenant can ask Kubernetes to authorize its
+requests as a specific user. Both the kubeconfig and the application must
+opt in. On the selected kubeconfig user, supply `as` and optionally
+`as-uid`, `as-groups` and `as-user-extra`. Keep the existing authentication
+credentials. For example, a user entry in a disposable test config could
+look like this.
+
+```yaml
+users:
+- name: operator
+  user:
+    tokenFile: token
+    as: settings-reader
+    as-groups: [settings-viewers]
+```
+
+Pass `--kubeconfig-impersonation` alongside `--kubeconfig=PATH` or
+`--kubeconfig-list=PATHS`. For an SDK client, set the option when
+[selecting the cluster](../pkg/ctrl/config.blood).
+
+```blood
+let cluster = ctrl.Config.kubeconfig(controller_runtime.Kubeconfig {
+    path: "tenant.yaml", impersonation: true,
+})
+```
+
+The API server authenticates the original caller, checks permission to
+impersonate each requested attribute and evaluates the operation with
+the selected identity. Limit the grant to the required names and values.
+Kubernetes documents [user impersonation and its RBAC rules](https://kubernetes.io/docs/reference/access-authn-authz/user-impersonation/)
+and the [kubeconfig fields](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/#AuthInfo).
+
+The setting applies to discovery, ordinary reads and writes, and watch
+connections to the selected API. A denial never triggers a retry under
+the original identity. If the selected user requests impersonation and
+the application left it disabled, loading the configuration fails.
+Enabling the option without a selected `as` user also fails.
+
+Names and values take 1 to 256 printable ASCII bytes with no outside
+whitespace. Extra keys take 1 to 128 printable ASCII bytes with no
+uppercase letters. The client escapes special bytes in extra header
+names and preserves repeated group and extra values. Configure at most
+32 groups and 16 extra keys with 32 extra values in total. The serialized
+identity headers have an 8 KiB limit. Empty entries are rejected.
+
+The [local API comparison](../test/integration/envtest_kubeconfig_impersonation_test.go)
+checks the resulting user, UID, groups and extras through a SelfSubjectReview.
+It also gives only the reader group permission to fetch a named object and
+only the original service account permission to list the collection.
 
 ### Connect through an HTTP, HTTPS or SOCKS5 proxy
 
