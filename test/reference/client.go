@@ -427,6 +427,7 @@ func (c *apiClient) callObserved(ctx context.Context, method, path, media, accep
 	defer resp.Body.Close()
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if ok && stream != nil {
+		c.warnings.observe(resp)
 		return nil, stream(watchResponse{Reader: resp.Body, response: resp})
 	}
 	data, err := readBoundedBody(resp.Body, limit)
@@ -440,6 +441,7 @@ func (c *apiClient) callObserved(ctx context.Context, method, path, media, accep
 	if err != nil {
 		return nil, err
 	}
+	c.warnings.observe(resp)
 	if observed != nil && resp.StatusCode != http.StatusNoContent {
 		observed.wire, observed.code, observed.body = resp.StatusCode, resp.StatusCode, data
 	}

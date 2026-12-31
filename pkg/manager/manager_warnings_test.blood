@@ -1,0 +1,143 @@
+namespace controller_runtime
+
+priv fn warning_binding(target: Option<ManagerWarningTarget>) -> Binding from { target } {
+    Binding {
+        resource: Resource { version: "v1", kind: "Pod", ns: "dev+qa" },
+        collection: "/private", legacy: false, api_warnings: target,
+        endpoint: Endpoint { authority: "private-host", addresses: [], token: "private-token", config: .None },
+    }
+}
+
+// Exercise the same response path as discovery and reusable work sessions,
+// without opening a network connection or accepting synthetic credentials.
+priv fn warning_reply(client: Client, value: str) {
+    let h = response_headers(client)
+    collect_warnings(mut h.warnings, value)
+    emit_warnings(client, 200, mut h.warnings)
+    emit_warnings(client, 200, mut h.warnings)
+}
+
+test "API warnings follow manager physical and timed workers, with isolated scoped overrides" {
+    let notices = ApiWarnings.new(8)?
+    defer ApiWarnings.close(move notices)
+    let inner = ApiWarnings.new(2)?
+    defer ApiWarnings.close(move inner)
+    let manager = Manager.requests()
+    assert manager_warnings(manager).is_none()
+    manager.api_warnings = .Some(notices.events())
+    let root = warning_binding(manager_warnings(manager))
+    let source = physical_binding(root, Resource { version: "v1", kind: "Pod", ns: "dev" }, "/pods", WatchSelectors {})
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let discovery = binding_client(source)
+        warning_reply(discovery, r#"199 server "discovery""#)
+        close_client(move discovery)
+        let api = worker_client([source])
+        let timed = unpark_client(park_client(move api))
+        defer ApiClient.close(move timed)
+        let failed = try timed.with_warnings<()>(inner) { mut client =>
+            warning_reply(client.connection, r#"200 edge "scoped""#)
+            fail Error { message: "stop" }
+        }
+        assert failed.is_err()
+        warning_reply(timed.connection, r#"201 worker "restored""#)
+        let fresh = fresh_connection(timed.connection)
+        defer close_client(move fresh)
+        warning_reply(fresh, r#"202 worker "new connection""#)
+        let unrelated = pool_template()
+        defer ApiClient.close(move unrelated)
+        assert !unrelated.connection.warning_sink.is_some()
+        warning_reply(unrelated.connection, r#"203 - "unrelated""#)
+    }
+    assert notices.try_recv() is .Some(item) && item.code == 199 && item.agent == "server" && item.text == "discovery"
+    assert notices.try_recv() is .Some(item) && item.code == 201 && item.text == "restored"
+    assert notices.try_recv() is .Some(item) && item.code == 202 && item.text == "new connection"
+    assert notices.try_recv().is_none()
+    assert inner.try_recv() is .Some(item) && item.code == 200 && item.text == "scoped"
+    assert inner.try_recv().is_none()
+}
+
+test "API warnings never carry text into CLI records and survive connection and Lease handoff" {
+    let records = std.sync.Channel.new<ManagerLog>(2)
+    defer std.sync.Channel.release(move records)
+    let rest = Vec.new<str>()
+    let args: Vec<str> = ["manager", "--log-api-warnings", "--watch", "--log-reconciles"]
+    assert log_requested(args)
+    let logs = manager_log_options(args, mut rest, records)?
+    assert logs.reconciles && logs.api_warnings && !logs.admissions && !logs.watches
+    assert rest.len() == 2 && rest[1] == "--watch"
+    let manager = Manager.operators()
+    manager.cli_logs = .Some(logs)
+    let target = manager_warnings(manager)
+    let keep = warning_producer(target)
+    defer drop_warning_sink(move keep)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let first = unthrottled_client(warning_binding(target))
+        warning_reply(first, r#"019 private "secret""#)
+        close_client(move first)
+        assert !records.is_closed()
+        let released = pool_template()
+        defer ApiClient.close(move released)
+        install_manager_warnings(mut released.connection, target)
+        warning_reply(released.connection, r#"299 private "secret", 202 other "dropped""#)
+        assert records.try_recv() is .Ok(.ApiWarning { code }) && code == 19
+        assert records.try_recv() is .Ok(.ApiWarning { code }) && code == 299
+        assert records.try_recv().is_err()
+        std.sync.Channel.close(records)
+        warning_reply(released.connection, r#"202 private "ignored""#)
+    }
+}
+
+test "API warnings CLI is manager-only, boolean and does not enable unrelated logs" {
+    let records = std.sync.Channel.new<ManagerLog>(1)
+    defer std.sync.Channel.release(move records)
+    let rest = Vec.new<str>()
+    let logs = manager_log_options(["manager", "--log-api-warnings"], mut rest, records)?
+    assert logs.api_warnings && !logs.reconciles && !logs.admissions && !logs.watches
+    assert !log_requested(["operator", "--log-api-warnings"])
+    for extra in ["--log-api-warnings", "--log-api-warnings=", "--log-api-warnings=false", "--log-field=a=b"] {
+        assert (try manager_log_options(["manager", "--log-api-warnings", extra.clone()], mut rest, records)).is_err()
+    }
+    assert (try manager_log_options(["operator", "--log-reconciles", "--log-api-warnings"], mut rest, records)).is_err()
+}
+
+test "API warnings follow typed runnable pools only and cannot escape a direct scope" {
+    let notices = ApiWarnings.new(4)?
+    defer ApiWarnings.close(move notices)
+    let inner = ApiWarnings.new(2)?
+    defer ApiWarnings.close(move inner)
+    let manager = Manager.requests()
+    manager.api_warnings = .Some(notices.events())
+    manager.share_informers = true
+    let route = manager.register_typed<str>("partition", route_source("8001"), TypedController { workers: 1 })?
+    let lifecycle = managed_lifecycle(manager)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        api.runnable_context = .Some(lifecycle)
+        install_manager_warnings(mut api.connection, manager_warnings(manager))
+        let external = api.pool(1)?
+        defer ApiClientPool.close(move external)
+        let typed = route.pool(api)?
+        defer ApiClientPool.close(move typed)
+        api.with_warnings<()>(inner) { mut scoped =>
+            let denied = try route.pool(scoped)
+            if move denied is .Ok(unexpected) { ApiClientPool.close(move unexpected); assert false }
+            let standalone = try scoped.pool(1)
+            if move standalone is .Ok(unexpected) { ApiClientPool.close(move unexpected); assert false }
+        }?
+        for _ in 0..2 {
+            external.with_client<()> { mut api =>
+                assert api.connection.warning_sink.is_none()
+                warning_reply(api.connection, r#"101 private "external""#)
+            }?
+            typed.with_client<()> { mut api =>
+                assert api.connection.warning_sink.is_some()
+                warning_reply(api.connection, r#"202 worker "typed""#)
+            }?
+        }
+    }
+    for _ in 0..2 {
+        assert notices.try_recv() is .Some(item) && item.code == 202 && item.text == "typed"
+    }
+    assert notices.try_recv().is_none() && inner.try_recv().is_none()
+}

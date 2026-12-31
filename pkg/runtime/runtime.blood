@@ -368,7 +368,7 @@ pub fn resync<R: Reconciler + std.Shareable>(config: Registration, r: R, policy:
     if policy.use_cache_reader { fail Error { message: "cache readers require a shared manager" } }
     let settings = registration_endpoint(config)?
     defer drop_endpoint(move settings)
-    let binding = bind_resource(settings, config.resource, config.legacy, config.list_page_size, .None, .None, 0)?
+    let binding = bind_resource(settings, config.resource, config.legacy, config.list_page_size, .None, .None, 0, .None)?
     let lifecycle = new_lifecycle(0)
     provide { NoOperator, NoRequests } {
         run_pool([binding], config, r, Standalone {}, policy, Observer { lifecycle, id: 0 }, empty_mappings(), .None)?

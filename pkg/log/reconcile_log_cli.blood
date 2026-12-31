@@ -3,7 +3,10 @@ namespace controller_runtime
 /// CLI support for hosts opting into structured logging. Call before any
 /// credential handling so the error path can keep diagnostics private.
 pub fn log_requested(args: Vec<str>) -> bool {
-    for arg in args { if arg == "--log-reconciles" || arg == "--log-watch-errors" || arg == "--log-admission" { return true } }
+    for arg in args {
+        if arg == "--log-reconciles" || arg == "--log-watch-errors" || arg == "--log-admission" ||
+            (arg == "--log-api-warnings" && args[0] == "manager") { return true }
+    }
     false
 }
 
@@ -14,6 +17,8 @@ pub fn admission_log_requested(args: Vec<str>) -> bool {
 
 /// One ordered output queue for the enabled CLI streams.
 pub enum ManagerLog {
+    // Never queue untrusted server text or an agent on the log writer.
+    ApiWarning { code: u64 },
     Attempt { record: ReconcileLog },
     Watch { record: WatchError },
     Admission { record: AdmissionLog },
@@ -23,6 +28,7 @@ pub struct ManagerLogs {
     priv constructors: Map<str, str> = Map.new<str, str>(),
     priv reconciles: bool,
     priv watches: bool,
+    priv api_warnings: bool = false,
     priv admissions: bool,
     priv admission_mode: AdmissionLogMode = .Standard,
     priv fields: Map<str, str>,
@@ -36,8 +42,11 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
     let admissions = false
     let admission_mode: AdmissionLogMode = .Standard
     let watches = false
+    let api_warnings = false
     for arg in args {
-        if arg == "--log-watch-errors" && !watches { watches = true }
+        if arg == "--log-api-warnings" && args[0] == "manager" && !api_warnings { api_warnings = true }
+        else if arg.starts_with("--log-api-warnings") { fail Error { message: "invalid API warning log option" } }
+        else if arg == "--log-watch-errors" && !watches { watches = true }
         else if arg.starts_with("--log-watch-errors") { fail Error { message: "invalid watch log option" } }
         else if arg == "--log-admission" && !admissions { admissions = true }
         else if arg.starts_with("--log-admission") { fail Error { message: "invalid admission log option" } }
@@ -62,14 +71,14 @@ pub fn manager_log_options(args: Vec<str>, mut rest: Vec<str>, sink: std.sync.Ch
     if !admissions && admission_mode != .Standard { fail Error { message: "missing admission logging" } }
     let reconciles = log_requested(remaining)
     if !reconciles {
-        if !constructors.is_empty() || (!watches && !admissions) { fail Error { message: "missing log option" } }
+        if !constructors.is_empty() || (!watches && !admissions && !api_warnings) { fail Error { message: "missing log option" } }
         for arg in remaining {
             if arg.starts_with("--log-") { fail Error { message: "unexpected log option" } }
             rest.push(arg.clone())
         }
-        return ManagerLogs { reconciles, watches, admissions, admission_mode, fields: Map.new<str, str>(), sink }
+        return ManagerLogs { reconciles, watches, admissions, api_warnings, admission_mode, fields: Map.new<str, str>(), sink }
     }
-    ManagerLogs { constructors, reconciles, watches, admissions, admission_mode, fields: log_options(remaining, mut rest)?, sink }
+    ManagerLogs { constructors, reconciles, watches, admissions, api_warnings, admission_mode, fields: log_options(remaining, mut rest)?, sink }
 }
 
 /// Remove CLI log flags. Only public, bounded tags may be supplied.
@@ -115,6 +124,7 @@ pub fn write_reconcile_logs(logs: std.sync.Channel<ReconcileLog>) needs { std.sy
 pub fn write_manager_logs(logs: std.sync.Channel<ManagerLog>) needs { std.sys.Stdio, std.sys.Poll } {
     write_structured_logs(logs) { line =>
         match line {
+            .ApiWarning { code } => "{\"event\":\"api-warning\",\"code\":$code}",
             .Attempt { record } => std.json.encode(record),
             .Watch { record } => std.json.encode(record),
             .Admission { record } => std.json.encode(record),

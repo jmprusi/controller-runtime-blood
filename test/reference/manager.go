@@ -157,14 +157,18 @@ type Manager struct {
 	MetricsTLS        MetricsTLS
 	MetricsAuthFilter bool                // Delegate secure scrapes to TokenReview and SubjectAccessReview.
 	ReconcileLogSink  chan<- ReconcileLog // Optional best-effort, nonblocking application sink.
-	WatchErrors       chan<- WatchError   // Optional best-effort sink per physical feed. Keep open through Run.
-	LogFields         map[string]string   // Public, non-sensitive static tags.
-	logConstructors   map[string]LogConstructor
-	logSinks          map[string]chan<- ReconcileLog
-	RecordEvents      bool
-	EventSeriesMS     uint64
-	EventBatchMS      uint64
-	ShareInformers    bool
+	// APIWarnings receives best-effort, ordered warnings from each final
+	// managed API response. Keep it open until Run returns. Slow consumers
+	// drop excess warnings without blocking the request.
+	APIWarnings     chan<- APIWarning
+	WatchErrors     chan<- WatchError // Optional best-effort sink per physical feed. Keep open through Run.
+	LogFields       map[string]string // Public, non-sensitive static tags.
+	logConstructors map[string]LogConstructor
+	logSinks        map[string]chan<- ReconcileLog
+	RecordEvents    bool
+	EventSeriesMS   uint64
+	EventBatchMS    uint64
+	ShareInformers  bool
 	// DefaultSelectors restrict every shared LIST/WATCH, including lazy
 	// dependencies. A kind or namespace can override either field separately.
 	// They never constrain a direct request made by a worker.
@@ -528,6 +532,12 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 	if err != nil {
 		return err
 	}
+	var warnings *apiWarningSink
+	if m.APIWarnings != nil {
+		warnings = &apiWarningSink{inbox: m.APIWarnings}
+	} else if cli, ok := ctx.Value(apiWarningCLIKey{}).(chan<- any); ok {
+		warnings = &apiWarningSink{cli: cli}
+	}
 	var leaseAPI *apiClient
 	if e := m.Election; e != nil && e.Config != nil {
 		leaseAPI, err = e.Config.open()
@@ -537,6 +547,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 		// Close only idle connections. An authorized post-join release
 		// can still reopen the same transport without reloading config.
 		defer leaseAPI.http.CloseIdleConnections()
+		leaseAPI.warnings = warnings
 	}
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -624,7 +635,7 @@ func (m Manager) runManaged(ctx context.Context, release *leaseRelease, webhooks
 	bindings := make([][]*Binding, len(m.controllers))
 	for i, entry := range m.controllers {
 		for _, resource := range entry.staticResources() {
-			b, err := bindManagerSource(ctx, config, resource, health.rest, rate, m.APIMaxRetries)
+			b, err := bindManagerSource(ctx, config, resource, health.rest, rate, m.APIMaxRetries, warnings)
 			if err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					return cause

@@ -87,7 +87,8 @@ priv fn physical_collection(b: Binding, ns: str) -> str from {} fails { Error } 
 priv fn physical_binding(b: Binding, resource: Resource, path: str, move filters: WatchSelectors) -> Binding from { b } {
     Binding {
         resource: resource.clone(), collection: path.clone(), legacy: false, endpoint: b.endpoint.clone(), identity: b.identity,
-        selectors: filters, metadata_only: b.metadata_only, watch_errors: b.watch_errors, rest: b.rest, rate: b.rate, max_retries: b.max_retries, watch_retries: b.watch_retries,
+        selectors: filters, metadata_only: b.metadata_only, watch_errors: b.watch_errors, api_warnings: b.api_warnings,
+        rest: b.rest, rate: b.rate, max_retries: b.max_retries, watch_retries: b.watch_retries,
         transform: b.transform,
         strip_managed_fields: b.strip_managed_fields, list_page_size: b.list_page_size,
     }

@@ -219,6 +219,13 @@ checks that dry-run patches leave stored values and revisions unchanged.
 
 ## Work across two clusters
 
+Choose the relationship according to which cluster should drive work.
+
+| When to reconcile | Registration | Access from the worker |
+| --- | --- | --- |
+| A change on either cluster can trigger a repair | Register both controllers and use `manager.link_cluster` | `api.cluster` exposes the linked cache and a live session |
+| A local change needs a direct read or write elsewhere | [Attach an application-owned pool](#attach-an-application-owned-client) | `api.attached_client` borrows live sessions without starting a remote watch |
+
 Register each watched resource with its own `Registration` and kubeconfig.
 Enable `manager.share_informers` and opt in to access in each required
 direction after both registrations exist.
@@ -248,6 +255,52 @@ trigger a check. The [two-cluster comparison](../test/integration/envtest_cluste
 uses `manager.Add` and `cluster.New` in upstream Go. It denies both
 controllers live ConfigMap GETs, forces a revision conflict, checks repair
 of remote drift and verifies release of the home cluster's Lease.
+
+### Attach an application-owned client
+
+If an operator only reads a named remote object or writes a result, it
+doesn't need to list and watch the remote collection. Open a standalone
+client with that cluster's credentials and pass a pool to the registration
+that needs it. Here `replica` is a `ctrl.Config` and `home` is an existing
+controller with a worker client.
+
+```blood
+let remote = replica.client()?
+defer controller_runtime.ApiClient.close(move remote)
+let pool = remote.pool(2)?
+defer controller_runtime.ApiClientPool.close(move pool)
+manager.attach_client("home", "replica", pool.borrow())?
+```
+
+In the callback, use `let clients = api.attached_client("replica")?`,
+then `clients.with_client` to run a request with an exclusive session.
+Return a `Result` from the callback to propagate API failures. Finish
+using `clients` before making another mutable call on `api`. Attachments
+are available inside the owning operator or request worker. Runnables,
+linked peers and standalone clients receive no grant. The
+[working example](../test/bloodclient/src/attached_client.blood) reads
+a ConfigMap from each cluster and writes a revision-guarded patch.
+
+The manager accepts up to 64 controller and alias pairs. Give the alias
+a DNS label distinct from the controller names. Each controller can use an
+alias once. Grant the same pool to another controller explicitly if needed.
+
+Each attachment grants the named controller access to the full credential
+of the external client. Choose a narrowly scoped identity. The source
+worker's namespace, dry-run settings and field owner do not transfer.
+An attached session doesn't give its caller access to other attachments.
+There is no remote cache, synchronization wait or election dependency.
+
+The application owns the pool. Keep it alive until the manager has joined
+its workers. It remains usable after shutdown. Each checkout reserves one
+of 1 to 32 slots. Release the session before taking another checkout on
+a pool that might be full.
+
+The [HTTP comparison](../test/reference/attached_client_test.go) checks the
+order of reads and writes across distinct endpoints. The [live comparison](../test/integration/envtest_attached_client_test.go)
+uses two disposable API servers. It denies remote LIST and WATCH, forces
+a conflict, checks preservation of a concurrent edit and runs the operator
+again to verify it makes no further writes.
 
 ## Watch selected namespaces
 

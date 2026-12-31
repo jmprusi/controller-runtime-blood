@@ -34,8 +34,10 @@ priv fn open_watch(mut client: Client, fd: std.os.Fd, move transfer: Transfer, m
     deadline: u64) -> WatchOpening from {}
     needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
-    decode_body(mut transfer, mut pending, false)?
     let code = transfer.headers.code
+    // The final successful handshake is observable before any frame.
+    if code == 200 { emit_response_warnings(client, mut transfer) }
+    decode_body(mut transfer, mut pending, false)?
     if code == 200 {
         let protobuf = transfer.protobuf_watch
         return .Open { reader: WatchReader { transfer, frames: WatchBuffer { pending, metadata_only, initial, protobuf } } }
@@ -46,6 +48,7 @@ priv fn open_watch(mut client: Client, fd: std.os.Fd, move transfer: Transfer, m
         decode_body(mut transfer, mut pending, count == 0)?
     }
     if pending.len() > MAX_FRAME { fail Error { message: "oversized watch error" } }
+    emit_response_warnings(client, mut transfer)
     watch_status_body(transfer, mut pending)?
     let status = api_status(pending) ?? Status { kind: "", code }
     let effective = if status.code != 0 { status.code } else { code }

@@ -64,11 +64,11 @@ verify: verify-blood test check-upstream-packages
 	python3 scripts/test-runner.py
 	go -C test mod tidy -diff
 	go -C test mod verify
-	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
+	go vet -C test -tags=typedmerge,typedqueue,typedcreate,admissiontarget,fieldvalidation,apiwarnings,attachedclient,stream,envtest,greeting,resources,parity,podnode,images,webhookcert,offline,bloodenvtest,protobuf ./...
 
 verify-live: test-envtest test-native-envtest
 
-test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation test-api-warnings
+test: test-reference test-unit test-contract test-parity test-podnode test-greeting test-crdgen test-webhookcert test-fake test-typed-merge test-typed-create test-typed-queue test-stream test-example-queues test-protobuf test-admission-target test-field-validation test-api-warnings test-attached-client
 
 # Filter the compatibility checklist without maintaining a second roadmap.
 gaps:
@@ -106,10 +106,13 @@ test-typed-update: setup-envtest bloodclient
 
 test-metrics-tls: TEST_FLAGS := -run '^Test(CertWatcherMetrics|Metrics(TLS|AuthFilter|ExtraHandlers))$$'
 test-metrics-tls: test-go test-unit test-blood
-.PHONY: test-admission-target test-field-validation test-api-warnings
+.PHONY: test-admission-target test-field-validation test-api-warnings test-attached-client
 
 test-api-warnings: bloodclient
-	go test -C test -tags=apiwarnings -count=1 -v -run '^TestAPIWarnings' ./reference
+	go test -C test -tags=apiwarnings -count=1 -v -run '^Test(Manager)?APIWarnings' ./reference
+
+test-attached-client: bloodclient
+	go test -C test -tags=attachedclient -count=1 -v -run '^TestAttachedClient' ./reference
 
 test-admission-target: bloodclient
 	go test -C test -tags=admissiontarget -count=1 -v -run '^TestAdmissionTarget' ./reference
@@ -154,7 +157,7 @@ test-webhook: TEST_FLAGS := -run '^Test(Webhook|OperatorWebhooks|ManagerWebhooks
 test-runnables: TEST_FLAGS := -run '^Test(Manager(AddRunnable|Runnables|Webhooks|Stop)|GracefulShutdownTimeout)'
 test-selectors: TEST_FLAGS := -run '^Test(ManagerCacheDefaults|ManagerCacheSelector|ManagerNamespaceSelectors|WildcardNamespaceSelectors|ManagerEventFilters|WatchSelectors)'
 test-request-map: TEST_FLAGS := -run '^TestRequest(Mapping|Handlers)'
-test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs|AdmissionLogConstructor)'
+test-logs: TEST_FLAGS := -run '^Test(ClientPodLogs|ManagerAPIWarnings|ReconcileLogs|TypedReconcileLogs|LogConstructor|TypedLogConstructor|WatchErrors|WebhookAdmissionLogs|AdmissionLogConstructor)'
 .PHONY: test-kubeconfig test-cluster-links test-managed-client
 test-kubeconfig: TEST_FLAGS := -run '^Test(Kubeconfig|ClientCertificate)'
 test-kubeconfig: test-go test-unit test-blood
@@ -162,9 +165,9 @@ test-managed-client: bloodclient setup-envtest
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "managed client" -k "client defaults"
 	go test -C test -tags=envtest,offline -count=1 -v -run '^Test(Kubernetes)?ManagedClientFactory$$' ./integration
 
-test-cluster-links: bloodclient setup-envtest
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links"
-	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetesClusterLink$$' ./integration
+test-cluster-links: test-attached-client setup-envtest
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "cluster links" -k "attached client"
+	go test -C test -tags=envtest -count=1 -v -run '^TestKubernetes(ClusterLink|AttachedClient)$$' ./integration
 
 test-http2: TEST_FLAGS := -run '^TestHTTP2'
 test-client-cert: TEST_FLAGS := -run '^TestClientCertificate'
@@ -252,7 +255,7 @@ test-manager: TEST_FLAGS := -run '^TestManager'
 test-warmup: TEST_FLAGS := -run '^Test(ManagerElectionWarmup|ControllerElection)'
 test-warmup: test-go test-unit test-blood
 test-election: TEST_FLAGS := -run '^Test(ManagerElection|LeaderElection|ControllerElection)'
-test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch)|ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
+test-observability: TEST_FLAGS := -run '^Test(Manager(Observability|EventSeries|EventBatch|APIWarnings)|ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
 test-metrics: TEST_FLAGS := -run '^Test(ControllerRuntimeMetrics|WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics|WebhookMetrics|CertWatcherMetrics|LeaderElectionMetrics|MetricsTLS|MetricsAuthFilter|MetricsExtraHandlers|ConsistencyMetrics|RESTClientMetrics|RESTClientHistograms|APIRateMetrics|APIRequestRetries|APIWatchRetries)'
 test-workqueue-metrics: TEST_FLAGS := -run '^Test(WorkqueueMetrics|ConcurrentQueueMetrics|ConcurrentPriorityMetrics)'
 test-metrics test-workqueue-metrics test-webhook-metrics test-leader-metrics: test-go test-unit test-blood
@@ -324,7 +327,7 @@ test-race:
 # Refresh every host exercised by the combined integration tags. Running
 # go test alone can otherwise pick up binaries from an earlier checkout.
 test-integration-race: reference controller-lab podnode greeting standalone webhookcert bloodclient stream
-	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings ./reference
+	go test -C test -count=1 -race -v -tags=typedcreate,typedmerge,typedqueue,admissiontarget,fieldvalidation,apiwarnings,attachedclient ./reference
 	go test -C test -count=1 -race -v -tags=parity,podnode,greeting,webhookcert,offline,typedqueue,stream ./integration
 
 test-reference: reference

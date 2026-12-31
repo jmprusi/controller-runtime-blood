@@ -46,17 +46,35 @@ pub fn ApiWarnings.close(move inbox: ApiWarnings) {
     std.sync.Channel.release(move stream)
 }
 
-priv fn drop_warning_sink(move old: Option<std.sync.Sink<ApiWarning>>) {
-    if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+priv enum WarningProducer {
+    Direct { sink: std.sync.Sink<ApiWarning>, inherited: bool },
+    Combined { sink: std.sync.Sink<ManagerLog> },
+}
+
+priv fn drop_warning_sink(move old: Option<WarningProducer>) {
+    if move old is .Some(target) {
+        match move target {
+            .Direct { sink, .. } => std.sync.Sink.release(move sink),
+            .Combined { sink } => std.sync.Sink.release(move sink),
+        }
+    }
+}
+
+priv fn share_warning_producer(target: WarningProducer) -> WarningProducer from {} {
+    match target {
+        .Direct { sink, inherited } => .Direct { sink: sink.share(), inherited },
+        .Combined { sink } => .Combined { sink: sink.share() },
+    }
 }
 
 /// Observe final direct API responses (including discovery, pages and Status
 /// errors) while borrowing a client. Replaces the enclosing sink until work
 /// returns or fails. Cache hits and synthetic interceptor replies have no
-/// response headers. This does not subscribe to the manager's own traffic.
+/// response headers. Inside a manager worker this overrides the inherited
+/// subscription only for these calls. Informers keep the manager sink.
 pub fn ApiClient.with_warnings<T>(mut api: ApiClient, inbox: ApiWarnings,
     work: (mut ApiClient) -> T from {} fails E) -> T from {} fails { Error, E } {
-    let old = std.mem.replace(mut api.connection.warning_sink, .Some(inbox.producer.share()))
+    let old = std.mem.replace(mut api.connection.warning_sink, .Some(.Direct { sink: inbox.producer.share(), inherited: false }))
     defer {
         let scoped = std.mem.replace(mut api.connection.warning_sink, move old)
         drop_warning_sink(move scoped)
@@ -68,7 +86,7 @@ pub fn ApiClient.with_warnings<T>(mut api: ApiClient, inbox: ApiWarnings,
 /// ApiClient.watch. Only the final handshake emits, never individual frames.
 /// The inbox may close first. Replacing the producer releases its old handle.
 pub fn ApiClient.with_warning_sink(move api: ApiClient, inbox: ApiWarnings) -> ApiClient from { api } {
-    let old = std.mem.replace(mut api.connection.warning_sink, .Some(inbox.producer.share()))
+    let old = std.mem.replace(mut api.connection.warning_sink, .Some(.Direct { sink: inbox.producer.share(), inherited: false }))
     drop_warning_sink(move old)
     move api
 }

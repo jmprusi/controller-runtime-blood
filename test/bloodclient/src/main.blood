@@ -71,6 +71,7 @@ priv fn run(args: Vec<str>)
             if args[0] == "--protobuf" || args[0] == "--protobuf-metadata" {
                 return read_protobuf(args[1], body, args[0] == "--protobuf-metadata")?
             }
+            if args[0] == "--attached-client" { return check_attached_client(args[1], body)? }
             if args[0] == "--cluster-link" { return serve_cluster_link(args[1], body)? }
             if args[0] == "--lock-provider" { return serve_lock_provider(args[1], body)? }
             if args[0] == "--fleet-enabled" || args[0] == "--fleet-disabled" {

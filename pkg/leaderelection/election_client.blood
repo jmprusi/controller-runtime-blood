@@ -41,7 +41,8 @@ priv fn prepare_election_endpoint(c: ElectionClientConfig, rest: Option<view std
 }
 
 priv fn discover_lease(settings: PreparedEndpoint, e: LeaderElection, rest: Option<view std.sync.Mutex<RestCounters>>,
-    rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>) -> Binding from { settings, rest, rate }
+    rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>, warnings: Option<ManagerWarningTarget>)
+    -> Binding from { settings, rest, rate, warnings }
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let target = Resource { version: LEASE_API, kind: "Lease", ns: e.ns.clone() }
     if e.lock is .ConfigMap {
@@ -49,7 +50,7 @@ priv fn discover_lease(settings: PreparedEndpoint, e: LeaderElection, rest: Opti
         target.kind = "ConfigMap"
     }
     let binding = try {
-        bind_resource(settings, target, false, 0, rest, rate, 0)?
+        bind_resource(settings, target, false, 0, rest, rate, 0, warnings)?
     } catch {
         Error { code, .. } => fail Error { message: "leader election discovery failed", code },
         std.sys.IoError { .. } => fail Error { message: "leader election discovery failed" },

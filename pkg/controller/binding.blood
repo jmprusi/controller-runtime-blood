@@ -11,6 +11,7 @@ priv struct Binding {
     excluded: str = "",
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
     watch_errors: Option<WatchSink> = .None,
+    api_warnings: Option<ManagerWarningTarget> = .None,
     identity: Option<view std.sync.Mutex<Option<tls.ClientIdentity>>> = .None,
     owner_versions: Vec<OwnerVersion> = [],
     transform: CacheTransform = .None,
@@ -27,13 +28,14 @@ priv struct Binding {
 }
 
 priv fn bind_resource(settings: PreparedEndpoint, resource: Resource, legacy: bool, list_page_size: u64,
-    rest: Option<view std.sync.Mutex<RestCounters>>, rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>, max_retries: u64)
-    -> Binding from { settings, rest, rate }
+    rest: Option<view std.sync.Mutex<RestCounters>>, rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>>, max_retries: u64,
+    api_warnings: Option<ManagerWarningTarget>) -> Binding from { settings, rest, rate, api_warnings }
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error, std.sys.IoError, std.json.Bad } {
     let op = Operation { version: resource.version.clone(), kind: resource.kind.clone(), ns: resource.ns.clone(), verb: "reconcile" }
     if legacy { validate_target(op)? } else { validate_scope(resource)? }
     let connection = connect_observed(settings.endpoint.clone(), settings.identity.with { mut item => retained_identity(item) }, rest)
+    install_manager_warnings(mut connection, api_warnings)
     connection.max_retries = max_retries
     if rate is .Some(bucket) { install_api_rate(mut connection, bucket.share()) }
     let api = ApiClient { connection, discovered: Map.new<str, Discovery>() }
@@ -47,7 +49,7 @@ priv fn bind_resource(settings: PreparedEndpoint, resource: Resource, legacy: bo
         scope_collection(resource, resolve(mut api, op)?)?
     }
     let discovery = api.discovered.remove(resource.version)
-    Binding { max_retries, rate, rest, resource: resource.clone(), legacy, list_page_size, endpoint: settings.endpoint.clone(), identity: .Some(settings.identity), collection, discovery }
+    Binding { max_retries, rate, rest, api_warnings, resource: resource.clone(), legacy, list_page_size, endpoint: settings.endpoint.clone(), identity: .Some(settings.identity), collection, discovery }
 }
 
 priv fn binding_client(binding: Binding) -> Client from {} {
@@ -61,7 +63,9 @@ priv fn binding_client(binding: Binding) -> Client from {} {
 priv fn unthrottled_client(binding: Binding) -> Client from {} {
     let identity = if binding.identity is .Some(slot) { slot.with { mut item => retained_identity(item) } }
         else { Option.None<tls.ClientIdentity> }
-    connect_observed(binding.endpoint.clone(), move identity, binding.rest)
+    let client = connect_observed(binding.endpoint.clone(), move identity, binding.rest)
+    install_manager_warnings(mut client, binding.api_warnings)
+    move client
 }
 
 // Each worker has one reusable connection. Seed it from the manager's

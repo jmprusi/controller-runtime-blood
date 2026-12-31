@@ -19,7 +19,12 @@ func wantsManagerLogs(args []string) bool {
 	switch args[0] {
 	case "webhook":
 		return slices.Contains(args[1:], "--log-admission")
-	case "operator", "manager", "assignments":
+	case "manager":
+		if slices.Contains(args[1:], "--log-api-warnings") {
+			return true
+		}
+		fallthrough
+	case "operator", "assignments":
 		return slices.Contains(args[1:], "--log-reconciles") || slices.Contains(args[1:], "--log-watch-errors") || slices.Contains(args[1:], "--log-admission")
 	}
 	return false
@@ -28,10 +33,10 @@ func wantsManagerLogs(args []string) bool {
 type logSamplesKey struct{}
 
 type managerLogOptions struct {
-	admissionConstructor            AdmissionLogConstructor
-	constructors                    map[string]string
-	reconciles, watches, admissions bool
-	fields                          map[string]string
+	admissionConstructor                         AdmissionLogConstructor
+	constructors                                 map[string]string
+	reconciles, watches, admissions, apiWarnings bool
+	fields                                       map[string]string
 }
 
 func logOptions(args []string) ([]string, managerLogOptions, error) {
@@ -41,6 +46,10 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 	for _, arg := range args {
 		if arg == "--log-reconciles" && !opts.reconciles {
 			opts.reconciles = true
+			continue
+		}
+		if arg == "--log-api-warnings" && args[0] == "manager" && !opts.apiWarnings {
+			opts.apiWarnings = true
 			continue
 		}
 		if arg == "--log-watch-errors" && !opts.watches {
@@ -80,13 +89,13 @@ func logOptions(args []string) ([]string, managerLogOptions, error) {
 			fields[key] = value
 			continue
 		}
-		if strings.HasPrefix(arg, "--log-reconciles") || strings.HasPrefix(arg, "--log-watch-errors") || strings.HasPrefix(arg, "--log-admission") {
+		if strings.HasPrefix(arg, "--log-api-warnings") || strings.HasPrefix(arg, "--log-reconciles") || strings.HasPrefix(arg, "--log-watch-errors") || strings.HasPrefix(arg, "--log-admission") {
 			return nil, managerLogOptions{}, fmt.Errorf("invalid log flag")
 		}
 		flags = append(flags, arg)
 	}
 	if (opts.admissionConstructor != nil && !opts.admissions) ||
-		(!opts.reconciles && (!opts.watches && !opts.admissions || len(fields) != 0 || len(opts.constructors) != 0)) || logTags(fields, nil) == nil ||
+		(!opts.reconciles && (!opts.watches && !opts.admissions && !opts.apiWarnings || len(fields) != 0 || len(opts.constructors) != 0)) || logTags(fields, nil) == nil ||
 		(opts.admissions && (len(flags) == 0 || flags[0] == "assignments" || flags[0] == "webhook" && (opts.reconciles || opts.watches))) {
 		return nil, managerLogOptions{}, fmt.Errorf("invalid reconcile log flags")
 	}
@@ -111,6 +120,9 @@ func runLogged(args []string) bool {
 		}
 		ctx = context.WithValue(ctx, logSamplesKey{}, opts.constructors)
 		ctx = context.WithValue(ctx, cliLoggerKey{}, &reconcileLogger{cli: records, fields: opts.fields})
+	}
+	if opts.apiWarnings {
+		ctx = context.WithValue(ctx, apiWarningCLIKey{}, (chan<- any)(records))
 	}
 	if opts.watches {
 		ctx = context.WithValue(ctx, watchErrorsKey{}, watchErrorSink{cli: records})

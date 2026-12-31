@@ -4,7 +4,7 @@ Compare Blood with **Go controller-runtime v0.25.3** and **client-go v0.37.4**, 
 
 **A checked box means Blood implements the behavior on that line.** An empty box identifies an upstream capability that still needs work. Where support is partial, the working part and the gap have separate boxes. Items vary greatly in scope, so a checkbox count would be a poor measure of percentage compatibility.
 
-The latest local comparison passed **4,772 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
+The latest local comparison passed **4,799 identical named cases on each host** with no skips. This count excludes parent test groups, native unit tests and separate comparisons with upstream libraries. It measures the project contract and gives no percentage of upstream compatibility.
 
 The Kubernetes **1.37.0** fixture served 72 top-level built-in resources and 42 named JSON subresources covered by generated type checks. Live calls cover a subset. CRD support is tested separately.
 
@@ -137,7 +137,8 @@ Compare [client.Client](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/cl
 - [ ] Match every strategic directive and ordering edge case. Mixed numeric classes and values that would silently lose precision are rejected.
 - [x] Receive bounded HTTP warning records on direct client operations, each list page and watch connection setup. Keep duplicates and report warnings on a final error. [Guide](docs/client.md#read-kubernetes-api-warnings) · [Upstream](test/reference/api_warnings_test.go) · [Paired](test/reference/api_warnings_contract_test.go) · [Live](test/integration/envtest_api_warnings_test.go)
 - [x] Decode legacy RFC 2047 warnings, including mixed UTF-8 Q and Base64 words. [Wire comparison](test/reference/api_warnings_contract_test.go) · [Guide](docs/client.md#read-kubernetes-api-warnings)
-- [ ] Match the full range of upstream warning sizes and callback routing. Blood uses bounded records and a per-client inbox.
+- [x] Observe API warnings across a manager's clients, discovery and shared watches. Override the destination inside a worker or log only the warning codes. [Guide](docs/client.md#receive-manager-warnings) · [Shared](test/conformance/manager_api_warnings_test.go) · [Live](test/integration/envtest_manager_api_warnings_test.go)
+- [ ] Match unrestricted warning sizes and synchronous handler callbacks with arbitrary context values. Blood uses bounded, nonblocking inboxes.
 - [x] Default field validation on creates, updates and patches. Preserve per-call overrides and the separate Apply behavior. [Guide](docs/client.md#scope-client-defaults) · [Upstream](test/reference/client_field_validation_test.go) · [Paired](test/reference/client_field_validation_contract_test.go)
 - [x] Scope a client to a namespace, field owner and dry-run policy. [Upstream](test/integration/client_defaults_test.go) · [Native](pkg/client/client_defaults_test.blood)
 - [x] Apply nested client preflight checks to validated object operations, subresources and paginated reads. [Upstream](test/integration/client_interceptor_test.go) · [Native](pkg/client/interceptor/client_interceptor_test.blood)
@@ -206,7 +207,8 @@ Compare the Go [manager](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/m
 - [ ] Match upstream warmup, independently managed cache and server lifetimes for every group. A controller's private cache still stops with the controller.
 - [x] Link controllers across independently authenticated clusters with per-cluster cached reads and live writes under one manager and election. [Upstream](test/integration/envtest_cluster_link_test.go) · [Blood](test/bloodclient/src/cluster_link.blood) · [Native](pkg/cluster/cluster_link_test.blood)
 - [x] Configure worker clients per registration. Supply namespace, field owner, field validation, dry run, discovery and wire options and intercept object operations across timed attempts. [Guide](docs/manager.md#configure-a-controllers-worker-clients) · [Upstream](test/integration/managed_client_helper_test.go) · [Live](test/integration/envtest_managed_client_test.go)
-- [ ] Supply arbitrary cache or client implementations and attach externally managed clusters. A worker factory configures native clients.
+- [x] Attach an application-owned client pool to a controller. Use independent credentials for remote reads and writes without a remote controller, LIST or watch. [Guide](docs/manager.md#attach-an-application-owned-client) · [Paired](test/reference/attached_client_contract_test.go) · [Live](test/integration/envtest_attached_client_test.go)
+- [ ] Supply arbitrary cache or client implementations or attach a cluster with an externally managed cache. Pool attachments provide direct clients.
 
 ## Admission, authentication and conversion webhooks
 

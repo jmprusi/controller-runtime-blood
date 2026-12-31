@@ -1,0 +1,48 @@
+namespace controller_runtime
+
+priv struct AttachedClient {
+    id: u64,
+    alias: str,
+    clients: PooledClients,
+}
+
+/// Grant one existing controller's workers access to an application-owned
+/// live pool. Keep the pool open until the manager returns. The alias is a
+/// DNS label, unique within this controller and distinct from all controller
+/// names. Grant the same pool explicitly to each intended registration.
+///
+/// An attachment has the pool's full API authority. It does not create an
+/// informer, run another controller, or inherit the source worker's client
+/// options, election settings, event recorder or read-your-writes tracking.
+pub fn Manager.attach_client<R: Reconciler + Managed + std.Shareable>(mut m: Manager<R>, controller: str,
+    alias: str, move clients: PooledClients) fails { Error } {
+    let id = link_index(m, controller)?
+    if !valid_dns_label(alias) { fail Error { message: "invalid attached client alias" } }
+    for entry in m.entries {
+        if entry.name == alias { fail Error { message: "attached client alias conflicts with a controller name" } }
+    }
+    if !m.entries[id].reconciler.predicate().with_client { fail Error { message: "registration has no worker client" } }
+    for item in m.attached_clients {
+        if item.id == id && item.alias == alias { fail Error { message: "duplicate attached client alias" } }
+    }
+    if m.attached_clients.len() >= 64 { fail Error { message: "expected at most 64 attached clients per manager" } }
+    m.attached_clients.push(AttachedClient { id, alias: alias.clone(), clients })
+}
+
+priv fn worker_attachments<R>(m: Manager<R>, id: u64) -> Option<view Vec<AttachedClient>> from { m } {
+    for item in m.attached_clients {
+        if item.id == id { return .Some(m.attached_clients) }
+    }
+    .None
+}
+
+/// Borrow a named pool from an authorized worker. Use with_client for an
+/// exclusive session. Linked and pooled sessions receive no further grants.
+pub fn ApiClient.attached_client(api: ApiClient, alias: str) -> PooledClients from { api } fails { Error } {
+    if api.observer is .Some(owner) && owner.attached_clients is .Some(grants) {
+        for item in grants {
+            if item.id == owner.id && item.alias == alias { return item.clients }
+        }
+    }
+    fail Error.terminal("attached client was not registered for this worker")
+}

@@ -53,10 +53,10 @@ func bindConfigured(ctx context.Context, config connectionConfig, resource Resou
 	if selectedScope(resource.Namespace) {
 		return nil, fmt.Errorf("selected namespaces require a shared manager watch")
 	}
-	return bindManagerSource(ctx, config, resource, nil, nil, 0)
+	return bindManagerSource(ctx, config, resource, nil, nil, 0, nil)
 }
 
-func bindManagerSource(ctx context.Context, config connectionConfig, resource Resource, rest *restClientMetrics, rate *apiRate, maxRetries int) (*Binding, error) {
+func bindManagerSource(ctx context.Context, config connectionConfig, resource Resource, rest *restClientMetrics, rate *apiRate, maxRetries int, warnings *apiWarningSink) (*Binding, error) {
 	if err := resource.validateScope(); err != nil {
 		return nil, err
 	}
@@ -65,6 +65,7 @@ func bindManagerSource(ctx context.Context, config connectionConfig, resource Re
 		return nil, err
 	}
 	api.rest, api.rate, api.maxRetries = rest, rate, maxRetries
+	api.warnings = warnings
 	list, err := api.discover(ctx, resource.Version)
 	if err != nil {
 		api.http.CloseIdleConnections()

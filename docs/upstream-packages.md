@@ -19,7 +19,7 @@ for individual features and tests.
 | `manager` | [`ctrl.new_manager`](manager.md), `Manager` | Register controllers, choose a serve method and supply the application callbacks. |
 | `manager/signals` | [`Manager.serve_operators`](lifecycle.md) | Signal-aware serve methods own shutdown. The run methods allow the caller to control lifetime. |
 | `config` | [`ctrl.Options`](manager.md#set-worker-and-timeout-defaults), `ControllerDefaults` | Specify default concurrency, group and kind overrides, and deadlines in milliseconds. |
-| `cluster` | [`ManagedCluster`](manager.md#work-across-two-clusters) | Give each cluster an explicit configuration. Client, cache and credentials follow the connection. |
+| `cluster` | [`ManagedCluster`](manager.md#work-across-two-clusters) | Link two watched registrations or [attach a pool](manager.md#attach-an-application-owned-client) for direct calls to another cluster. |
 | `leaderelection` | [`LeaderElection`](lifecycle.md#run-replicas-with-leader-election) | Choose a Lease, ConfigMap or application lock. Check the shutdown and release policy. |
 | `builder` | [`ctrl.Config.controller`](builder.md) | Start with the watched resource, add routing and filters, then complete registration. |
 | `controller` | [`Registration`](controllers.md), `TypedController` | Choose a request key or a snapshot and set worker, retry and queue policies. |
@@ -33,7 +33,7 @@ for individual features and tests.
 | Go package | Blood entry point | What changes in a port |
 | --- | --- | --- |
 | `client/config` | [`ctrl.Config`](../pkg/ctrl/config.blood) | Select the kubeconfig, in-cluster identity or endpoint explicitly. Exec plugins are unsupported. |
-| `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes and [subscribe to API warnings](client.md#read-kubernetes-api-warnings) if needed. |
+| `client` | [`ApiClient`](client.md), [`TypedResource<T>`](typed-client.md) | Choose cached or live reads at the call site. Preserve the observed object for writes and [receive warnings](client.md#read-kubernetes-api-warnings) on one client or the [whole manager](client.md#receive-manager-warnings). |
 | `client/apiutil` | [Discovery and REST mapping](../pkg/client/apiutil/) | Resolve the group, version, resource and scope before selecting endpoints. |
 | `client/interceptor` | [Operation interceptors](../pkg/client/interceptor/) | Scope an interceptor to a callback or configure it when the manager makes each worker client. |
 | `scheme` | [`Scheme`](../pkg/client/apiutil/scheme.blood) | Register the versions, defaults and codecs the application needs. |

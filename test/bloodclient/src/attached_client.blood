@@ -1,0 +1,86 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct AttachedInput {
+    replica: str,
+    @std.Json(rename: "namespace") ns: str,
+    name: str,
+}
+
+// A callback error returns the session to the same single-slot pool before
+// the manager retries. Neither the grants nor the source dry-run follow it.
+priv fn attached_step(mut replica: controller_runtime.ApiClient, target: controller_runtime.Resource, name: str,
+    source: Option<view controller_runtime.Object>) -> Result<str, controller_runtime.Error> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        if (try replica.attached_client("replica")).is_ok() { fail controller_runtime.Error.terminal("transitive attachment") }
+        let current = replica.get_object(target, name)? ?? fail controller_runtime.Error.terminal("missing destination")
+        if source is .Some(home) {
+            replicate(mut replica, home, current)?
+            return Result.Ok(setting(home)?)
+        }
+        Result.Ok(setting(current)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(controller_runtime.Error { message: "replica transport failed" }),
+        std.json.Bad { .. } => Result.Err(controller_runtime.Error.terminal("invalid replica object")),
+        err => Result.Err(err),
+    }
+}
+
+priv layer AttachedWorker(name: str, completed: std.sync.Channel<str>, denied: std.sync.Channel<()>): controller_runtime.Requests
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, _reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+        if req.name != name { return controller_runtime.ReconcileResult {} }
+        if req.controller == "observer" {
+            if (try api.attached_client("replica")).is_err() { let _ = denied.try_send(()) }
+            return controller_runtime.ReconcileResult {}
+        }
+        let source = api.get_object(req.resource, name)? ?? fail controller_runtime.Error.terminal("missing source")
+        let clients = api.attached_client("replica")?
+        let outcome = clients.with_client<Result<str, controller_runtime.Error>> { mut session =>
+            attached_step(mut session, req.resource, name, .Some(source))
+        }?
+        let _ = completed.try_send(outcome?)
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn check_attached_client(endpoint: str, body: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode<AttachedInput>(body)?
+    let config = controller_runtime.Kubeconfig { path: input.replica.clone(), server_options: true }
+    let pool = {
+        let template = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
+        defer controller_runtime.ApiClient.close(move template)
+        template.pool(1)?
+    }
+    defer controller_runtime.ApiClientPool.close(move pool)
+    let target = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: input.ns.clone() }
+    let manager = controller_runtime.Manager.requests()
+    let reg = controller_runtime.Registration.requests("kubeconfig", target, "")
+    reg.options(["--http2", "--kubeconfig-server-options", endpoint.clone()])?
+    reg.retry.attempts = 2
+    manager.register_request("observer", reg.clone())?
+    reg.reconcile_timeout_ms = 3000
+    manager.register_request("home", move reg)?
+    manager.configure_client("home") { _ =>
+        controller_runtime.ManagedClientOptions {
+            defaults: controller_runtime.ClientDefaults { dry_run: true, field_owner: "source-only" },
+        }
+    }?
+    manager.attach_client("home", "replica", pool.borrow())?
+    let completed = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move completed)
+    let denied = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move denied)
+    provide { AttachedWorker(input.name, completed, denied) } { controller_runtime.Manager.run_requests(move manager)? }
+    let .Ok(desired) = completed.try_recv() else { fail controller_runtime.Error.terminal("missing attached worker result") }
+    if denied.try_recv().is_err() { fail controller_runtime.Error.terminal("unexpected worker access") }
+    let after = pool.with_client<Result<str, controller_runtime.Error>> { mut session =>
+        attached_step(mut session, target, input.name, .None)
+    }?
+    if after? != desired { fail controller_runtime.Error.terminal("incorrect value after manager returned") }
+    std.sys.Stdio.write_out("ok")?
+}

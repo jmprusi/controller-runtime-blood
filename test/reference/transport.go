@@ -17,6 +17,7 @@ import (
 )
 
 type apiClient struct {
+	warnings          *apiWarningSink
 	watchRetries      int
 	maxRetries        int
 	rate              *apiRate

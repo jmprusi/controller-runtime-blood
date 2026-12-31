@@ -25,7 +25,7 @@ priv struct Endpoint {
 
 // Only a completely framed response can return a connection to its owner.
 priv linear struct Client {
-    warning_sink: Option<std.sync.Sink<ApiWarning>> = .None,
+    warning_sink: Option<WarningProducer> = .None,
     max_retries: u64 = 0,
     watch_retries: u64 = 0,
     rate: Option<std.sync.Shared<std.sync.Channel<APITokens>>> = .None,

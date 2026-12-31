@@ -1,0 +1,80 @@
+namespace controller_runtime
+
+test "attached client validates grants and rejects aliases in either registration order" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let template = pool_template()
+        defer ApiClient.close(move template)
+        let pool = template.pool(1)?
+        defer ApiClientPool.close(move pool)
+        let resource = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+        let plain = Manager.new<NoClientPolicy>()
+        plain.register("plain", Registration.new("8001", resource, ""), NoClientPolicy {})?
+        assert (try plain.attach_client("plain", "replica", pool.borrow())).is_err()
+        assert plain.attached_clients.is_empty()
+
+        let manager = Manager.requests()
+        let reg = Registration.requests("8001", resource, "")
+        manager.register_request("home", reg.clone())?
+        manager.register_request("observer", reg.clone())?
+        assert (try manager.attach_client("unknown", "replica", pool.borrow())).is_err()
+        for bad in ["home", "observer", "", "a.b", "bad/name", "-x", "x-", "X"] {
+            assert (try manager.attach_client("home", bad, pool.borrow())).is_err()
+        }
+        assert manager.attached_clients.is_empty()
+        manager.attach_client("home", "replica", pool.borrow())?
+        assert (try manager.attach_client("home", "replica", pool.borrow())).is_err()
+        assert (try manager.register_request("replica", reg.clone())).is_err()
+        assert manager.entries.len() == 2 && manager.attached_clients.len() == 1
+        assert worker_attachments(manager, 1).is_none()
+        manager.attach_client("observer", "replica", pool.borrow())?
+        assert worker_attachments(manager, 1).is_some()
+        assert !manager.share_informers && linked_members(manager)? == 0
+        for i in 2..64 { manager.attach_client("home", "other-$i", pool.borrow())? }
+        assert (try manager.attach_client("home", "overflow", pool.borrow())).is_err()
+        assert manager.attached_clients.len() == 64
+    }
+}
+
+test "attached client selects only the owning worker and never forwards defaults or grants" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let template = pool_template()
+        defer ApiClient.close(move template)
+        template.connection.endpoint.authority = "replica"
+        template.connection.endpoint.token = "external"
+        let pool = template.pool(1)?
+        defer ApiClientPool.close(move pool)
+        let lifecycle = new_lifecycle(2)
+        let manager = Manager.requests()
+        let target = Resource { ns: "dev", version: "v1", kind: "ConfigMap" }
+        let reg = Registration.requests("8001", target, "")
+        manager.register_request("home", reg.clone())?
+        manager.register_request("other", reg.clone())?
+        manager.attach_client("home", "replica", pool.borrow())?
+        manager.attach_client("other", "different", pool.borrow())?
+        let observer = Observer { lifecycle, id: 0, name: "home", attached_clients: worker_attachments(manager, 0) }
+        let api = pool_template()
+        defer ApiClient.close(move api)
+        api.defaults = ClientDefaults { dry_run: true, field_owner: "home-only", ns: "dev" }
+        assert (try api.attached_client("replica")).is_err()
+        api.observer = .Some(observer)
+        let .Err(denied) = try api.attached_client("different") else { assert false; return }
+        assert denied.is_terminal
+        assert (try api.attached_client("")).is_err()
+        let granted = api.attached_client("replica")?
+        let ok = granted.with_client<bool> { mut session =>
+            session.groups.insert("apps", ["v1"])
+            session.connection.endpoint.authority == "replica" && session.connection.endpoint.token == "external" &&
+                !scoped_defaults(session.defaults) && session.observer.is_none() &&
+                (try session.attached_client("replica")).is_err() && (try session.cluster("other")).is_err()
+        }?
+        assert ok && api.groups.is_empty()
+        let timed = pool_template()
+        timed.observer = .Some(observer)
+        let resumed = unpark_client(park_client(move timed))
+        defer ApiClient.close(move resumed)
+        assert (try resumed.attached_client("replica")).is_err()
+        resumed.observer = .Some(observer)
+        let borrowed = resumed.attached_client("replica")?
+        assert borrowed.with_client<bool> { mut session => session.groups.contains("apps") }?
+    }
+}

@@ -234,6 +234,23 @@ checks which logger the handler receives. The [shared tests](../test/conformance
 exercise concurrent requests and the [local API test](../test/integration/envtest_admission_log_constructor_test.go)
 covers actual admission decisions.
 
+## API warning codes
+
+Pass `--log-api-warnings` to `controller-lab manager` to receive a JSON
+line on stderr for each accepted Kubernetes Warning header value. It
+works for single runs and watches. The flag is off by default.
+
+```json
+{"event":"api-warning","code":299}
+```
+
+The code comes from the Warning header. A successful request can produce
+several of these records. Agent names and messages are intentionally
+omitted because they can contain sensitive data. This stream shares the
+bounded writer used for reconciliation logs. In an operator, use the
+[manager inbox](client.md#receive-manager-warnings) to inspect the full
+records in memory.
+
 ## Watch recovery logs
 
 Use `--log-watch-errors` with `--watch` on `manager`, `operator` or

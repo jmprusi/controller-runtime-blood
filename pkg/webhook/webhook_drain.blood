@@ -130,7 +130,7 @@ priv fn run_draining_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R
         // signal/handle stop path owns this deadline, never a caller abort.
         if drain.stopping.is_set() && !std.tasks.scope_cancelled() &&
             m.election is .Some(e) && e.release_on_cancel && e.release_on_timeout {
-            let _ = release_after_join(release, e)
+            let _ = release_after_join(release, e, manager_warnings(m))
         }
         fail Error { message: "graceful shutdown timeout" }
     }

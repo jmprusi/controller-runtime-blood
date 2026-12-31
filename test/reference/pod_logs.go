@@ -189,6 +189,7 @@ func (c *OperatorClient) openPodLogs(ctx context.Context, ns, pod string, opts P
 	if err != nil {
 		return nil, err
 	}
+	c.api.warnings.observe(resp)
 	// A Pod not yet assigned to a node has no log stream.
 	if resp.StatusCode == http.StatusNoContent {
 		resp.Body.Close()

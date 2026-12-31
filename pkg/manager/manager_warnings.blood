@@ -1,0 +1,29 @@
+namespace controller_runtime
+
+// Bind subscriptions to this manager run. Endpoints, credentials, proxy
+// settings and application-owned pools never contain borrowed sinks.
+@derive(Copy)
+priv enum ManagerWarningTarget {
+    Direct { sink: view std.sync.Channel<ApiWarning> },
+    Combined { sink: view std.sync.Channel<ManagerLog> },
+}
+
+priv fn manager_warnings<R>(m: Manager<R>) -> Option<ManagerWarningTarget> from { m } {
+    if m.api_warnings is .Some(sink) { return .Some(.Direct { sink }) }
+    if m.cli_logs is .Some(logs) && logs.api_warnings { return .Some(.Combined { sink: logs.sink }) }
+    .None
+}
+
+priv fn warning_producer(target: Option<ManagerWarningTarget>) -> Option<WarningProducer> from {} {
+    let .Some(dest) = target else { return .None }
+    match dest {
+        .Direct { sink } => .Some(.Direct { sink: sink.sink(), inherited: true }),
+        .Combined { sink } => .Some(.Combined { sink: sink.sink() }),
+    }
+}
+
+priv fn install_manager_warnings(mut client: Client, target: Option<ManagerWarningTarget>) {
+    if target.is_none() { return }
+    let old = std.mem.replace(mut client.warning_sink, warning_producer(target))
+    drop_warning_sink(move old)
+}

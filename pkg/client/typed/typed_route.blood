@@ -82,8 +82,10 @@ pub fn TypedRoute.project_many<K: std.Portable>(route: TypedRoute<K>, input: std
 
 /// Build the optional worker pool from the registration's runnable
 /// client. Use pool.borrow() in the callback and close the pool after run.
+/// Each session retains its own producer for inherited manager warnings.
+/// A direct scoped warning subscription cannot be detached into the pool.
 pub fn TypedRoute.pool<K: std.Portable>(route: TypedRoute<K>, api: ApiClient) -> ApiClientPool from {} fails { Error } {
-    api.pool(typed_workers(route.config)?)?
+    new_client_pool(api, typed_workers(route.config)?, true)?
 }
 
 /// Run one typed queue under the manager's leadership and cancellation

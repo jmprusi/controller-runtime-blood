@@ -13,7 +13,8 @@ priv fn dynamic_binding(root: Binding, resource: Resource) -> Binding from { roo
     defer ApiClient.close(move api)
     let collection = resolve(mut api, op)?
     Binding { resource: resource.clone(), legacy: false, list_page_size: root.list_page_size, endpoint: root.endpoint.clone(),
-        identity: root.identity, watch_errors: root.watch_errors, rest: root.rest, rate: root.rate, max_retries: root.max_retries, watch_retries: root.watch_retries, collection }
+        identity: root.identity, watch_errors: root.watch_errors, api_warnings: root.api_warnings,
+        rest: root.rest, rate: root.rate, max_retries: root.max_retries, watch_retries: root.watch_retries, collection }
 }
 
 priv fn dynamic_stream<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, feeds: SharedFeeds,

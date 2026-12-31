@@ -87,10 +87,16 @@ pub struct Manager<R> {
     /// Application-owned, nonblocking sink. A full or closed channel drops records.
     pub log_sink: Option<view std.sync.Channel<ReconcileLog>> = .None,
     priv log_sinks: Vec<LogDestination> = [],
+    priv attached_clients: Vec<AttachedClient> = [],
     priv log_plans: Map<str, ReconcileLogPlan> = Map.new<str, ReconcileLogPlan>(),
     /// One best-effort report per failed physical watch attempt. Keep the
     /// channel alive through the manager run. Full or closed sinks drop records.
     pub watch_errors: Option<view std.sync.Channel<WatchError>> = .None,
+    /// Optional per-manager inbox for final Kubernetes response warnings,
+    /// including discovery, watches and built-in Lease clients. Keep the
+    /// ApiWarnings owner alive through manager shutdown. The agent and
+    /// text are untrusted server input, potentially sensitive.
+    pub api_warnings: Option<view std.sync.Channel<ApiWarning>> = .None,
     /// Shared ordered output for hosts using manager_log_options.
     pub cli_logs: Option<view ManagerLogs> = .None,
     /// Bounded public tags to include in every attempt record.
@@ -190,6 +196,9 @@ pub fn Manager.register<R: Reconciler + Managed + std.Shareable>(mut m: Manager<
     } else if policy.registry.is_empty() { fail Error { message: "controller $name: empty policy" } }
     let target = config.resource
     validate_scope(target)?
+    for item in m.attached_clients {
+        if item.alias == name { fail Error { message: "controller name conflicts with an attached client alias" } }
+    }
     for entry in m.entries {
         if entry.name == name { fail Error { message: "duplicate controller name: $name" } }
         if config.watch_slots != 0 && entry.config.watch_registry == config.watch_registry {
@@ -394,6 +403,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         else { Option.None<std.sync.Shared<std.sync.Channel<APITokens>>> }
     defer drop_api_rate(move budget)
     let rate: Option<view std.sync.Shared<std.sync.Channel<APITokens>>> = if budget is .Some(bucket) { .Some(bucket) } else { .None }
+    let warnings = manager_warnings(m)
     let samples = Map.new<NamespaceSelectorKey, u64>()
     let bindings = Vec.new<Vec<Binding>>()
     for i in 0..m.entries.len() {
@@ -410,12 +420,12 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
                     fail Error { message: "leader election requires watches on a shared endpoint" }
                 }
             }
-            chain.push(bind_resource(endpoints[i], config.resource, config.legacy, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+            chain.push(bind_resource(endpoints[i], config.resource, config.legacy, config.list_page_size, lifecycle.rest, rate, m.api_max_retries, warnings)?)
             for child in entry.children {
-                chain.push(bind_resource(endpoints[i], child, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+                chain.push(bind_resource(endpoints[i], child, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries, warnings)?)
             }
             for mapping in entry.mappings {
-                chain.push(bind_resource(endpoints[i], mapping.resource, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries)?)
+                chain.push(bind_resource(endpoints[i], mapping.resource, false, config.list_page_size, lifecycle.rest, rate, m.api_max_retries, warnings)?)
             }
             bind_owner_versions(mut chain, entry.owner_versions)?
             chain[0].worker_options = entry.worker_options.clone()
@@ -435,7 +445,7 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
         bindings.push(move chain)
     }
     if m.election is .Some(e) && e.config.is_some() {
-        let lease = discover_lease(endpoints[m.entries.len()], e, lifecycle.rest, .None)?
+        let lease = discover_lease(endpoints[m.entries.len()], e, lifecycle.rest, .None, warnings)?
         run_bound_manager(m, bindings, lease, lifecycle, release)?
     } else {
         run_bound_manager(m, bindings, bindings[0][0], lifecycle, release)?

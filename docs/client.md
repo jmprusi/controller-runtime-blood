@@ -10,6 +10,7 @@
 - [Retry a read or a failed watch handshake](#retry-a-read-or-a-failed-watch-handshake)
 - [Scope client defaults](#scope-client-defaults)
 - [Read Kubernetes API warnings](#read-kubernetes-api-warnings)
+- [Receive manager warnings](#receive-manager-warnings)
 - [Inspect a request before sending it](#inspect-a-request-before-sending-it)
 - [Supply a response for an object operation](#supply-a-response-for-an-object-operation)
 - [Intercept a direct watch](#intercept-a-direct-watch)
@@ -507,6 +508,44 @@ for HTTP/1.1 and HTTP/2. The [live case](../test/integration/envtest_api_warning
 sets `Warn` on the client and overrides it with `Strict` and `Ignore` on
 individual dry-run patches. It checks the warnings and HTTP 422 response
 and confirms the stored object was unchanged.
+
+### Receive manager warnings
+
+A manager can send the same `ApiWarning` records to one application inbox.
+Set the destination before starting the manager and keep the inbox open
+until the manager returns.
+
+```blood
+let notices = controller_runtime.ApiWarnings.new(64)?
+defer controller_runtime.ApiWarnings.close(move notices)
+manager.api_warnings = .Some(notices.events())
+```
+
+Read the inbox from a scoped task during a long-running watch. The producer
+never waits for the reader. A full inbox keeps the earliest records.
+Duplicates are meaningful and order is preserved within each response.
+Requests from different workers can interleave.
+
+The manager observes discovery, LIST pages, watch handshakes and worker
+requests. A shared watch reports each warning once per connection, even
+if several controllers subscribe to it. An explicit `api.with_warnings`
+subscription on a worker takes precedence for that block. It restores
+the manager destination when the block finishes. A cache hit has no HTTP
+response. The built-in Lease and Event clients can also send warnings.
+Proxy traffic, metrics authorization checks, redirects and intermediate
+retries do not deliver records.
+
+`TypedRoute.pool(api)` keeps the manager subscription when a typed worker
+pool is built from a managed runnable's client. Ordinary `api.pool` creates
+independent sessions. A pool supplied by the application keeps its own
+settings.
+
+For a diagnostic that omits server-controlled text, use
+[warning codes on stderr](observability.md#api-warning-codes).
+The [shared HTTP cases](../test/conformance/manager_api_warnings_test.go)
+cover retries, malformed fields, credentials and size limits. The
+[local API test](../test/integration/envtest_manager_api_warnings_test.go)
+compares the same sequence of warning codes with an upstream manager.
 
 ## Inspect a request before sending it
 

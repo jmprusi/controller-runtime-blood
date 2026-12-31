@@ -66,6 +66,11 @@ priv fn run_local_services<R: Reconciler + Managed + std.Shareable>(m: Manager<R
             Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
     fails { Error } {
     claim_handle(m.handle)?
+    // Keep the channel open across discovery, connection replacement,
+    // the worker join and any final Lease release.
+    let warnings = manager_warnings(m)
+    let producer = warning_producer(warnings)
+    defer drop_warning_sink(move producer)
     defer stop_handle(m.handle)
     if handle_requested_stop(m.handle) { return }
     let probes = parsed?
@@ -76,7 +81,7 @@ priv fn run_local_services<R: Reconciler + Managed + std.Shareable>(m: Manager<R
         run_draining_group(m, probes, webhook, handoff, .None)?
     } else { run_stoppable_group(m, probes, webhook, .Some(handoff))? }
     if handle_requested_stop(m.handle) && m.election is .Some(e) && e.release_on_cancel {
-        let _ = release_after_join(handoff, e)
+        let _ = release_after_join(handoff, e, warnings)
     }
 }
 
@@ -166,6 +171,11 @@ priv fn serve_http_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
             std.sys.Signals, Operator, Requests, HealthChecks, WebhookHTTP, Runnables }
     fails { Error, std.sys.IoError } {
     claim_handle(m.handle)?
+    // Keep the channel open across discovery, connection replacement,
+    // the worker join and any final Lease release.
+    let warnings = manager_warnings(m)
+    let producer = warning_producer(warnings)
+    defer drop_warning_sink(move producer)
     defer stop_handle(m.handle)
     if handle_requested_stop(m.handle) { return }
     let probes = probe_port(address)?
@@ -187,7 +197,7 @@ priv fn serve_http_group<R: Reconciler + Managed + std.Shareable>(m: Manager<R>,
     let signaled = std.sys.Signals.try_recv(watcher)?.is_some()
     while std.sys.Signals.try_recv(watcher)?.is_some() {}
     if (signaled || handle_requested_stop(m.handle)) && m.election is .Some(e) && e.release_on_cancel {
-        let _ = release_after_join(handoff, e)
+        let _ = release_after_join(handoff, e, warnings)
     }
 }
 

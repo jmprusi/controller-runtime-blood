@@ -3,6 +3,7 @@ namespace controller_runtime
 // Borrow the counters and optional queue for the lifetime of a single pool.
 priv struct Observer {
     cluster_links: u64 = 0,
+    attached_clients: Option<view Vec<AttachedClient>> = .None,
     name: str = "",
     lifecycle: view Lifecycle,
     id: u64,
@@ -81,8 +82,9 @@ priv fn run_entry<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindin
     id: u64, feeds: Option<view SharedFeeds>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
     let entry = m.entries[id]
+    let attached_clients = worker_attachments(m, id)
     if !m.record_events {
-        start_entry(entry, bindings, Observer { lifecycle, id }, feeds)?
+        start_entry(entry, bindings, Observer { lifecycle, id, attached_clients }, feeds)?
         return
     }
     let instance = if m.election is .Some(e) { e.identity.clone() } else { entry.name.clone() }
@@ -97,7 +99,7 @@ priv fn run_entry<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bindin
             run_sender(sink, events, entry.name, instance, mut series)
             let _ = done.send(())
         }
-        let outcome = try start_entry(entry, bindings, Observer { lifecycle, id, events: .Some(events) }, feeds)
+        let outcome = try start_entry(entry, bindings, Observer { lifecycle, id, attached_clients, events: .Some(events) }, feeds)
         std.sync.Channel.close(events)
         // Give the whole backlog at most a second to drain after success.
         if outcome.is_err() || done.recv_timeout(1_000_000_000).is_err() {
