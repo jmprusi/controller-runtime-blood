@@ -1,11 +1,12 @@
 namespace greeting
 
-priv fn run_subactions(path: str, ns: str)
+priv fn run_subactions(path: str, ns: str, binary: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let config = controller_runtime.Kubeconfig { path: path.clone(), server_options: true }
     let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
     defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf_writes(binary)
     let request = PodBindingV1Request { target: PodBindingV1ObjectReference { kind: .Some("Node"), name: .Some("fixture-node") } }
     let bound = api.submit_typed(pod_binding_v1(ns)?, request, controller_runtime.ActionOptions {
         name: "waiting", field_validation: "Strict",
@@ -34,10 +35,11 @@ pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live,
               std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live } {
         let args = std.os.args()
-        if args.len() != 2 { return 2 }
+        let binary = args.len() == 3 && args[2] == "--protobuf"
+        if !binary && args.len() != 2 { return 2 }
         // Never echo token values, response bodies or server diagnostics.
         try {
-            run_subactions(args[0], args[1])?
+            run_subactions(args[0], args[1], binary)?
             0
         } catch {
             controller_runtime.Error { .. } => 1,

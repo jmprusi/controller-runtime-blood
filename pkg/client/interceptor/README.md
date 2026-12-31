@@ -152,6 +152,25 @@ A chunk can split a line, token or Unicode character. For both streams
 a terminal rejection stops reads and subsequent calls return the same
 failure. Optional `before` hooks can reject before discovery.
 
+## Provide a watch
+
+Use `api.watch_from(op, source, hook)` or
+`api.watch_typed_from(binding, query, source, hook)` with a
+[WatchProvider](provided_watch.blood) to supply the entire stream.
+Pass `WatchPassThrough {}` to retain the built-in validation without a
+custom filter. Supply one JSON event per channel send. Use a separate
+channel per stream. The producer implements selectors, cursor and
+timeout semantics. See the [provider example](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#supply-a-watch-stream)
+for ownership and cancellation.
+
+## Provide binary Pod logs
+
+Call `api.stream_pod_logs_from` for a stream or `api.pod_logs_from` for a
+bounded finite result. Use [PodLogProvider](provided_logs.blood) with
+a dedicated channel of binary chunks and `PodLogPassThrough {}` or a
+custom `PodLogInterceptor`. See the [provider example](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#supply-pod-logs)
+for limits and channel ownership.
+
 ## Local sample
 
 `controller-lab client` accepts `--intercept-request` and

@@ -36,6 +36,7 @@ pub fn ObjectStore.evict(mut store: ObjectStore, name: str) {
 
 priv struct Source {
     concurrent: bool = false,
+    snapshots: Option<SnapshotQueue> = .None,
     offers: Vec<str> = [],
     queue: controller_runtime.workqueue.Queue,
     live: Map<str, str>,
@@ -69,7 +70,11 @@ priv fn enqueue(mut src: Source, name: str) {
 }
 
 priv fn enqueue_at(mut src: Source, name: str, priority: i32) {
-    if src.concurrent { src.offers.push(name.clone()); return }
+    if src.concurrent {
+        if src.snapshots.is_some() { let _ = src.live.remove(name) }
+        src.offers.push(name.clone())
+        return
+    }
     if src.queue.waiting_requeue(name) { let _ = src.live.remove(name) }
     src.queue.add_priority(name, priority)
 }
@@ -122,6 +127,9 @@ priv fn compact_observe(mut src: Source, mut versions: Map<str, str>, move cm: O
 // A dropped root notification still updates all object and mapping indexes.
 // Report admission so callers do not synthesize work from an old child.
 priv fn observe_event(mut src: Source, move cm: Object) -> bool fails { Error } {
+    if src.snapshots.is_some() && cm.metadata.uid.is_empty() {
+        fail Error { message: "concurrent snapshot requires a UID" }
+    }
     if !src.cached && !filters_events(src) {
         check_key(cm.metadata, src.store.ns, src.store.legacy)?
         let eligible = src.policy.eligible

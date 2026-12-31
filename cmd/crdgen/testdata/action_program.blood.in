@@ -12,12 +12,13 @@ priv fn includes(values: Vec<str>, value: str) -> bool {
     false
 }
 
-priv fn run_actions(path: str, ns: str)
+priv fn run_actions(path: str, ns: str, binary: bool)
     needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
     let config = controller_runtime.Kubeconfig { path: path.clone(), server_options: true }
     let api = controller_runtime.ApiClient.from_kubeconfig_http2(config)?
     defer controller_runtime.ApiClient.close(move api)
+    api.use_protobuf_writes(binary)
     let options = controller_runtime.ActionOptions { field_validation: "Strict" }
     let who = api.submit_typed(self_subject_review_v1()?, SelfSubjectReviewV1Request {}, options)?
     let user = "system:serviceaccount:$ns:greeting-worker"
@@ -61,9 +62,10 @@ pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
               std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live } {
         let args = std.os.args()
-        if args.len() != 2 { return 2 }
+        let binary = args.len() == 3 && args[2] == "--protobuf"
+        if !binary && args.len() != 2 { return 2 }
         try {
-            run_actions(args[0], args[1])?
+            run_actions(args[0], args[1], binary)?
             0
         } catch {
             controller_runtime.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 },

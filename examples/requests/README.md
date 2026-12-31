@@ -93,8 +93,9 @@ read after each successful GET that found an object.
 
 The source and workers use one queue of namespace and name pairs. Events
 for an in-flight key coalesce into one follow-up. This mode requires
-`--watch` and uses the queue's own retry policy. Leave priority, resync,
-controller rate limits, retry and other queue options unset. See the
+`--watch` and uses the queue's own retry policy. Add `--sync-period-ms=60000`
+to offer each eligible cached key once a minute without a new LIST. Leave
+priority, controller rate limits, retry and other queue options unset. See the
 [queue contract](../../docs/controllers.md#concurrent-request-queues) to
 provide your own driver.
 

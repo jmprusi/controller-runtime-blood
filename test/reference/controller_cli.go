@@ -365,8 +365,16 @@ func runManager(ctx context.Context, args []string) error {
 	remaining := flags[:0]
 	var monitors []monitorSpec
 	var stopAfter time.Duration
+	var concurrent string
 	var controllerElections, queueDrivers, bookmarkFlags []string
 	for _, flag := range flags {
+		if value, ok := strings.CutPrefix(flag, "--concurrent-queue="); ok {
+			if concurrent != "" || value == "" {
+				return fmt.Errorf("expected a single --concurrent-queue=NAME")
+			}
+			concurrent = value
+			continue
+		}
 		if value, ok := strings.CutPrefix(flag, "--queue-driver="); ok {
 			queueDrivers = append(queueDrivers, value)
 			continue
@@ -564,6 +572,26 @@ func runManager(ctx context.Context, args []string) error {
 	}
 	if err := m.selectMetadataFlags(metadata, readers); err != nil {
 		return err
+	}
+	if concurrent != "" {
+		for _, flag := range remaining {
+			if strings.HasPrefix(flag, "--retry-base-ms=") || strings.HasPrefix(flag, "--retry-max-ms=") {
+				return fmt.Errorf("concurrent queues own retry delays")
+			}
+		}
+		// Restore omitted flags after controllerFlags normalized the defaults.
+		m.Options.RetryBase, m.Options.RetryMax = 0, 0
+		found := false
+		for i := range m.controllers {
+			if m.controllers[i].name == concurrent {
+				m.controllers[i].policy.NewConcurrentQueue = concurrentRequestFIFO
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("unknown controller for concurrent queue")
+		}
 	}
 	if err := m.configureQueueDrivers(queueDrivers); err != nil {
 		return err

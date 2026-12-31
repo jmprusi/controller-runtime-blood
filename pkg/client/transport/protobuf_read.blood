@@ -31,6 +31,7 @@ priv struct ProtobufRead {
     name: str,
     metadata_only: bool = false,
     write: Option<ProtobufWrite> = .None,
+    action: Option<ProtobufAction> = .None,
 }
 
 priv fn check_protobuf_item(item: std.json.Cursor, read: ProtobufRead, listing: bool)
@@ -69,6 +70,15 @@ priv fn check_protobuf_item(item: std.json.Cursor, read: ProtobufRead, listing: 
 priv fn check_protobuf_payload(raw: str, read: ProtobufRead, code: u64) fails { Error, std.json.Bad } {
     let doc = document(raw)?
     let kind = doc.field("kind")?.as_str()?
+    // Action replies have no persisted UID or revision. Binding and eviction
+    // are the only successful Status replies. Failures still use the common
+    // Status path, including a failure carried by a 2xx response.
+    if code >= 200 && code < 300 && read.action is .Some(action) &&
+        (kind != "Status" || doc.str_or("status", "")? != "Failure") {
+        unique_patch_keys(doc)?
+        check_action_reply(read.resource, read.name, doc, action == .Acknowledgment)?
+        return
+    }
     if kind == "Status" {
         check_watch_status(doc)?
         // A non-2xx header already signals failure. With a successful

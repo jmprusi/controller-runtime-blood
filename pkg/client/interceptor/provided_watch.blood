@@ -1,0 +1,157 @@
+namespace controller_runtime
+
+/// A dedicated, application-owned channel carrying one complete JSON watch
+/// event per send. The target replaces discovery: use "*" for all namespaces
+/// and "" only for a cluster-scoped kind. The producer implements any query
+/// semantics (selectors, requested revision, timeouts and initial events).
+/// Close the channel for EOF. Release it after the watch and all senders exit.
+pub struct WatchProvider {
+    pub target: Resource,
+    pub frames: view std.sync.Channel<str>,
+}
+
+/// Use this policy when no filtering or transformation is required.
+pub struct WatchPassThrough {}
+impl WatchInterceptor for WatchPassThrough {
+    fn event(h: WatchPassThrough, event_type: str, obj: Object) -> WatchDecision { .Keep }
+}
+
+pub linear struct ProvidedWatch<H> {
+    priv frames: view std.sync.Channel<str>,
+    priv hook: H,
+    priv target: Resource,
+    priv projected: bool,
+    priv failed: Option<Error> = .None,
+}
+
+/// Borrow the client only for local preflight. No credential lookup,
+/// discovery, transport, fake operation or automatic fallback is possible.
+/// A rejected open closes the channel just like a closed watch.
+pub fn ApiClient.watch_from<H: WatchInterceptor>(api: ApiClient, op: Operation, source: WatchProvider, move hook: H)
+    -> ProvidedWatch<H> from { source, hook } fails { Error } {
+    open_provided_watch(api, op, .None, source, move hook)?
+}
+
+priv fn open_provided_watch<H: WatchInterceptor>(api: ApiClient, requested: Operation, expected: Option<str>,
+    source: WatchProvider, move hook: H) -> ProvidedWatch<H> from { source, hook } fails { Error } {
+    errdefer std.sync.Channel.close(source.frames)
+    let t = source.target
+    let op = requested.clone()
+    validate_scope(t)?
+    if selected_scope(t.ns) || t.version != op.version || t.kind != op.kind {
+        fail Error { message: "provider target differs from watch" }
+    }
+    if !api.defaults.ns.is_empty() && !t.ns.is_empty() {
+        if !op.ns.is_empty() && op.ns != api.defaults.ns { fail Error { message: "watch outside client namespace" } }
+        op.ns = api.defaults.ns.clone()
+    }
+    // A watch Operation uses the empty namespace for both collection routes.
+    // The typed binding, if supplied, distinguishes the two.
+    if (t.ns == "*" && !op.ns.is_empty()) || (t.ns != "*" && t.ns != op.ns) ||
+            (expected is .Some(ns) && ns != t.ns) {
+        fail Error { message: "provider scope differs from watch" }
+    }
+    watch_preflight(hook, op)?
+    ProvidedWatch { frames: source.frames, target: t.clone(), projected: op.metadata_only, hook }
+}
+
+/// Stop sends. Already buffered events are readable until close.
+pub fn ProvidedWatch.stop<H>(watch: ProvidedWatch<H>) { std.sync.Channel.close(watch.frames) }
+
+pub fn ProvidedWatch.close<H>(move watch: ProvidedWatch<H>) {
+    watch.stop()
+    let ProvidedWatch { .. } = move watch
+}
+
+priv fn provider_frame<H: WatchInterceptor>(hook: H, target: Resource, projected: bool, move text: str)
+    -> Option<str> from {} fails { Error, std.json.Bad } {
+    if text.len() > MAX_FRAME { fail Error { message: "oversized provider watch event" } }
+    let event = document(text)?
+    unique_patch_keys(event)?
+    check_created_keys(event, ["type", "object"])?
+    let action = event.field("type")?.as_str()?
+    let obj = event.field("object")?
+    if !(obj.kind()? is .Object) { fail Error { message: "expected a watch object" } }
+    check_transform_names(obj, false)?
+    if action == "ERROR" {
+        check_watch_status(obj)?
+        let diagnostic = decode_api_status(obj.raw()?)?
+        if diagnostic.code < 400 || diagnostic.code > 599 { fail Error { message: "invalid watch error code" } }
+        let err = response_error(200, obj.raw()?, 0)
+        if projected { fail metadata_error(err) }
+        fail err
+    }
+    let bookmark = action == "BOOKMARK"
+    if !bookmark && action != "ADDED" && action != "MODIFIED" && action != "DELETED" {
+        fail Error { message: "unknown provider watch action" }
+    }
+    check_created_keys(obj.field("metadata")?, ["name", "namespace", "uid", "resourceVersion"])?
+    if projected {
+        let item = metadata_object(obj, target, false, bookmark)?
+        let frame = "{\"type\":\"$action\",\"object\":${item.raw}}"
+        return intercept_frame(hook, target, true, move frame)?
+    }
+    if bookmark {
+        let marker = decode_event(obj, target, false, true)?
+        if !marker.metadata.ns.is_empty() && !scope_accepts(target.ns, marker.metadata.ns) {
+            fail Error { message: "bookmark outside provider watch scope" }
+        }
+    }
+    intercept_frame(hook, target, false, move text)?
+}
+
+priv fn provider_failed<H: WatchInterceptor>(mut watch: ProvidedWatch<H>, move err: Error) -> Error from {} {
+    watch.stop()
+    let message = watch.hook.failure_message(err)
+    let failure = stream_diagnostic(move err, move message)
+    watch.failed = .Some(failure.clone())
+    move failure
+}
+
+/// Return one accepted event or None on EOF. Failure, including cancellation
+/// while waiting, stops producers and is sticky. Always close the handle.
+pub fn ProvidedWatch.next<H: WatchInterceptor>(mut watch: ProvidedWatch<H>) -> Option<str> from {} fails { Error } {
+    if watch.failed is .Some(err) { fail err.clone() }
+    loop {
+        let frame = watch.frames.recv() ?? {
+            if watch.frames.is_closed() { return .None }
+            fail provider_failed(mut watch, Error { message: "provider watch cancelled", reason: "Cancelled" })
+        }
+        let event = try { provider_frame(watch.hook, watch.target, watch.projected, move frame)? } catch {
+            std.json.Bad { .. } => fail provider_failed(mut watch, Error { message: "invalid provider watch event" }),
+            err => fail provider_failed(mut watch, move err),
+        }
+        if event.is_some() { return move event }
+    }
+}
+
+pub linear struct ProvidedTypedWatch<T, H> {
+    priv stream: ProvidedWatch<H>,
+    priv binding: TypedResource<T>,
+}
+
+/// Filter and validate the supplied full objects before decoding T. The
+/// typed value and its retained raw observation see the same replacement.
+pub fn ApiClient.watch_typed_from<T: std.Json, H: WatchInterceptor>(api: ApiClient, binding: TypedResource<T>,
+    query: WatchQuery, source: WatchProvider, move hook: H) -> ProvidedTypedWatch<T, H> from { source, hook } fails { Error } {
+    let target = binding.target
+    let op = typed_watch_request(target, query)
+    let stream = open_provided_watch(api, op, .Some(target.ns.clone()), source, move hook)?
+    ProvidedTypedWatch { stream, binding: TypedResource { target: target.clone(), list_kind: binding.list_kind.clone() } }
+}
+
+pub fn ProvidedTypedWatch.stop<T, H>(watch: ProvidedTypedWatch<T, H>) { watch.stream.stop() }
+
+pub fn ProvidedTypedWatch.close<T, H>(move watch: ProvidedTypedWatch<T, H>) {
+    let ProvidedTypedWatch { stream, .. } = move watch
+    ProvidedWatch.close(move stream)
+}
+
+pub fn ProvidedTypedWatch.next<T: std.Json, H: WatchInterceptor>(mut watch: ProvidedTypedWatch<T, H>)
+    -> Option<TypedEvent<T>> from {} fails { Error } {
+    let .Some(text) = watch.stream.next()? else { return .None }
+    try { decode_typed_event(watch.binding, text)? } catch {
+        std.json.Bad { .. } => fail provider_failed(mut watch.stream, Error { message: "invalid typed watch event" }),
+        err => fail provider_failed(mut watch.stream, move err),
+    }
+}

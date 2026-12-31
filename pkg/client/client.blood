@@ -529,8 +529,11 @@ priv fn send_operation(mut api: ApiClient, op: Operation, target: ResourceTarget
     if api.script.is_none() && protobuf_subresource(op, target, api.connection.endpoint.protobuf, api.connection.endpoint.protobuf_writes) {
         return send_protobuf_subresource(mut api, op, target, body)?
     }
-    if api.connection.endpoint.protobuf_writes && api.script.is_none() && protobuf_writable(op) {
-        return write_protobuf_object(mut api, op, path, body)?
+    if api.connection.endpoint.protobuf_writes && api.script.is_none() {
+        if protobuf_action(op, target) is .Some(action) {
+            return write_protobuf_action(mut api, op, target, action, body)?
+        }
+        if protobuf_writable(op) { return write_protobuf_object(mut api, op, path, body)? }
     }
     if (op.metadata_only || api.connection.endpoint.protobuf) && !op.status &&
         op.subresource.is_empty() && (op.verb == "get" || op.verb == "list") {

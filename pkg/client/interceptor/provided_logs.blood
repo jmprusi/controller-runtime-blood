@@ -1,0 +1,100 @@
+namespace controller_runtime
+
+/// A dedicated caller-owned bounded channel for one Pod/container. Send
+/// Ok(bytes) for each binary chunk (up to 16 MiB), Err(error) for failure,
+/// and close the channel for EOF. The producer implements server options
+/// such as previous, timestamps, since, tail and limit_bytes. Release the
+/// channel only after closing the stream and joining all producers.
+pub struct PodLogProvider {
+    pub ns: str,
+    pub pod: str,
+    pub container: str = "",
+    pub chunks: view std.sync.Channel<Result<std.bytes.Bytes, Error>>,
+}
+
+pub struct PodLogPassThrough {}
+impl PodLogInterceptor for PodLogPassThrough {
+    fn chunk(h: PodLogPassThrough, data: [u8]) -> LogDecision { .Keep }
+}
+
+pub linear struct ProvidedPodLogStream<H> {
+    priv chunks: view std.sync.Channel<Result<std.bytes.Bytes, Error>>,
+    priv hook: H,
+    priv failed: Option<Error> = .None,
+}
+
+/// Borrow the API client only for local scope checks. No discovery, network,
+/// credential access or automatic fallback. Rejected opens stop producers.
+pub fn ApiClient.stream_pod_logs_from<H: PodLogInterceptor>(api: ApiClient,
+    namespace_arg: str, pod: str, options: PodLogOptions, provider: PodLogProvider, move hook: H)
+    -> ProvidedPodLogStream<H> from { provider, hook } fails { Error } {
+    errdefer std.sync.Channel.close(provider.chunks)
+    let ns = if namespace_arg.is_empty() { api.defaults.ns.clone() } else { namespace_arg.clone() }
+    if !api.defaults.ns.is_empty() && api.defaults.ns != ns { fail Error { message: "pod outside client namespace" } }
+    validate_pod_logs(ns, pod, options)?
+    if provider.ns != ns || provider.pod != pod || provider.container != options.container {
+        fail Error { message: "log provider differs from requested Pod or container" }
+    }
+    if move hook.before(ns, pod, options) is .Reject { error } { fail error }
+    ProvidedPodLogStream { chunks: provider.chunks, hook }
+}
+
+/// Stop sends. Buffered chunks remain readable until close.
+pub fn ProvidedPodLogStream.stop<H>(logs: ProvidedPodLogStream<H>) { std.sync.Channel.close(logs.chunks) }
+
+pub fn ProvidedPodLogStream.close<H>(move logs: ProvidedPodLogStream<H>) {
+    logs.stop()
+    let ProvidedPodLogStream { .. } = move logs
+}
+
+priv fn next_provided_log_chunk<H: PodLogInterceptor>(logs: ProvidedPodLogStream<H>)
+    -> Option<std.bytes.Bytes> from {} fails { Error } {
+    loop {
+        let part = logs.chunks.recv() ?? {
+            if logs.chunks.is_closed() { return .None }
+            fail Error { message: "provider log read cancelled", reason: "Cancelled" }
+        }
+        let chunk = move part?
+        if chunk.len() > MAX_FRAME { fail Error { message: "oversized provider log chunk" } }
+        let accepted = intercept_log_chunk(logs.hook, move chunk)?
+        if accepted.is_some() { return move accepted }
+    }
+}
+
+/// Return one accepted chunk immediately, without buffering lines or
+/// decoding UTF-8. A failure (including cancellation) stops the producer
+/// and is sticky. None means EOF. Close the stream on every exit.
+pub fn ProvidedPodLogStream.next<H: PodLogInterceptor>(mut logs: ProvidedPodLogStream<H>)
+    -> Option<std.bytes.Bytes> from {} fails { Error } {
+    if logs.failed is .Some(err) { fail err.clone() }
+    try { next_provided_log_chunk(logs)? } catch {
+        err => {
+            logs.stop()
+            let message = logs.hook.failure_message(err)
+            let failure = stream_diagnostic(move err, move message)
+            logs.failed = .Some(failure.clone())
+            fail failure
+        },
+    }
+}
+
+/// Collect one finite response. max_bytes bounds the accepted output,
+/// independently of the server-side request option limit_bytes.
+/// A provider failure or size violation never returns a partial result.
+pub fn ApiClient.pod_logs_from<H: PodLogInterceptor>(api: ApiClient,
+    ns: str, pod: str, options: PodLogOptions, max_bytes: u64, provider: PodLogProvider, move hook: H)
+    -> std.bytes.Bytes from {} fails { Error } {
+    if options.follow || max_bytes == 0 || max_bytes > 128 * 1024 * 1024 {
+        std.sync.Channel.close(provider.chunks)
+        fail Error { message: "pod logs require a finite read with a 1..134217728 byte limit" }
+    }
+    let stream = api.stream_pod_logs_from(ns, pod, options, provider, move hook)?
+    defer ProvidedPodLogStream.close(move stream)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(chunk) = stream.next()? else { break }
+        if chunk.len() > max_bytes - out.len() { fail Error { message: "pod logs exceed requested memory bound" } }
+        out.push_bytes(chunk)
+    }
+    move out
+}

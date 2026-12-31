@@ -1,9 +1,10 @@
 namespace controller_runtime
 
 /// Send supported parent CREATE and UPDATE objects and discovered status
-/// and autoscaling/v1 Scale updates in Kubernetes Protobuf. This is separate
-/// from the read preference. Patches, actions, deletes and unknown kinds retain
-/// their request formats. A failed write is never retried as JSON.
+/// and autoscaling/v1 Scale updates in Kubernetes Protobuf, along with
+/// registered create-only reviews, bindings, evictions and token requests.
+/// This is separate from the read preference. Patch documents, deletes
+/// and unknown kinds retain their formats. No failed write is replayed.
 pub fn ApiClient.use_protobuf_writes(mut api: ApiClient, enabled: bool) {
     api.connection.endpoint.protobuf_writes = enabled
 }

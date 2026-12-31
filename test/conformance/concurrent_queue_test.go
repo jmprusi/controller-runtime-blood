@@ -221,6 +221,73 @@ func TestConcurrentQueue(t *testing.T) {
 		check(t, addr, runtimeCounts{success: 5})
 		stopManager(a, syscall.SIGTERM, w)
 	})
+	// Synthetic updates enter the same concurrent queue as real watch
+	// offers. The original LIST and watch stay open across local resyncs.
+	t.Run("resync-requests-delete", func(t *testing.T) {
+		t.Parallel()
+		a, _, w := start(t, "--sync-period-ms=100")
+		p := item("current", "1")
+		w.sendEvent("ADDED", p)
+		a.get("current").ok(p)
+		again := a.get("current")
+		w.sendEvent("DELETED", item("current", "2"))
+		close(w.done)
+		next := watch(a, "2")
+		again.ok(p)
+		// The real delete delivers a request, later sweeps must omit it.
+		a.get("current").reject(404)
+		quietResync(t, a, 300*time.Millisecond)
+		stopManager(a, syscall.SIGTERM, next)
+	})
+	t.Run("resync-busy-offers", func(t *testing.T) {
+		t.Parallel()
+		a, addr, w := start(t, "--workers=2 --sync-period-ms=250")
+		busy, peer := item("busy", "1"), item("peer", "2")
+		w.sendEvent("ADDED", busy)
+		held := a.get("busy")
+		w.sendEvent("ADDED", peer)
+		a.get("peer").ok(peer)
+		// Two completed sweeps must not admit another worker for busy.
+		a.get("peer").ok(peer)
+		last := a.get("peer")
+		held.ok(busy)
+		follow := a.get("busy")
+		check(t, addr, runtimeCounts{workers: 2, active: 2, success: 3})
+		stopManager(a, syscall.SIGTERM, w, last, follow)
+	})
+	t.Run("resync-predicate", func(t *testing.T) {
+		t.Parallel()
+		a, _, w := start(t, "--sync-period-ms=100 --event-filter=resource-version")
+		p := item("current", "1")
+		w.sendEvent("ADDED", p)
+		a.get("current").ok(p)
+		quietResync(t, a, 300*time.Millisecond)
+		w.sendEvent("MODIFIED", item("current", "2"))
+		stopManager(a, syscall.SIGTERM, w, a.get("current"))
+	})
+	t.Run("resync-retains-explicit-alarm", func(t *testing.T) {
+		t.Parallel()
+		a, _, w := start(t, "--sync-period-ms=250 --verify-after-ms=1000")
+		p := item("timer", "1")
+		w.sendEvent("ADDED", p)
+		first := a.get("timer")
+		begin := time.Now()
+		first.ok(p)
+		// A tick can run before the requested delay. Its successful
+		// Forget must not cancel the driver's already scheduled alarm.
+		again := a.get("timer")
+		checkDelay(t, begin, 0, 850*time.Millisecond)
+		w.sendEvent("DELETED", item("timer", "2"))
+		close(w.done)
+		next := watch(a, "2")
+		again.reject(404)
+		a.get("timer").reject(404)
+		alarm := a.get("timer")
+		checkDelay(t, begin, 950*time.Millisecond, 3*time.Second)
+		alarm.reject(404)
+		quietResync(t, a, 350*time.Millisecond)
+		stopManager(a, syscall.SIGTERM, next)
+	})
 	t.Run("cancel-long-delay", func(t *testing.T) {
 		a, addr, w := start(t, "--verify-after-ms=60000")
 		row := item("sleeping", "1")
@@ -234,13 +301,38 @@ func TestConcurrentQueue(t *testing.T) {
 		"duplicate": "--watch " + flag + " " + flag, "bare": "--watch --concurrent-queue",
 		"attempts": "--watch " + flag + " --max-attempts=3", "retry-base": "--watch " + flag + " --retry-base-ms=5",
 		"retry-max": "--watch " + flag + " --retry-max-ms=30000", "retry-fast": "--watch " + flag + " --retry-fast-attempts=1",
-		"retry-bucket": "--watch " + flag + " --retry-qps=10 --retry-burst=100", "resync": "--watch " + flag + " --sync-period-ms=100",
-		"priority": "--watch " + flag + " --priority-annotation=example.org/order", "dispatch": "--watch " + flag + " --reconcile-qps=10",
+		"retry-bucket": "--watch " + flag + " --retry-qps=10 --retry-burst=100", "resync-zero": "--watch " + flag + " --sync-period-ms=0",
+		"resync-overflow":  "--watch " + flag + " --sync-period-ms=86400001",
+		"resync-duplicate": "--watch " + flag + " --sync-period-ms=100 --sync-period-ms=100",
+		"priority":         "--watch " + flag + " --priority-annotation=example.org/order", "dispatch": "--watch " + flag + " --reconcile-qps=10",
 		"queue-driver": "--watch " + flag + " --queue-driver=requests,bounded-fifo,16",
 	} {
 		t.Run("reject-"+name, func(t *testing.T) { startRuntime(t, binary, "requests", scope+extra, false).finish(true) })
 	}
-	t.Run("reject-manager", func(t *testing.T) {
-		startRuntime(t, binary, "manager", "--controller=requests,lab.example/v1,Person,dev,requests"+sharedFlags+" "+flag, false).finish(true)
+	// The manager now accepts the same queue on an explicitly named
+	// request registration. Its callback still performs a keyed live GET.
+	t.Run("manager-request-registration", func(t *testing.T) {
+		a := startRuntime(t, binary, "manager", "--controller=requests,lab.example/v1,Person,dev,requests"+sharedFlags+" "+flag, false)
+		a.discover("/apis/lab.example/v1", groupDiscovery, people)
+		a.expect("GET", people, nil).ok(personList("root"))
+		w := watch(a, "root")
+		w.sendEvent("ADDED", item("one", "1"))
+		a.get("one").reject(404)
+		w.sendEvent("DELETED", item("one", "2"))
+		a.get("one").reject(404)
+		stopManager(a, syscall.SIGTERM, w)
 	})
+}
+
+// Check a bounded interval spanning multiple local resync ticks. An
+// unexpected API call or early process exit fails the assertion immediately.
+func quietResync(t *testing.T, a *reconcileAPI, d time.Duration) {
+	t.Helper()
+	select {
+	case r := <-a.requests:
+		t.Fatalf("unexpected %s %s during local resync", r.Method, r.URL)
+	case <-a.exited:
+		t.Fatalf("exited during resync: %s", a.output)
+	case <-time.After(d):
+	}
 }

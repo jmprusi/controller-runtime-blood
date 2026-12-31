@@ -6,6 +6,7 @@ priv enum Outcome { Done, Poll { expected: str }, Requeue { delay: u64, expected
 priv struct Completion { name: str, uid: str, outcome: Outcome }
 priv struct Pool {
     receipts: Option<view std.sync.Mutex<Map<str, bool>>> = .None,
+    snapshots: Option<SnapshotQueue> = .None,
     observer: view Observer,
     config: view Registration,
     jobs: std.sync.Channel<Job>,
@@ -27,22 +28,30 @@ priv fn run_pool<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bind
     if config.concurrent_requests {
         let active = std.sync.Mutex.new(Map.new<str, bool>())
         defer release_interrupted(managed, config.resource, move active)
-        run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .Some(active))?
+        if config.keyed {
+            run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .Some(active), .None)?
+        } else {
+            let .Some(shared) = feeds else { fail Error { message: "concurrent snapshots require shared informers" } }
+            let pending = std.sync.Mutex.new(Map.new<str, SnapshotPermit>())
+            defer { let _ = std.sync.Mutex.into_inner(move pending) }
+            let snapshots = SnapshotQueue { feeds: shared, pending }
+            run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .Some(active), .Some(snapshots))?
+        }
     } else {
-        run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .None)?
+        run_pool_workers(bindings, config, r, managed, policy, observer, move maps, feeds, .None, .None)?
     }
 }
 
 priv fn run_pool_workers<R: Reconciler + std.Shareable, M: Managed + std.Shareable>(bindings: Vec<Binding>, config: Registration,
     r: R, managed: M, policy: Predicate, observer: Observer, move maps: MappingState, feeds: Option<view SharedFeeds>,
-    receipts: Option<view std.sync.Mutex<Map<str, bool>>>)
+    receipts: Option<view std.sync.Mutex<Map<str, bool>>>, snapshots: Option<SnapshotQueue>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Operator, Requests } fails { Error } {
     let binding = bindings[0]
     let workers = config.workers
     let with_client = policy.with_client
     let filtered = active_filters(config.event_filters) || policy.filter.is_some()
     let pool = Pool {
-        observer, config, receipts,
+        observer, config, receipts, snapshots,
         jobs: std.sync.Channel.new<Job>(0),
         results: std.sync.Channel.new<Completion>(if config.concurrent_requests { 1u64 } else { 0u64 }),
         limit: workers,
@@ -120,7 +129,9 @@ priv fn report_attempt<M: Managed>(pool: Pool, managed: M, move job: Job, move o
     worker_finished(observer.lifecycle, observer.id, outcome is .Done || outcome is .Poll { .. } || outcome is .Requeue { .. })
     if context is .Some(info) { finish_log(observer.lifecycle, info, outcome, std.sys.Clock.now().saturating_sub(started), expired) }
     if pool.config.concurrent_requests {
-        complete_request(pool, managed, job.name, outcome)
+        if pool.snapshots is .Some(snapshots) {
+            complete_snapshot(snapshots, pool, managed, job, outcome)
+        } else { complete_request(pool, managed, job.name, outcome) }
         return
     }
     let _ = pool.results.send(Completion { name: job.name, uid: job.uid, outcome })

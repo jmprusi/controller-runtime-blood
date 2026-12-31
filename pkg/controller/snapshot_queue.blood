@@ -1,0 +1,86 @@
+namespace controller_runtime
+
+// A client-go queue can retain a timer after Forget. Only an offer for a
+// specific UID can authorize a callback. Keep one permit per pending key,
+// never a second object cache, timer queue or worker-side API watch.
+priv struct SnapshotPermit {
+    uid: str,
+    live: bool,
+    due: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SnapshotQueue {
+    feeds: view SharedFeeds,
+    pending: view std.sync.Mutex<Map<str, SnapshotPermit>>,
+}
+
+// An offer made while this key was busy takes precedence over its earlier
+// completion, including an old-UID retry or delayed verification.
+priv fn schedule_snapshot(snapshots: SnapshotQueue, name: str, move next: SnapshotPermit) -> bool {
+    snapshots.pending.with { mut permits =>
+        if permits.contains(name) { false }
+        else { permits.insert(name.clone(), move next); true }
+    }
+}
+
+// Read the physical informer image at dispatch. This is not a client GET,
+// and it never waits on the read-your-writes barrier for an earlier patch.
+priv fn current_snapshot(snapshots: SnapshotQueue, pool: Pool, key: RequestKey) -> Option<Object> from {} {
+    let target = pool.config.resource.clone()
+    target.ns = key.ns.clone()
+    let reader = CacheReader { feeds: snapshots.feeds, id: pool.observer.id }
+    let .Some(slot) = reader_slot(reader, target) else { reject_request(pool); return .None }
+    let name = scope_key(snapshots.feeds.sources[slot].resource.ns, key.ns, key.name)
+    snapshots.feeds.stores[slot].with { mut store => store.objects.get_cloned(name) }
+}
+
+priv fn snapshot_job<M: Managed>(snapshots: SnapshotQueue, pool: Pool, managed: M, name: str) -> Option<Job> from {} {
+    let .Some(permit) = snapshots.pending.with { mut permits => permits.remove(name) } else { return .None }
+    let .Ok(key) = try pool.config.resource.request_key(name) else { reject_request(pool); return .None }
+    let policy = managed.predicate()
+    let eligible = policy.eligible
+    let current = current_snapshot(snapshots, pool, key)
+    if current is .Some(obj) && obj.metadata.uid == permit.uid && eligible(obj) {
+        let left = permit.due.saturating_sub(std.sync.wait_clock_ns())
+        if left > 0 {
+            // The queue's earliest timer may precede the current verification.
+            if schedule_snapshot(snapshots, name, move permit) {
+                let delay = left.saturating_add(999_999) / 1_000_000
+                let _ = managed.request_queue(RequestQueueCall { action: .After { key, delay } })
+            }
+            return .None
+        }
+        if permit.live { return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: .None }) }
+        return .Some(Job { name: name.clone(), uid: permit.uid, snapshot: move current })
+    }
+    let _ = managed.request_queue(RequestQueueCall { action: .Forget { key } })
+    .None
+}
+
+priv fn complete_snapshot<M: Managed>(snapshots: SnapshotQueue, pool: Pool, managed: M, job: Job, outcome: Outcome) {
+    if !std.tasks.scope_cancelled() {
+        if outcome is .Failed { error } {
+            if !error.is_terminal && !pool.config.isolate_errors {
+                let _ = pool.results.try_send(Completion {
+                    name: job.name.clone(), uid: job.uid.clone(), outcome: .Failed { error: error.clone() },
+                })
+            }
+        } else if !(outcome is .Done) {
+            let .Ok(key) = try pool.config.resource.request_key(job.name) else { reject_request(pool); return }
+            let policy = managed.predicate()
+            let eligible = policy.eligible
+            if current_snapshot(snapshots, pool, key) is .Some(obj) && obj.metadata.uid == job.uid && eligible(obj) {
+                let due = if outcome is .Requeue { delay, .. } {
+                    std.sync.wait_clock_ns().saturating_add(delay.saturating_mul(1_000_000))
+                } else { 0u64 }
+                if schedule_snapshot(snapshots, job.name, SnapshotPermit { uid: job.uid.clone(), live: true, due }) {
+                    complete_request(pool, managed, job.name, outcome)
+                    return
+                }
+            }
+        }
+    }
+    // Success, a superseded retry, and an isolated failure end this attempt.
+    complete_request(pool, managed, job.name, .Done)
+}

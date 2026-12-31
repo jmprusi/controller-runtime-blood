@@ -19,6 +19,7 @@ import (
 // A single dispatcher owns all state, including one removable timer per key.
 type workQueue struct {
 	driver          *checkedObjectQueue
+	snapshots       *snapshotPermits
 	concurrent      workqueue.TypedRateLimitingInterface[client.ObjectKey]
 	defaultPriority int32 // low only during initial or synthetic notifications
 	resync          *cacheResync

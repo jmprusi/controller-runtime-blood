@@ -2,7 +2,7 @@
 # Compiler commands operate on the same workspace database. Serialize the
 # recipes even when a caller enables parallel make.
 .NOTPARALLEL:
-.PHONY: test-contract test-integration-race test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
+.PHONY: test-application-metrics test-provided-watch test-provided-logs test-contract test-integration-race test-envtest-race test-reference test-protobuf clean build examples tools check lint minimal package test-package test-minimal test-live-blood verify-blood verify verify-live
 .PHONY: gaps test test-race test-go test-blood test-unit test-client test-reconcile test-manager test-election test-observability test-owns test-informers test-reader test-dynamic test-results test-watch test-queue test-cache test-controllers test-parity test-podnode bench reference controller-lab podnode setup-blood
 
 .PHONY: images test-images bloodclient crdgen test-crdgen greeting test-offline test-operator test-auth test-greeting standalone setup-envtest test-envtest test-selectors test-webhook bench-scale
@@ -150,7 +150,7 @@ test-metadata: TEST_FLAGS := -run '^Test(ClientMetadataOnly|ManagerMetadata)'
 test-list: TEST_FLAGS := -run '^Test(ListRecovery|ClientAllPages|ClientCollectionOptions|ManagerWatchList)'
 test-streaming: TEST_FLAGS := -run '^Test(ClientCollectionOptions|ManagerWatchList)'
 test-checks: TEST_FLAGS := -run '^Test(ManagerChecks|ProbeCompat|ProbeEndpointNames)'
-test-resync: TEST_FLAGS := -run '^TestControllerResync'
+test-resync: TEST_FLAGS := -run '^Test(ControllerResync|ConcurrentQueue|SnapshotQueue)$$'
 test-transform: TEST_FLAGS := -run '^TestManagerStrip(ManagedFields|Status)'
 test-mixed: TEST_FLAGS := -run '^TestManagerMixed'
 test-rollout: TEST_FLAGS := -run '^TestRollout'
@@ -239,19 +239,31 @@ test-watch: test-go test-blood
 	go test -C test -tags=offline -count=1 -v -run '^TestWatchInterceptor$$' ./integration
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "watch interceptor"
 
-test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue'
+test-queue: TEST_FLAGS := -run 'TestMirror/queue|TestManagerQueueDriver|TestConcurrentQueue|TestSnapshotQueue'
 test-queue: test-go test-unit test-blood
 
 test-cache: TEST_FLAGS := -run 'TestMirror/cache|TestManager(NamespaceTransform|WatchBookmarks)'
 test-cache: test-go test-unit test-blood
 
+test-application-metrics: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "application metrics"
+	go test -C test -tags=offline -count=1 -v -run '^TestApplicationMetrics$$' ./integration
+
+test-provided-logs: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "provided logs"
+	go test -C test -tags=offline -count=1 -v -run '^TestProvidedLogs$$' ./integration
+
+test-provided-watch: bloodclient
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "provided watch"
+	go test -C test -tags=offline -count=1 -v -run '^TestProvidedWatch$$' ./integration
+
 test-typed-queue: bloodclient
 	go test -C test -tags=typedqueue -count=1 -v -run '^TestConcurrentWorkqueue$$' ./integration
 	cd pkg/workqueue && BLOOD_NO_VERDICT_CACHE=1 ../../.tools/blood/blood test -k "concurrent queue"
 	go test -C test -tags=offline -count=1 -v -run '^Test(ObjectQueue|ObjectDelays|TypedQueueDriver|PrimaryQueueDriver|ConcurrentDriver)$$' ./integration
-	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue"
+	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "typed queue driver" -k "concurrent typed workers" -k "primary concurrent queue" -k "snapshot queue" -k "concurrent resync"
 	cd pkg && BLOOD_NO_VERDICT_CACHE=1 ../.tools/blood/blood test -k "object queue" -k "object delays" -k "object queue driver"
-	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*)$$' ./reference
+	go test -C test -tags=typedqueue -count=1 -v -run '^Test(Typed((Controller|Queue)Library|ConcurrentQueue.*)|PrimaryConcurrent.*|ConcurrentQueueResync)$$' ./reference
 
 test-stream: stream
 	go test -C test -tags=stream -count=1 -v ./integration

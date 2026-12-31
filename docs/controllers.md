@@ -496,8 +496,7 @@ these paths.
 
 ### Concurrent request queues
 
-A controller that reconciles namespace and name can let its source and
-workers share one [concurrent queue](../pkg/workqueue/README.md#concurrent-queue-drivers).
+A controller can let its source and workers share one [concurrent queue](../pkg/workqueue/README.md#concurrent-queue-drivers).
 The [requests example](../examples/requests/src/main.blood) uses this path with
 `--watch --concurrent-queue=requests --workers=2`.
 
@@ -517,11 +516,32 @@ source sync and leader activation. Shutdown wakes blocked workers. Close
 the queue after the manager returns. A custom queue must accept offers
 before the first worker starts and service every call on the same instance.
 
-This path requires a watched, cached request controller. The queue owns
-capacity, duplicate suppression, delayed work and retry history. It receives
-no priority or server retry floor. Leave controller retry, queue, priority,
-reconcile-rate and periodic resync settings at their defaults. Attempt
-deadlines and reconcile metrics still work. Supply queue metrics in the
+This path requires a watched, cached controller with shared informers.
+For an object reconciler, the queue still holds namespace and name. The
+worker reads the latest eligible image from the shared cache. If two edits
+arrive while a PATCH is in flight, one subsequent attempt sees the latest
+edit. An ordinary edit needs no extra GET. A retry or verification can
+read the live object and check its UID. A delete or replacement invalidates
+the old work. An image without a UID cannot authorize a write.
+
+To try the same path with an object reconciler, select one registration in
+[controller-lab](../cmd/controller-lab/src/main.blood).
+
+```sh
+.build/controller-lab manager 8001 --watch --cache --share-informers \
+  --controller=messages,v1,ConfigMap,dev,message \
+  --concurrent-queue=messages --workers=2
+```
+
+The [snapshot tests](../test/conformance/snapshot_queue_test.go) cover
+deadlines, deletions, replacement and retries. The [local API test](../test/integration/envtest_snapshot_queue_test.go)
+holds a PATCH while an independent key finishes and two edits coalesce.
+
+The queue owns capacity, duplicate suppression, delayed work and retry
+history. It receives no priority or server retry floor. Leave controller
+retry, queue, priority and reconcile-rate settings at their defaults.
+[Periodic resync](#periodic-reconciliation), attempt deadlines and
+reconcile metrics still work. Supply queue metrics in the
 driver if needed. The [shared tests](../test/conformance/concurrent_queue_test.go)
 cover cancellation, duplicate offers, retries and startup validation.
 
@@ -533,7 +553,7 @@ It exposes the worker operations of client-go's `TypedRateLimitingInterface`.
 Workers may schedule future offers while a key is in flight. They must call
 `done` once per successful `get`. See the [client-go comparison](../test/integration/concurrent_workqueue_test.go).
 Managed typed workers can [call a shared queue directly](operators.md#concurrent-typed-queues).
-Controllers that reconcile object snapshots still run their storage callbacks on one dispatcher.
+The default object queue still runs storage callbacks on one dispatcher.
 
 [`controller_runtime.workqueue.Queue`](../pkg/workqueue/queue.blood) accepts string keys and
 has no Kubernetes or HTTP dependencies. One dispatcher owns its state.
@@ -573,9 +593,17 @@ the current eligible roots once a minute, even on a quiet stream.
 A tick uses the local snapshot. It issues no LIST and leaves the watch
 cursor unchanged. Each synthetic update passes the same object as old
 and new, so a change-only predicate can suppress it. The keyed example
-still performs its own live GET. Active work, existing retries and
-scheduled verification keep their deadlines. The dispatcher skips a
-stale snapshot during relist and coalesces missed ticks.
+still performs its own live GET. Resync pauses during a relist and missed
+ticks coalesce. Workers wait for activation on a warm standby.
+
+The default dispatcher revisits idle keys. Existing retries and
+scheduled verifications keep their deadlines. A concurrent queue
+receives an ordinary Add for each eligible key. It can wake a delayed key
+or mark a busy key for one follow-up. Keyed requests keep independently
+scheduled alarms. For snapshots, a fresh image supersedes the earlier
+authorization for a retry or verification GET. An obsolete alarm alone
+cannot trigger a live read. The [local API comparison](../test/integration/envtest_concurrent_resync_test.go)
+checks that periodic work uses one LIST and one WATCH.
 
 ## Stream the initial cache
 

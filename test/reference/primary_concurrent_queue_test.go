@@ -222,7 +222,6 @@ func TestPrimaryConcurrentValidation(t *testing.T) {
 	for _, modify := range []func(*RunOptions){
 		func(o *RunOptions) { o.Cache = false },
 		func(o *RunOptions) { o.Watch = false },
-		func(o *RunOptions) { o.SyncPeriod = time.Minute },
 		func(o *RunOptions) { o.ReconcileQPS = 10 },
 		func(o *RunOptions) { o.MaxAttempts = 3 },
 		func(o *RunOptions) { o.RetryBase = 100 * time.Millisecond },

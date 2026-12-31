@@ -50,10 +50,8 @@ func createActionFixture(t *testing.T, cfg *rest.Config, ns string) *testCluster
 	return c
 }
 
-func upstreamGeneratedActions(t *testing.T, ctx context.Context, cfg *rest.Config, ns string) {
+func upstreamGeneratedActions(t *testing.T, ctx context.Context, api client.Client, ns string) {
 	t.Helper()
-	api, err := client.New(cfg, client.Options{})
-	checkAPI(t, err)
 	post := func(obj client.Object) {
 		t.Helper()
 		checkAPI(t, api.Create(ctx, obj, client.FieldValidation("Strict")))
@@ -101,7 +99,9 @@ func upstreamGeneratedActions(t *testing.T, ctx context.Context, cfg *rest.Confi
 	post(&core.Binding{ObjectMeta: metav1.ObjectMeta{Name: "waiting", Namespace: ns}, Target: core.ObjectReference{Kind: "Node", Name: "fixture-node"}})
 }
 
-func TestKubernetesGeneratedActions(t *testing.T) {
+func TestKubernetesGeneratedActions(t *testing.T) { exerciseGeneratedActions(t, false) }
+
+func exerciseGeneratedActions(t *testing.T, wire bool) {
 	cfg, _ := startControlPlane(t)
 	for _, binary := range []string{"upstream", "blood"} {
 		t.Run(binary, func(t *testing.T) {
@@ -117,6 +117,10 @@ func TestKubernetesGeneratedActions(t *testing.T) {
 			}
 			trace, front := proxyKubeconfigHooks(t, c, true, func(r *http.Request, op string) bool {
 				if r.Method == "POST" {
+					if wire {
+						checkActionAccept(t, r)
+						checkTopAction(t, r.URL.Path, actionWireDocument(t, r.Header, &r.Body), false)
+					}
 					if want[op[5:]] == 0 || r.URL.Query().Get("fieldValidation") != "Strict" {
 						t.Errorf("unexpected action or options on %s", op)
 					}
@@ -124,7 +128,11 @@ func TestKubernetesGeneratedActions(t *testing.T) {
 					t.Errorf("unexpected %s", op)
 				}
 				return false
-			}, nil)
+			}, func(r *http.Response) {
+				if wire && r.Request.Method == "POST" {
+					checkTopAction(t, r.Request.URL.Path, actionWireDocument(t, r.Header, &r.Body), true)
+				}
+			})
 			var runner string
 			if binary == "blood" {
 				var models []liveModel
@@ -144,9 +152,20 @@ func TestKubernetesGeneratedActions(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			if binary == "upstream" {
-				upstreamGeneratedActions(t, ctx, front, c.ns)
+				var api client.Client
+				if wire {
+					api = protobufUpstream(t, front)
+				} else {
+					var err error
+					api, err = client.New(front, client.Options{})
+					checkAPI(t, err)
+				}
+				upstreamGeneratedActions(t, ctx, api, c.ns)
 			} else {
 				cmd := exec.CommandContext(ctx, runner, filepath.Join(c.dir, "operator.yaml"), c.ns)
+				if wire {
+					cmd.Args = append(cmd.Args, "--protobuf")
+				}
 				cmd.Env = []string{"PATH=", "HOME=" + t.TempDir()}
 				if data, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("run generated actions: %v %s", err, data)

@@ -1,0 +1,64 @@
+namespace controller_runtime
+
+@derive(Copy, Eq)
+priv enum ProtobufAction { Decision, Acknowledgment }
+
+// Action POSTs return either a decision with the request GVK or a successful
+// v1.Status. Only opt in after discovery has validated the exact create-only
+// collection and, where applicable, the named parent's subresource type.
+priv fn protobuf_action(op: Operation, target: ResourceTarget) -> Option<ProtobufAction> {
+    if op.verb != "create" || op.create_only_collection.is_empty() || op.status || op.metadata_only { return .None }
+    let plural = op.create_only_collection
+    if op.subresource.is_empty() {
+        if !op.name.is_empty() { return .None }
+        if binding_action(op) && !op.ns.is_empty() { return .Some(.Acknowledgment) }
+        let known = match op.version {
+            "authentication.k8s.io/v1" => op.ns.is_empty() &&
+                ((op.kind == "SelfSubjectReview" && plural == "selfsubjectreviews") ||
+                (op.kind == "TokenReview" && plural == "tokenreviews")),
+            "authorization.k8s.io/v1" => match op.kind {
+                "SelfSubjectAccessReview" => op.ns.is_empty() && plural == "selfsubjectaccessreviews",
+                "SubjectAccessReview" => op.ns.is_empty() && plural == "subjectaccessreviews",
+                "LocalSubjectAccessReview" => !op.ns.is_empty() && plural == "localsubjectaccessreviews",
+                "SelfSubjectRulesReview" => op.ns.is_empty() && plural == "selfsubjectrulesreviews",
+                _ => false,
+            },
+            _ => false,
+        }
+        if known { return .Some(.Decision) }
+        return .None
+    }
+    if op.name.is_empty() || op.ns.is_empty() || op.version != "v1" { return .None }
+    if op.kind == "Pod" && plural == "pods" && action_returns_status(op, target.version, target.kind) {
+        return .Some(.Acknowledgment)
+    }
+    if op.kind == "ServiceAccount" && plural == "serviceaccounts" && op.subresource == "token" &&
+        target.kind == "TokenRequest" && target.version == "authentication.k8s.io/v1" { return .Some(.Decision) }
+    .None
+}
+
+priv fn protobuf_action_target(op: Operation, target: ResourceTarget, action: ProtobufAction, body: str)
+    -> ProtobufRead from {} fails { Error, std.json.Bad } {
+    let source = Resource { version: op.version.clone(), kind: op.kind.clone(), ns: op.ns.clone() }
+    let name = op.name.clone()
+    if !op.subresource.is_empty() {
+        source.kind = target.kind.clone()
+        source.version = target.version.clone()
+    } else {
+        let doc = document(body)?
+        if doc.get_field("metadata")? is .Some(meta) { name = meta.str_or("name", "")? }
+    }
+    ProtobufRead { kind: source.kind.clone(), resource: move source, name, action: .Some(action) }
+}
+
+priv fn write_protobuf_action(mut api: ApiClient, op: Operation, target: ResourceTarget, action: ProtobufAction, body: str)
+    -> Response from {} needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let read = protobuf_action_target(op, target, action, body)?
+    let bytes = controller_runtime.protobuf.encode(body, read.resource.version, read.kind, response_limit(.API)) ??
+        fail Error { message: "action cannot be encoded with the registered Kubernetes protobuf schema" }
+    api_request(mut api, WireRequest {
+        method: "POST", path: target.path, media: "application/vnd.kubernetes.protobuf", accept: PROTOBUF_ACCEPT,
+        protobuf: .Some(read), body, binary: .Some(bytes),
+    })?
+}

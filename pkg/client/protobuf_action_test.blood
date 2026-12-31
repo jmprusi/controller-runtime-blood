@@ -1,0 +1,84 @@
+namespace controller_runtime
+
+test "protobuf action eligibility requires an exact collection, scope and discovered payload" {
+    let target = ResourceTarget { path: "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" }
+    let op = Operation { version: "authorization.k8s.io/v1", kind: "SelfSubjectAccessReview",
+        verb: "create", create_only_collection: "selfsubjectaccessreviews" }
+    assert protobuf_action(op, target) == .Some(.Decision)
+    assert !protobuf_writable(op)
+    op.verb = "update"
+    assert protobuf_action(op, target).is_none()
+    op.verb = "create"
+    op.ns = "dev"
+    assert protobuf_action(op, target).is_none()
+    op.ns = ""
+    op.version = "lab.example/v1"
+    assert protobuf_action(op, target).is_none()
+    op.version = "authorization.k8s.io/v1"
+    op.create_only_collection = "reviews"
+    assert protobuf_action(op, target).is_none()
+    op.create_only_collection = ""
+    assert protobuf_action(op, target).is_none()
+    let sub = Operation { version: "v1", kind: "Pod", verb: "create", create_only_collection: "pods",
+        name: "work", ns: "dev", subresource: "eviction" }
+    let payload = ResourceTarget { path: "/api/v1/namespaces/dev/pods/work/eviction", version: "policy/v1", kind: "Eviction" }
+    assert protobuf_action(sub, payload) == .Some(.Acknowledgment)
+    payload.version = "policy/v1beta1"
+    assert protobuf_action(sub, payload).is_none()
+    payload.version = "policy/v1"
+    payload.kind = "Other"
+    assert protobuf_action(sub, payload).is_none()
+    payload.kind = "Eviction"
+    sub.subresource = "other"
+    assert protobuf_action(sub, payload).is_none()
+    sub.subresource = "eviction"
+    sub.kind = "Other"
+    assert protobuf_action(sub, payload).is_none()
+}
+
+test "protobuf action acknowledgment accepts success only for binding or eviction and preserves failures" {
+    let op = Operation { version: "v1", kind: "Binding", verb: "create", ns: "dev", create_only_collection: "bindings" }
+    let target = ResourceTarget { path: "/api/v1/namespaces/dev/bindings" }
+    let .Some(action) = protobuf_action(op, target) else { assert false; return }
+    let read = protobuf_action_target(op, target, action, r#"{"metadata":{"name":"pod"}}"#)?
+    assert read.name == "pod"
+    let success = r#"{"apiVersion":"v1","kind":"Status","status":"Success","code":201}"#
+    let status = controller_runtime.protobuf.encode(success, "v1", "Status", 4096)?
+    let _ = negotiated_payload(move status, read, true, 201, 4096)?
+    let _ = negotiated_payload(negotiated_test_bytes(success), read, false, 201, 4096)?
+    let denied = r#"{"apiVersion":"v1","kind":"Status","status":"Failure","code":403,"reason":"Forbidden"}"#
+    for code in [200u64, 403u64] {
+        let wire = controller_runtime.protobuf.encode(denied, "v1", "Status", 4096)?
+        let raw = negotiated_payload(move wire, read, true, code, 4096)?
+        let reply = Response { code, body: raw }
+        let forbidden = try { let _ = checked_body(move reply)?; false } catch {
+            Error { code: status_code, reason, .. } => status_code == 403 && reason == "Forbidden",
+            std.json.Bad { .. } => false,
+        }
+        assert forbidden
+    }
+    let wrong = r#"{"apiVersion":"v1","kind":"Binding","status":{}}"#
+    assert (try validate_negotiated_body(wrong, read, 201)).is_err()
+    assert (try validate_negotiated_body(success.replace("Success", "unknown"), read, 201)).is_err()
+    let persisted = ProtobufRead { resource: Resource { version: "v1", kind: "Pod", ns: "dev" },
+        name: "pod", kind: "Pod" }
+    assert (try validate_negotiated_body(success, persisted, 201)).is_err()
+}
+
+test "protobuf action decision validates type and optional identity without requiring a stored revision" {
+    let op = Operation { version: "v1", kind: "ServiceAccount", verb: "create", name: "reader", ns: "dev",
+        create_only_collection: "serviceaccounts", subresource: "token" }
+    let target = ResourceTarget { path: "/api/v1/namespaces/dev/serviceaccounts/reader/token",
+        kind: "TokenRequest", version: "authentication.k8s.io/v1" }
+    let .Some(action) = protobuf_action(op, target) else { assert false; return }
+    let read = protobuf_action_target(op, target, action, "{}")?
+    let raw = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","metadata":{"name":"reader","namespace":"dev"},"status":{"token":"fixture"}}"#
+    let wire = controller_runtime.protobuf.encode(raw, read.resource.version, read.kind, 4096)?
+    let _ = negotiated_payload(move wire, read, true, 201, 4096)?
+    for invalid in [raw.replace("dev", "qa"), raw.replace("reader", "other"), raw.replace("v1", "v2"),
+            raw.replace("TokenRequest", "TokenReview"), raw.replace("status", "spec"),
+            r#"{"apiVersion":"v1","kind":"Status","status":"Success"}"#] {
+        assert (try validate_negotiated_body(invalid, read, 201)).is_err()
+    }
+    assert (try validate_negotiated_body(raw, read, 409)).is_err()
+}

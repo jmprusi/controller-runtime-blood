@@ -163,6 +163,7 @@ priv fn metrics_text(state: Lifecycle) -> str from {} {
     webhook_metrics(mut out, state)
     consistency_metrics(mut out, state)
     rest_metrics(mut out, state)
+    for registered in state.application_metrics { append_metric_family(mut out, registered.family) }
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 

@@ -1,0 +1,213 @@
+namespace controller_runtime
+
+priv fn supplied_logs(ch: std.sync.Channel<Result<std.bytes.Bytes, Error>>) -> PodLogProvider from { ch } {
+    PodLogProvider { ns: "dev", pod: "worker", container: "main", chunks: ch }
+}
+
+priv fn log_packet(data: [u8]) -> Result<std.bytes.Bytes, Error> from {} {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    .Ok(move b)
+}
+
+priv struct BinaryMask {}
+impl PodLogInterceptor for BinaryMask {
+    fn before(h: BinaryMask, ns: str, pod: str, options: PodLogOptions) -> ClientDecision {
+        if ns != "dev" || pod != "worker" || options.container != "main" || options.previous {
+            return .Reject { error: Error { message: "denied", code: 403 } }
+        }
+        .Proceed
+    }
+    fn chunk(h: BinaryMask, data: [u8]) -> LogDecision {
+        if data.len == 0 { return .Reject { error: Error { message: "unexpected empty input" } } }
+        if data[0] == 1 { return .Drop }
+        if data[0] == 2 { return .Replace { data: std.bytes.Bytes.new() } }
+        if data[0] == 3 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes([0, 255, 7])
+            return .Replace { data: move b }
+        }
+        if data[0] == 4 { return .Reject { error: Error { message: "private rejection", code: 451 } } }
+        .Keep
+    }
+    fn failure_message(h: BinaryMask, error: Error) -> Option<str> { .Some("log read failed") }
+}
+
+test "provided logs validate effective namespace, Pod, container and arguments before reading" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { ns: "dev" }) { mut scoped =>
+            for mode in ["wrong-ns", "pod", "container", "name", "since", "max", "tail", "deny"] {
+                let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(1)
+                defer std.sync.Channel.release(move ch)
+                let provider = supplied_logs(ch)
+                let options = PodLogOptions { container: "main" }
+                let ns = if mode == "wrong-ns" { "prod" } else { "" }
+                let pod = match mode { "pod" => "other", "name" => "bad/path", _ => "worker" }
+                if mode == "container" { options.container = "sidecar" }
+                if mode == "since" { options.since_seconds = .Some(0) }
+                if mode == "max" { options.limit_bytes = .Some(0) }
+                if mode == "tail" { options.tail_lines = .Some(std.u64.MAX) }
+                if mode == "deny" { options.previous = true }
+                try {
+                    let stream = scoped.stream_pod_logs_from(ns, pod, options, provider, BinaryMask {})?
+                    ProvidedPodLogStream.close(move stream)
+                    assert false
+                } catch { Error { code, .. } => assert (code == 403) == (mode == "deny") }
+                assert ch.is_closed()
+            }
+            let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(1)
+            defer std.sync.Channel.release(move ch)
+            let provider = supplied_logs(ch)
+            let logs = scoped.stream_pod_logs_from("", "worker", PodLogOptions { container: "main" }, provider, BinaryMask {})?
+            defer ProvidedPodLogStream.close(move logs)
+            assert ch.send(log_packet([255])).is_ok()
+            logs.stop()
+            logs.stop()
+            assert logs.next()? is .Some(chunk) && chunk.len() == 1 && chunk.view_of()[0] == 255
+            assert logs.next()?.is_none() && logs.next()?.is_none()
+        }?
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "provided logs coalesce only accepted chunks and enforce the final output limit" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for limit in [0u64, 4, 5, 134217729] {
+            let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(5)
+            defer std.sync.Channel.release(move ch)
+            let provider = supplied_logs(ch)
+            assert ch.send(.Ok(std.bytes.Bytes.new())).is_ok()
+            assert ch.send(log_packet([1])).is_ok()
+            assert ch.send(log_packet([2])).is_ok()
+            assert ch.send(log_packet([3])).is_ok()
+            assert ch.send(log_packet([0, 9])).is_ok()
+            std.sync.Channel.close(ch)
+            let result = try api.pod_logs_from("dev", "worker", PodLogOptions { container: "main" }, limit, provider, BinaryMask {})
+            if limit != 5 { assert result.is_err(); continue }
+            let .Ok(data) = move result else { assert false; return }
+            assert data.len() == 5 && data.view_of()[0] == 0 && data.view_of()[1] == 255
+            assert data.view_of()[2] == 7 && data.view_of()[3] == 0 && data.view_of()[4] == 9
+        }
+        let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(2)
+        defer std.sync.Channel.release(move ch)
+        let provider = supplied_logs(ch)
+        let options = PodLogOptions { container: "main" }
+        assert ch.send(log_packet([8])).is_ok()
+        assert ch.send(.Err(Error { message: "provider failed", code: 500 })).is_ok()
+        assert (try api.pod_logs_from("dev", "worker", options, 5, provider, PodLogPassThrough {})) is .Err(err) && err.code == 500
+        assert ch.is_closed()
+        let follow = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(1)
+        defer std.sync.Channel.release(move follow)
+        let live = supplied_logs(follow)
+        options.follow = true
+        assert (try api.pod_logs_from("dev", "worker", options, 10, live, PodLogPassThrough {})).is_err()
+        assert follow.is_closed()
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "provided logs stop on the first failure and never expose later buffered data" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for reject in [false, true] {
+            let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(2)
+            defer std.sync.Channel.release(move ch)
+            let provider = supplied_logs(ch)
+            let options = PodLogOptions { container: "main", follow: true }
+            let stream = api.stream_pod_logs_from("dev", "worker", options, provider, BinaryMask {})?
+            defer ProvidedPodLogStream.close(move stream)
+            if reject { assert ch.send(log_packet([4])).is_ok() }
+            else { assert ch.send(.Err(Error { code: 429, message: "private", retry_after_ms: 20 })).is_ok() }
+            assert ch.send(log_packet([8])).is_ok()
+            for i in 0..2 {
+                try { let _ = stream.next()?; assert false }
+                catch { Error { message, code, retry_after_ms, .. } => {
+                    assert message == "log read failed"
+                    if reject { assert code == 451 }
+                    else { assert code == 429 && retry_after_ms == 20 }
+                } }
+            }
+            assert ch.is_closed() && ch.try_recv().is_ok()
+        }
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "provided logs early close and preflight rejection release blocked senders" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for deny in [false, true] {
+            let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(1)
+            defer std.sync.Channel.release(move ch)
+            let provider = supplied_logs(ch)
+            assert ch.send(log_packet([7])).is_ok()
+            scope {
+                let task = fork {
+                    let _ = started.send(())
+                    let _ = done.send(ch.send(log_packet([8])).is_err())
+                }
+                defer std.tasks.Task.cancel(move task)
+                assert started.recv_timeout(2_000_000_000).is_ok()
+                try {
+                    let options = PodLogOptions { container: "main", previous: deny }
+                    let stream = api.stream_pod_logs_from("dev", "worker", options, provider, BinaryMask {})?
+                    ProvidedPodLogStream.close(move stream)
+                    assert !deny
+                } catch { Error { code, .. } => assert deny && code == 403 }
+                assert done.recv_timeout(2_000_000_000) == .Ok(true) && ch.is_closed()
+            }
+        }
+    }
+    assert script.verify()?.is_empty()
+}
+
+priv fn wait_provided_logs(ch: std.sync.Channel<Result<std.bytes.Bytes, Error>>, started: std.sync.Channel<()>)
+    -> bool needs { std.sys.Net, std.sys.Poll } {
+    let script = ApiScript.new([]) ?? return false
+    defer ApiScript.close(move script)
+    let api = script.client()
+    defer ApiClient.close(move api)
+    let options = PodLogOptions { container: "main", follow: true }
+    let provider = supplied_logs(ch)
+    let stream = api.stream_pod_logs_from("dev", "worker", options, provider, PodLogPassThrough {}) ?? return false
+    defer ProvidedPodLogStream.close(move stream)
+    let _ = started.send(())
+    let result = try stream.next()
+    result is .Err(err) && err.reason == "Cancelled" && ch.is_closed()
+}
+
+test "provided logs cancellation interrupts a blocked binary reader" {
+    let ch = std.sync.Channel.new<Result<std.bytes.Bytes, Error>>(1)
+    defer std.sync.Channel.release(move ch)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let cancelled = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        scope {
+            let task = fork {
+                if wait_provided_logs(ch, started) { cancelled.store(1, .SeqCst) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move task)
+        }
+    }
+    assert cancelled.load(.SeqCst) == 1 && ch.is_closed()
+}

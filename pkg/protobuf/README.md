@@ -11,6 +11,11 @@ formats. The scale payload
 uses `autoscaling/v1` `Scale`. JSON remains the default. The [client guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-protobuf-creates-and-updates)
 shows both options. The SDK needs no Go or schema compiler.
 
+Binary POST also supports the seven registered create-only collections
+and Pod binding, Pod eviction and ServiceAccount token subresources.
+The [action guide](https://github.com/jmprusi/controller-runtime-blood/blob/main/docs/client.md#send-create-only-requests)
+lists the request types. Discovery must confirm each mapping.
+
 ## Decode an envelope
 
 `supports(version, kind)` checks an exact external Kubernetes type. `decode(bytes, version, kind, limit)`

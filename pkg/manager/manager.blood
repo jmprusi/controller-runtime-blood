@@ -3,7 +3,11 @@ namespace controller_runtime
 /// Construct dispatcher callbacks inside the task that owns them.
 pub trait Managed {
     /// Optionally bind a fresh ConcurrentDriver<RequestKey> for a shared
-    /// watched request controller. Delegate every call to call.use_queue(q).
+    /// watched cached controller. Delegate every call to call.use_queue(q).
+    /// For snapshot controllers, leave the retry policy at its defaults.
+    /// The external queue owns all scheduling and rate limits. Ordinary
+    /// work reads the latest admitted UID from the cache. Secondary routes,
+    /// retries and delayed checks still verify that UID with a live GET.
     fn request_queue(r: Self, call: RequestQueueCall) -> RequestQueueReply from {} { RequestQueueReply.disabled() }
     fn predicate(r: Self) -> Predicate;
     /// Construct public fields and choose a destination once per logged
@@ -43,6 +47,7 @@ pub struct Manager<R> {
     /// A shared shutdown deadline for watched work and admitted HTTPS requests. Zero disables it.
     pub graceful_shutdown_timeout_ms: u64 = 0,
     pub metrics_address: str = "0",
+    priv application_metrics: Vec<RegisteredMetric> = [],
     priv metrics_targets: Vec<MetricsTarget> = [],
     /// One shared token bucket for ordinary API traffic, including discovery.
     /// Zero QPS disables it. Burst 0 selects 1. Watches and election are exempt.
@@ -312,6 +317,9 @@ priv fn run_controllers<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, 
             }
         }
         validate_sources(entry, m.share_informers)?
+        if entry.config.concurrent_requests && !m.share_informers {
+            fail Error { message: "concurrent queues require shared watched caches" }
+        }
         if entry.config.keyed && entry.config.watching && !m.share_informers {
             fail Error { message: "watching requests requires shared informers" }
         }

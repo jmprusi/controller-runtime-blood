@@ -1,0 +1,254 @@
+namespace controller_runtime
+
+priv fn watched_pods(frames: std.sync.Channel<str>, ns: str) -> WatchProvider from { frames } {
+    WatchProvider { target: Resource { version: "v1", kind: "Pod", ns: ns.clone() }, frames }
+}
+
+test "provided watch rejects invalid operations or mismatched scopes and always stops rejected providers" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for test_case in ["get", "limit", "foreign", "all", "version", "kind", "cluster", "deny"] {
+            let frames = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move frames)
+            let ns = match test_case { "foreign" => "qa", "all" => "*", "cluster" => "", _ => "dev" }
+            let source = watched_pods(frames, ns)
+            let op = hook_watch_op()
+            if test_case == "get" { op.verb = "get"; op.name = "sample" }
+            if test_case == "limit" { op.limit = 1 }
+            if test_case == "kind" { op.kind = "Secret" }
+            if test_case == "version" { op.version = "test/v1" }
+            try {
+                let stream = api.watch_from(op, source, WatchMask { visits, deny: test_case == "deny" })?
+                ProvidedWatch.close(move stream)
+                assert false
+            } catch { Error { code, .. } => assert (code == 403) == (test_case == "deny") }
+            assert frames.is_closed() && frames.try_send("stale").is_err()
+        }
+        for ns in ["*", ""] {
+            let frames = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move frames)
+            let opposite = if ns == "*" { "" } else { "*" }
+            let target = Resource { version: "v1", kind: "Pod", ns: opposite.clone() }.typed<CachedFields>()?
+            let source = watched_pods(frames, ns)
+            try {
+                let stream = api.watch_typed_from(target, WatchQuery {}, source, WatchPassThrough {})?
+                ProvidedTypedWatch.close(move stream)
+                assert false
+            } catch { Error { .. } => assert frames.is_closed() }
+        }
+    }
+    assert script.verify()?.is_empty() && visits.load(.SeqCst) == 0
+}
+
+test "provided watch validates full envelopes, identity and bookmarks before hooks and never continues past errors" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    let added = watch_frame("ADDED", WATCH_TEST_ROW)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for invalid in [
+            "", "{}", "[]", "$added$added",
+            added.replace("ADDED", "CREATE"), added.replace("dev", "qa"), added.replace("Pod", "Secret"),
+            added.replace("v1", "v2"), added.replace(r#""uid":"u""#, r#""uid":"""#),
+            added.replace(r#""name":"#, r#""name":"x","na\u006de":"#),
+            added.replace(r#""type":"#, r#""Type":"ERROR","type":"#),
+            added.replace(r#""object":"#, r#""object":{},"object":"#),
+            WATCH_TEST_MARK.replace("Pod", "Other"), WATCH_TEST_MARK.replace("23", ""),
+            WATCH_TEST_MARK.replace(r#""resourceVersion":"#, r#""namespace":"qa","resourceVersion":"#),
+            WATCH_TEST_ERROR.replace("Status", "Pod"), WATCH_TEST_ERROR.replace("410", "200"),
+        ] {
+            let frames = std.sync.Channel.new<str>(2)
+            defer std.sync.Channel.release(move frames)
+            let source = watched_pods(frames, "dev")
+            let stream = api.watch_from(hook_watch_op(), source, WatchMask { visits })?
+            defer ProvidedWatch.close(move stream)
+            assert frames.send(invalid.clone()).is_ok()
+            assert frames.send(added.clone()).is_ok()
+            for i in 0..2 { assert (try stream.next()).is_err() }
+            assert frames.is_closed() && frames.try_recv().is_ok()
+        }
+    }
+    assert script.verify()?.is_empty() && visits.load(.SeqCst) == 0
+}
+
+test "provided watch typed decode and replacement errors retire the stream and metadata strips private fields" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for malformed in [true, false] {
+            let frames = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move frames)
+            let source = watched_pods(frames, "dev")
+            let binding = source.target.typed<CachedFields>()?
+            let hook = WatchMask { visits }
+            let modified = if malformed { WATCH_TEST_ROW.replace(r#""private""#, "5") }
+                else { hook.replacement = .Some(WATCH_TEST_ROW.replace("17", "99")); WATCH_TEST_ROW }
+            let stream = api.watch_typed_from(binding, WatchQuery {}, source, move hook)?
+            defer ProvidedTypedWatch.close(move stream)
+            assert frames.send(watch_frame("ADDED", modified)).is_ok()
+            for i in 0..2 { assert (try stream.next()).is_err() }
+            assert frames.is_closed()
+        }
+        let frames = std.sync.Channel.new<str>(3)
+        defer std.sync.Channel.release(move frames)
+        let source = watched_pods(frames, "dev")
+        let op = hook_watch_op()
+        op.metadata_only = true
+        let stream = api.watch_from(op, source, WatchMask { visits })?
+        defer ProvidedWatch.close(move stream)
+        assert frames.send(watch_frame("ADDED", WATCH_TEST_ROW)).is_ok()
+        assert frames.send(WATCH_TEST_MARK.clone()).is_ok()
+        assert frames.send(watch_frame("ERROR", PROVIDER_ERROR)).is_ok()
+        let .Some(raw) = stream.next()? else { assert false; return }
+        assert raw.contains("PartialObjectMetadata") && !raw.contains("private") && !raw.contains("spec")
+        let .Some(mark) = stream.next()? else { assert false; return }
+        assert mark.contains("BOOKMARK") && mark.contains("initial-events-end")
+        for i in 0..2 {
+            try { let _ = stream.next()?; assert false }
+            catch { Error { code, reason, retry_after_ms, message, .. } => {
+                assert code == 410 && reason == "Expired" && retry_after_ms == 2000
+                assert !message.contains("private")
+            } }
+        }
+        assert frames.is_closed()
+    }
+    assert script.verify()?.is_empty() && visits.load(.SeqCst) == 3
+}
+
+test "provided watch disambiguates all namespaces and cluster scoped declarations" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for ns in ["*", ""] {
+            let frames = std.sync.Channel.new<str>(2)
+            defer std.sync.Channel.release(move frames)
+            let source = watched_pods(frames, ns)
+            let target = source.target.typed<CachedFields>()?
+            let stream = api.watch_typed_from(target, WatchQuery {}, source, WatchPassThrough {})?
+            defer ProvidedTypedWatch.close(move stream)
+            let cluster = WATCH_TEST_ROW.replace(r#""namespace":"dev","#, "")
+            let yes = if ns == "*" { WATCH_TEST_ROW.clone() } else { cluster.clone() }
+            let no = if ns == "*" { cluster.clone() } else { WATCH_TEST_ROW.clone() }
+            assert frames.send(watch_frame("ADDED", yes)).is_ok()
+            assert frames.send(watch_frame("DELETED", no)).is_ok()
+            assert stream.next()? is .Some(.Added { .. })
+            assert (try stream.next()).is_err()
+            assert frames.is_closed()
+        }
+    }
+    assert script.verify()?.is_empty()
+}
+
+test "provided watch early close and rejection wake a sender waiting on a full channel" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    let visits = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        for deny in [false, true] {
+            let frames = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move frames)
+            assert frames.send(WATCH_TEST_MARK.clone()).is_ok()
+            let source = watched_pods(frames, "dev")
+            scope {
+                let task = fork {
+                    let _ = started.send(())
+                    let refused = frames.send(WATCH_TEST_MARK.clone()).is_err()
+                    let _ = done.send(refused)
+                }
+                defer std.tasks.Task.cancel(move task)
+                assert started.recv_timeout(2_000_000_000).is_ok()
+                try {
+                    let stream = api.watch_from(hook_watch_op(), source, WatchMask { visits, deny })?
+                    ProvidedWatch.close(move stream)
+                    assert !deny
+                } catch { Error { code, .. } => assert deny && code == 403 }
+                assert done.recv_timeout(2_000_000_000) == .Ok(true)
+                assert frames.is_closed()
+            }
+        }
+    }
+    assert script.verify()?.is_empty()
+}
+
+priv fn wait_provider(frames: std.sync.Channel<str>, started: std.sync.Channel<()>)
+    -> bool needs { std.sys.Net, std.sys.Poll } {
+    let script = ApiScript.new([]) ?? return false
+    defer ApiScript.close(move script)
+    let api = script.client()
+    defer ApiClient.close(move api)
+    let source = watched_pods(frames, "dev")
+    let stream = api.watch_from(hook_watch_op(), source, WatchPassThrough {}) ?? return false
+    defer ProvidedWatch.close(move stream)
+    let _ = started.send(())
+    let result = try stream.next()
+    result is .Err(err) && err.reason == "Cancelled" && frames.is_closed()
+}
+
+test "provided watch cancellation interrupts a blocked read without waiting for producer EOF" {
+    let frames = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move frames)
+    let started = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move started)
+    let cancelled = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        scope {
+            let task = fork {
+                if wait_provider(frames, started) { cancelled.store(1, .SeqCst) }
+            }
+            assert started.recv_timeout(2_000_000_000).is_ok()
+            std.tasks.Task.cancel(move task)
+        }
+    }
+    assert cancelled.load(.SeqCst) == 1 && frames.is_closed()
+}
+
+test "provided watch applies the client namespace before preflight and cannot broaden it" {
+    let script = ApiScript.new([])?
+    defer ApiScript.close(move script)
+    let visits = std.sync.Atomic.new<u64>(0)
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let api = script.client()
+        defer ApiClient.close(move api)
+        api.with_defaults<()>(ClientDefaults { ns: "dev" }) { mut scoped =>
+            let op = hook_watch_op()
+            op.ns = ""
+            let frames = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move frames)
+            let source = watched_pods(frames, "dev")
+            let stream = scoped.watch_from(op, source, WatchMask { visits })?
+            defer ProvidedWatch.close(move stream)
+            assert frames.send(watch_frame("ADDED", WATCH_TEST_ROW)).is_ok()
+            std.sync.Channel.close(frames)
+            assert stream.next()? is .Some(row) && row.contains("redacted")
+            assert stream.next()?.is_none()
+            for ns in ["*", "qa"] {
+                let refused = std.sync.Channel.new<str>(1)
+                defer std.sync.Channel.release(move refused)
+                let other = watched_pods(refused, ns)
+                try {
+                    let rejected = scoped.watch_from(op, other, WatchPassThrough {})?
+                    ProvidedWatch.close(move rejected)
+                    assert false
+                } catch { Error { .. } => assert refused.is_closed() }
+            }
+        }?
+    }
+    assert script.verify()?.is_empty() && visits.load(.SeqCst) == 1
+}

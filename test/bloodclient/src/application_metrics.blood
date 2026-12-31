@@ -1,0 +1,46 @@
+namespace bloodclient
+
+priv layer MeasureWork(counter: controller_runtime.MetricFamily, gauge: controller_runtime.MetricFamily,
+    latency: controller_runtime.MetricFamily): controller_runtime.Requests {
+    fn reconcile(req: controller_runtime.Request, mut api: controller_runtime.ApiClient, reader: Option<controller_runtime.CacheReader>)
+        -> controller_runtime.ReconcileResult fails { controller_runtime.Error } {
+        let queue = "café \"blue\"\\line\nnext"
+        counter.add([queue.clone(), "ok"], 2.25)?
+        gauge.set([], -2.5)?
+        for value in [0.0f64, 0.25, 1.0, 1.25] { latency.observe([queue.clone()], value)? }
+        controller_runtime.ReconcileResult {}
+    }
+}
+
+priv fn serve_application_metrics(endpoint: str, address: str)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let count = controller_runtime.MetricFamily.counter("sample_work_total", "Completed work. Path \\\\queue\nTwo tenants.", ["queue", "result"])?
+    defer controller_runtime.MetricFamily.release(move count)
+    let offset = controller_runtime.MetricFamily.gauge("sample_offset", "Current worker offset.", [])?
+    defer controller_runtime.MetricFamily.release(move offset)
+    let seconds = controller_runtime.MetricFamily.histogram("sample_seconds", "Work duration.", ["queue"], [0.1, 0.5, 1.0])?
+    defer controller_runtime.MetricFamily.release(move seconds)
+    count.add(["discard", "error"], 1.0)?
+    if !count.remove(["discard", "error"])? { fail controller_runtime.Error { message: "missing retired series" } }
+    serve_measured(endpoint, address, count, offset, seconds)?
+}
+
+priv fn serve_measured(endpoint: str, address: str, count: controller_runtime.MetricFamily,
+    offset: controller_runtime.MetricFamily, seconds: controller_runtime.MetricFamily)
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Signals }
+    fails { controller_runtime.Error, std.sys.IoError } {
+    let manager = controller_runtime.Manager.requests()
+    manager.share_informers = true
+    manager.metrics_address = address.clone()
+    manager.add_metric(count)?
+    manager.add_metric(offset)?
+    manager.add_metric(seconds)?
+    let root = controller_runtime.Resource { version: "v1", kind: "ConfigMap", ns: "dev" }
+    let reg = controller_runtime.Registration.requests(endpoint, root, "")
+    reg.options(["--watch", "--workers=2"])?
+    manager.register_request("meter", move reg)?
+    provide { MeasureWork(count, offset, seconds) } {
+        controller_runtime.Manager.serve_requests(move manager, "0")?
+    }
+}

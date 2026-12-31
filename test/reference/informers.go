@@ -58,7 +58,7 @@ func (c *ownerChain) route(q *workQueue, level int, obj *Object) {
 	for _, root := range frontier {
 		if c.accepts(root) {
 			key := client.ObjectKeyFromObject(root)
-			q.addPriority(key, c.priority(q, root))
+			q.offerObject(root, c.priority(q, root), true)
 			if pending := q.keys[key]; pending != nil {
 				pending.liveUID = root.UID
 			}
@@ -343,6 +343,9 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 			return err
 		}
 		defer stopConcurrent()
+		if entry.policy.Request == nil {
+			q.snapshots = &snapshotPermits{pending: make(map[client.ObjectKey]snapshotPermit)}
+		}
 	} else if entry != nil && entry.policy.NewQueue != nil {
 		if err := q.installDriver(entry.policy.NewQueue, entry.name, entry.resource.Namespace); err != nil {
 			return err
@@ -454,11 +457,11 @@ func (r Mirror) runInformers(ctx context.Context, bindings []*Binding, workers i
 			warming = false
 			r.health.setReady(r.id, true)
 		}
-		if q.concurrent != nil {
-			return q.runConcurrentRequests(ctx, c.source, workers, feed.updates, process, stopConcurrent)
-		}
 		if r.options.SyncPeriod > 0 {
 			q.resync = &cacheResync{next: time.Now().Add(r.options.SyncPeriod), enqueue: c.resync}
+		}
+		if q.concurrent != nil {
+			return q.runConcurrentRequests(ctx, c.source, workers, feed.updates, process, stopConcurrent)
 		}
 		return runQueue(ctx, &q, c.prepare, workers, feed.updates, process)
 	}

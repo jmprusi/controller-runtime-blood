@@ -3,6 +3,7 @@ namespace controller_runtime
 // One bit per registration. A probe reads all 64 possible states in one load.
 priv struct Lifecycle {
     rest: Option<view std.sync.Mutex<RestCounters>> = .None,
+    application_metrics: Vec<RegisteredMetric> = [],
     context_values: Map<str, str> = Map.new<str, str>(),
     group_contexts: Option<GroupContexts> = .None,
     context_groups: Vec<ContextGroup> = [],
@@ -242,6 +243,7 @@ priv fn serve_manager_endpoints<R: Reconciler + Managed + std.Shareable>(m: Mana
     lifecycle.webhooks = webhooks
     lifecycle.drain = drain
     if metrics != 0 {
+        lifecycle.application_metrics = m.application_metrics.clone()
         for entry in m.entries {
             queues.push_linear(std.sync.Mutex.new(controller_runtime.workqueue.QueueMetrics.new()))
             measures.push_linear(std.sync.Mutex.new(AttemptMetrics { workers: entry.config.workers }))

@@ -22,6 +22,8 @@ priv fn run(args: Vec<str>)
     let bytes = std.sys.Stdio.read_all_bytes(8388608)?
     if args.len() == 1 && args[0] == "--scheme-versioned" { return scheme_versioned(bytes.view_of())? }
     let body = std.bytes.Bytes.into_str(move bytes) ?? fail controller_runtime.Error { message: "expected UTF-8" }
+    if args.len() == 1 && args[0] == "--provided-logs" { return provided_logs()? }
+    if args.len() == 1 && args[0] == "--provided-watch" { return provided_watch()? }
     if args.len() == 1 && args[0] == "--operation-actions" { return operation_actions()? }
     if args.len() == 1 && args[0] == "--operation-interceptor" { return operation_interceptor()? }
     if args.len() == 1 && args[0] == "--fake-strategic-replace" { return fake_strategic_replace()? }
@@ -30,6 +32,7 @@ priv fn run(args: Vec<str>)
     if args.len() == 1 && args[0] == "--decode-protobuf" { return decode_protobuf(body, false)? }
     if args.len() == 1 && args[0] == "--decode-protobuf-watch" { return decode_protobuf(body, true)? }
     if args.len() == 2 {
+        if args[0] == "--application-metrics" { return serve_application_metrics(args[1], body)? }
         if args[0] == "--typed-merge" { return edit_deployment(args[1], body)? }
         if args[0] == "--typed-create" { return create_config_map(args[1], body)? }
         if args[1].starts_with("--kubeconfig=") {

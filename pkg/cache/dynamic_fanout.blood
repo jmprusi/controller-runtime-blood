@@ -157,7 +157,10 @@ priv fn drain_dynamic(mut src: Source, reader: CacheReader, updates: std.sync.Ch
         let DynamicTrigger { name, uid, .. } = move t
         if src.store.get_view(name) is .Some(item) && !uid.is_empty() && item.metadata.uid == uid && eligible(item) {
             let priority = source_priority(src, item)
-            if src.concurrent { src.offers.push(move name) }
+            if src.concurrent {
+                if src.snapshots.is_some() { src.live.insert(name.clone(), move uid) }
+                src.offers.push(move name)
+            }
             else {
                 src.queue.add_priority(name, priority)
                 src.live.insert(move name, move uid)

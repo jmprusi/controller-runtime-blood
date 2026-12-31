@@ -1,0 +1,121 @@
+namespace bloodclient
+
+@derive(std.Json)
+priv struct ProvidedTrace {
+    events: Vec<str> = [],
+    visits: u64 = 0,
+    denied: bool = false,
+    stopped: bool = false,
+    eof: bool = false,
+    delegated: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ProvidedSpec { @std.Json(rename: "nodeName") node: str }
+@derive(std.Json)
+priv struct ProvidedPod { spec: ProvidedSpec }
+
+priv struct ProviderMask { visits: view std.sync.Atomic<u64> }
+
+priv fn visit_provider(counter: std.sync.Atomic<u64>) { let _ = counter.fetch_add(1, .SeqCst) }
+
+impl controller_runtime.WatchInterceptor for ProviderMask {
+    fn before(h: ProviderMask, op: controller_runtime.Operation) -> controller_runtime.ClientDecision {
+        if op.ns != "dev" || op.verb != "watch" || op.kind != "Pod" || op.label_selector != "team=blue" ||
+                op.version_cursor != "1" || !op.allow_watch_bookmarks {
+            return .Reject { error: controller_runtime.Error { code: 403, message: "provider denied" } }
+        }
+        .Proceed
+    }
+    fn event(h: ProviderMask, action: str, obj: controller_runtime.Object) -> controller_runtime.WatchDecision {
+        visit_provider(h.visits)
+        if obj.metadata.name == "skip" { return .Drop }
+        .Replace { raw: obj.raw.replace("private", "redacted") }
+    }
+}
+
+priv fn supplied_pod(action: str, name: str, rv: str) -> str from {} {
+    let pod = r#"{"type":"ACTION","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"NAME","uid":"user","namespace":"dev","resourceVersion":"RV","labels":{"team":"blue"}},"spec":{"nodeName":"private"}}}"#
+    pod.replace("ACTION", action).replace("NAME", name).replace("RV", rv)
+}
+
+priv fn provided_record(action: str, obj: controller_runtime.TypedObject<ProvidedPod>) -> str from {} fails { controller_runtime.Error } {
+    if obj.observed.raw.contains("private") { fail controller_runtime.Error { message: "unexpected private field" } }
+    "$action:${obj.observed.metadata.name}:${obj.observed.metadata.version}:${obj.value.spec.node}"
+}
+
+priv fn provided_events(api: controller_runtime.ApiClient, mut trace: ProvidedTrace) fails { controller_runtime.Error } {
+    let visits = std.sync.Atomic.new<u64>(0)
+    let target = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+    let frames = std.sync.Channel.new<str>(6)
+    defer std.sync.Channel.release(move frames)
+    let source = controller_runtime.WatchProvider { target: target.clone(), frames }
+    let query = controller_runtime.WatchQuery { label_selector: "team=blue", resource_version: "1", allow_watch_bookmarks: true }
+    let denied = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move denied)
+    let foreign = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "prod" }
+    let other = controller_runtime.WatchProvider { target: foreign.clone(), frames: denied }
+    try {
+        let unexpected = api.watch_typed_from(foreign.typed<ProvidedPod>()?, query, other, ProviderMask { visits })?
+        controller_runtime.ProvidedTypedWatch.close(move unexpected)
+    } catch { controller_runtime.Error { code, .. } => trace.denied = code == 403 && denied.is_closed() }
+    let stream = api.watch_typed_from(target.typed<ProvidedPod>()?, query, source, ProviderMask { visits })?
+    defer controller_runtime.ProvidedTypedWatch.close(move stream)
+    let _ = frames.send(supplied_pod("ADDED", "skip", "2"))
+    let _ = frames.send(supplied_pod("ADDED", "sample", "3"))
+    let _ = frames.send(r#"{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"Pod","metadata":{"resourceVersion":"4"}}}"#)
+    let _ = frames.send(supplied_pod("MODIFIED", "sample", "5"))
+    let _ = frames.send(supplied_pod("DELETED", "sample", "6"))
+    let _ = frames.send(r#"{"type":"ERROR","object":{"apiVersion":"v1","kind":"Status","code":410,"reason":"Expired","status":"Failure"}}"#)
+    for i in 0..4 {
+        let .Some(event) = stream.next()? else { fail controller_runtime.Error { message: "early EOF" } }
+        match event {
+            .Added { item } => trace.events.push(provided_record("ADDED", item)?),
+            .Modified { item } => trace.events.push(provided_record("MODIFIED", item)?),
+            .Deleted { item } => trace.events.push(provided_record("DELETED", item)?),
+            .Bookmark { resource_version, .. } => trace.events.push("BOOKMARK:$resource_version"),
+        }
+    }
+    try { let _ = stream.next()? }
+    catch { controller_runtime.Error { code, reason, .. } => trace.events.push("ERROR:$code:$reason") }
+    trace.visits = visits.load(.SeqCst)
+}
+
+priv fn provided_watch() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll }
+    fails { controller_runtime.Error, std.sys.IoError, std.json.Bad } {
+    let script = controller_runtime.ApiScript.new([])?
+    defer controller_runtime.ApiScript.close(move script)
+    let api = script.client()
+    defer controller_runtime.ApiClient.close(move api)
+    let trace = ProvidedTrace {}
+    provided_events(api, mut trace)?
+    let op = controller_runtime.Operation { verb: "watch", version: "v1", kind: "Pod", ns: "dev",
+        label_selector: "team=blue", version_cursor: "1", allow_watch_bookmarks: true }
+    for send in [true, false] {
+        let frames = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move frames)
+        let target = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+        let source = controller_runtime.WatchProvider { target, frames }
+        let stream = api.watch_from(op, source, controller_runtime.WatchPassThrough {})?
+        defer controller_runtime.ProvidedWatch.close(move stream)
+        if send {
+            let _ = frames.send(supplied_pod("ADDED", "sample", "7"))
+            let .Some(text) = stream.next()? else { fail controller_runtime.Error { message: "no event" } }
+            let event = std.json.Cursor.new(text)
+            let pod = event.field("object")?
+            let meta = pod.field("metadata")?
+            let action = event.field("type")?.as_str()?
+            let name = meta.field("name")?.as_str()?
+            let revision = meta.field("resourceVersion")?.as_str()?
+            let node = pod.field("spec")?.field("nodeName")?.as_str()?
+            trace.events.push("$action:$name:$revision:$node")
+            stream.stop()
+            trace.stopped = frames.is_closed()
+        } else {
+            std.sync.Channel.close(frames)
+            trace.eof = stream.next()?.is_none()
+        }
+    }
+    trace.delegated = script.verify()?.len()
+    std.sys.Stdio.write_out(std.json.encode(trace))?
+}

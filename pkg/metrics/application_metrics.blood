@@ -1,0 +1,184 @@
+namespace controller_runtime
+
+@derive(Copy, Eq)
+priv enum MetricKind { Counter, Gauge, Histogram }
+
+priv struct MetricSeries {
+    labels: str,
+    value: f64 = 0.0,
+    count: u64 = 0,
+    buckets: Vec<u64> = [],
+}
+
+/// A thread-safe application metric. Register a family with Manager.add_metric
+/// and share it with callbacks by view. Release it after the manager returns.
+/// No application lock is held during formatting or HTTP I/O.
+pub struct MetricFamily {
+    priv name: str,
+    priv help: str,
+    priv label_names: Vec<str>,
+    priv kind: MetricKind,
+    priv bounds: Vec<f64>,
+    priv points: std.sync.Mutex<Vec<MetricSeries>>,
+}
+
+@derive(Copy)
+priv struct RegisteredMetric { family: view MetricFamily }
+
+/// Register before startup. The manager borrows the family and never
+/// changes its values or deletes its series on shutdown.
+pub fn Manager.add_metric<R>(mut m: Manager<R>, family: MetricFamily) fails { Error } {
+    if m.application_metrics.len() >= 16 { fail Error { message: "too many application metric families" } }
+    for registered in m.application_metrics {
+        if claims_metric(registered.family, family.name) || claims_metric(family, registered.family.name) {
+            fail Error { message: "duplicate application metric" }
+        }
+    }
+    m.application_metrics.push(RegisteredMetric { family })
+}
+
+priv fn claims_metric(family: MetricFamily, name: str) -> bool {
+    if family.name == name { return true }
+    family.kind == .Histogram && (name == "${family.name}_bucket" || name == "${family.name}_sum" || name == "${family.name}_count")
+}
+
+priv fn metric_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 || name.starts_with("__") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn metric_string(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c < 32 && c != '\n') || c == 127 { return false }
+    }
+    true
+}
+
+priv fn metric_series(labels: str, bounds: Vec<f64>) -> MetricSeries from {} {
+    let point = MetricSeries { labels: labels.clone() }
+    for _ in bounds { point.buckets.push(0) }
+    move point
+}
+
+priv fn new_metric(kind: MetricKind, name: str, help: str, labels: Vec<str>, bounds: Vec<f64>)
+    -> MetricFamily from {} fails { Error } {
+    if !metric_identifier(name) || help.is_empty() || help.len() > 512 || !metric_string(help) || labels.len() > 8 {
+        fail Error { message: "invalid application metric descriptor" }
+    }
+    for prefix in ["controller_runtime_", "mirror_", "workqueue_", "leader_election_", "rest_client_",
+                   "client_go_", "process_", "go_", "promhttp_"] {
+        if name.starts_with(prefix) { fail Error { message: "reserved application metric prefix" } }
+    }
+    let seen = Map.new<str, bool>()
+    for label in labels {
+        if !metric_identifier(label) || (kind == .Histogram && label == "le") || seen.contains(label) {
+            fail Error { message: "invalid or repeated metric label" }
+        }
+        seen.insert(label.clone(), true)
+    }
+    if kind == .Histogram {
+        if bounds.is_empty() || bounds.len() > 32 { fail Error { message: "expected 1 to 32 histogram boundaries" } }
+        for i in 0..bounds.len() {
+            if !std.f64.is_finite(bounds[i]) || (i > 0 && bounds[i] <= bounds[i - 1]) {
+                fail Error { message: "histogram boundaries must be finite and increasing" }
+            }
+        }
+    }
+    let rows = Vec.new<MetricSeries>()
+    if labels.is_empty() { rows.push(metric_series("", bounds)) }
+    MetricFamily { name: name.clone(), help: help.replace("\\", "\\\\").replace("\n", "\\n"), kind,
+        label_names: labels.clone(), bounds: bounds.clone(), points: std.sync.Mutex.new(move rows) }
+}
+
+pub fn MetricFamily.counter(name: str, help: str, labels: Vec<str>) -> MetricFamily from {} fails { Error } {
+    new_metric(.Counter, name, help, labels, [])?
+}
+
+pub fn MetricFamily.gauge(name: str, help: str, labels: Vec<str>) -> MetricFamily from {} fails { Error } {
+    new_metric(.Gauge, name, help, labels, [])?
+}
+
+pub fn MetricFamily.histogram(name: str, help: str, labels: Vec<str>, bounds: Vec<f64>) -> MetricFamily from {} fails { Error } {
+    new_metric(.Histogram, name, help, labels, bounds)?
+}
+
+pub fn MetricFamily.release(move family: MetricFamily) {
+    let MetricFamily { points, .. } = move family
+    let _ = std.sync.Mutex.into_inner(move points)
+}
+
+priv fn encoded_labels(family: MetricFamily, labels: Vec<str>) -> str from {} fails { Error } {
+    if labels.len() != family.label_names.len() { fail Error { message: "wrong number of metric label values" } }
+    if labels.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.len() > 256 || !metric_string(label) { fail Error { message: "invalid metric label value" } }
+        let escaped = label.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"")
+        if i > 0 { out.push_str(",") }
+        out.push_str("${family.label_names[i]}=\"$escaped\"")
+    }
+    let value = std.text.Builder.finish(move out)
+    if value.len() > 512 { fail Error { message: "oversized metric label set" } }
+    move value
+}
+
+priv fn change_metric(family: MetricFamily, labels: Vec<str>, value: f64, replace: bool) fails { Error } {
+    if !std.f64.is_finite(value) { fail Error { message: "expected a finite metric value" } }
+    let key = encoded_labels(family, labels)?
+    let result = family.points.with { mut points => try change_series(mut points, family, key, value, replace) }
+    result?
+}
+
+priv fn change_series(mut points: Vec<MetricSeries>, family: MetricFamily, key: str, value: f64, replace: bool) fails { Error } {
+    let slot = for i in 0..points.len() { if points[i].labels == key { break i } } else { points.len() }
+    if slot == points.len() {
+        if slot >= 64 { fail Error { message: "application metric series limit reached" } }
+        points.push(metric_series(key, family.bounds))
+    }
+    let next = if replace { value } else { points[slot].value + value }
+    if !std.f64.is_finite(next) { fail Error { message: "metric value overflow" } }
+    if family.kind == .Histogram {
+        if points[slot].count == std.u64.MAX { fail Error { message: "histogram count overflow" } }
+        points[slot].count += 1
+        for i in 0..family.bounds.len() {
+            if value <= family.bounds[i] { points[slot].buckets[i] += 1 }
+        }
+    }
+    points[slot].value = next
+}
+
+/// Add to a counter or gauge. A counter cannot decrease.
+pub fn MetricFamily.add(family: MetricFamily, labels: Vec<str>, value: f64) fails { Error } {
+    if family.kind == .Histogram || (family.kind == .Counter && value < 0.0) {
+        fail Error { message: "expected a gauge or nonnegative counter increment" }
+    }
+    change_metric(family, labels, value, false)?
+}
+
+pub fn MetricFamily.set(family: MetricFamily, labels: Vec<str>, value: f64) fails { Error } {
+    if family.kind != .Gauge { fail Error { message: "set requires a gauge" } }
+    change_metric(family, labels, value, true)?
+}
+
+pub fn MetricFamily.observe(family: MetricFamily, labels: Vec<str>, value: f64) fails { Error } {
+    if family.kind != .Histogram { fail Error { message: "observe requires a histogram" } }
+    change_metric(family, labels, value, false)?
+}
+
+pub fn MetricFamily.remove(family: MetricFamily, labels: Vec<str>) -> bool fails { Error } {
+    let key = encoded_labels(family, labels)?
+    family.points.with { mut points =>
+        for i in 0..points.len() {
+            if points[i].labels == key {
+                let _ = points.swap_remove(i) ?? break false
+                break true
+            }
+        } else { false }
+    }
+}

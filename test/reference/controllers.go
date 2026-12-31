@@ -17,7 +17,7 @@ type Controller struct {
 	// manager registration. Requires shared, watched caches.
 	NewQueue QueueFactory
 	// NewConcurrentQueue replaces dispatch scheduling only for a watched,
-	// shared Request controller. See ConcurrentQueueFactory for its contract.
+	// shared manager controller. See ConcurrentQueueFactory for its contract.
 	NewConcurrentQueue ConcurrentQueueFactory
 	Name               string
 	Annotation         string
@@ -117,8 +117,8 @@ func (r Mirror) after(ctx context.Context, obj *Object, patched bool) (reconcile
 }
 
 func (c Controller) validate() error {
-	if c.NewConcurrentQueue != nil && (c.Request == nil || c.NewQueue != nil || c.Priority != nil || c.RateLimiter != nil || c.RetryDelay != nil) {
-		return fmt.Errorf("a concurrent queue requires a keyed controller without another queue, priority or limiter")
+	if c.NewConcurrentQueue != nil && (c.NewQueue != nil || c.Priority != nil || c.RateLimiter != nil || c.RetryDelay != nil) {
+		return fmt.Errorf("a concurrent queue cannot be combined with another queue, priority or limiter")
 	}
 	if c.RateLimiter != nil && c.RetryDelay != nil {
 		return fmt.Errorf("only one retry policy can own a queue")
@@ -142,6 +142,9 @@ func (c Controller) validate() error {
 }
 
 func (r *Mirror) Register(c Controller) error {
+	if c.NewConcurrentQueue != nil {
+		return fmt.Errorf("concurrent queues require an independent manager registration")
+	}
 	if c.Operator != nil || c.Request != nil {
 		return fmt.Errorf("operators require an independent manager registration")
 	}

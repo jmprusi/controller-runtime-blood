@@ -7,8 +7,9 @@ priv fn next_resync(due: u64, period: u64, now: u64) -> u64 {
 }
 
 // Synthetic updates are local notifications. They neither replace the
-// cached object nor advance a watch cursor. Existing work covers this tick,
-// preserving its retry deadline or successful delayed check.
+// cached object nor advance a watch cursor. The built-in dispatcher counts
+// existing work as covering a tick. A concurrent driver receives Add like
+// client-go, even if a key is active, delayed or already queued.
 priv fn resync_roots(mut src: Source, token: std.tasks.CancelToken)
     needs { std.tasks.Tasks } fails { Error } {
     let eligible = src.policy.eligible
@@ -18,6 +19,10 @@ priv fn resync_roots(mut src: Source, token: std.tasks.CancelToken)
         if token.is_cancelled() { fail Error { message: "resync cancelled" } }
         let .Some(obj) = src.store.get_view(name) else { continue }
         if !eligible(obj) || !permit_event(src, ObjectEvent { kind: .Updated, old: .Some(obj), current: .Some(obj) }) { continue }
+        if src.concurrent {
+            src.offers.push(name.clone())
+            continue
+        }
         let priority = if low != 0 { low } else { source_priority(src, obj) }
         if src.queue.priority(name).is_some() { src.queue.raise_priority(name, priority) }
         else { src.queue.add_priority(name, priority) }

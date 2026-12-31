@@ -59,3 +59,64 @@ test "resync validates the final watch and cache settings before discovery" {
     config.watching = false
     assert (try validate_options(config)).is_err()
 }
+
+test "concurrent resync submits ordinary adds for filtered cached updates even while busy or delayed" {
+    provide { std.tasks.PoolTasks } {
+        let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+        defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+        let takes = std.sync.Atomic.new(0u64)
+        let dones = std.sync.Atomic.new(0u64)
+        let stops = std.sync.Atomic.new(0u64)
+        let managed = ProbedRequests { queue, takes, dones, stops }
+        let policy = Predicate.operator(|obj| obj.metadata.name != "disabled")
+        policy.filter = .Some(synthetic_root)
+        let root = reader_item("row", "1", "null")
+        let lifecycle = new_lifecycle(1)
+        let feeds = dynamic_fixture(lifecycle, root)?
+        defer close_feeds(move feeds)
+        let pending = std.sync.Mutex.new(Map.new<str, SnapshotPermit>())
+        defer { let _ = std.sync.Mutex.into_inner(move pending) }
+        let snapshots = SnapshotQueue { feeds, pending }
+        let src = Source {
+            concurrent: true, snapshots: .Some(snapshots),
+            queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+            store: ObjectStore.new("dev", false), policy, cached: true, watching: true,
+        }
+        defer discard_dispatcher(move src)
+        let _ = src.store.update(root.clone())?
+        let _ = src.store.update(reader_item("disabled", "2", "null"))?
+        let resource = feeds.sources[0].resource
+        let config = Registration.new("8001", resource, "")
+        config.watching = true
+        config.cached = true
+        config.sync_period_ms = 25
+        assert check_request_queue(managed, config, src.policy)?
+        let key = RequestKey { ns: "dev", name: "row" }
+        scope {
+            let token = std.tasks.scope_token()
+            src.event_filters.labels = true
+            resync_roots(mut src, token)?
+            assert src.offers.is_empty()
+            src.event_filters.labels = false
+            queue.add_after(key, 60_000)
+            assert schedule_snapshot(snapshots, "row", SnapshotPermit { uid: root.metadata.uid.clone(), live: true })
+            resync_roots(mut src, token)?
+            flush_requests(managed, mut src, resource)?
+            assert queue.len() == 1 && queue.get()? == .Some(key.clone())
+            assert pending.with { mut permits =>
+                permits.remove("row") is .Some(next) && !next.live && next.uid == root.metadata.uid
+            }
+            for i in 0..3 {
+                resync_roots(mut src, token)?
+                flush_requests(managed, mut src, resource)?
+            }
+            assert queue.len() == 0 && queue.done(key) && queue.len() == 1
+            assert queue.get()? == .Some(key.clone()) && queue.done(key)
+            assert src.store.get_view("row") is .Some(item) && item.metadata.version == "1"
+            src.store.evict("row")
+            resync_roots(mut src, token)?
+            flush_requests(managed, mut src, resource)?
+            assert queue.len() == 0 && src.queue.pending() == 0
+        }
+    }
+}

@@ -45,14 +45,19 @@ func subActionFixture(t *testing.T, cfg *rest.Config, ns string) *testCluster {
 	return c
 }
 
-func upstreamSubActions(t *testing.T, ctx context.Context, cfg *rest.Config, ns string) {
+func upstreamSubActions(t *testing.T, ctx context.Context, cfg *rest.Config, ns string, wire bool) {
 	t.Helper()
-	// Compare the same JSON wire contract for both clients.
-	cfg = rest.CopyConfig(cfg)
-	cfg.ContentType, cfg.AcceptContentTypes = "application/json", "application/json"
-	cfg.DisableCompression = true
-	api, err := client.New(cfg, client.Options{})
-	checkAPI(t, err)
+	var api client.Client
+	if wire {
+		api = protobufUpstream(t, cfg)
+	} else {
+		cfg = rest.CopyConfig(cfg)
+		cfg.ContentType, cfg.AcceptContentTypes = "application/json", "application/json"
+		cfg.DisableCompression = true
+		var err error
+		api, err = client.New(cfg, client.Options{})
+		checkAPI(t, err)
+	}
 	meta := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Name: name, Namespace: ns} }
 	strict := client.FieldValidation("Strict")
 	pod := &core.Pod{ObjectMeta: meta("waiting")}
@@ -76,6 +81,10 @@ func upstreamSubActions(t *testing.T, ctx context.Context, cfg *rest.Config, ns 
 }
 
 func TestKubernetesGeneratedSubresourceActions(t *testing.T) {
+	exerciseGeneratedSubresourceActions(t, false)
+}
+
+func exerciseGeneratedSubresourceActions(t *testing.T, wire bool) {
 	cfg, _ := startControlPlane(t)
 	for _, binary := range []string{"upstream", "blood"} {
 		t.Run(binary, func(t *testing.T) {
@@ -100,9 +109,16 @@ func TestKubernetesGeneratedSubresourceActions(t *testing.T) {
 				if r.URL.Query().Get("fieldValidation") != "Strict" || (r.URL.Query().Get("dryRun") == "All") != strings.Contains(path, "/preview/") {
 					t.Errorf("wrong options on %s", op)
 				}
-				data, err := io.ReadAll(r.Body)
-				r.Body.Close()
-				r.Body = io.NopCloser(bytes.NewReader(data))
+				var data []byte
+				var err error
+				if wire {
+					checkActionAccept(t, r)
+					data = actionWireDocument(t, r.Header, &r.Body)
+				} else {
+					data, err = io.ReadAll(r.Body)
+					r.Body.Close()
+					r.Body = io.NopCloser(bytes.NewReader(data))
+				}
 				var body struct {
 					metav1.TypeMeta
 					Meta   metav1.ObjectMeta     `json:"metadata"`
@@ -123,9 +139,16 @@ func TestKubernetesGeneratedSubresourceActions(t *testing.T) {
 				if r.Request.Method != "POST" || r.StatusCode >= 300 {
 					return
 				}
-				data, err := io.ReadAll(r.Body)
-				r.Body.Close()
-				r.Body = io.NopCloser(bytes.NewReader(data))
+				var data []byte
+				var err error
+				if wire {
+
+					data = actionWireDocument(t, r.Header, &r.Body)
+				} else {
+					data, err = io.ReadAll(r.Body)
+					r.Body.Close()
+					r.Body = io.NopCloser(bytes.NewReader(data))
+				}
 				var result metav1.TypeMeta
 				if err != nil || json.Unmarshal(data, &result) != nil {
 					t.Errorf("missing subresource response (%s, %s)", r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"))
@@ -150,9 +173,12 @@ func TestKubernetesGeneratedSubresourceActions(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			if binary == "upstream" {
-				upstreamSubActions(t, ctx, front, c.ns)
+				upstreamSubActions(t, ctx, front, c.ns, wire)
 			} else {
 				cmd := exec.CommandContext(ctx, runner, filepath.Join(c.dir, "operator.yaml"), c.ns)
+				if wire {
+					cmd.Args = append(cmd.Args, "--protobuf")
+				}
 				cmd.Env = []string{"PATH=", "HOME=" + t.TempDir()}
 				// Never echo a body or token, including on failure.
 				if err := cmd.Run(); err != nil {

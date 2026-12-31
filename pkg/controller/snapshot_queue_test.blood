@@ -1,0 +1,133 @@
+namespace controller_runtime
+
+test "snapshot queue consumes fresh same-UID images and retires a stale delayed Get" {
+    let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+    defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+    let takes = std.sync.Atomic.new(0u64)
+    let dones = std.sync.Atomic.new(0u64)
+    let stops = std.sync.Atomic.new(0u64)
+    let policy = ProbedRequests { queue, takes, dones, stops }
+    let seed = reader_item("row", "1", "null")
+    let state = new_lifecycle(1)
+    let feeds = dynamic_fixture(state, seed)?
+    defer close_feeds(move feeds)
+    let config = Registration.new("8001", feeds.sources[0].resource, "")
+    config.watching = true
+    config.cached = true
+    config.concurrent_requests = check_request_queue(policy, config, policy.predicate())?
+    assert config.concurrent_requests
+    let pending = std.sync.Mutex.new(Map.new<str, SnapshotPermit>())
+    defer { let _ = std.sync.Mutex.into_inner(move pending) }
+    let snapshots = SnapshotQueue { feeds, pending }
+    let observer = Observer { lifecycle: state, id: 0 }
+    let active = std.sync.Mutex.new(Map.new<str, bool>())
+    defer release_interrupted(policy, config.resource, move active)
+    let pool = Pool {
+        observer, config, limit: 1, receipts: .Some(active), snapshots: .Some(snapshots),
+        jobs: std.sync.Channel.new<Job>(0), results: std.sync.Channel.new<Completion>(1),
+    }
+    defer std.sync.Channel.release(move pool.results)
+    defer std.sync.Channel.release(move pool.jobs)
+    std.sync.Channel.close(pool.jobs)
+    let src = Source {
+        concurrent: true, snapshots: .Some(snapshots),
+        queue: controller_runtime.workqueue.Queue.new(), live: Map.new<str, str>(),
+        cached: true, watching: true, store: ObjectStore.new("dev", false), policy: policy.predicate(),
+    }
+    defer discard_dispatcher(move src)
+    let key = RequestKey { ns: "dev", name: "row" }
+    observe(mut src, seed.clone())?
+    flush_requests(policy, mut src, config.resource)?
+    let latest = reader_item("row", "2", "null")
+    latest.metadata.uid = seed.metadata.uid.clone()
+    feeds.stores[0].with { mut store => change_reader(mut store, latest, false)? }
+    let .Some(first) = next_job(pool, policy) else { assert false; return }
+    assert first.snapshot is .Some(image) && image.metadata.version == "2" && first.uid == "row-1"
+    let replacement = reader_item("row", "3", "null")
+    feeds.stores[0].with { mut store => change_reader(mut store, replacement, false)? }
+    observe(mut src, replacement.clone())?
+    flush_requests(policy, mut src, config.resource)?
+    assert !schedule_snapshot(snapshots, "row", SnapshotPermit { uid: first.uid.clone(), live: true })
+    complete_snapshot(snapshots, pool, policy, first, .Retry { code: 409, floor_ms: 0, expected: "" })
+    assert queue.num_requeues(key) == 0
+    let .Some(second) = next_job(pool, policy) else { assert false; return }
+    assert second.snapshot is .Some(image) && image.metadata.version == "3" && second.uid == "row-3"
+    complete_snapshot(snapshots, pool, policy, second, .Done)
+
+    // Simulate an obsolete retry arriving before fresh work for another key.
+    assert schedule_snapshot(snapshots, "row", SnapshotPermit { uid: "row-1", live: true })
+    queue.add(key)
+    let another = reader_item("another", "4", "null")
+    feeds.stores[0].with { mut store => change_reader(mut store, another, false)? }
+    observe(mut src, move another)?
+    flush_requests(policy, mut src, config.resource)?
+    let .Some(third) = next_job(pool, policy) else { assert false; return }
+    assert third.snapshot.is_some() && third.name == "another" && third.uid == "another-4"
+    complete_snapshot(snapshots, pool, policy, third, .Done)
+    assert takes.load(.Acquire) == 4 && dones.load(.Acquire) == 4 && queue.len() == 0
+    assert pending.with { mut permits => permits.is_empty() }
+    assert pool.results.try_recv().is_err()
+}
+
+priv layer HeldSnapshot(started: std.sync.Channel<str>, hold: std.sync.Channel<()>): Operator {
+    fn reconcile(name: str, obj: Object, mut api: ApiClient, reader: Option<CacheReader>) -> ReconcileResult fails { Error } {
+        if reader.is_none() || name != "snapshots" || obj.metadata.ns != "dev" || obj.metadata.name != "seed" {
+            fail Error.terminal("invalid snapshot context")
+        }
+        let _ = started.send(obj.metadata.uid.clone())
+        let _ = hold.recv() ?? ()
+        ReconcileResult {}
+    }
+}
+
+test "snapshot queue waits for activation and balances busy and parked workers on cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let queue = controller_runtime.workqueue.ConcurrentQueue.new<RequestKey>()
+        defer controller_runtime.workqueue.ConcurrentQueue.close(move queue)
+        let takes = std.sync.Atomic.new(0u64)
+        let dones = std.sync.Atomic.new(0u64)
+        let stops = std.sync.Atomic.new(0u64)
+        let policy = ProbedRequests { queue, takes, dones, stops }
+        let gate = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move gate)
+        let started = std.sync.Channel.new<str>(2)
+        defer std.sync.Channel.release(move started)
+        let hold = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move hold)
+        let state = new_lifecycle(1)
+        state.controllers.push(controller_metrics("snapshots"))
+        state.activation = .Some(gate)
+        state.warming = 1
+        let seed = reader_item("seed", "1", "null")
+        let feeds = dynamic_fixture(state, seed)?
+        feeds.channels.push_linear(std.sync.Channel.new<InformerUpdate>(2))
+        feeds.initial.with { mut snapshots => snapshots.push(Initial { remaining: 1, items: [seed.clone()] }) }
+        defer close_feeds(move feeds)
+        let manager = Manager.new<ProbedRequests>()
+        manager.share_informers = true
+        let config = Registration.new("8001", feeds.sources[0].resource, "")
+        config.watching = true
+        config.cached = true
+        config.workers = 2
+        config.reconcile_timeout_ms = 5000
+        manager.register("snapshots", move config, policy)?
+        assert manager.entries[0].config.concurrent_requests && !manager.entries[0].config.keyed
+        let bindings: Vec<Binding> = [Binding {
+            resource: feeds.sources[0].resource.clone(), collection: "/testing", legacy: false,
+            endpoint: Endpoint { authority: "unused", addresses: [], token: "", config: .None },
+        }]
+        provide { HeldSnapshot(started, hold), NoRequests } {
+            scope {
+                let runner = fork { let _ = try run_entry(manager, bindings, state, 0, .Some(feeds)) }
+                defer std.tasks.Task.cancel(move runner)
+                let ready = state.all_initial.wait_timeout(2_000_000_000)
+                let waiting = queue.len() == 1 && takes.load(.Acquire) == 0 && started.len() == 0
+                std.sync.Channel.close(gate)
+                let running = started.recv_timeout(2_000_000_000)
+                assert ready && waiting && running == .Ok("seed-1")
+            }
+        }
+        assert queue.shutting_down() && stops.load(.Acquire) == 1 && dones.load(.Acquire) == 1
+        assert started.len() == 0 && !queue.done(RequestKey { ns: "dev", name: "seed" })
+    }
+}

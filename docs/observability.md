@@ -243,6 +243,48 @@ namespaces, values and error messages never become labels.
 | `mirror_patches_total` | Successful patches and applies, excluding dry runs |
 | `mirror_events_total` | Event outcomes by `result`, either `sent`, `failed` or `dropped` |
 
+### Export application metrics
+
+Register a [MetricFamily](../pkg/metrics/application_metrics.blood) before
+starting the manager. The family shares the existing `/metrics` listener
+and its access controls. Pass a borrowed family to the function that
+registers it and to the workers that update it. Keep the owner alive until
+the manager and its workers have returned.
+
+```blood
+let seconds = controller_runtime.MetricFamily.histogram(
+    "worker_duration_seconds", "Work duration.", ["queue"], [0.1, 0.5, 1.0])?
+defer controller_runtime.MetricFamily.release(move seconds)
+serve_workers(seconds)?
+```
+
+In `serve_workers`, call `manager.add_metric(seconds)?`. In the worker,
+call `seconds.observe(["live"], 0.2)?`. See the [complete two-worker example](../test/bloodclient/src/application_metrics.blood)
+and [Prometheus comparison](../test/integration/application_metrics_test.go).
+
+| Constructor | Updates |
+| --- | --- |
+| `MetricFamily.counter(name, help, labels)` | `add(values, amount)` accepts nonnegative increments |
+| `MetricFamily.gauge(name, help, labels)` | `set(values, value)` and signed `add(values, amount)` |
+| `MetricFamily.histogram(name, help, labels, bounds)` | `observe(values, value)` updates cumulative buckets, count and sum |
+
+Supply label values in declaration order. A family without labels starts
+at zero. A labelled series appears on its first update. Use
+`family.remove(values)?` to retire a series. A scrape snapshots each
+family independently and releases its lock before formatting the response.
+
+Each manager accepts up to 16 families, each with up to 64 active series
+and eight labels. Choose stable values such as queue names. Avoid object
+names, credentials and error text. Values must be finite. Histograms
+accept 1 to 32 strictly increasing finite bounds and supply `+Inf`.
+
+Metric and label names use ASCII letters, digits and underscores, up to 96
+bytes. A digit or `__` cannot start a name. The histogram label `le` and
+the prefixes `controller_runtime_`, `mirror_`, `workqueue_`, `leader_election_`,
+`rest_client_`, `client_go_`, `process_`, `go_` and `promhttp_` are reserved.
+Help text must contain 1 to 512 bytes. Each label value is limited to 256
+bytes and the combined escaped label pairs to 512 bytes.
+
 ### Add a diagnostic endpoint
 
 Add `--metrics-info-path=/debug/info` to an enabled metrics listener to

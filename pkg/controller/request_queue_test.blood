@@ -52,7 +52,7 @@ test "primary concurrent queue validation probes a live driver without consuming
             1 => bad.retry.attempts = 3,
             2 => bad.cached = false,
             3 => bad.priority_annotation = "rank",
-            4 => bad.sync_period_ms = 10,
+            4 => bad.reconcile_qps = 10,
             _ => bad.retry.base_ms = 19,
         }
         let policy = ProbedRequests { queue, takes, dones, stops }
@@ -66,6 +66,7 @@ test "primary concurrent queue validation probes a live driver without consuming
     assert manager.entries.is_empty() && !queue.shutting_down() && queue.len() == 1
     assert queue.get()? == .Some(seeded.clone()) && queue.done(seeded)
     let valid = sync_registration()
+    valid.sync_period_ms = 10
     manager.register("primary", move valid, ProbedRequests { queue, takes, dones, stops })?
     assert manager.entries[0].config.concurrent_requests
     assert takes.load(.Acquire) == 0 && queue.len() == 0 && dones.load(.Acquire) == 0 && stops.load(.Acquire) == 0

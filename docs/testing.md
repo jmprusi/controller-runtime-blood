@@ -10,14 +10,14 @@ The control-plane tests used Kubernetes 1.37.0 and etcd.
 
 | Check | Result | What the check covers |
 | --- | ---: | --- |
-| [Shared contract](../test/conformance/) | 4,395 per host | Identical names and expectations for the Go reference and Blood, zero skips |
-| Blood workspace | 945 | Native tests with the verdict cache disabled |
+| [Shared contract](../test/conformance/) | 4,444 per host | Identical names and expectations for the Go reference and Blood, zero skips |
+| Blood workspace | 968 | Native tests with the verdict cache disabled |
 | [Isolated queue package](../pkg/workqueue/) | 51 | Queue tests rerun with no client or transport packages present |
-| [Extracted SDK](../scripts/test-package.sh) | 103 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
-| [Go reference](../test/reference/) | 615 | Reference behavior and typed create, merge, controller and queue contracts |
+| [Extracted SDK](../scripts/test-package.sh) | 125 | Offline application, manager configuration, test fixture, typed workers and protobuf checks |
+| [Go reference](../test/reference/) | 620 | Reference behavior and typed create, merge, controller and queue contracts |
 | [Direct comparisons](../test/integration/parity_test.go) | 52 | Paired host behavior, including the 4,608-input matrix |
-| Examples and offline integration | 241 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
-| Last full local API server run | 519 | 516 Kubernetes cases including 34 protobuf checks, plus two queue checks and a certificate check |
+| Examples and offline integration | 247 | Controllers, concurrent workqueues, client fakes, watch streams and certificate tooling |
+| Last full local API server run | 532 | 529 Kubernetes cases including 40 protobuf checks, plus two queue checks and a certificate check |
 | [Protobuf wire comparisons](../test/wirecontract/) | 640 in each direction | Encode and decode empty and populated examples of each of 320 external Kubernetes types |
 | [Blood test launcher](../test/integration/native_envtest_test.go) | 14 | Startup, named user RBAC, timeout, failure cleanup and a native operator on a local cluster |
 | [Exported Greeting workspace](../scripts/test-standalone.sh) | 31 | Offline reconciliation and independent application build |
@@ -122,7 +122,11 @@ nor client needs curl at runtime.
 | `make test-scope` | Check selected namespaces, all-namespace roots and explicit cross-scope event mapping |
 | `make test-runnables` | Check background tasks, standby behavior, failure and cancellation |
 | `make test-timeout` | Interrupt stalled reconciles and verify other keys, watches, retries and metrics |
+| `make test-queue` | Compare manager queue behavior, including concurrent request and snapshot workers, coalescing and UID checks |
 | `make test-typed-queue` | Compare object queues, typed factories, concurrent worker shutdown, retries and source backpressure |
+| `make test-provided-watch` | Supply typed and direct watch events over a channel and check cancellation and terminal errors |
+| `make test-provided-logs` | Supply binary Pod logs, check bounded output, filtering and cancellation |
+| `make test-application-metrics` | Compare application counters, gauges and histograms with the Go Prometheus client |
 | `make test-stream` | Exercise the standalone channel controller, validation and HTTP/2 session reuse |
 | `make test-protobuf` | Check the registry, encoder, decoder and framed watch events against the Kubernetes serializers |
 | `make test-typed-create` | Check creation, generated names and typed response handling in Go and Blood |
@@ -130,7 +134,7 @@ nor client needs curl at runtime.
 | `make test-requeue` | Check rate-limited polling, label readiness, deletion and cancellation |
 | `make test-scheduling` | Check per-controller rate limits, priority, retries and queue coalescing |
 | `make test-mixed` | Run keyed, object and annotation policies under a single manager |
-| `make test-resync` | Check periodic reconciliation, predicates and interaction with retries |
+| `make test-resync` | Check periodic reconciliation, predicates, delayed work and concurrent request and snapshot queues |
 | `make test-transform` | Check managed-field removal, status projection, custom transforms and cache isolation |
 | `make bench-transform` | Measure the effect on memory and CPU with 5,000 ConfigMaps |
 | `make test-images` | Build and inspect both Linux operator image archives without a daemon |

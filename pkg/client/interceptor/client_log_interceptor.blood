@@ -53,6 +53,23 @@ pub fn InterceptedPodLogStream.close<H: PodLogInterceptor>(move logs: Intercepte
     PodLogStream.close(move stream)
 }
 
+// Both live and application-provided streams expose only accepted,
+// nonempty chunks. The policy never receives a UTF-8 conversion.
+priv fn intercept_log_chunk<H: PodLogInterceptor>(hook: H, move chunk: std.bytes.Bytes)
+    -> Option<std.bytes.Bytes> from {} fails { Error } {
+    if chunk.is_empty() { return .None }
+    match move hook.chunk(chunk) {
+        .Keep => .Some(move chunk),
+        .Drop => .None,
+        .Replace { data } => {
+            if data.len() > MAX_FRAME { fail Error { message: "oversized log chunk replacement" } }
+            if data.is_empty() { return .None }
+            .Some(move data)
+        },
+        .Reject { error } => fail error,
+    }
+}
+
 priv fn next_log_chunk<H: PodLogInterceptor>(mut logs: InterceptedPodLogStream<H>) -> Option<std.bytes.Bytes> from {}
     needs { std.sys.Net, std.sys.Poll } fails { Error } {
     loop {
@@ -61,15 +78,8 @@ priv fn next_log_chunk<H: PodLogInterceptor>(mut logs: InterceptedPodLogStream<H
             err => fail err,
         }
         let .Some(chunk) = move result else { return .None }
-        match move logs.hook.chunk(chunk) {
-            .Keep => return .Some(move chunk),
-            .Drop => (),
-            .Replace { data } => {
-                if data.len() > MAX_FRAME { fail Error { message: "oversized log chunk replacement" } }
-                if !data.is_empty() { return .Some(move data) }
-            },
-            .Reject { error } => fail error,
-        }
+        let accepted = intercept_log_chunk(logs.hook, move chunk)?
+        if accepted.is_some() { return move accepted }
     }
 }
 

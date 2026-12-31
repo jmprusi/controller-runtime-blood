@@ -89,6 +89,9 @@ func (s source) observeEvent(q *workQueue, event ObjectEvent) (bool, error) {
 	if err := s.checkKey(cm); err != nil {
 		return false, err
 	}
+	if q.snapshots != nil && cm.UID == "" {
+		return false, errors.New("concurrent snapshot requires a UID")
+	}
 	key := client.ObjectKeyFromObject(cm)
 	filtered := s.eventFilter() != nil
 	if s.store != nil || filtered {
@@ -149,7 +152,7 @@ func (s source) observeEvent(q *workQueue, event ObjectEvent) (bool, error) {
 	} else if len(s.controllers) != 0 && s.controllers[0].Operator != nil && !s.accepts(cm) {
 		return false, nil
 	}
-	q.addPriority(key, s.priority(q, cm))
+	q.offerObject(cm, s.priority(q, cm), false)
 	return true, nil
 }
 

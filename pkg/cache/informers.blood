@@ -92,7 +92,11 @@ priv fn route_matches(mut src: Source, move names: Vec<str>) {
         let .Some(item) = src.store.get_view(name) else { continue }
         if item.metadata.uid.is_empty() || !eligible(item) { continue }
         let priority = source_priority(src, item)
-        if src.concurrent { src.offers.push(move name); continue }
+        if src.concurrent {
+            if src.snapshots.is_some() { src.live.insert(name.clone(), item.metadata.uid.clone()) }
+            src.offers.push(move name)
+            continue
+        }
         let uid = item.metadata.uid.clone()
         src.queue.add_priority(name, priority)
         src.live.insert(move name, move uid)
@@ -308,6 +312,7 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
                     // Due retries precede new equal-priority synthetic events.
                     src.queue.promote(now)
                     scope { resync_roots(mut src, std.tasks.scope_token())? }
+                    flush_requests(managed, mut src, pool.config.resource)?
                 }
                 next = next_resync(next, period, std.sys.Clock.now())
             }
@@ -325,7 +330,10 @@ priv fn multiplex<M: Managed>(managed: M, mut src: Source, mut routes: InformerR
             err => fail err,
         }
         if ready == .Some(0) {
-            if src.concurrent { fail Error.terminal("invalid concurrent request queue result") }
+            if src.concurrent {
+                if slot.chan_recv(results) is .Ok(done) && done.outcome is .Failed { error } { fail error }
+                fail Error.terminal("invalid concurrent request queue result")
+            }
             if slot.chan_recv(results) is .Ok(done) { complete(mut src, move done, observer)? }
         } else if ready == .Some(1) {
             let .Ok(update) = slot.chan_recv(input) else { continue }
@@ -340,7 +348,8 @@ priv fn dispatch_informers<M: Managed + std.Shareable>(managed: M, bindings: Vec
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Error, std.sys.IoError } {
     let src = Source {
-        concurrent: pool.config.concurrent_requests, priority_annotation: pool.config.priority_annotation.clone(), gate: dispatch_gate(pool.config),
+        concurrent: pool.config.concurrent_requests, snapshots: pool.snapshots,
+        priority_annotation: pool.config.priority_annotation.clone(), gate: dispatch_gate(pool.config),
         queue: controller_queue(pool, bindings[0], policy)?,
         live: Map.new<str, str>(),
         store: ObjectStore.new(bindings[0].resource.ns, bindings[0].legacy),

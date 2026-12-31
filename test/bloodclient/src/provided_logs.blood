@@ -1,0 +1,74 @@
+namespace bloodclient
+
+// The fixture encodes bytes only at the final JSON output boundary.
+@derive(std.Json)
+priv struct SuppliedLogTrace { all: str, first: str, eof: bool, failed: bool, closed: bool, denied: bool }
+
+priv struct CheckLogOptions {}
+impl controller_runtime.PodLogInterceptor for CheckLogOptions {
+    fn before(h: CheckLogOptions, ns: str, pod: str, opt: controller_runtime.PodLogOptions) -> controller_runtime.ClientDecision {
+        if ns == "dev" && pod == "demo" && opt.container == "main" &&
+            (opt.follow || (opt.previous && opt.timestamps && opt.tail_lines == .Some(0) &&
+            opt.since_seconds == .Some(60) && opt.limit_bytes == .Some(100))) { return .Proceed }
+        .Reject { error: controller_runtime.Error { message: "denied", code: 403 } }
+    }
+    fn chunk(h: CheckLogOptions, data: [u8]) -> controller_runtime.LogDecision { .Keep }
+}
+
+priv fn log_part(data: [u8]) -> Result<std.bytes.Bytes, controller_runtime.Error> from {} {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    .Ok(move bytes)
+}
+
+priv fn log_encoded(bytes: std.bytes.Bytes) -> str from {} fails { controller_runtime.Error } {
+    let out = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(bytes.len(), .Standard))
+    let _ = std.enc.base64_encode_into(bytes.view_of(), .Standard, mut out)
+    std.bytes.Bytes.into_str(move out) ?? fail controller_runtime.Error { message: "invalid base64" }
+}
+
+priv fn provided_logs() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { controller_runtime.Error, std.sys.IoError } {
+    let script = controller_runtime.ApiScript.new([])?
+    defer controller_runtime.ApiScript.close(move script)
+    let api = script.client()
+    defer controller_runtime.ApiClient.close(move api)
+    let finite = std.sync.Channel.new<Result<std.bytes.Bytes, controller_runtime.Error>>(2)
+    defer std.sync.Channel.release(move finite)
+    let _ = finite.send(log_part([0, 255, 97, 195]))
+    let _ = finite.send(log_part([169, 10, 122]))
+    std.sync.Channel.close(finite)
+    let options = controller_runtime.PodLogOptions { container: "main", previous: true, timestamps: true,
+        since_seconds: .Some(60), tail_lines: .Some(0), limit_bytes: .Some(100) }
+    let source = controller_runtime.PodLogProvider { ns: "dev", pod: "demo", container: "main", chunks: finite }
+    let merged = api.pod_logs_from("dev", "demo", options, 7, source, CheckLogOptions {})?
+    let empty = std.sync.Channel.new<Result<std.bytes.Bytes, controller_runtime.Error>>(1)
+    defer std.sync.Channel.release(move empty)
+    let ended = controller_runtime.PodLogProvider { ns: "dev", pod: "demo", container: "main", chunks: empty }
+    let stream = api.stream_pod_logs_from("dev", "demo", options, ended, controller_runtime.PodLogPassThrough {})?
+    defer controller_runtime.ProvidedPodLogStream.close(move stream)
+    std.sync.Channel.close(empty)
+    let eof = stream.next()?.is_none()
+
+    let chunks = std.sync.Channel.new<Result<std.bytes.Bytes, controller_runtime.Error>>(1)
+    defer std.sync.Channel.release(move chunks)
+    let live = controller_runtime.PodLogProvider { ns: "dev", pod: "demo", container: "main", chunks }
+    let follow = controller_runtime.PodLogOptions { container: "main", follow: true }
+    let logs = api.stream_pod_logs_from("dev", "demo", follow, live, CheckLogOptions {})?
+    defer controller_runtime.ProvidedPodLogStream.close(move logs)
+    let _ = chunks.send(log_part([97, 0, 255]))
+    let .Some(head) = logs.next()? else { fail controller_runtime.Error { message: "missing raw log chunk" } }
+    let _ = chunks.send(.Err(controller_runtime.Error { message: "unexpected EOF", reason: "UnexpectedEOF" }))
+    let failed = (try logs.next()) is .Err(err) && err.reason == "UnexpectedEOF"
+
+    let rejected = std.sync.Channel.new<Result<std.bytes.Bytes, controller_runtime.Error>>(1)
+    defer std.sync.Channel.release(move rejected)
+    let blocked = controller_runtime.PodLogProvider { ns: "dev", pod: "demo", container: "denied", chunks: rejected }
+    let denied = false
+    try {
+        let unexpected = api.stream_pod_logs_from("dev", "demo", controller_runtime.PodLogOptions { container: "denied" }, blocked, CheckLogOptions {})?
+        controller_runtime.ProvidedPodLogStream.close(move unexpected)
+    } catch { controller_runtime.Error { code, .. } => denied = code == 403 && rejected.is_closed() }
+    let _ = script.verify()?
+    let trace = SuppliedLogTrace { all: log_encoded(merged)?, first: log_encoded(head)?, eof, failed, closed: chunks.is_closed(), denied }
+    std.sys.Stdio.write_out(std.json.encode(trace))?
+}

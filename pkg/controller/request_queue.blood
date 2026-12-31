@@ -28,6 +28,10 @@ pub fn RequestQueueReply.disabled() -> RequestQueueReply { RequestQueueReply { e
 /// stops it before joining blocked workers. Release storage after the run.
 /// Add must accept initial and warm-standby offers before any Get. Only Get
 /// may block. The driver owns dirty keys, timers, rate history and telemetry.
+/// A matching local resync is an ordinary Add, including while a key is
+/// active or delayed. It may make a key dirty or preempt a delay. A keyed
+/// request keeps its independent timer. For object snapshots a fresh offer
+/// supersedes the earlier permission to issue a live retry or verification.
 /// As in client-go, AddRateLimited accepts no server-provided retry floor.
 pub fn RequestQueueCall.use_queue<Q: ?Discard + std.Shareable + controller_runtime.workqueue.ConcurrentDriver<RequestKey>>(
     call: RequestQueueCall, queue: Q) -> RequestQueueReply from {} {
@@ -59,17 +63,18 @@ priv fn check_request_queue<M: Managed>(managed: M, config: Registration, policy
     let probe = managed.request_queue(RequestQueueCall { action: .Probe })
     if !probe.enabled { return false }
     if !probe.ok { fail Error { message: "expected an empty, running concurrent request queue" } }
-    if !config.keyed || !config.cached || !config.watching || config.legacy {
-        fail Error { message: "concurrent queues require watched cached requests" }
+    if !config.cached || !config.watching || config.legacy {
+        fail Error { message: "concurrent queues require watched cached controllers" }
     }
     let retry = config.retry
     let defaults = controller_runtime.workqueue.RetryPolicy {}
-    if retry.attempts != 0 || retry.base_ms != defaults.base_ms || retry.max_ms != defaults.max_ms ||
-        retry.fast_attempts != 0 || retry.qps != 0 || retry.burst != 0 || config.sync_period_ms != 0 ||
+    let attempts = if config.keyed { 0u64 } else { defaults.attempts }
+    if retry.attempts != attempts || retry.base_ms != defaults.base_ms || retry.max_ms != defaults.max_ms ||
+        retry.fast_attempts != 0 || retry.qps != 0 || retry.burst != 0 ||
         config.reconcile_qps != 0 || !config.priority_annotation.is_empty() || policy.priority.is_some() ||
         policy.retry_delay.is_some() || policy.rate_limiter.is_some() || policy.ready_queue.is_some() ||
         policy.delay_queue.is_some() || policy.queue_driver.is_some() {
-        fail Error { message: "concurrent queues own scheduling, retries and priority and do not support resync" }
+        fail Error { message: "concurrent queues own scheduling, retries and priority" }
     }
     true
 }
@@ -87,10 +92,18 @@ priv fn flush_requests<M: Managed>(managed: M, mut src: Source, resource: Resour
     for name in src.offers {
         if std.tasks.scope_cancelled() { fail Error { message: "request queue cancelled" } }
         let key = resource.request_key(name)?
+        if src.snapshots is .Some(snapshots) {
+            let .Some(item) = src.store.get_view(name) else { continue }
+            let live = src.live.contains(name)
+            snapshots.pending.with { mut permits =>
+                permits.insert(name.clone(), SnapshotPermit { uid: item.metadata.uid.clone(), live })
+            }
+        }
         let reply = managed.request_queue(RequestQueueCall { action: .Add { key } })
         if !reply.enabled || !reply.ok { fail Error { message: "concurrent request queue rejected key" } }
     }
     src.offers.clear()
+    if src.snapshots.is_some() { src.live.clear() }
 }
 
 priv fn reject_request(pool: Pool) {
@@ -102,6 +115,20 @@ priv fn reject_request(pool: Pool) {
 }
 
 priv fn next_job<M: Managed>(pool: Pool, managed: M) -> Option<Job> from {} {
+    loop {
+        let .Some(job) = take_job(pool, managed) else { return .None }
+        let .Some(snapshots) = pool.snapshots else { return .Some(move job) }
+        if snapshot_job(snapshots, pool, managed, job.name) is .Some(current) { return .Some(move current) }
+        // The driver may still wake a retired timer. Balance its Get
+        // without reporting an attempt or stopping this worker.
+        let .Some(active) = pool.receipts else { reject_request(pool); return .None }
+        let .Ok(key) = try pool.config.resource.request_key(job.name) else { reject_request(pool); return .None }
+        active.with { mut running => let _ = running.remove(job.name) }
+        if !release_request(managed, key) { reject_request(pool); return .None }
+    }
+}
+
+priv fn take_job<M: Managed>(pool: Pool, managed: M) -> Option<Job> from {} {
     let .Some(active) = pool.receipts else {
         let .Ok(job) = try pool.jobs.recv() else { return .None }
         return .Some(move job)

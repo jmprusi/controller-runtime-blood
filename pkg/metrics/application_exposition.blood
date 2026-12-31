@@ -1,0 +1,26 @@
+namespace controller_runtime
+
+// Keep the mutex scoped to a consistent snapshot of a single family.
+// No user code runs during a scrape.
+priv fn append_metric_family(mut out: std.bytes.Bytes, family: MetricFamily) {
+    let rows = family.points.with { mut points => points.clone() }
+    if rows.is_empty() { return }
+    let kind = match family.kind { .Gauge => "gauge", .Counter => "counter", .Histogram => "histogram" }
+    let name = family.name
+    out.push_str("# HELP $name ${family.help}\n# TYPE $name $kind\n")
+    for point in rows {
+        let labels = if point.labels.is_empty() { "" } else { "{${point.labels}}" }
+        let value = std.json.encode(point.value)
+        if family.kind != .Histogram {
+            out.push_str("$name$labels $value\n")
+            continue
+        }
+        let prefix = if point.labels.is_empty() { "" } else { "${point.labels}," }
+        for i in 0..family.bounds.len() {
+            let bound = std.json.encode(family.bounds[i])
+            out.push_str("${name}_bucket{${prefix}le=\"$bound\"} ${point.buckets[i]}\n")
+        }
+        out.push_str("${name}_bucket{${prefix}le=\"+Inf\"} ${point.count}\n")
+        out.push_str("${name}_sum$labels $value\n${name}_count$labels ${point.count}\n")
+    }
+}

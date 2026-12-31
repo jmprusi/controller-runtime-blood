@@ -178,7 +178,9 @@ priv fn shared_feeds<R: Reconciler + Managed + std.Shareable>(m: Manager<R>, bin
                 if m.read_your_writes && (level == 0 || readable) && !b.legacy {
                     sources[index].consistent = true
                 }
-                if readable || sources[index].consistent { sources[index].readable = true }
+                if readable || sources[index].consistent || (config.concurrent_requests && level == 0) {
+                    sources[index].readable = true
+                }
                 for field in m.entries[id].indexes {
                     if field.resource.version != b.resource.version || field.resource.kind != b.resource.kind { continue }
                     sources[index].readable = true

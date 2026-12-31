@@ -12,6 +12,7 @@
 - [Inspect a request before sending it](#inspect-a-request-before-sending-it)
 - [Supply a response for an object operation](#supply-a-response-for-an-object-operation)
 - [Intercept a direct watch](#intercept-a-direct-watch)
+- [Supply a watch stream](#supply-a-watch-stream)
 - [Read Pod logs](#read-pod-logs)
 - [Resolve a kind without hard-coding the served version](#resolve-a-kind-without-hard-coding-the-served-version)
 - [Inspect an API failure](#inspect-an-api-failure)
@@ -200,7 +201,7 @@ prefix of up to 58 bytes. Creates with other naming rules use JSON.
 The server can return a protobuf object, a JSON object or a Status.
 A failed write is never replayed in another format.
 
-Full custom resources, actions, unsupported subresources, patches, apply and
+Full custom resources, unsupported actions and subresources, patches, apply and
 delete keep their existing request formats. Interceptors see logical JSON before
 encoding. The in-memory fake and scripts keep their JSON contract. Unknown
 fields on a registered binary object fail locally. Use JSON for versions
@@ -210,6 +211,26 @@ The [live write tests](../test/integration/envtest_protobuf_write_test.go)
 check both HTTP versions, a body larger than the HTTP/2 flow-control
 window, Unicode and binary fields, stale updates, dry-run generated names
 and a rejected media type.
+
+### Send create-only requests
+
+The same `protobuf_writes` setting enables binary POST requests for the
+following actions. Use the generated action client or call the API client
+with the matching version, kind and scope.
+
+| Endpoint | Request |
+| --- | --- |
+| Core bindings and Pod `/binding` | `v1` Binding |
+| Pod `/eviction` | `policy/v1` Eviction |
+| ServiceAccount `/token` | `authentication.k8s.io/v1` TokenRequest |
+| `authentication.k8s.io/v1` | SelfSubjectReview and TokenReview |
+| `authorization.k8s.io/v1` | SelfSubjectAccessReview, SubjectAccessReview, LocalSubjectAccessReview and SelfSubjectRulesReview |
+
+The client checks the discovered resource, verbs, scope and input type.
+Binding and eviction can return a success Status. Other calls return the
+decision or issued token as a typed object. These transient replies need
+no stored resource version. The [local API comparison](../test/integration/envtest_protobuf_action_test.go)
+checks generated clients and the bytes sent to Kubernetes.
 
 ### Negotiate PATCH responses
 
@@ -504,6 +525,72 @@ Close the stream with `InterceptedWatch.close(move stream)`,
 method. The [live test](../test/integration/envtest_watch_interceptor_test.go)
 checks one server watch, an omitted object, masked add, change and
 delete events, and cancellation at the API gateway.
+
+## Supply a watch stream
+
+A [WatchProvider](../pkg/client/interceptor/provided_watch.blood) connects an
+application-owned channel to a direct watch. It skips discovery, credential
+lookup and network I/O. Use a dedicated channel and send one complete JSON
+watch envelope per message, up to 16 MiB. The producer must honor the
+requested selectors, resource version and timeout.
+
+```blood
+let frames = std.sync.Channel.new<str>(1)
+defer std.sync.Channel.release(move frames)
+let target = controller_runtime.Resource { version: "v1", kind: "Pod", ns: "dev" }
+let source = controller_runtime.WatchProvider { target, frames }
+let op = controller_runtime.Operation { verb: "watch", version: "v1", kind: "Pod", ns: "dev" }
+let stream = api.watch_from(op, source, controller_runtime.WatchPassThrough {})?
+defer controller_runtime.ProvidedWatch.close(move stream)
+let _ = frames.send(r#"{"type":"ADDED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"worker","namespace":"dev","uid":"p1","resourceVersion":"7"}}}"#)
+std.sync.Channel.close(frames)
+let event = stream.next()?
+```
+
+Match the target version, kind and scope to the request. Use `"*"` for
+all namespaces and `""` for a cluster-scoped resource. The client checks
+envelopes and identities before calling the same event hooks as a network
+watch. To decode typed objects use
+`api.watch_typed_from(binding, query, source, hook)?` and
+`ProvidedTypedWatch.close(move stream)`.
+
+Closing the producer or calling `stream.stop()` lets queued frames drain to
+`.None`. A rejected request, cancellation or terminal error closes the
+channel and wakes blocked senders. Subsequent reads repeat the error.
+Release the channel after the stream closes and all producers finish.
+The [paired example](../test/bloodclient/src/provided_watch.blood) covers
+both APIs and a [Go comparison](../test/integration/provided_watch_test.go).
+
+## Supply Pod logs
+
+Use a [PodLogProvider](../pkg/client/interceptor/provided_logs.blood) to
+provide binary chunks from your application. The client matches the
+namespace, Pod and container before reading and makes no network requests.
+Supply one dedicated bounded channel of
+`Result<std.bytes.Bytes, controller_runtime.Error>`. Send `.Ok(bytes)`
+for data up to 16 MiB per chunk or `.Err(error)` for a terminal failure.
+
+```blood
+let source = controller_runtime.PodLogProvider {
+    ns: "dev", pod: "worker", container: "main", chunks,
+}
+let options = controller_runtime.PodLogOptions { container: "main", follow: true }
+let stream = api.stream_pod_logs_from("dev", "worker", options, source,
+    controller_runtime.PodLogPassThrough {})?
+defer controller_runtime.ProvidedPodLogStream.close(move stream)
+let chunk = stream.next()?
+```
+
+Close the sender for EOF. `stream.stop()` also closes the channel and
+allows queued data to drain. Rejected opens and failures wake producers.
+Close the stream and join senders before releasing the channel. The
+producer implements options such as timestamps, previous logs, tail and
+`limit_bytes`. Use a `PodLogInterceptor` to filter the supplied data.
+
+For a finite request, `api.pod_logs_from(ns, pod, options, max_bytes, source, hook)?`
+returns joined bytes. It rejects `follow` and applies the 1 byte to 128 MiB
+output limit after filtering. The [example](../test/bloodclient/src/provided_logs.blood)
+compares both modes against [client-go](../test/integration/provided_logs_test.go).
 
 ## Read Pod logs
 

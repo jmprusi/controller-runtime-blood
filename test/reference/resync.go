@@ -32,6 +32,12 @@ func (c *ownerChain) resync(ctx context.Context, q *workQueue) {
 		if !c.accepts(obj) || !c.matches(ObjectEvent{Kind: EventUpdated, Old: obj, New: obj}) {
 			continue
 		}
+		if q.concurrent != nil {
+			// A client-go queue accepts an Add for every admitted event.
+			// A snapshot offer supersedes an old verification permission.
+			q.offerObject(obj, 0, false)
+			continue
+		}
 		priority := c.priority(q, obj)
 		if q.keys[key] != nil {
 			// Active or scheduled work satisfies this tick. Preserve retry

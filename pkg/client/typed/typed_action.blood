@@ -104,23 +104,29 @@ priv fn action_returns_status(op: Operation, version: str, kind: str) -> bool {
 // The typed decoder and supplied operation replies use the same contract.
 // The input kind can differ from both the URL parent and the returned kind.
 priv fn check_action_response(op: Operation, name: str, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let input = Resource { ns: op.ns.clone(), kind: op.kind.clone(), version: op.version.clone() }
+    check_action_reply(input, name, doc, action_returns_status(op, op.version, op.kind))?
+}
+
+priv fn check_action_reply(input: Resource, name: str, doc: std.json.Cursor, acknowledgment: bool)
+    fails { Error, std.json.Bad } {
     check_created_keys(doc, ["apiVersion", "kind", "metadata", "status"])?
     let kind = doc.field("kind")?.as_str()?
     let version = doc.field("apiVersion")?.as_str()?
     let status = doc.field("status")?
-    if action_returns_status(op, op.version, op.kind) {
+    if acknowledgment {
         // Both Pod actions return v1.Status despite the documented schema.
         if kind != "Status" || version != "v1" || status.as_str()? != "Success" {
             fail Error { message: "expected a successful action status" }
         }
     } else {
-        if kind != op.kind || version != op.version || !(status.kind()? is .Object) {
+        if kind != input.kind || version != input.version || !(status.kind()? is .Object) {
             fail Error { message: "unexpected action response" }
         }
     }
     if doc.get_field("metadata")? is .Some(meta) {
         check_created_keys(meta, ["name", "namespace"])?
-        match_identity(meta, "namespace", op.ns)?
+        match_identity(meta, "namespace", input.ns)?
         match_identity(meta, "name", name)?
     }
 }
